@@ -1,0 +1,532 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import {
+  Plus,
+  Search,
+  ArrowDownToLine,
+  History,
+  Boxes,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
+import { formatRupiah } from '@/lib/format';
+import {
+  InventoryMovementRow,
+  ProductVariantWithProduct,
+  UserRole,
+} from '@/lib/types';
+
+export default function StokPage() {
+  const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
+  const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
+  const [role, setRole] = useState<UserRole>('admin_cs');
+  const [isDemo, setIsDemo] = useState(false);
+  const [search, setSearch] = useState('');
+  const [activeForm, setActiveForm] = useState<'none' | 'add_product' | 'stock_in'>('none');
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Form Tambah Produk / Varian
+  const [prodName, setProdName] = useState('');
+  const [category, setCategory] = useState('Atasan Wanita');
+  const [sku, setSku] = useState('');
+  const [color, setColor] = useState('');
+  const [size, setSize] = useState('All Size');
+  const [hpp, setHpp] = useState('50000');
+  const [hargaFix, setHargaFix] = useState('119000');
+  const [hargaReseller, setHargaReseller] = useState('90000');
+  const [initialStock, setInitialStock] = useState('20');
+  const [minAlert, setMinAlert] = useState('5');
+
+  // Form Barang Masuk
+  const [selectedVariantId, setSelectedVariantId] = useState('');
+  const [inQty, setInQty] = useState('10');
+  const [inNotes, setInNotes] = useState('');
+
+  async function loadStock() {
+    try {
+      const res = await fetch('/api/stock', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.ok) {
+        setVariants(json.variants ?? []);
+        setMovements(json.movements ?? []);
+        setRole(json.role ?? 'admin_cs');
+        setIsDemo(Boolean(json.is_demo));
+        if (!selectedVariantId && json.variants?.length > 0) {
+          setSelectedVariantId(json.variants[0].id);
+        }
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  useEffect(() => {
+    loadStock();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handleCreateProduct(e: React.FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    const res = await fetch('/api/stock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'create_product_variant',
+        product_name: prodName,
+        category,
+        sku,
+        color,
+        size,
+        hpp: Number(hpp),
+        harga_fix: Number(hargaFix),
+        harga_reseller: Number(hargaReseller),
+        initial_stock: Number(initialStock),
+        min_stock_alert: Number(minAlert),
+      }),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      setFeedback({ type: 'success', text: json.message });
+      setProdName('');
+      setSku('');
+      setColor('');
+      setActiveForm('none');
+      loadStock();
+    } else {
+      setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan produk.' });
+    }
+  }
+
+  async function handleStockIn(e: React.FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    const res = await fetch('/api/stock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'stock_in',
+        variant_id: selectedVariantId,
+        qty: Number(inQty),
+        notes: inNotes,
+      }),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      setFeedback({ type: 'success', text: json.message });
+      setInNotes('');
+      setActiveForm('none');
+      loadStock();
+    } else {
+      setFeedback({ type: 'error', text: json.error || 'Gagal mencatat barang masuk.' });
+    }
+  }
+
+  const filtered = variants.filter((v) => {
+    const q = search.toLowerCase();
+    return (
+      !q ||
+      v.sku.toLowerCase().includes(q) ||
+      v.product_name.toLowerCase().includes(q) ||
+      v.color.toLowerCase().includes(q)
+    );
+  });
+
+  const isOwner = role === 'owner';
+  const canEditStock = role === 'owner' || role === 'admin_gudang';
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            Manajemen Stok &amp; Harga Fix
+          </h1>
+          <p className="text-sm text-slate-500">
+            Cek ketersediaan SKU, warna, ukuran, Harga Fix, Harga Reseller
+            {isOwner ? ', HPP, dan riwayat mutasi stok' : ''}.
+            {isDemo && ' (Mode Demo)'}
+          </p>
+        </div>
+
+        {canEditStock && (
+          <div className="flex flex-wrap gap-2">
+            <button
+              onClick={() =>
+                setActiveForm(activeForm === 'stock_in' ? 'none' : 'stock_in')
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs"
+            >
+              <ArrowDownToLine className="w-4 h-4" />
+              Catat Barang Masuk
+            </button>
+            <button
+              onClick={() =>
+                setActiveForm(activeForm === 'add_product' ? 'none' : 'add_product')
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              Tambah Produk / SKU
+            </button>
+          </div>
+        )}
+      </div>
+
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl border flex items-center gap-2.5 text-sm ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {/* Form Tambah Produk / Varian */}
+      {activeForm === 'add_product' && (
+        <form
+          onSubmit={handleCreateProduct}
+          className="bg-white rounded-2xl p-5 border border-indigo-200 shadow-xs space-y-4"
+        >
+          <h2 className="text-base font-bold text-slate-900">
+            Tambah Produk & Varian SKU Baru
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Nama Produk *
+              </label>
+              <input
+                required
+                value={prodName}
+                onChange={(e) => setProdName(e.target.value)}
+                placeholder="Contoh: Blouse Crinkle Airflow"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Kategori
+              </label>
+              <input
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Kode SKU *
+              </label>
+              <input
+                required
+                value={sku}
+                onChange={(e) => setSku(e.target.value.toUpperCase())}
+                placeholder="Contoh: BLC-BW-L"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono uppercase"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Warna
+              </label>
+              <input
+                value={color}
+                onChange={(e) => setColor(e.target.value)}
+                placeholder="Broken White"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Ukuran
+              </label>
+              <input
+                value={size}
+                onChange={(e) => setSize(e.target.value)}
+                placeholder="M / L / All Size"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            {isOwner && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  HPP (Modal)
+                </label>
+                <input
+                  type="number"
+                  value={hpp}
+                  onChange={(e) => setHpp(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Harga Fix (Jual)
+              </label>
+              <input
+                type="number"
+                value={hargaFix}
+                onChange={(e) => setHargaFix(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Harga Reseller
+              </label>
+              <input
+                type="number"
+                value={hargaReseller}
+                onChange={(e) => setHargaReseller(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Stok Awal
+                </label>
+                <input
+                  type="number"
+                  value={initialStock}
+                  onChange={(e) => setInitialStock(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Min. Alert
+                </label>
+                <input
+                  type="number"
+                  value={minAlert}
+                  onChange={(e) => setMinAlert(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveForm('none')}
+              className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+            >
+              Simpan Produk & SKU
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Form Barang Masuk */}
+      {activeForm === 'stock_in' && (
+        <form
+          onSubmit={handleStockIn}
+          className="bg-white rounded-2xl p-5 border border-emerald-200 shadow-xs space-y-4"
+        >
+          <h2 className="text-base font-bold text-slate-900">
+            Catat Barang Masuk (Restock)
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Pilih SKU Varian *
+              </label>
+              <select
+                value={selectedVariantId}
+                onChange={(e) => setSelectedVariantId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+              >
+                {variants.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.sku} — {v.product_name} ({v.color}/{v.size})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Jumlah Masuk (pcs) *
+              </label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={inQty}
+                onChange={(e) => setInQty(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Catatan / Sumber
+              </label>
+              <input
+                value={inNotes}
+                onChange={(e) => setInNotes(e.target.value)}
+                placeholder="Misal: Restock Konveksi Batch 4"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveForm('none')}
+              className="px-4 py-2 rounded-xl text-sm text-slate-600 hover:bg-slate-100"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+            >
+              Tambah Stok
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search & Daftar Stok */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+            <Boxes className="w-5 h-5 text-indigo-600" />
+            Daftar Varian & Harga ({filtered.length})
+          </h2>
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari SKU, nama produk, warna..."
+              className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
+              <tr>
+                <th className="px-4 py-3">SKU</th>
+                <th className="px-4 py-3">Produk</th>
+                <th className="px-4 py-3">Warna / Size</th>
+                {isOwner && <th className="px-4 py-3 text-right">HPP</th>}
+                <th className="px-4 py-3 text-right">Harga Fix</th>
+                <th className="px-4 py-3 text-right">Harga Reseller</th>
+                <th className="px-4 py-3 text-right">Stok</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filtered.map((v) => {
+                const isLow = v.stock_qty <= v.min_stock_alert;
+                return (
+                  <tr key={v.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-800">
+                      {v.sku}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-slate-900">
+                      {v.product_name}
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">
+                      {v.color} / {v.size}
+                    </td>
+                    {isOwner && (
+                      <td className="px-4 py-3 text-right text-slate-500">
+                        {formatRupiah(v.hpp)}
+                      </td>
+                    )}
+                    <td className="px-4 py-3 text-right font-semibold text-slate-900">
+                      {formatRupiah(v.harga_fix)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-medium text-indigo-600">
+                      {formatRupiah(v.harga_reseller)}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <span
+                        className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                          isLow
+                            ? 'bg-rose-100 text-rose-700'
+                            : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {v.stock_qty} pcs
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Riwayat Mutasi Stok */}
+      {canEditStock && (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
+          <History className="w-5 h-5 text-slate-600" />
+          <h2 className="text-base font-bold text-slate-900">
+            Riwayat Mutasi Stok Terbaru
+          </h2>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left">
+            <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
+              <tr>
+                <th className="px-4 py-3">SKU</th>
+                <th className="px-4 py-3">Tipe</th>
+                <th className="px-4 py-3 text-right">Perubahan</th>
+                <th className="px-4 py-3">Referensi</th>
+                <th className="px-4 py-3">Catatan</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {movements.map((m) => (
+                <tr key={m.id} className="hover:bg-slate-50">
+                  <td className="px-4 py-2.5 font-mono text-xs font-semibold">
+                    {m.sku}
+                  </td>
+                  <td className="px-4 py-2.5 text-xs uppercase font-medium text-slate-600">
+                    {m.movement_type}
+                  </td>
+                  <td
+                    className={`px-4 py-2.5 text-right font-bold ${
+                      m.qty_change >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                    }`}
+                  >
+                    {m.qty_change >= 0 ? `+${m.qty_change}` : m.qty_change}
+                  </td>
+                  <td className="px-4 py-2.5 text-xs text-slate-500">
+                    {m.reference_id || m.reference_type || '-'}
+                  </td>
+                  <td className="px-4 py-2.5 text-slate-600">{m.notes || '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      )}
+    </div>
+  );
+}

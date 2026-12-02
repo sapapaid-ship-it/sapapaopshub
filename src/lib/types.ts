@@ -1,0 +1,239 @@
+export type Channel = 'shopee' | 'tiktok' | 'lazada' | 'reseller';
+export type ReturnStatus = 'pending' | 'valid_restock' | 'valid_damaged' | 'rejected';
+export type ArrivalStatus = 'belum_datang' | 'sudah_datang' | 'tidak_datang_klaim';
+export type DeliveryStatus = 'shipped' | 'delivered' | 'returned';
+export type AdPlatform = 'shopee_ads' | 'tiktok_ads' | 'meta_ads' | 'lainnya';
+export type UserRole = 'owner' | 'admin_gudang' | 'admin_cs';
+
+export interface SessionUser {
+  id: number;
+  username: string;
+  full_name: string;
+  role: UserRole;
+  exp: number;
+}
+
+export interface AppUserRow {
+  id: number;
+  username: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface DailyReportRow {
+  report_date: string;
+  channel: Channel;
+  total_order: number;
+  total_pcs: number;
+  omzet_kotor: number;
+  potongan_admin: number;
+  dana_bersih: number;
+  total_hpp: number;
+  estimasi_profit: number;
+}
+
+export interface LowStockAlertRow {
+  variant_id: string;
+  product_id: string;
+  product_name: string;
+  category: string;
+  sku: string;
+  color: string;
+  size: string;
+  stock_qty: number;
+  min_stock_alert: number;
+  hpp: number;
+  harga_fix: number;
+  harga_reseller: number;
+  updated_at?: string;
+}
+
+export interface ProductVariantWithProduct {
+  id: string;
+  product_id: string;
+  sku: string;
+  color: string;
+  size: string;
+  hpp: number;
+  packing_cost?: number;
+  harga_jual_shopee?: number;
+  harga_jual_tiktok?: number;
+  harga_jual_lazada?: number;
+  harga_fix: number;
+  harga_reseller: number;
+  stock_qty: number;
+  min_stock_alert: number;
+  product_name: string;
+  category: string;
+}
+
+export interface MarketplaceFeeSetting {
+  id: string;
+  channel: Channel;
+  admin_fee_pct: number;
+  extra_program_fee_pct: number;
+  fixed_fee_per_order: number;
+  updated_at?: string;
+}
+
+export interface AdSpendRow {
+  id: string;
+  ad_date: string;
+  platform: AdPlatform;
+  product_id: string | null;
+  product_name?: string | null;
+  campaign_name: string | null;
+  spend_amount: number;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface DailyProfitSummary {
+  report_date: string;
+  omzet_kotor: number;
+  biaya_marketplace: number;
+  total_hpp: number;
+  total_ads: number;
+  biaya_host: number;
+  profit_bersih_real: number;
+  roas: number;
+}
+
+export interface InventoryMovementRow {
+  id: string;
+  variant_id: string;
+  sku?: string;
+  product_name?: string;
+  movement_type: 'in' | 'out' | 'return_restock' | 'adjustment';
+  qty_change: number;
+  reference_type: string | null;
+  reference_id: string | null;
+  notes: string | null;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface ShipmentRow {
+  id: string;
+  tracking_no: string;
+  order_no: string | null;
+  channel: Channel;
+  courier: string;
+  shipped_at: string;
+  scanned_by: string | null;
+  delivery_status: DeliveryStatus;
+  courier_last_status?: string | null;
+  courier_last_location?: string | null;
+  courier_last_checked_at?: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface ResiSummary {
+  total_resi_hari_ini: number;
+  resi_per_kurir: Record<string, number>;
+  retur_belum_datang: number;
+  retur_sudah_datang_pending: number;
+  retur_overdue_7d: number;
+  retur_klaim: number;
+}
+
+export interface ReturnRow {
+  id: string;
+  return_no: string;
+  order_no: string;
+  channel: Channel;
+  variant_id: string | null;
+  sku: string;
+  qty: number;
+  reason: string | null;
+  status: ReturnStatus;
+  refund_amount: number;
+  validated_by: string | null;
+  validated_at: string | null;
+  notes: string | null;
+  original_tracking_no?: string | null;
+  return_tracking_no?: string | null;
+  courier?: string | null;
+  arrival_status: ArrivalStatus;
+  arrived_at?: string | null;
+  received_by?: string | null;
+  unboxing_note?: string | null;
+  courier_last_status?: string | null;
+  courier_last_location?: string | null;
+  courier_last_checked_at?: string | null;
+  created_at: string;
+}
+
+export interface HostAffiliateRow {
+  id: string;
+  name: string;
+  handle: string | null;
+  role: 'host_live' | 'affiliate';
+  session_date: string;
+  session_hours: number;
+  base_fee: number;
+  sales_generated: number;
+  commission_rate: number;
+  commission_amount: number;
+  status: 'unpaid' | 'paid';
+  notes: string | null;
+  created_at: string;
+}
+
+export interface CashflowRow {
+  id: string;
+  flow_date: string;
+  flow_type: 'in' | 'out';
+  category: string;
+  channel: string;
+  amount: number;
+  description: string | null;
+  reference_id: string | null;
+  created_at: string;
+}
+
+export type BalanceSheetGroup =
+  | 'aset_kas'
+  | 'aset_piutang_marketplace'
+  | 'aset_tetap'
+  | 'kewajiban_utang'
+  | 'ekuitas_modal'
+  | 'ekuitas_prive';
+
+export interface BalanceSheetItem {
+  id: number;
+  entry_date: string;
+  group_type: BalanceSheetGroup;
+  account_name: string;
+  amount: number;
+  notes: string | null;
+  updated_at?: string;
+}
+
+export interface InventoryValuation {
+  total_inventory_value: number;
+  total_stock_pcs: number;
+  total_skus: number;
+}
+
+export interface IncomeStatementData {
+  period_label: string;
+  omzet_shopee: number;
+  omzet_tiktok: number;
+  omzet_lazada: number;
+  omzet_reseller: number;
+  pendapatan_kotor: number;
+  potongan_retur: number;
+  biaya_marketplace: number;
+  pendapatan_bersih: number;
+  total_hpp: number;
+  laba_kotor: number;
+  biaya_ads: number;
+  komisi_host: number;
+  biaya_operasional: number;
+  laba_bersih: number;
+  margin_bersih_pct: number;
+}

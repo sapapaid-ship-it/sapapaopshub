@@ -1,0 +1,81 @@
+import { SessionUser } from './types';
+
+export const SESSION_COOKIE_NAME = 'sapapa_session';
+
+function getAuthSecret(): string {
+  return (
+    process.env.AUTH_SECRET ||
+    'sapapa-dev-fallback-secret-change-in-production-32chars'
+  );
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str: string): Uint8Array {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function getHmacKey(): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  return crypto.subtle.importKey(
+    'raw',
+    enc.encode(getAuthSecret()),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify']
+  );
+}
+
+export async function signSessionToken(user: Omit<SessionUser, 'exp'>): Promise<string> {
+  const payload: SessionUser = {
+    ...user,
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000, // 7 hari
+  };
+  const enc = new TextEncoder();
+  const payloadB64 = toBase64Url(enc.encode(JSON.stringify(payload)));
+  const key = await getHmacKey();
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payloadB64));
+  const sigB64 = toBase64Url(new Uint8Array(sig));
+  return `${payloadB64}.${sigB64}`;
+}
+
+export async function verifySessionToken(
+  token: string | undefined | null
+): Promise<SessionUser | null> {
+  if (!token || !token.includes('.')) return null;
+  const [payloadB64, sigB64] = token.split('.');
+  if (!payloadB64 || !sigB64) return null;
+
+  try {
+    const enc = new TextEncoder();
+    const key = await getHmacKey();
+    const sigBytes = fromBase64Url(sigB64);
+    const valid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      sigBytes.buffer as ArrayBuffer,
+      enc.encode(payloadB64)
+    );
+    if (!valid) return null;
+
+    const dec = new TextDecoder();
+    const payload = JSON.parse(dec.decode(fromBase64Url(payloadB64))) as SessionUser;
+    if (!payload.exp || payload.exp < Date.now()) return null;
+    if (!payload.role || !payload.username) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}

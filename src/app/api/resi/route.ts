@@ -1,0 +1,622 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requireRole } from '@/lib/auth';
+import { detectCourier } from '@/lib/courier-detector';
+import {
+  DEMO_RESI_SUMMARY,
+  DEMO_RETURNS,
+  DEMO_SHIPMENTS,
+} from '@/lib/demo-data';
+import { getTodayDateWIB } from '@/lib/format';
+import { ArrivalStatus, ReturnStatus } from '@/lib/types';
+
+export async function GET() {
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const supabase = getSupabaseAdmin();
+
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      shipments: DEMO_SHIPMENTS,
+      returns: DEMO_RETURNS,
+      summary: DEMO_RESI_SUMMARY,
+    });
+  }
+
+  const [shipRes, retRes, sumRes] = await Promise.all([
+    supabase
+      .from('shipments')
+      .select('*')
+      .order('shipped_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('returns')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100),
+    supabase.from('v_resi_summary').select('*').maybeSingle(),
+  ]);
+
+  if (shipRes.error) {
+    return NextResponse.json(
+      { ok: false, error: shipRes.error.message },
+      { status: 500 }
+    );
+  }
+
+  return NextResponse.json({
+    ok: true,
+    is_demo: false,
+    shipments: shipRes.data ?? [],
+    returns: retRes.data ?? [],
+    summary: sumRes.data ?? {
+      total_resi_hari_ini: 0,
+      resi_per_kurir: {},
+      retur_belum_datang: 0,
+      retur_sudah_datang_pending: 0,
+      retur_overdue_7d: 0,
+      retur_klaim: 0,
+    },
+  });
+}
+
+export async function POST(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  let body: Record<string, unknown>;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Payload JSON tidak valid.' },
+      { status: 400 }
+    );
+  }
+
+  const action = String(body.action || '');
+  const supabase = getSupabaseAdmin();
+
+  if (!supabase) {
+    if (action === 'rapid_scan') {
+      const rawList = Array.isArray(body.tracking_nos)
+        ? body.tracking_nos
+        : body.tracking_no
+          ? [body.tracking_no]
+          : [];
+      const list = rawList
+        .map((x) => String(x || '').trim().toUpperCase())
+        .filter(Boolean);
+      const overrideCourier = body.courier ? String(body.courier) : '';
+
+      const results = list.map((trackingNo) => {
+        const courier =
+          overrideCourier && overrideCourier !== 'auto'
+            ? overrideCourier
+            : detectCourier(trackingNo);
+        const matchedReturn = DEMO_RETURNS.find(
+          (r) =>
+            (r.return_tracking_no ?? '').toUpperCase() === trackingNo ||
+            (r.original_tracking_no ?? '').toUpperCase() === trackingNo
+        );
+        if (matchedReturn) {
+          return {
+            tracking_no: trackingNo,
+            courier,
+            kind: 'retur_datang' as const,
+            status: 'success' as const,
+            message: `Retur ${matchedReturn.return_no} ditandai SUDAH DATANG`,
+            return_id: matchedReturn.id,
+          };
+        }
+        const dup = DEMO_SHIPMENTS.find(
+          (s) => s.tracking_no.toUpperCase() === trackingNo
+        );
+        if (dup) {
+          return {
+            tracking_no: trackingNo,
+            courier,
+            kind: 'terkirim' as const,
+            status: 'duplicate' as const,
+            message: `DUPLIKAT! Resi ${trackingNo} sudah tercatat`,
+          };
+        }
+        return {
+          tracking_no: trackingNo,
+          courier,
+          kind: 'terkirim' as const,
+          status: 'success' as const,
+          message: `Resi terkirim (${courier}) tersimpan`,
+          shipment: {
+            id: `shp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            tracking_no: trackingNo,
+            order_no: body.order_no ? String(body.order_no).trim() : null,
+            channel: String(body.channel || 'shopee'),
+            courier,
+            shipped_at: new Date().toISOString(),
+            scanned_by: String(body.scanned_by || auth.user.full_name),
+            delivery_status: 'shipped',
+            notes: null,
+            created_at: new Date().toISOString(),
+          },
+        };
+      });
+
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        results,
+      });
+    }
+
+    // Mode Demo: cek duplikat sederhana terhadap DEMO_SHIPMENTS
+    if (action === 'scan_shipment') {
+      const trackingNo = String(body.tracking_no || '').trim().toUpperCase();
+      const dup = DEMO_SHIPMENTS.find(
+        (s) => s.tracking_no.toUpperCase() === trackingNo
+      );
+      if (dup) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: `DUPLIKAT! Nomor resi ${trackingNo} sudah pernah di-scan.`,
+          },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        message: `Mode Demo: Resi ${trackingNo} (${body.courier || 'SPX'}) berhasil dicatat.`,
+        shipment: {
+          id: `shp-${Date.now()}`,
+          tracking_no: trackingNo,
+          order_no: body.order_no ? String(body.order_no).trim() : null,
+          channel: String(body.channel || 'shopee'),
+          courier: String(body.courier || 'SPX'),
+          shipped_at: new Date().toISOString(),
+          scanned_by: String(body.scanned_by || 'Admin Packing'),
+          delivery_status: 'shipped',
+          notes: body.notes ? String(body.notes) : null,
+          created_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      message: 'Mode Demo: Aksi berhasil disimulasikan.',
+    });
+  }
+
+  // 0. Rapid Scan & Bulk Paste (Batch hingga 1000 resi, Auto-deteksi ekspedisi & jenis resi)
+  if (action === 'rapid_scan') {
+    const rawList = Array.isArray(body.tracking_nos)
+      ? body.tracking_nos
+      : body.tracking_no
+        ? [body.tracking_no]
+        : [];
+    const list = Array.from(
+      new Set(
+        rawList
+          .map((x) => String(x || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    if (list.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Minimal 1 nomor resi wajib diisi.' },
+        { status: 400 }
+      );
+    }
+    if (list.length > 1000) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `Maksimal 1.000 resi per sekali proses (diterima ${list.length} resi).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const overrideCourier = body.courier ? String(body.courier) : '';
+    const scannedBy = String(body.scanned_by || auth.user.full_name);
+    const channel = String(body.channel || 'shopee');
+    const linkedOrderNo = body.order_no ? String(body.order_no).trim() : null;
+
+    const CHUNK_SIZE = 200;
+    const chunkArray = <T,>(arr: T[], size: number): T[][] => {
+      const out: T[][] = [];
+      for (let i = 0; i < arr.length; i += size) {
+        out.push(arr.slice(i, i + size));
+      }
+      return out;
+    };
+
+    // 1) Batch-query tabel returns (return_tracking_no & original_tracking_no)
+    const matchedReturnMap = new Map<
+      string,
+      { id: string; return_no: string; courier: string | null }
+    >();
+    for (const chunk of chunkArray(list, CHUNK_SIZE)) {
+      const [r1, r2] = await Promise.all([
+        supabase
+          .from('returns')
+          .select('id, return_no, courier, return_tracking_no')
+          .in('return_tracking_no', chunk),
+        supabase
+          .from('returns')
+          .select('id, return_no, courier, original_tracking_no')
+          .in('original_tracking_no', chunk),
+      ]);
+      for (const row of r1.data ?? []) {
+        const key = String(row.return_tracking_no || '').toUpperCase();
+        if (key) matchedReturnMap.set(key, row);
+      }
+      for (const row of r2.data ?? []) {
+        const key = String(row.original_tracking_no || '').toUpperCase();
+        if (key && !matchedReturnMap.has(key)) matchedReturnMap.set(key, row);
+      }
+    }
+
+    const returnIdsToUpdate = Array.from(
+      new Set(Array.from(matchedReturnMap.values()).map((r) => r.id))
+    );
+    for (const idChunk of chunkArray(returnIdsToUpdate, CHUNK_SIZE)) {
+      await supabase
+        .from('returns')
+        .update({
+          arrival_status: 'sudah_datang',
+          arrived_at: new Date().toISOString(),
+          received_by: scannedBy,
+        })
+        .in('id', idChunk);
+    }
+
+    // 2) Batch-query tabel shipments untuk cek duplikat
+    const nonReturnList = list.filter((tn) => !matchedReturnMap.has(tn));
+    const existingShipmentSet = new Set<string>();
+    for (const chunk of chunkArray(nonReturnList, CHUNK_SIZE)) {
+      const { data: existingRows } = await supabase
+        .from('shipments')
+        .select('tracking_no')
+        .in('tracking_no', chunk);
+      for (const row of existingRows ?? []) {
+        existingShipmentSet.add(String(row.tracking_no).toUpperCase());
+      }
+    }
+
+    // 3) Siapkan payload bulk insert untuk resi baru
+    const toInsert: Array<{
+      tracking_no: string;
+      order_no: string | null;
+      channel: string;
+      courier: string;
+      scanned_by: string;
+      delivery_status: 'shipped';
+    }> = [];
+
+    const results: Array<{
+      tracking_no: string;
+      courier: string;
+      kind: 'retur_datang' | 'terkirim';
+      status: 'success' | 'duplicate' | 'error';
+      message: string;
+    }> = [];
+
+    for (const trackingNo of list) {
+      const detected =
+        overrideCourier && overrideCourier !== 'auto'
+          ? overrideCourier
+          : detectCourier(trackingNo);
+
+      const retMatch = matchedReturnMap.get(trackingNo);
+      if (retMatch) {
+        results.push({
+          tracking_no: trackingNo,
+          courier: retMatch.courier || detected,
+          kind: 'retur_datang',
+          status: 'success',
+          message: `Retur ${retMatch.return_no} otomatis ditandai SUDAH DATANG.`,
+        });
+        continue;
+      }
+
+      if (existingShipmentSet.has(trackingNo)) {
+        results.push({
+          tracking_no: trackingNo,
+          courier: detected,
+          kind: 'terkirim',
+          status: 'duplicate',
+          message: `DUPLIKAT! Resi ${trackingNo} sudah pernah di-scan.`,
+        });
+        continue;
+      }
+
+      toInsert.push({
+        tracking_no: trackingNo,
+        order_no: linkedOrderNo,
+        channel,
+        courier: detected,
+        scanned_by: scannedBy,
+        delivery_status: 'shipped',
+      });
+      results.push({
+        tracking_no: trackingNo,
+        courier: detected,
+        kind: 'terkirim',
+        status: 'success',
+        message: `Resi terkirim (${detected}) tersimpan.`,
+      });
+    }
+
+    // 4) Bulk insert dalam chunk 200 baris
+    for (const insertChunk of chunkArray(toInsert, CHUNK_SIZE)) {
+      const { error: insErr } = await supabase
+        .from('shipments')
+        .insert(insertChunk);
+      if (insErr) {
+        return NextResponse.json(
+          { ok: false, error: `Gagal bulk insert: ${insErr.message}` },
+          { status: 500 }
+        );
+      }
+    }
+
+    return NextResponse.json({
+      ok: true,
+      is_demo: false,
+      results,
+    });
+  }
+
+  // 1. Scan Resi Terkirim
+  if (action === 'scan_shipment') {
+    const trackingNo = String(body.tracking_no || '').trim().toUpperCase();
+    if (!trackingNo) {
+      return NextResponse.json(
+        { ok: false, error: 'Nomor resi wajib diisi.' },
+        { status: 400 }
+      );
+    }
+
+    const { data: existing } = await supabase
+      .from('shipments')
+      .select('id, tracking_no')
+      .eq('tracking_no', trackingNo)
+      .maybeSingle();
+
+    if (existing) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `DUPLIKAT! Nomor resi ${trackingNo} sudah tercatat sebelumnya.`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const { data: inserted, error } = await supabase
+      .from('shipments')
+      .insert({
+        tracking_no: trackingNo,
+        order_no: body.order_no ? String(body.order_no).trim() : null,
+        channel: String(body.channel || 'shopee'),
+        courier: String(body.courier || 'SPX'),
+        scanned_by: String(body.scanned_by || 'Admin Packing'),
+        delivery_status: 'shipped',
+        notes: body.notes ? String(body.notes) : null,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: `Resi ${trackingNo} tersimpan.`,
+      shipment: inserted,
+    });
+  }
+
+  // 2. Scan Kedatangan Paket Retur (by return_tracking_no atau original_tracking_no)
+  if (action === 'scan_return_arrival') {
+    const tracking = String(body.tracking_no || '').trim().toUpperCase();
+    if (!tracking) {
+      return NextResponse.json(
+        { ok: false, error: 'Nomor resi retur wajib diisi.' },
+        { status: 400 }
+      );
+    }
+
+    const { data: found, error: findErr } = await supabase
+      .from('returns')
+      .select('*')
+      .or(`return_tracking_no.ilike.${tracking},original_tracking_no.ilike.${tracking}`)
+      .maybeSingle();
+
+    if (findErr || !found) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `Resi retur "${tracking}" tidak ditemukan di daftar retur.`,
+        },
+        { status: 404 }
+      );
+    }
+
+    const { error: updErr } = await supabase
+      .from('returns')
+      .update({
+        arrival_status: 'sudah_datang',
+        arrived_at: new Date().toISOString(),
+        received_by: String(body.received_by || 'Admin Gudang'),
+        unboxing_note: body.unboxing_note ? String(body.unboxing_note) : found.unboxing_note,
+      })
+      .eq('id', found.id);
+
+    if (updErr) {
+      return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: `Paket retur ${found.return_no} (${tracking}) ditandai SUDAH DATANG.`,
+    });
+  }
+
+  // 3. Catat Retur Baru dengan Resi
+  if (action === 'create_return') {
+    const sku = String(body.sku || '').trim().toUpperCase();
+    const orderNo = String(body.order_no || '').trim();
+    const returnTrackingNo = body.return_tracking_no
+      ? String(body.return_tracking_no).trim().toUpperCase()
+      : null;
+    const originalTrackingNo = body.original_tracking_no
+      ? String(body.original_tracking_no).trim().toUpperCase()
+      : null;
+
+    const { data: variant } = await supabase
+      .from('product_variants')
+      .select('id, sku')
+      .ilike('sku', sku)
+      .maybeSingle();
+
+    const returnNo = `RET-${getTodayDateWIB().replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const { error } = await supabase.from('returns').insert({
+      return_no: returnNo,
+      order_no: orderNo || returnNo,
+      channel: String(body.channel || 'shopee'),
+      variant_id: variant?.id ?? null,
+      sku: variant?.sku ?? (sku || 'UNKNOWN'),
+      qty: Math.max(1, Number(body.qty || 1)),
+      reason: String(body.reason || ''),
+      status: 'pending',
+      original_tracking_no: originalTrackingNo,
+      return_tracking_no: returnTrackingNo,
+      courier: String(body.courier || 'SPX'),
+      arrival_status: 'belum_datang',
+      notes: String(body.notes || ''),
+    });
+
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: `Retur ${returnNo} berhasil dicatat (menunggu kedatangan).`,
+    });
+  }
+
+  return NextResponse.json(
+    { ok: false, error: 'Aksi tidak dikenali.' },
+    { status: 400 }
+  );
+}
+
+export async function PATCH(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  let body: {
+    return_id?: string;
+    arrival_status?: ArrivalStatus;
+    status?: ReturnStatus;
+    received_by?: string;
+    unboxing_note?: string;
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+  }
+
+  if (!body.return_id) {
+    return NextResponse.json({ ok: false, error: 'return_id wajib diisi.' }, { status: 400 });
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      message: 'Mode Demo: Status retur diperbarui.',
+    });
+  }
+
+  const { data: existing, error: findErr } = await supabase
+    .from('returns')
+    .select('*')
+    .eq('id', body.return_id)
+    .single();
+
+  if (findErr || !existing) {
+    return NextResponse.json({ ok: false, error: 'Data retur tidak ditemukan.' }, { status: 404 });
+  }
+
+  const updates: Record<string, unknown> = {};
+  if (body.arrival_status) {
+    updates.arrival_status = body.arrival_status;
+    if (body.arrival_status === 'sudah_datang' && !existing.arrived_at) {
+      updates.arrived_at = new Date().toISOString();
+      updates.received_by = body.received_by || 'Admin Gudang';
+    }
+  }
+  if (body.unboxing_note !== undefined) {
+    updates.unboxing_note = body.unboxing_note;
+  }
+  if (body.status) {
+    updates.status = body.status;
+    updates.validated_by = body.received_by || 'Admin Gudang';
+    updates.validated_at = new Date().toISOString();
+    // Jika divalidasi restock/damaged, otomatis tandai sudah_datang
+    if (
+      (body.status === 'valid_restock' || body.status === 'valid_damaged') &&
+      existing.arrival_status === 'belum_datang'
+    ) {
+      updates.arrival_status = 'sudah_datang';
+      updates.arrived_at = new Date().toISOString();
+    }
+  }
+
+  const { error: updErr } = await supabase
+    .from('returns')
+    .update(updates)
+    .eq('id', body.return_id);
+
+  if (updErr) {
+    return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
+  }
+
+  if (
+    existing.status !== 'valid_restock' &&
+    body.status === 'valid_restock' &&
+    existing.variant_id
+  ) {
+    await supabase.from('inventory_movements').insert({
+      variant_id: existing.variant_id,
+      movement_type: 'return_restock',
+      qty_change: Number(existing.qty),
+      reference_type: 'return',
+      reference_id: existing.return_no,
+      notes: `Restock otomatis retur valid ${existing.return_no}`,
+      created_by: body.received_by || 'Admin Gudang',
+    });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    message:
+      body.status === 'valid_restock'
+        ? 'Retur valid & stok otomatis dikembalikan ke gudang!'
+        : 'Status retur berhasil diperbarui.',
+  });
+}

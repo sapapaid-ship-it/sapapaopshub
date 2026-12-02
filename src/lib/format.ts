@@ -1,0 +1,33 @@
+export function formatRupiah(value: number | string | null | undefined): string {
+  const num = Number(value ?? 0);
+  if (Number.isNaN(num)) return 'Rp 0';
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  }).format(num);
+}
+
+export function formatNumber(value: number | string | null | undefined): string {
+  const num = Number(value ?? 0);
+  if (Number.isNaN(num)) return '0';
+  return new Intl.NumberFormat('id-ID').format(num);
+}
+
+export function getTodayDateWIB(): string {
+  const now = new Date();
+  const wib = new Date(now.getTime() + 7 * 60 * 60 * 1000);
+  return wib.toISOString().slice(0, 10);
+}
+
+export function formatTanggalID(dateStr: string): string {
+  if (!dateStr) return '-';
+  const date = new Date(dateStr);
+  if (Number.isNaN(date.getTime())) return dateStr;
+  return new Intl.DateTimeFormat('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(date);
+}

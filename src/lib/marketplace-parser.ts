@@ -1,0 +1,264 @@
+import * as XLSX from 'xlsx';
+import { Channel } from './types';
+import { getTodayDateWIB } from './format';
+
+export interface ParsedMarketplaceRow {
+  order_no: string;
+  channel: Channel;
+  order_date: string;
+  customer_name: string;
+  status: string;
+  sku: string;
+  product_name: string;
+  qty: number;
+  gross_amount: number;
+  admin_fee: number;
+  net_amount: number;
+  tracking_no?: string;
+  courier?: string;
+}
+
+function normalizeCourier(raw: unknown): string {
+  const s = String(raw ?? '').toUpperCase();
+  if (!s) return 'Lainnya';
+  if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX';
+  if (s.includes('J&T') || s.includes('JNT')) return 'J&T';
+  if (s.includes('JNE')) return 'JNE';
+  if (s.includes('SICEPAT')) return 'SiCepat';
+  if (s.includes('NINJA')) return 'Ninja';
+  if (s.includes('ANTERAJA')) return 'AnterAja';
+  return 'Lainnya';
+}
+
+export interface ParseResult {
+  detectedChannel: Channel | 'unknown';
+  headers: string[];
+  rows: ParsedMarketplaceRow[];
+}
+
+function parseCurrency(val: unknown): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (!val) return 0;
+  const str = String(val)
+    .replace(/Rp/gi, '')
+    .replace(/\s+/g, '')
+    .replace(/\.(?=\d{3}(\D|$))/g, '') // hapus pemisah ribuan titik (format ID)
+    .replace(/,/g, '.');
+  const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(num) ? Math.abs(num) : 0;
+}
+
+function parseDate(val: unknown): string {
+  if (!val) return getTodayDateWIB();
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
+  const str = String(val).trim();
+  // Coba ambil YYYY-MM-DD
+  const isoMatch = str.match(/(\d{4})[-/](\d{2})[-/](\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  }
+  // Coba format DD-MM-YYYY atau DD/MM/YYYY
+  const idMatch = str.match(/(\d{2})[-/](\d{2})[-/](\d{4})/);
+  if (idMatch) {
+    return `${idMatch[3]}-${idMatch[2]}-${idMatch[1]}`;
+  }
+  return getTodayDateWIB();
+}
+
+function pickCol(row: Record<string, unknown>, candidates: string[]): unknown {
+  const keys = Object.keys(row);
+  for (const cand of candidates) {
+    const exact = keys.find((k) => k.trim().toLowerCase() === cand.toLowerCase());
+    if (exact && row[exact] !== undefined && row[exact] !== '') {
+      return row[exact];
+    }
+  }
+  for (const cand of candidates) {
+    const partial = keys.find((k) =>
+      k.trim().toLowerCase().includes(cand.toLowerCase())
+    );
+    if (partial && row[partial] !== undefined && row[partial] !== '') {
+      return row[partial];
+    }
+  }
+  return undefined;
+}
+
+export function detectMarketplaceChannel(headers: string[]): Channel | 'unknown' {
+  const joined = headers.map((h) => h.toLowerCase()).join(' | ');
+
+  if (
+    joined.includes('no. pesanan') ||
+    joined.includes('nomor referensi sku') ||
+    joined.includes('waktu pesanan dibuat') ||
+    joined.includes('total pembayaran')
+  ) {
+    return 'shopee';
+  }
+
+  if (
+    joined.includes('order id') ||
+    joined.includes('seller sku') ||
+    joined.includes('sku subtotal') ||
+    joined.includes('tiktok')
+  ) {
+    return 'tiktok';
+  }
+
+  if (
+    joined.includes('ordernumber') ||
+    joined.includes('order item id') ||
+    joined.includes('sellersku') ||
+    joined.includes('paidprice') ||
+    joined.includes('lazada')
+  ) {
+    return 'lazada';
+  }
+
+  return 'unknown';
+}
+
+export function parseMarketplaceFile(
+  buffer: ArrayBuffer,
+  overrideChannel?: Channel
+): ParseResult {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const firstSheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[firstSheetName];
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+    defval: '',
+  });
+
+  if (rawRows.length === 0) {
+    return { detectedChannel: 'unknown', headers: [], rows: [] };
+  }
+
+  const headers = Object.keys(rawRows[0]);
+  const detected = detectMarketplaceChannel(headers);
+  const channel: Channel =
+    overrideChannel ?? (detected === 'unknown' ? 'shopee' : detected);
+
+  const parsedRows: ParsedMarketplaceRow[] = [];
+
+  for (const raw of rawRows) {
+    const orderNoRaw = pickCol(raw, [
+      'No. Pesanan',
+      'Order ID',
+      'orderNumber',
+      'Order Number',
+      'No Order',
+    ]);
+    const orderNo = String(orderNoRaw ?? '').trim();
+    if (!orderNo) continue;
+
+    const skuRaw = pickCol(raw, [
+      'Nomor Referensi SKU',
+      'Seller SKU',
+      'sellerSku',
+      'SKU Induk',
+      'SKU',
+    ]);
+    const productRaw = pickCol(raw, [
+      'Nama Produk',
+      'Product Name',
+      'itemName',
+      'Produk',
+    ]);
+    const qtyRaw = pickCol(raw, ['Jumlah', 'Quantity', 'Qty', 'quantity']);
+    const dateRaw = pickCol(raw, [
+      'Waktu Pesanan Dibuat',
+      'Created Time',
+      'createTime',
+      'Order Date',
+      'Tanggal',
+    ]);
+    const customerRaw = pickCol(raw, [
+      'Nama Penerima',
+      'Username (Pembeli)',
+      'Recipient',
+      'customerName',
+      'Customer',
+    ]);
+    const grossRaw = pickCol(raw, [
+      'Total Pembayaran',
+      'Total Harga Produk',
+      'Order Amount',
+      'SKU Subtotal After Discount',
+      'paidPrice',
+      'Omzet',
+    ]);
+    const adminRaw = pickCol(raw, [
+      'Biaya Administrasi',
+      'Biaya Layanan',
+      'Platform Commission',
+      'Transaction Fee',
+      'Admin Fee',
+    ]);
+    const netRaw = pickCol(raw, [
+      'Total Penghasilan',
+      'Settlement Amount',
+      'Net Amount',
+      'Dana Bersih',
+    ]);
+    const statusRaw = pickCol(raw, [
+      'Status Pesanan',
+      'Order Status',
+      'status',
+      'Status',
+    ]);
+    const trackingRaw = pickCol(raw, [
+      'No. Resi',
+      'Nomor Resi',
+      'Tracking ID',
+      'Tracking Number',
+      'trackingCode',
+      'AWB',
+    ]);
+    const courierRaw = pickCol(raw, [
+      'Opsi Pengiriman',
+      'Jasa Kirim',
+      'Shipping Provider Name',
+      'Shipping Provider',
+      'shippingProvider',
+      'Kurir',
+      'Ekspedisi',
+    ]);
+
+    const statusStr = String(statusRaw ?? 'completed').toLowerCase();
+    if (statusStr.includes('batal') || statusStr.includes('cancel')) {
+      continue; // Lewati order yang dibatalkan
+    }
+
+    const qty = Math.max(1, Math.round(parseCurrency(qtyRaw) || 1));
+    const grossAmount = parseCurrency(grossRaw);
+    const adminFee = parseCurrency(adminRaw);
+    const netAmount =
+      netRaw !== undefined && netRaw !== ''
+        ? parseCurrency(netRaw)
+        : Math.max(0, grossAmount - adminFee);
+
+    parsedRows.push({
+      order_no: orderNo,
+      channel,
+      order_date: parseDate(dateRaw),
+      customer_name: String(customerRaw ?? 'Customer Marketplace').trim(),
+      status: 'completed',
+      sku: String(skuRaw ?? 'UNKNOWN').trim().toUpperCase(),
+      product_name: String(productRaw ?? 'Produk Fashion').trim(),
+      qty,
+      gross_amount: grossAmount,
+      admin_fee: adminFee,
+      net_amount: netAmount,
+      tracking_no: String(trackingRaw ?? '').trim() || undefined,
+      courier: trackingRaw ? normalizeCourier(courierRaw) : undefined,
+    });
+  }
+
+  return {
+    detectedChannel: detected,
+    headers,
+    rows: parsedRows,
+  };
+}
