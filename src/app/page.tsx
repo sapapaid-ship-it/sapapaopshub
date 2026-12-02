@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,6 +17,8 @@ import {
   Truck,
   PackageCheck,
   Megaphone,
+  ExternalLink,
+  Download,
 } from 'lucide-react';
 import { formatNumber, formatRupiah } from '@/lib/format';
 import {
@@ -70,6 +73,27 @@ const CHANNEL_META: Record<
 export default function DashboardPage() {
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exportingSheets, setExportingSheets] = useState(false);
+
+  async function handleDownloadAllSheets() {
+    setExportingSheets(true);
+    try {
+      const res = await fetch('/api/bot/sheets-export', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.ok && json.sheets) {
+        const wb = XLSX.utils.book_new();
+        for (const [sheetName, rows] of Object.entries(json.sheets)) {
+          const ws = XLSX.utils.aoa_to_sheet(rows as unknown[][]);
+          XLSX.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+        }
+        XLSX.writeFile(wb, `SAPAPA-Database-Backup-${data?.date || 'all'}.xlsx`);
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setExportingSheets(false);
+    }
+  }
 
   async function loadDashboard() {
     setLoading(true);
@@ -134,6 +158,27 @@ export default function DashboardPage() {
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
+          {isOwner && (
+            <>
+              <a
+                href="https://docs.google.com/spreadsheets/d/13NubTIRRRnQT1GC4HxYTPB6O77ELD0xRFu-a5GLuLkY/edit"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 shadow-xs"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Google Sheets
+              </a>
+              <button
+                onClick={handleDownloadAllSheets}
+                disabled={exportingSheets}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs disabled:opacity-60"
+              >
+                <Download className="w-4 h-4" />
+                {exportingSheets ? 'Menyiapkan...' : 'Backup Excel'}
+              </button>
+            </>
+          )}
           {!isCs && (
             <Link
               href="/upload"
