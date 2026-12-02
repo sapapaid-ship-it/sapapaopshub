@@ -15,6 +15,7 @@ import {
   Users,
   LogOut,
   Landmark,
+  Camera,
 } from 'lucide-react';
 import { SessionUser, UserRole } from '@/lib/types';
 
@@ -67,6 +68,13 @@ const NAV_ITEMS: NavItem[] = [
     label: 'Resi & Retur',
     shortLabel: 'Resi',
     icon: ScanBarcode,
+    roles: ['owner', 'admin_gudang', 'admin_cs'],
+  },
+  {
+    href: '/absensi',
+    label: 'Absensi Selfie',
+    shortLabel: 'Absen',
+    icon: Camera,
     roles: ['owner', 'admin_gudang', 'admin_cs'],
   },
   {

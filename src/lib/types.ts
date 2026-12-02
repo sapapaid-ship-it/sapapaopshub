@@ -174,6 +174,7 @@ export interface HostAffiliateRow {
   role: 'host_live' | 'affiliate';
   session_date: string;
   session_hours: number;
+  content_uploaded_count?: number;
   base_fee: number;
   sales_generated: number;
   commission_rate: number;
@@ -236,4 +237,37 @@ export interface IncomeStatementData {
   biaya_operasional: number;
   laba_bersih: number;
   margin_bersih_pct: number;
+}
+
+export interface AttendanceRow {
+  id: number;
+  user_id: number | null;
+  employee_name: string;
+  role: string;
+  attendance_date: string;
+  check_in_at: string;
+  check_out_at: string | null;
+  shift_status: 'hadir' | 'terlambat' | 'izin' | 'sakit';
+  selfie_data_url: string | null;
+  location_note: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export type UploadDataType =
+  | 'barang_keluar_marketplace'
+  | 'barang_keluar_reseller'
+  | 'barang_masuk';
+
+export interface DocumentUploadRow {
+  id: number;
+  upload_type: UploadDataType;
+  channel: string | null;
+  file_name: string;
+  file_data_url: string;
+  notes: string | null;
+  ai_status: 'pending_agent' | 'processed' | 'failed';
+  ai_extracted_json: unknown;
+  uploaded_by: string | null;
+  created_at: string;
 }

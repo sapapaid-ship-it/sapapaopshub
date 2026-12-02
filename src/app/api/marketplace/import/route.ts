@@ -23,7 +23,10 @@ export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang']);
   if (auth.errorResponse) return auth.errorResponse;
 
-  let body: { rows?: ImportedOrderRow[] };
+  let body: {
+    rows?: ImportedOrderRow[];
+    data_type?: 'barang_keluar_marketplace' | 'barang_keluar_reseller' | 'barang_masuk';
+  };
   try {
     body = await req.json();
   } catch {
@@ -33,17 +36,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const dataType = body.data_type || 'barang_keluar_marketplace';
   const rows = Array.isArray(body.rows) ? body.rows : [];
   if (rows.length === 0) {
     return NextResponse.json(
-      { ok: false, error: 'Tidak ada baris order untuk diimpor.' },
+      { ok: false, error: 'Tidak ada baris data untuk diimpor.' },
       { status: 400 }
     );
   }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
-    // Mode demo: simulasikan hasil impor tanpa menulis ke DB
     const uniqueOrders = new Set(rows.map((r) => r.order_no));
     return NextResponse.json({
       ok: true,
@@ -55,13 +58,87 @@ export async function POST(req: NextRequest) {
         stock_deducted_items: rows.length,
         unmatched_skus: [],
       },
-      message: `Mode Demo: ${uniqueOrders.size} order (${rows.length} item) berhasil disimulasikan.`,
+      message: `Mode Demo (${dataType}): ${rows.length} baris berhasil disimulasikan.`,
     });
   }
 
+  // Jika jenis data = BARANG MASUK -> langsung tambah stok via inventory_movements ('in')
+  if (dataType === 'barang_masuk') {
+    const allSkus = Array.from(
+      new Set(rows.map((r) => String(r.sku || '').trim().toUpperCase()).filter(Boolean))
+    );
+    const { data: variants } = await supabase
+      .from('product_variants')
+      .select('id, sku')
+      .in('sku', allSkus);
+
+    const varMap = new Map<string, string>();
+    for (const v of variants ?? []) {
+      varMap.set(String(v.sku).toUpperCase(), v.id);
+    }
+
+    const unmatched = new Set<string>();
+    const movements: Array<{
+      variant_id: string;
+      movement_type: 'in';
+      qty_change: number;
+      reference_type: string;
+      reference_id: string;
+      notes: string;
+      created_by: string;
+    }> = [];
+
+    for (const r of rows) {
+      const skuUpper = String(r.sku || '').trim().toUpperCase();
+      const variantId = varMap.get(skuUpper);
+      const qty = Math.max(1, Math.round(Number(r.qty || 1)));
+      if (!variantId) {
+        if (skuUpper) unmatched.add(skuUpper);
+        continue;
+      }
+      movements.push({
+        variant_id: variantId,
+        movement_type: 'in',
+        qty_change: qty,
+        reference_type: 'excel_import',
+        reference_id: r.order_no || `IN-${Date.now()}`,
+        notes: `Import Barang Masuk Excel (${r.product_name || skuUpper})`,
+        created_by: auth.user.full_name,
+      });
+    }
+
+    if (movements.length > 0) {
+      await supabase.from('inventory_movements').insert(movements);
+    }
+
+    return NextResponse.json({
+      ok: true,
+      is_demo: false,
+      summary: {
+        total_rows: rows.length,
+        orders_inserted: movements.length,
+        orders_skipped_duplicate: 0,
+        stock_deducted_items: movements.length,
+        unmatched_skus: Array.from(unmatched),
+      },
+      message: `Barang Masuk: ${movements.length} baris stok berhasil ditambahkan!`,
+    });
+  }
+
+  // Jika barang_keluar_reseller, paksa channel = 'reseller' & admin_fee = 0
+  const normalizedRows =
+    dataType === 'barang_keluar_reseller'
+      ? rows.map((r) => ({
+          ...r,
+          channel: 'reseller' as Channel,
+          admin_fee: 0,
+          net_amount: r.gross_amount,
+        }))
+      : rows;
+
   // Group rows by order_no (karena 1 order bisa punya beberapa item/SKU)
   const grouped = new Map<string, ImportedOrderRow[]>();
-  for (const r of rows) {
+  for (const r of normalizedRows) {
     const orderNo = String(r.order_no || '').trim();
     if (!orderNo) continue;
     const list = grouped.get(orderNo) ?? [];

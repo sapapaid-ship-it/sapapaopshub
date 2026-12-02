@@ -252,6 +252,7 @@ export async function POST(req: NextRequest) {
       role: String(body.role || 'host_live'),
       session_date: String(body.session_date || getTodayDateWIB()),
       session_hours: Number(body.session_hours || 0),
+      content_uploaded_count: Number(body.content_uploaded_count || 0),
       base_fee: baseFee,
       sales_generated: sales,
       commission_rate: rate,

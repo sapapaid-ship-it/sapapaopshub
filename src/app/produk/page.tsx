@@ -56,6 +56,12 @@ export default function ProdukMarginPage() {
   const [isDemo, setIsDemo] = useState(false);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
+  const [showCalc, setShowCalc] = useState(true);
+  const [calcHpp, setCalcHpp] = useState('65000');
+  const [calcPacking, setCalcPacking] = useState('2500');
+  const [calcAdsPerPcs, setCalcAdsPerPcs] = useState('5000');
+  const [calcTargetMargin, setCalcTargetMargin] = useState('25');
+  const [calcPrice, setCalcPrice] = useState('129000');
   const [editingVariant, setEditingVariant] =
     useState<ProductVariantWithProduct | null>(null);
   const [feedback, setFeedback] = useState<{
@@ -263,14 +269,167 @@ export default function ProdukMarginPage() {
           </p>
         </div>
 
-        <button
-          onClick={() => setShowForm(!showForm)}
-          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
-        >
-          <Plus className="w-4 h-4" />
-          {showForm ? 'Tutup Form Produk' : 'Tambah Produk & Multi-Varian'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setShowCalc(!showCalc)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+          >
+            <Calculator className="w-4 h-4 text-indigo-600" />
+            {showCalc ? 'Sembunyikan Kalkulator' : 'Kalkulator Marketplace'}
+          </button>
+          <button
+            onClick={() => setShowForm(!showForm)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            {showForm ? 'Tutup Form Produk' : 'Tambah Produk & Multi-Varian'}
+          </button>
+        </div>
       </div>
+
+      {/* Kalkulator Marketplace Standalone */}
+      {showCalc && (
+        <div className="bg-white rounded-2xl p-5 border border-indigo-200 shadow-xs space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Calculator className="w-5 h-5 text-indigo-600" />
+              Kalkulator Marketplace (Simulasi Profit &amp; Rekomendasi Harga Jual)
+            </h2>
+            <span className="text-xs text-slate-500">
+              Otomatis memakai tarif Admin + XTRA + Biaya Proses dari Pengaturan Biaya
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                HPP Produk (Rp)
+              </label>
+              <input
+                type="number"
+                value={calcHpp}
+                onChange={(e) => setCalcHpp(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Biaya Packing (Rp)
+              </label>
+              <input
+                type="number"
+                value={calcPacking}
+                onChange={(e) => setCalcPacking(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Est. Ads / Pcs (Rp)
+              </label>
+              <input
+                type="number"
+                value={calcAdsPerPcs}
+                onChange={(e) => setCalcAdsPerPcs(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-indigo-700 mb-1">
+                Simulasi Harga Jual (Rp)
+              </label>
+              <input
+                type="number"
+                value={calcPrice}
+                onChange={(e) => setCalcPrice(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-indigo-300 text-sm font-semibold"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-emerald-700 mb-1">
+                Target Margin (%)
+              </label>
+              <input
+                type="number"
+                value={calcTargetMargin}
+                onChange={(e) => setCalcTargetMargin(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-emerald-300 text-sm font-semibold"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {(['shopee', 'tiktok', 'lazada', 'reseller'] as Channel[]).map((ch) => {
+              const fee = feeSettings[ch];
+              const modalTotal =
+                Number(calcHpp || 0) +
+                Number(calcPacking || 0) +
+                Number(calcAdsPerPcs || 0);
+              const sim = calculateChannelMargin(
+                Number(calcPrice || 0),
+                Number(calcHpp || 0),
+                Number(calcPacking || 0) + Number(calcAdsPerPcs || 0),
+                fee
+              );
+              const feePct =
+                Number(fee?.admin_fee_pct || 0) +
+                Number(fee?.extra_program_fee_pct || 0);
+              const targetPct = Math.min(80, Math.max(0, Number(calcTargetMargin || 0)));
+              const denom = 1 - (feePct + targetPct) / 100;
+              const recPrice =
+                denom > 0
+                  ? Math.ceil(
+                      (modalTotal + Number(fee?.fixed_fee_per_order || 0)) /
+                        denom /
+                        500
+                    ) * 500
+                  : 0;
+
+              return (
+                <div
+                  key={ch}
+                  className={`p-3.5 rounded-xl border space-y-1.5 text-xs ${
+                    sim.isLowMargin
+                      ? 'bg-rose-50 border-rose-200'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold uppercase text-slate-900">
+                      {ch}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-bold ${
+                        sim.isLowMargin
+                          ? 'bg-rose-100 text-rose-700'
+                          : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                    >
+                      Margin {sim.marginPct}%
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-slate-600">
+                    <span>Potongan MP ({feePct.toFixed(1)}% + {formatRupiah(fee?.fixed_fee_per_order || 0)}):</span>
+                    <span className="font-semibold text-rose-600">
+                      -{formatRupiah(sim.marketplaceFee)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-slate-700">
+                    <span>Profit Bersih / pcs:</span>
+                    <span className="font-bold text-slate-900">
+                      {formatRupiah(sim.netProfit)}
+                    </span>
+                  </div>
+                  <div className="pt-1.5 border-t border-slate-200 flex justify-between text-indigo-700 font-semibold">
+                    <span>Saran Harga ({targetPct}%):</span>
+                    <span>{formatRupiah(recPrice)}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {feedback && (
         <div

@@ -54,14 +54,12 @@ export default function OperasionalPage() {
   const [retQty, setRetQty] = useState('1');
   const [retReason, setRetReason] = useState('');
 
-  // Host state
+  // Host state (sederhana: jam streaming & jumlah konten diupload hari ini)
   const [hostName, setHostName] = useState('');
   const [hostHandle, setHostHandle] = useState('');
-  const [hostRole, setHostRole] = useState('host_live');
   const [hostHours, setHostHours] = useState('2');
-  const [hostBaseFee, setHostBaseFee] = useState('100000');
-  const [hostSales, setHostSales] = useState('0');
-  const [hostRate, setHostRate] = useState('3');
+  const [hostContentCount, setHostContentCount] = useState('3');
+  const [hostNotes, setHostNotes] = useState('');
 
   // Cashflow state
   const [cfType, setCfType] = useState<'in' | 'out'>('in');
@@ -462,9 +460,35 @@ export default function OperasionalPage() {
         </div>
       )}
 
-      {/* TAB 3: HOST & AFFILIATE */}
+      {/* TAB 3: HOST (RINGKAS: JAM STREAMING & JUMLAH KONTEN HARIAN) */}
       {tab === 'host' && (
         <div className="space-y-6">
+          {/* Ringkasan Hari Ini */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-xs font-semibold uppercase text-slate-500">
+                Total Jam Streaming Hari Ini ({getTodayDateWIB()})
+              </span>
+              <p className="mt-1 text-2xl font-bold text-indigo-600">
+                {hosts
+                  .filter((h) => h.session_date === getTodayDateWIB())
+                  .reduce((s, h) => s + Number(h.session_hours || 0), 0)}{' '}
+                <span className="text-sm font-medium text-slate-500">jam</span>
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200">
+              <span className="text-xs font-semibold uppercase text-slate-500">
+                Total Konten Diupload Hari Ini ({getTodayDateWIB()})
+              </span>
+              <p className="mt-1 text-2xl font-bold text-emerald-600">
+                {hosts
+                  .filter((h) => h.session_date === getTodayDateWIB())
+                  .reduce((s, h) => s + Number(h.content_uploaded_count || 0), 0)}{' '}
+                <span className="text-sm font-medium text-slate-500">konten</span>
+              </p>
+            </div>
+          </div>
+
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -473,75 +497,82 @@ export default function OperasionalPage() {
                   type: 'create_host',
                   name: hostName,
                   handle: hostHandle,
-                  role: hostRole,
+                  role: 'host_live',
                   session_date: getTodayDateWIB(),
-                  session_hours: Number(hostHours),
-                  base_fee: Number(hostBaseFee),
-                  sales_generated: Number(hostSales),
-                  commission_rate: Number(hostRate),
+                  session_hours: Number(hostHours || 0),
+                  content_uploaded_count: Number(hostContentCount || 0),
+                  notes: hostNotes,
                 },
                 () => {
                   setHostName('');
                   setHostHandle('');
-                  setHostSales('0');
+                  setHostNotes('');
                 }
               );
             }}
             className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-4"
           >
             <h2 className="text-base font-bold text-slate-900">
-              Catat Sesi Live Host & Komisi Affiliate
+              Catat Aktivitas Harian Host (Streaming &amp; Upload Konten)
             </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-              <input
-                required
-                value={hostName}
-                onChange={(e) => setHostName(e.target.value)}
-                placeholder="Nama Host"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <input
-                value={hostHandle}
-                onChange={(e) => setHostHandle(e.target.value)}
-                placeholder="@username"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <select
-                value={hostRole}
-                onChange={(e) => setHostRole(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-              >
-                <option value="host_live">Host Live</option>
-                <option value="affiliate">Affiliate</option>
-              </select>
-              <input
-                type="number"
-                value={hostHours}
-                onChange={(e) => setHostHours(e.target.value)}
-                placeholder="Jam Live"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <input
-                type="number"
-                value={hostBaseFee}
-                onChange={(e) => setHostBaseFee(e.target.value)}
-                placeholder="Fee Pokok"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Nama Host *
+                </label>
                 <input
-                  type="number"
-                  value={hostSales}
-                  onChange={(e) => setHostSales(e.target.value)}
-                  placeholder="Omzet"
-                  className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  required
+                  value={hostName}
+                  onChange={(e) => setHostName(e.target.value)}
+                  placeholder="Nama Host"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                 />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Akun / Handle
+                </label>
+                <input
+                  value={hostHandle}
+                  onChange={(e) => setHostHandle(e.target.value)}
+                  placeholder="@username"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Total Jam Streaming
+                </label>
                 <input
                   type="number"
-                  value={hostRate}
-                  onChange={(e) => setHostRate(e.target.value)}
-                  placeholder="% Kom"
-                  className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  step="0.5"
+                  min="0"
+                  value={hostHours}
+                  onChange={(e) => setHostHours(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Jumlah Konten Diupload
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={hostContentCount}
+                  onChange={(e) => setHostContentCount(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Catatan
+                </label>
+                <input
+                  value={hostNotes}
+                  onChange={(e) => setHostNotes(e.target.value)}
+                  placeholder="Opsional"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
             </div>
@@ -549,7 +580,7 @@ export default function OperasionalPage() {
               type="submit"
               className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
             >
-              Simpan Sesi Host
+              Simpan Data Host Hari Ini
             </button>
           </form>
 
@@ -558,47 +589,31 @@ export default function OperasionalPage() {
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
                   <tr>
-                    <th className="px-4 py-3">Nama / Akun</th>
-                    <th className="px-4 py-3">Peran</th>
                     <th className="px-4 py-3">Tanggal</th>
-                    <th className="px-4 py-3 text-right">Fee Pokok</th>
-                    <th className="px-4 py-3 text-right">Omzet</th>
-                    <th className="px-4 py-3 text-right">Komisi</th>
-                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Nama Host / Akun</th>
+                    <th className="px-4 py-3 text-right">Total Jam Streaming</th>
+                    <th className="px-4 py-3 text-right">Konten Diupload</th>
+                    <th className="px-4 py-3">Catatan</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {hosts.map((h) => (
                     <tr key={h.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        {h.session_date}
+                      </td>
                       <td className="px-4 py-3">
                         <div className="font-semibold text-slate-900">{h.name}</div>
                         <div className="text-xs text-slate-500">{h.handle || '-'}</div>
                       </td>
-                      <td className="px-4 py-3 text-xs uppercase font-medium">
-                        {h.role}
+                      <td className="px-4 py-3 text-right font-bold text-indigo-600">
+                        {h.session_hours} jam
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
-                        {h.session_date} ({h.session_hours} jam)
+                      <td className="px-4 py-3 text-right font-bold text-emerald-600">
+                        {h.content_uploaded_count ?? 0} konten
                       </td>
-                      <td className="px-4 py-3 text-right">
-                        {formatRupiah(h.base_fee)}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        {formatRupiah(h.sales_generated)}
-                      </td>
-                      <td className="px-4 py-3 text-right font-semibold text-indigo-600">
-                        {formatRupiah(h.commission_amount)} ({h.commission_rate}%)
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                            h.status === 'paid'
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : 'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          {h.status}
-                        </span>
+                      <td className="px-4 py-3 text-slate-600">
+                        {h.notes || '-'}
                       </td>
                     </tr>
                   ))}
