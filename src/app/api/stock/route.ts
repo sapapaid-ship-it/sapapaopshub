@@ -23,8 +23,9 @@ export async function GET() {
     });
   }
 
-  const [varRes, movRes] = await Promise.all([
-    supabase
+  const allVariantsData: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
       .from('product_variants')
       .select(
         `
@@ -45,40 +46,45 @@ export async function GET() {
         )
       `
       )
-      .order('sku', { ascending: true }),
-    supabase
-      .from('inventory_movements')
-      .select(
-        `
-        id,
-        variant_id,
-        movement_type,
-        qty_change,
-        reference_type,
-        reference_id,
-        notes,
-        created_by,
-        created_at,
-        product_variants (
-          sku,
-          color,
-          size,
-          products ( name )
-        )
-      `
-      )
-      .order('created_at', { ascending: false })
-      .limit(40),
-  ]);
+      .order('sku', { ascending: true })
+      .range(from, from + 999);
 
-  if (varRes.error) {
-    return NextResponse.json(
-      { ok: false, error: varRes.error.message },
-      { status: 500 }
-    );
+    if (error) {
+      return NextResponse.json(
+        { ok: false, error: error.message },
+        { status: 500 }
+      );
+    }
+    if (!data || data.length === 0) break;
+    allVariantsData.push(...(data as Record<string, unknown>[]));
+    if (data.length < 1000) break;
   }
 
-  const variants = (varRes.data ?? []).map((v: Record<string, unknown>) => {
+  const movRes = await supabase
+    .from('inventory_movements')
+    .select(
+      `
+      id,
+      variant_id,
+      movement_type,
+      qty_change,
+      reference_type,
+      reference_id,
+      notes,
+      created_by,
+      created_at,
+      product_variants (
+        sku,
+        color,
+        size,
+        products ( name )
+      )
+    `
+    )
+    .order('created_at', { ascending: false })
+    .limit(40);
+
+  const variants = allVariantsData.map((v: Record<string, unknown>) => {
     const prod = v.products as { name: string; category: string } | null;
     return {
       id: v.id,

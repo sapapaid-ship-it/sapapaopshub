@@ -75,6 +75,7 @@ export interface MarketplaceFeeSetting {
   admin_fee_pct: number;
   extra_program_fee_pct: number;
   fixed_fee_per_order: number;
+  ops_packing_cost?: number;
   updated_at?: string;
 }
 

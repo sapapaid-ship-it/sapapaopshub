@@ -296,7 +296,7 @@ export default function ProdukMarginPage() {
               Kalkulator Marketplace (Simulasi Profit &amp; Rekomendasi Harga Jual)
             </h2>
             <span className="text-xs text-slate-500">
-              Otomatis memakai tarif Admin + XTRA + Biaya Proses dari Pengaturan Biaya
+              Otomatis memakai tarif Admin + XTRA + Biaya Proses + Ops/Packing dari Pengaturan Biaya
             </span>
           </div>
 
@@ -361,10 +361,12 @@ export default function ProdukMarginPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {(['shopee', 'tiktok', 'lazada', 'reseller'] as Channel[]).map((ch) => {
               const fee = feeSettings[ch];
+              const opsPackingChannel = Number(fee?.ops_packing_cost || 0);
               const modalTotal =
                 Number(calcHpp || 0) +
                 Number(calcPacking || 0) +
-                Number(calcAdsPerPcs || 0);
+                Number(calcAdsPerPcs || 0) +
+                opsPackingChannel;
               const sim = calculateChannelMargin(
                 Number(calcPrice || 0),
                 Number(calcHpp || 0),
@@ -414,6 +416,14 @@ export default function ProdukMarginPage() {
                       -{formatRupiah(sim.marketplaceFee)}
                     </span>
                   </div>
+                  {opsPackingChannel > 0 && (
+                    <div className="flex justify-between text-slate-600">
+                      <span>Biaya Ops + Packing:</span>
+                      <span className="font-semibold text-amber-700">
+                        -{formatRupiah(opsPackingChannel)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between text-slate-700">
                     <span>Profit Bersih / pcs:</span>
                     <span className="font-bold text-slate-900">

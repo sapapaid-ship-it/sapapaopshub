@@ -21,8 +21,21 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const variants: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data } = await supabase
+      .from('product_variants')
+      .select(
+        'sku, color, size, hpp, packing_cost, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, min_stock_alert, products(name, category)'
+      )
+      .order('sku', { ascending: true })
+      .range(from, from + 999);
+    if (!data || data.length === 0) break;
+    variants.push(...(data as Record<string, unknown>[]));
+    if (data.length < 1000) break;
+  }
+
   const [
-    varRes,
     ordRes,
     shpRes,
     retRes,
@@ -32,12 +45,6 @@ export async function GET(req: NextRequest) {
     lrRes,
     invRes,
   ] = await Promise.all([
-    supabase
-      .from('product_variants')
-      .select(
-        'sku, color, size, hpp, packing_cost, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, min_stock_alert, products(name, category)'
-      )
-      .order('sku', { ascending: true }),
     supabase
       .from('orders')
       .select(
@@ -83,7 +90,6 @@ export async function GET(req: NextRequest) {
     supabase.from('v_inventory_valuation').select('*').maybeSingle(),
   ]);
 
-  const variants = varRes.data ?? [];
   const orders = ordRes.data ?? [];
   const shipments = shpRes.data ?? [];
   const returns = retRes.data ?? [];

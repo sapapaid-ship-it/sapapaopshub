@@ -131,7 +131,11 @@ export default function BiayaPage() {
 
   function updateFeeField(
     channel: string,
-    field: 'admin_fee_pct' | 'extra_program_fee_pct' | 'fixed_fee_per_order',
+    field:
+      | 'admin_fee_pct'
+      | 'extra_program_fee_pct'
+      | 'fixed_fee_per_order'
+      | 'ops_packing_cost',
     val: string
   ) {
     setFeeSettings((prev) =>
@@ -414,20 +418,22 @@ export default function BiayaPage() {
                 key={fee.channel}
                 className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-4"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="text-base font-bold uppercase text-slate-900">
                     {fee.channel}
                   </h3>
-                  <span className="text-xs font-semibold text-indigo-600">
+                  <span className="text-xs font-semibold text-indigo-600 text-right">
                     Total:{' '}
                     {(
                       Number(fee.admin_fee_pct) + Number(fee.extra_program_fee_pct)
                     ).toFixed(2)}
                     % + {formatRupiah(fee.fixed_fee_per_order)}/order
+                    {Number(fee.ops_packing_cost || 0) > 0 &&
+                      ` + Ops/Pack ${formatRupiah(Number(fee.ops_packing_cost))}`}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">
                       Biaya Admin (%)
@@ -475,6 +481,25 @@ export default function BiayaPage() {
                         )
                       }
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-indigo-700 mb-1">
+                      Biaya Operasional + Packing (Rp)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={fee.ops_packing_cost ?? 0}
+                      onChange={(e) =>
+                        updateFeeField(
+                          fee.channel,
+                          'ops_packing_cost',
+                          e.target.value
+                        )
+                      }
+                      placeholder="Contoh: 3500"
+                      className="w-full px-3 py-2 rounded-xl border border-indigo-200 text-sm font-medium"
                     />
                   </div>
                 </div>

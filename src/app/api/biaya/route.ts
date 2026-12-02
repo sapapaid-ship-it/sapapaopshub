@@ -147,6 +147,7 @@ export async function PUT(req: NextRequest) {
     admin_fee_pct?: number;
     extra_program_fee_pct?: number;
     fixed_fee_per_order?: number;
+    ops_packing_cost?: number;
   };
   try {
     body = await req.json();
@@ -173,6 +174,7 @@ export async function PUT(req: NextRequest) {
       admin_fee_pct: Number(body.admin_fee_pct || 0),
       extra_program_fee_pct: Number(body.extra_program_fee_pct || 0),
       fixed_fee_per_order: Number(body.fixed_fee_per_order || 0),
+      ops_packing_cost: Number(body.ops_packing_cost || 0),
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'channel' }

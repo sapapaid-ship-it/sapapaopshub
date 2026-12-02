@@ -7,6 +7,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 6.5,
     extra_program_fee_pct: 4.0,
     fixed_fee_per_order: 1250,
+    ops_packing_cost: 0,
   },
   tiktok: {
     id: 'fee-tiktok',
@@ -14,6 +15,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 5.5,
     extra_program_fee_pct: 3.5,
     fixed_fee_per_order: 1000,
+    ops_packing_cost: 0,
   },
   lazada: {
     id: 'fee-lazada',
@@ -21,6 +23,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 6.0,
     extra_program_fee_pct: 3.0,
     fixed_fee_per_order: 1000,
+    ops_packing_cost: 0,
   },
   reseller: {
     id: 'fee-reseller',
@@ -28,13 +31,15 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 0,
     extra_program_fee_pct: 0,
     fixed_fee_per_order: 0,
+    ops_packing_cost: 0,
   },
 };
 
 export interface MarginCalculation {
   sellingPrice: number;
   marketplaceFee: number;
-  totalCost: number; // hpp + packingCost
+  opsPackingCost: number;
+  totalCost: number; // hpp + packingCost + opsPackingCost
   netProfit: number;
   marginPct: number;
   isLowMargin: boolean; // < 15%
@@ -46,11 +51,15 @@ export function calculateChannelMargin(
   packingCost: number,
   fee?: Pick<
     MarketplaceFeeSetting,
-    'admin_fee_pct' | 'extra_program_fee_pct' | 'fixed_fee_per_order'
+    'admin_fee_pct' | 'extra_program_fee_pct' | 'fixed_fee_per_order' | 'ops_packing_cost'
   >
 ): MarginCalculation {
   const price = Math.max(0, Number(sellingPrice || 0));
-  const modal = Math.max(0, Number(hpp || 0)) + Math.max(0, Number(packingCost || 0));
+  const opsPackingCost = Math.max(0, Number(fee?.ops_packing_cost || 0));
+  const modal =
+    Math.max(0, Number(hpp || 0)) +
+    Math.max(0, Number(packingCost || 0)) +
+    opsPackingCost;
   const pct =
     Number(fee?.admin_fee_pct || 0) + Number(fee?.extra_program_fee_pct || 0);
   const fixed = Number(fee?.fixed_fee_per_order || 0);
@@ -62,6 +71,7 @@ export function calculateChannelMargin(
   return {
     sellingPrice: price,
     marketplaceFee,
+    opsPackingCost,
     totalCost: modal,
     netProfit,
     marginPct,

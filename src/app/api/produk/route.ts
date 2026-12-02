@@ -18,8 +18,9 @@ export async function GET() {
     });
   }
 
-  const [varRes, feeRes] = await Promise.all([
-    supabase
+  const allVariantsData: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
       .from('product_variants')
       .select(
         `
@@ -44,15 +45,23 @@ export async function GET() {
         )
       `
       )
-      .order('sku', { ascending: true }),
-    supabase.from('marketplace_fee_settings').select('*').order('channel', { ascending: true }),
-  ]);
+      .order('sku', { ascending: true })
+      .range(from, from + 999);
 
-  if (varRes.error) {
-    return NextResponse.json({ ok: false, error: varRes.error.message }, { status: 500 });
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+    if (!data || data.length === 0) break;
+    allVariantsData.push(...(data as Record<string, unknown>[]));
+    if (data.length < 1000) break;
   }
 
-  const variants = (varRes.data ?? []).map((v: Record<string, unknown>) => {
+  const feeRes = await supabase
+    .from('marketplace_fee_settings')
+    .select('*')
+    .order('channel', { ascending: true });
+
+  const variants = allVariantsData.map((v: Record<string, unknown>) => {
     const prod = v.products as { name: string; category: string } | null;
     return {
       id: v.id,
