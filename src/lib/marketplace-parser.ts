@@ -117,14 +117,14 @@ export function detectMarketplaceChannel(headers: string[]): Channel | 'unknown'
     return 'lazada';
   }
 
-  // Format Laporan Performa Produk (Shopee / TikTok Shop Seller Center)
+  // Format Laporan Performa Produk (Shopee Seller Centre)
   if (
     joined.includes('kode produk') &&
     joined.includes('nama variasi') &&
     (joined.includes('penjualan (pesanan siap dikirim)') ||
       joined.includes('total penjualan (pesanan dibuat)'))
   ) {
-    return 'tiktok';
+    return 'shopee';
   }
 
   return 'unknown';
