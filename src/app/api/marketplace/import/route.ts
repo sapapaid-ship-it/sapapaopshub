@@ -19,6 +19,87 @@ export interface ImportedOrderRow {
   courier?: string;
 }
 
+function normalizeToken(s: string): string {
+  return s
+    .toUpperCase()
+    .replace(/CROPE/g, 'CROP')
+    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
+    .replace(/BROKEN\s*WHITE/g, 'BW')
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function buildSkuTokenSignature(sku: string): string {
+  const tokens = sku
+    .toUpperCase()
+    .replace(/CROPE/g, 'CROP')
+    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
+    .replace(/BROKEN\s*WHITE/g, 'BW')
+    .split(/[-,\s/]+/)
+    .map((t) => t.replace(/[^A-Z0-9]/g, ''))
+    .filter(Boolean)
+    .sort();
+  return tokens.join('|');
+}
+
+async function fetchAllVariantsForMatching(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+) {
+  const all: Array<{
+    id: string;
+    sku: string;
+    color: string;
+    size: string;
+    hpp: number;
+    packing_cost: number;
+  }> = [];
+  for (let from = 0; ; from += 1000) {
+    const { data } = await supabase
+      .from('product_variants')
+      .select('id, sku, color, size, hpp, packing_cost')
+      .order('id', { ascending: true })
+      .range(from, from + 999);
+    if (!data || data.length === 0) break;
+    for (const v of data) {
+      all.push({
+        id: String(v.id),
+        sku: String(v.sku),
+        color: String(v.color ?? ''),
+        size: String(v.size ?? ''),
+        hpp: Number(v.hpp || 0),
+        packing_cost: Number(v.packing_cost || 0),
+      });
+    }
+    if (data.length < 1000) break;
+  }
+
+  const exactMap = new Map<string, { id: string; sku: string; hpp: number }>();
+  const compactMap = new Map<string, { id: string; sku: string; hpp: number }>();
+  const sigMap = new Map<string, { id: string; sku: string; hpp: number }>();
+
+  for (const v of all) {
+    const entry = {
+      id: v.id,
+      sku: v.sku,
+      hpp: v.hpp + v.packing_cost,
+    };
+    exactMap.set(v.sku.trim().toUpperCase(), entry);
+    compactMap.set(normalizeToken(v.sku), entry);
+    sigMap.set(buildSkuTokenSignature(v.sku), entry);
+  }
+
+  const findMatch = (rawSku: string) => {
+    const clean = String(rawSku || '').trim().toUpperCase();
+    if (!clean) return undefined;
+    return (
+      exactMap.get(clean) ??
+      compactMap.get(normalizeToken(clean)) ??
+      sigMap.get(buildSkuTokenSignature(clean))
+    );
+  };
+
+  return { findMatch };
+}
+
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang']);
   if (auth.errorResponse) return auth.errorResponse;
@@ -64,18 +145,7 @@ export async function POST(req: NextRequest) {
 
   // Jika jenis data = BARANG MASUK -> langsung tambah stok via inventory_movements ('in')
   if (dataType === 'barang_masuk') {
-    const allSkus = Array.from(
-      new Set(rows.map((r) => String(r.sku || '').trim().toUpperCase()).filter(Boolean))
-    );
-    const { data: variants } = await supabase
-      .from('product_variants')
-      .select('id, sku')
-      .in('sku', allSkus);
-
-    const varMap = new Map<string, string>();
-    for (const v of variants ?? []) {
-      varMap.set(String(v.sku).toUpperCase(), v.id);
-    }
+    const { findMatch } = await fetchAllVariantsForMatching(supabase);
 
     const unmatched = new Set<string>();
     const movements: Array<{
@@ -90,19 +160,19 @@ export async function POST(req: NextRequest) {
 
     for (const r of rows) {
       const skuUpper = String(r.sku || '').trim().toUpperCase();
-      const variantId = varMap.get(skuUpper);
+      const matched = findMatch(skuUpper);
       const qty = Math.max(1, Math.round(Number(r.qty || 1)));
-      if (!variantId) {
+      if (!matched) {
         if (skuUpper) unmatched.add(skuUpper);
         continue;
       }
       movements.push({
-        variant_id: variantId,
+        variant_id: matched.id,
         movement_type: 'in',
         qty_change: qty,
         reference_type: 'excel_import',
         reference_id: r.order_no || `IN-${Date.now()}`,
-        notes: `Import Barang Masuk Excel (${r.product_name || skuUpper})`,
+        notes: `Import Barang Masuk Excel (${r.product_name || matched.sku})`,
         created_by: auth.user.full_name,
       });
     }
@@ -156,36 +226,27 @@ export async function POST(req: NextRequest) {
     (existingOrders ?? []).map((o: { order_no: string }) => o.order_no)
   );
 
-  // Ambil daftar SKU yang ada di product_variants + pengaturan biaya marketplace
-  const allSkus = Array.from(
-    new Set(rows.map((r) => String(r.sku || '').trim().toUpperCase()).filter(Boolean))
-  );
-  const [{ data: variants }, { data: feeRows }] = await Promise.all([
-    supabase
-      .from('product_variants')
-      .select('id, sku, hpp, packing_cost')
-      .in('sku', allSkus),
+  // Ambil seluruh SKU product_variants (paginated + smart matcher) + pengaturan biaya marketplace
+  const [{ findMatch }, { data: feeRows }] = await Promise.all([
+    fetchAllVariantsForMatching(supabase),
     supabase.from('marketplace_fee_settings').select('*'),
   ]);
 
-  const variantMap = new Map<string, { id: string; sku: string; hpp: number }>();
-  for (const v of variants ?? []) {
-    variantMap.set(String(v.sku).toUpperCase(), {
-      id: v.id,
-      sku: v.sku,
-      hpp: Number(v.hpp) + Number(v.packing_cost ?? 0),
-    });
-  }
-
   const feeMap = new Map<
     string,
-    { admin_fee_pct: number; extra_program_fee_pct: number; fixed_fee_per_order: number }
+    {
+      admin_fee_pct: number;
+      extra_program_fee_pct: number;
+      fixed_fee_per_order: number;
+      ops_packing_cost: number;
+    }
   >();
   for (const f of feeRows ?? []) {
     feeMap.set(String(f.channel), {
       admin_fee_pct: Number(f.admin_fee_pct || 0),
       extra_program_fee_pct: Number(f.extra_program_fee_pct || 0),
       fixed_fee_per_order: Number(f.fixed_fee_per_order || 0),
+      ops_packing_cost: Number(f.ops_packing_cost || 0),
     });
   }
 
@@ -236,11 +297,13 @@ export async function POST(req: NextRequest) {
       created_by: string;
     }> = [];
 
+    const opsPackingPerPcs = feeMap.get(first.channel)?.ops_packing_cost ?? 0;
+
     for (const item of items) {
       const skuUpper = String(item.sku || '').trim().toUpperCase();
       const qty = Math.max(1, Math.round(Number(item.qty || 1)));
-      const matched = variantMap.get(skuUpper);
-      const unitHpp = matched ? matched.hpp : 0;
+      const matched = findMatch(skuUpper);
+      const unitHpp = (matched ? matched.hpp : 0) + opsPackingPerPcs;
       const subtotal = Number(item.gross_amount || 0);
       const unitPrice = qty > 0 ? subtotal / qty : subtotal;
 
@@ -252,7 +315,7 @@ export async function POST(req: NextRequest) {
 
       itemPayloads.push({
         variant_id: matched ? matched.id : null,
-        sku: skuUpper || 'UNKNOWN',
+        sku: matched ? matched.sku : skuUpper || 'UNKNOWN',
         product_name: item.product_name || skuUpper || 'Produk Marketplace',
         qty,
         unit_price: unitPrice,

@@ -117,7 +117,53 @@ export function detectMarketplaceChannel(headers: string[]): Channel | 'unknown'
     return 'lazada';
   }
 
+  // Format Laporan Performa Produk (Shopee / TikTok Shop Seller Center)
+  if (
+    joined.includes('kode produk') &&
+    joined.includes('nama variasi') &&
+    (joined.includes('penjualan (pesanan siap dikirim)') ||
+      joined.includes('total penjualan (pesanan dibuat)'))
+  ) {
+    return 'tiktok';
+  }
+
   return 'unknown';
+}
+
+function isProductPerformanceReport(headers: string[]): boolean {
+  const joined = headers.map((h) => h.toLowerCase()).join(' | ');
+  return (
+    joined.includes('kode produk') &&
+    joined.includes('nama variasi') &&
+    (joined.includes('produk (pesanan siap dikirim)') ||
+      joined.includes('produk (pesanan dibuat)') ||
+      joined.includes('penjualan (pesanan siap dikirim)'))
+  );
+}
+
+function buildSkuFromVariation(skuInduk: string, kodeVariasiText: string, namaVariasi: string): string {
+  const cleanInduk = skuInduk && skuInduk !== '-' ? skuInduk.trim() : '';
+  const cleanKodeVar = kodeVariasiText && kodeVariasiText !== '-' ? kodeVariasiText.trim() : '';
+  const cleanNamaVar = namaVariasi && namaVariasi !== '-' ? namaVariasi.trim() : '';
+
+  // Jika kolom Kode Variasi sudah berformat "Nama-Warna-Size" atau "Nama-Size-Warna"
+  if (cleanKodeVar && cleanKodeVar.includes('-')) {
+    return cleanKodeVar;
+  }
+
+  const baseName = cleanInduk || cleanKodeVar;
+  if (baseName && cleanNamaVar) {
+    const parts = cleanNamaVar.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      // Biasanya "Warna,Ukuran" -> format katalog SAPAPA: "Nama- Ukuran -Warna"
+      const color = parts[0];
+      const size = parts.slice(1).join(' ');
+      return `${baseName}- ${size} -${color}`;
+    }
+    return `${baseName}- All Size -${cleanNamaVar}`;
+  }
+
+  return baseName || cleanNamaVar || 'UNKNOWN';
 }
 
 export function parseMarketplaceFile(
@@ -139,6 +185,84 @@ export function parseMarketplaceFile(
   const detected = detectMarketplaceChannel(headers);
   const channel: Channel =
     overrideChannel ?? (detected === 'unknown' ? 'shopee' : detected);
+
+  // MODE A: Laporan Performa Produk (Per Produk & Variasi)
+  if (isProductPerformanceReport(headers)) {
+    const todayStr = getTodayDateWIB();
+    const dateCompact = todayStr.replace(/-/g, '');
+    const parsedPerf: ParsedMarketplaceRow[] = [];
+
+    // Kumpulkan produk yang punya baris variasi terjual agar baris induk tidak dobel hitung
+    const productsWithVariationSales = new Set<string>();
+    const validRows: Record<string, unknown>[] = [];
+
+    for (const raw of rawRows) {
+      const kodeProduk = String(raw['Kode Produk'] ?? '').trim();
+      // Hentikan jika bertemu section header kedua (CSV gabungan multi-tab)
+      if (!kodeProduk || kodeProduk === 'Kode Produk') {
+        if (validRows.length > 0 && kodeProduk === 'Kode Produk') break;
+        continue;
+      }
+      validRows.push(raw);
+
+      const namaVar = String(raw['Nama Variasi'] ?? '').trim();
+      const qtyReady = parseCurrency(raw['Produk (Pesanan Siap Dikirim)']);
+      const qtyCreated = parseCurrency(raw['Produk (Pesanan Dibuat)']);
+      const qty = qtyReady > 0 ? qtyReady : qtyCreated;
+      if (namaVar && namaVar !== '-' && qty > 0) {
+        productsWithVariationSales.add(kodeProduk);
+      }
+    }
+
+    for (const raw of validRows) {
+      const kodeProduk = String(raw['Kode Produk'] ?? '').trim();
+      const produkName = String(raw['Produk'] ?? 'Produk Marketplace').trim();
+      const namaVar = String(raw['Nama Variasi'] ?? '').trim();
+      const isParentRow = !namaVar || namaVar === '-';
+
+      // Jika produk ini sudah ada rincian variasi yang terjual, lewati baris induknya
+      if (isParentRow && productsWithVariationSales.has(kodeProduk)) {
+        continue;
+      }
+
+      const qtyReady = Math.round(parseCurrency(raw['Produk (Pesanan Siap Dikirim)']));
+      const qtyCreated = Math.round(parseCurrency(raw['Produk (Pesanan Dibuat)']));
+      const qty = qtyReady > 0 ? qtyReady : qtyCreated;
+
+      const salesReady = parseCurrency(raw['Penjualan (Pesanan Siap Dikirim) (IDR)']);
+      const salesCreated = parseCurrency(raw['Total Penjualan (Pesanan Dibuat) (IDR)']);
+      const grossAmount = salesReady > 0 ? salesReady : salesCreated;
+
+      if (qty <= 0 && grossAmount <= 0) continue;
+
+      const skuInduk = String(raw['SKU Induk'] ?? '').trim();
+      // XLSX menamai kolom duplikat "Kode Variasi" kedua sebagai "Kode Variasi_1"
+      const kodeVarId = String(raw['Kode Variasi'] ?? '').trim();
+      const kodeVarSku = String(raw['Kode Variasi_1'] ?? '').trim();
+      const sku = buildSkuFromVariation(skuInduk, kodeVarSku, namaVar);
+      const uniqueVarKey = kodeVarId && kodeVarId !== '-' ? kodeVarId : kodeProduk;
+
+      parsedPerf.push({
+        order_no: `REKAP-${channel.toUpperCase()}-${dateCompact}-${uniqueVarKey}`,
+        channel,
+        order_date: todayStr,
+        customer_name: `Rekap Performa ${channel.toUpperCase()}`,
+        status: 'completed',
+        sku: sku.toUpperCase(),
+        product_name: isParentRow ? produkName : `${produkName} (${namaVar})`,
+        qty: Math.max(1, qty),
+        gross_amount: grossAmount,
+        admin_fee: 0,
+        net_amount: grossAmount,
+      });
+    }
+
+    return {
+      detectedChannel: detected,
+      headers,
+      rows: parsedPerf,
+    };
+  }
 
   const parsedRows: ParsedMarketplaceRow[] = [];
 
