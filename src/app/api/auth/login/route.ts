@@ -121,7 +121,14 @@ export async function POST(req: NextRequest) {
     .eq('username', username)
     .maybeSingle();
 
-  if (error || !user) {
+  if (error) {
+    return NextResponse.json(
+      { ok: false, error: `Koneksi Supabase bermasalah: ${error.message}` },
+      { status: 500 }
+    );
+  }
+
+  if (!user) {
     return NextResponse.json(
       { ok: false, error: 'Username atau password salah.' },
       { status: 401 }

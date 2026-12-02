@@ -2,9 +2,13 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 let cachedClient: SupabaseClient | null = null;
 
+function normalizeSupabaseUrl(raw?: string): string {
+  return (raw || '').trim().replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
+}
+
 export function isSupabaseConfigured(): boolean {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const url = normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL);
+  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   return Boolean(
     url &&
       key &&
@@ -20,8 +24,8 @@ export function getSupabaseAdmin(): SupabaseClient | null {
   }
   if (!cachedClient) {
     cachedClient = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!,
+      normalizeSupabaseUrl(process.env.NEXT_PUBLIC_SUPABASE_URL),
+      (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
       {
         auth: {
           autoRefreshToken: false,
