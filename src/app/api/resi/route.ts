@@ -387,6 +387,8 @@ export async function POST(req: NextRequest) {
     const overrideCourier = body.courier ? String(body.courier) : '';
     const scannedBy = String(body.scanned_by || auth.user.full_name);
     const channel = String(body.channel || 'shopee');
+    const scanIntent: 'ship' | 'cancel' =
+      body.scan_intent === 'cancel' ? 'cancel' : 'ship';
     const linkedOrderNo = body.order_no ? String(body.order_no).trim() : null;
     const defaultItemSummary = body.item_summary ? String(body.item_summary).trim() : null;
     const defaultOrderNote = body.order_note ? String(body.order_note).trim() : null;
@@ -440,25 +442,73 @@ export async function POST(req: NextRequest) {
         .in('id', idChunk);
     }
 
-    // 2) Batch-query tabel shipments untuk cek duplikat & status batal
+    // 2) Batch-query tabel shipments untuk cek duplikat, pending_scan, & status batal
     const nonReturnList = list.filter((tn) => !matchedReturnMap.has(tn));
     const existingShipmentMap = new Map<
       string,
-      { tracking_no: string; delivery_status: string; courier_last_status: string | null }
+      {
+        id: string;
+        tracking_no: string;
+        order_no: string | null;
+        delivery_status: string;
+        courier_last_status: string | null;
+      }
     >();
     for (const chunk of chunkArray(nonReturnList, CHUNK_SIZE)) {
       const { data: existingRows } = await supabase
         .from('shipments')
-        .select('tracking_no, delivery_status, courier_last_status')
+        .select('id, tracking_no, order_no, delivery_status, courier_last_status')
         .in('tracking_no', chunk);
       for (const row of existingRows ?? []) {
         existingShipmentMap.set(String(row.tracking_no).toUpperCase(), {
+          id: String(row.id),
           tracking_no: String(row.tracking_no).toUpperCase(),
+          order_no: row.order_no ? String(row.order_no) : null,
           delivery_status: String(row.delivery_status || 'shipped'),
           courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
         });
       }
     }
+
+    // Helper: kembalikan stok jika pesanan divalidasi batal via scan
+    const restoreOrderStockIfNeeded = async (orderNo: string | null, trackingNo: string) => {
+      if (!orderNo) return;
+      const { data: ord } = await supabase
+        .from('orders')
+        .select('id, status, order_items(variant_id, qty, sku)')
+        .eq('order_no', orderNo)
+        .maybeSingle();
+      if (!ord || ord.status === 'cancelled') return;
+
+      await supabase
+        .from('orders')
+        .update({
+          status: 'cancelled',
+          gross_amount: 0,
+          admin_fee: 0,
+          net_amount: 0,
+          total_hpp: 0,
+        })
+        .eq('id', ord.id);
+
+      const items = Array.isArray(ord.order_items)
+        ? (ord.order_items as Array<{ variant_id: string | null; qty: number; sku: string }>)
+        : [];
+      const restockPayloads = items
+        .filter((it) => it.variant_id && Number(it.qty) > 0)
+        .map((it) => ({
+          variant_id: it.variant_id as string,
+          movement_type: 'return_restock',
+          qty_change: Math.abs(Number(it.qty)),
+          reference_type: 'cancel_scan',
+          reference_id: trackingNo,
+          notes: `Stok dikembalikan otomatis (Validasi Batal resi ${trackingNo})`,
+          created_by: scannedBy,
+        }));
+      if (restockPayloads.length > 0) {
+        await supabase.from('inventory_movements').insert(restockPayloads);
+      }
+    };
 
     // 3) Siapkan payload bulk insert untuk resi baru
     const toInsert: Array<{
@@ -467,7 +517,7 @@ export async function POST(req: NextRequest) {
       channel: string;
       courier: string;
       scanned_by: string;
-      delivery_status: 'shipped' | 'delivered' | 'returned' | 'cancelled';
+      delivery_status: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled';
       item_summary: string | null;
       order_note: string | null;
       courier_last_status?: string | null;
@@ -491,6 +541,47 @@ export async function POST(req: NextRequest) {
           ? overrideCourier
           : detectCourier(trackingNo);
 
+      // MODE VALIDASI BATAL / CANCEL
+      if (scanIntent === 'cancel') {
+        const existingShp = existingShipmentMap.get(trackingNo);
+        if (existingShp) {
+          await supabase
+            .from('shipments')
+            .update({
+              delivery_status: 'cancelled',
+              is_pinned: true,
+              issue_tag: 'Dibatalkan (Validasi Scan)',
+              scanned_by: scannedBy,
+            })
+            .eq('id', existingShp.id);
+          await restoreOrderStockIfNeeded(existingShp.order_no, trackingNo);
+        } else {
+          const meta = entryMap.get(trackingNo);
+          toInsert.push({
+            tracking_no: trackingNo,
+            order_no: meta?.order_no ?? linkedOrderNo,
+            channel,
+            courier: detected,
+            scanned_by: scannedBy,
+            delivery_status: 'cancelled',
+            item_summary: meta?.item_summary ?? defaultItemSummary,
+            order_note: meta?.order_note ?? defaultOrderNote,
+            is_pinned: true,
+            issue_tag: 'Dibatalkan (Validasi Scan)',
+          });
+          await restoreOrderStockIfNeeded(meta?.order_no ?? linkedOrderNo, trackingNo);
+        }
+
+        results.push({
+          tracking_no: trackingNo,
+          courier: detected,
+          kind: 'batal',
+          status: 'cancelled',
+          message: `VALIDASI BATAL! Resi ${trackingNo} ditandai DIBATALKAN & stok otomatis dikembalikan.`,
+        });
+        continue;
+      }
+
       const retMatch = matchedReturnMap.get(trackingNo);
       if (retMatch) {
         results.push({
@@ -513,6 +604,58 @@ export async function POST(req: NextRequest) {
             status: 'cancelled',
             message: `BATAL! Pesanan resi ${trackingNo} berstatus DIBATALKAN — JANGAN DIKIRIM!`,
           });
+        } else if (existingShp.delivery_status === 'pending_scan') {
+          // Resi hasil upload PDF/label -> sekarang divalidasi & disinkronkan sebagai TERKIRIM!
+          let nextStatus: 'shipped' | 'cancelled' | 'returned' | 'delivered' = 'shipped';
+          let lastDesc = existingShp.courier_last_status;
+          let lastLoc: string | null = null;
+          let checkedAt: string | null = null;
+
+          if (list.length === 1) {
+            const live = await checkBinderbyteLiveSingle(supabase, trackingNo, detected);
+            if (live) {
+              lastDesc = live.lastStatus;
+              lastLoc = live.lastLocation;
+              checkedAt = new Date().toISOString();
+              if (live.isCancelled) nextStatus = 'cancelled';
+              else if (live.isReturned) nextStatus = 'returned';
+              else if (live.isDelivered) nextStatus = 'delivered';
+            }
+          }
+
+          await supabase
+            .from('shipments')
+            .update({
+              delivery_status: nextStatus,
+              scanned_by: scannedBy,
+              shipped_at: new Date().toISOString(),
+              courier_last_status: lastDesc,
+              courier_last_location: lastLoc,
+              courier_last_checked_at: checkedAt,
+              ...(nextStatus === 'cancelled'
+                ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan' }
+                : {}),
+            })
+            .eq('id', existingShp.id);
+
+          if (nextStatus === 'cancelled') {
+            await restoreOrderStockIfNeeded(existingShp.order_no, trackingNo);
+            results.push({
+              tracking_no: trackingNo,
+              courier: detected,
+              kind: 'batal',
+              status: 'cancelled',
+              message: `BATAL! Kurir mendeteksi resi ${trackingNo} DIBATALKAN — JANGAN DIKIRIM!`,
+            });
+          } else {
+            results.push({
+              tracking_no: trackingNo,
+              courier: detected,
+              kind: 'terkirim',
+              status: 'success',
+              message: `Sinkronisasi OK! Resi ${trackingNo} (${detected}) divalidasi TERKIRIM.`,
+            });
+          }
         } else {
           results.push({
             tracking_no: trackingNo,
@@ -965,7 +1108,9 @@ export async function PATCH(req: NextRequest) {
     }
     if (
       body.delivery_status &&
-      ['shipped', 'delivered', 'returned', 'cancelled'].includes(body.delivery_status)
+      ['pending_scan', 'shipped', 'delivered', 'returned', 'cancelled'].includes(
+        body.delivery_status
+      )
     ) {
       updateFields.delivery_status = body.delivery_status;
     }

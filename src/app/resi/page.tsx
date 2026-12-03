@@ -49,6 +49,10 @@ const DELIVERY_STATUS_META: Record<
   DeliveryStatus,
   { label: string; badgeClass: string }
 > = {
+  pending_scan: {
+    label: 'Belum Di-Scan / Pending',
+    badgeClass: 'bg-neutral-200 text-neutral-800',
+  },
   delivered: {
     label: 'Selesai',
     badgeClass: 'bg-emerald-100 text-emerald-700',
@@ -190,6 +194,7 @@ export default function ResiPage() {
   // Rapid Scan & Bulk Paste State
   const scanInputRef = useRef<HTMLInputElement>(null);
   const [scanMode, setScanMode] = useState<'rapid' | 'bulk'>('rapid');
+  const [scanIntent, setScanIntent] = useState<'ship' | 'cancel'>('ship');
   const [scanTracking, setScanTracking] = useState('');
   const [scanOrderNo, setScanOrderNo] = useState('');
   const [scanItemSummary, setScanItemSummary] = useState('');
@@ -461,6 +466,7 @@ export default function ResiPage() {
         action: 'rapid_scan',
         tracking_nos: trackingNos,
         entries: structuredEntries,
+        scan_intent: scanIntent,
         channel: scanChannel,
         courier: overrideCourier,
         scanned_by: scannedBy,
@@ -1033,6 +1039,9 @@ export default function ResiPage() {
   }
 
   const pinnedCount = shipments.filter((s) => s.is_pinned).length;
+  const pendingScanCount = shipments.filter(
+    (s) => s.delivery_status === 'pending_scan'
+  ).length;
 
   const filteredShipments = shipments.filter((s) => {
     if (onlyPinned && !s.is_pinned) return false;
@@ -1302,20 +1311,65 @@ export default function ResiPage() {
 
                 {scanMode === 'rapid' ? (
                   <form onSubmit={handleRapidSubmit} className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-500">
+                        Tujuan Scan:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScanIntent('ship');
+                          scanInputRef.current?.focus();
+                        }}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          scanIntent === 'ship'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        Scan Kirim (Sync PDF → Terkirim)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScanIntent('cancel');
+                          scanInputRef.current?.focus();
+                        }}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          scanIntent === 'cancel'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                        }`}
+                      >
+                        Scan Validasi Batal / Cancel (+Stok Kembali)
+                      </button>
+                    </div>
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         ref={scanInputRef}
                         required
                         value={scanTracking}
                         onChange={(e) => setScanTracking(e.target.value)}
-                        placeholder="Arahkan scanner barcode atau ketik resi lalu tekan Enter..."
-                        className="flex-1 px-4 py-3 rounded-xl border-2 border-indigo-300 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        placeholder={
+                          scanIntent === 'cancel'
+                            ? 'MODE VALIDASI BATAL: Scan resi paket yang dibatalkan lalu Enter...'
+                            : 'Arahkan scanner barcode atau ketik resi lalu tekan Enter...'
+                        }
+                        className={`flex-1 px-4 py-3 rounded-xl border-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 ${
+                          scanIntent === 'cancel'
+                            ? 'border-rose-400 bg-rose-50/40 focus:ring-rose-500'
+                            : 'border-indigo-300 focus:ring-indigo-500'
+                        }`}
                       />
                       <button
                         type="submit"
-                        className="px-5 py-3 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shrink-0"
+                        className={`px-5 py-3 rounded-xl text-sm font-semibold text-white shrink-0 ${
+                          scanIntent === 'cancel'
+                            ? 'bg-rose-600 hover:bg-rose-700'
+                            : 'bg-indigo-600 hover:bg-indigo-700'
+                        }`}
                       >
-                        Scan / Simpan
+                        {scanIntent === 'cancel' ? 'Validasi Batal' : 'Scan / Simpan'}
                       </button>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1508,11 +1562,27 @@ export default function ResiPage() {
                   className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white font-medium"
                 >
                   <option value="all">Semua Status</option>
-                  <option value="delivered">Selesai</option>
+                  <option value="pending_scan">Belum Di-Scan / Pending</option>
                   <option value="shipped">Dikirim</option>
+                  <option value="delivered">Selesai</option>
                   <option value="returned">Diretur (Pengembalian)</option>
                   <option value="cancelled">Dibatalkan</option>
                 </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilterDeliveryStatus(
+                      filterDeliveryStatus === 'pending_scan' ? 'all' : 'pending_scan'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    filterDeliveryStatus === 'pending_scan'
+                      ? 'bg-neutral-900 text-white border-neutral-900'
+                      : 'bg-neutral-100 text-neutral-800 border-neutral-300 hover:bg-neutral-200'
+                  }`}
+                >
+                  Belum Di-Scan / Sisa ({pendingScanCount})
+                </button>
                 <button
                   type="button"
                   onClick={() => setOnlyPinned(!onlyPinned)}
@@ -1741,6 +1811,7 @@ export default function ResiPage() {
                         }
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white font-medium"
                       >
+                        <option value="pending_scan">Belum Di-Scan / Pending</option>
                         <option value="shipped">Dikirim</option>
                         <option value="delivered">Selesai</option>
                         <option value="returned">Diretur (Pengembalian)</option>

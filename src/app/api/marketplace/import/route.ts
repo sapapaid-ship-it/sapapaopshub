@@ -396,14 +396,17 @@ export async function POST(req: NextRequest) {
       stockDeductedItems += movementPayloads.length;
     }
 
-    // Otomatis simpan nomor resi terkirim + rincian barang, status & catatan pesanan jika ada di file Excel
+    // Otomatis simpan nomor resi + rincian barang, status & catatan pesanan jika ada di file Excel/PDF
     if (first.tracking_no) {
       const trackingNo = String(first.tracking_no).trim().toUpperCase();
+      const isFromPdfLabel = combinedOrderNote.includes('Label PDF');
       const shipmentStatus = isCancelled
         ? 'cancelled'
         : isReturned
           ? 'returned'
-          : 'delivered';
+          : isFromPdfLabel
+            ? 'pending_scan'
+            : 'delivered';
       if (trackingNo) {
         await supabase
           .from('shipments')
@@ -413,7 +416,7 @@ export async function POST(req: NextRequest) {
               order_no: orderNo,
               channel: first.channel,
               courier: first.courier || 'Lainnya',
-              scanned_by: 'excel-import',
+              scanned_by: isFromPdfLabel ? 'pdf-upload (menunggu scan)' : 'excel-import',
               delivery_status: shipmentStatus,
               item_summary: itemSummaryText || null,
               order_note: combinedOrderNote || null,

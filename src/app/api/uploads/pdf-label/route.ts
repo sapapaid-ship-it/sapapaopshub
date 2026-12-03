@@ -160,13 +160,26 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
 
 function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
   const flat = pageText.replace(/\r/g, '\n');
-  const orderDate = parseShipDate(flat);
+  const batasMatch = flat.match(/Batas\s*Kirim\s*[:：]?\s*(\d{2})[-/](\d{2})[-/](\d{4})/i);
+  const orderDate = batasMatch
+    ? `${batasMatch[3]}-${batasMatch[2]}-${batasMatch[1]}`
+    : parseShipDate(flat);
   const rows: ParsedMarketplaceRow[] = [];
 
-  // Pola No Pesanan Shopee: 14 karakter alfanumerik diawali 25/26/27 (misal 261203UV2V19VS)
+  // Tracking number Shopee (SPXID..., JP/JX/JY..., 00..., NLID..., CM...)
+  const trackMatch =
+    flat.match(/Resi\s*[:：]?\s*([A-Z0-9]{8,24})/i) ||
+    flat.match(/\b(SPXID[A-Z0-9]{8,20})\b/) ||
+    flat.match(/\b((?:JY|JP|JX|JT|JD)\d{8,14})\b/) ||
+    flat.match(/\b(00\d{10})\b/);
+  const trackingNo = trackMatch ? trackMatch[1].trim().toUpperCase() : '';
+  const courier = trackingNo ? detectCourier(trackingNo) : undefined;
+  const isCod = /\bCOD\b/i.test(flat);
+
+  // Pola No Pesanan Shopee: 14 karakter alfanumerik diawali 24-29 (misal 261203UV2V19VS)
   const orderMatches = Array.from(flat.matchAll(/\b(2[4-9]\d{4}[A-Z0-9]{8})\b/g));
   const uniqueOrders = Array.from(new Set(orderMatches.map((m) => m[1])));
-  if (uniqueOrders.length === 0) return [];
+  if (uniqueOrders.length === 0 && !trackingNo) return [];
 
   const commentMatch = flat.match(/Komentar\s*Pembeli\s*:\s*([^\n]+)/i);
   const buyerNote =
@@ -184,8 +197,13 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
     .trim()
     .toUpperCase();
   const qty = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 1;
+  const orderList = uniqueOrders.length > 0 ? uniqueOrders : [`SHP-${trackingNo}`];
 
-  for (const ordNo of uniqueOrders) {
+  const defaultNote = trackingNo
+    ? `${isCod ? 'COD' : 'Non-COD'} (Label PDF Shopee)`
+    : 'Daftar Pesanan PDF Shopee';
+
+  for (const ordNo of orderList) {
     rows.push({
       order_no: ordNo,
       channel: 'shopee',
@@ -198,7 +216,9 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
       gross_amount: 0,
       admin_fee: 0,
       net_amount: 0,
-      order_note: buyerNote || 'Daftar Pesanan PDF Shopee',
+      tracking_no: trackingNo || undefined,
+      courier,
+      order_note: buyerNote ? `${buyerNote} | ${defaultNote}` : defaultNote,
     });
   }
 

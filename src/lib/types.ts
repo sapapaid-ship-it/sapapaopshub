@@ -1,7 +1,12 @@
 export type Channel = 'shopee' | 'tiktok' | 'lazada' | 'reseller';
 export type ReturnStatus = 'pending' | 'valid_restock' | 'valid_damaged' | 'rejected';
 export type ArrivalStatus = 'belum_datang' | 'sudah_datang' | 'tidak_datang_klaim';
-export type DeliveryStatus = 'shipped' | 'delivered' | 'returned' | 'cancelled';
+export type DeliveryStatus =
+  | 'pending_scan'
+  | 'shipped'
+  | 'delivered'
+  | 'returned'
+  | 'cancelled';
 export type AdPlatform = 'shopee_ads' | 'tiktok_ads' | 'meta_ads' | 'lainnya';
 export type UserRole = 'owner' | 'admin_gudang' | 'admin_cs';
 
