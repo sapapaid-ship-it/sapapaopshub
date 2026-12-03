@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { requirePermission, requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
@@ -30,8 +30,16 @@ export interface RestockPlanRow {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'stok');
+  const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
+  if (auth.user.role === 'admin_cs') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Role Admin CS tidak memiliki akses Smart Restock.' },
+      { status: 403 }
+    );
+  }
+  const canSeeHpp =
+    auth.user.role === 'owner' || auth.permissions.includes('keuangan');
 
   const { searchParams } = new URL(req.url);
   const windowDays = Math.min(90, Math.max(7, Number(searchParams.get('window_days') || 14)));
@@ -66,14 +74,14 @@ export async function GET(req: NextRequest) {
         category: v.category,
         color: v.color,
         size: v.size,
-        hpp: v.hpp,
+        hpp: canSeeHpp ? v.hpp : 0,
         stock_qty: v.stock_qty,
         min_stock_alert: v.min_stock_alert,
         sold_in_window: sold,
         daily_velocity: velocity,
         days_of_stock: daysLeft,
         recommended_po_qty: recQty,
-        estimated_po_cost: recQty * v.hpp,
+        estimated_po_cost: canSeeHpp ? recQty * v.hpp : 0,
         urgency,
       };
     });
@@ -113,6 +121,7 @@ export async function GET(req: NextRequest) {
           .neq('status', 'cancelled')
           .gte('order_date', startDate)
           .lte('order_date', today)
+          .order('id', { ascending: true })
           .range(from, from + 999);
         if (error) throw error;
         if (!data || data.length === 0) break;
@@ -134,11 +143,11 @@ export async function GET(req: NextRequest) {
 
   const orderIds = ordersAll as string[];
   const soldByVariantId = new Map<string, number>();
-  const soldBySku = new Map<string, number>();
+  const soldByUnmatchedSku = new Map<string, number>();
 
   const chunks: string[][] = [];
-  for (let i = 0; i < orderIds.length; i += 200) {
-    chunks.push(orderIds.slice(i, i + 200));
+  for (let i = 0; i < orderIds.length; i += 100) {
+    chunks.push(orderIds.slice(i, i + 100));
   }
   for (let i = 0; i < chunks.length; i += 5) {
     const wave = chunks.slice(i, i + 5);
@@ -148,6 +157,7 @@ export async function GET(req: NextRequest) {
           .from('order_items')
           .select('variant_id, sku, qty')
           .in('order_id', chunk)
+          .limit(1000)
       )
     );
     for (const res of resList) {
@@ -156,10 +166,11 @@ export async function GET(req: NextRequest) {
         if (it.variant_id) {
           const vid = String(it.variant_id);
           soldByVariantId.set(vid, (soldByVariantId.get(vid) || 0) + qty);
-        }
-        const sku = String(it.sku || '').trim().toUpperCase();
-        if (sku) {
-          soldBySku.set(sku, (soldBySku.get(sku) || 0) + qty);
+        } else {
+          const sku = String(it.sku || '').trim().toUpperCase();
+          if (sku) {
+            soldByUnmatchedSku.set(sku, (soldByUnmatchedSku.get(sku) || 0) + qty);
+          }
         }
       }
     }
@@ -169,10 +180,10 @@ export async function GET(req: NextRequest) {
     const prod = v.products as { name?: string; category?: string } | null;
     const vid = String(v.id);
     const sku = String(v.sku || '').trim().toUpperCase();
-    const hpp = Number(v.hpp || 0);
+    const hpp = canSeeHpp ? Number(v.hpp || 0) : 0;
     const stockQty = Number(v.stock_qty || 0);
     const minAlert = Number(v.min_stock_alert || 5);
-    const sold = soldByVariantId.get(vid) ?? soldBySku.get(sku) ?? 0;
+    const sold = (soldByVariantId.get(vid) || 0) + (soldByUnmatchedSku.get(sku) || 0);
     const velocity = Number((sold / windowDays).toFixed(2));
     const daysOfStock = velocity > 0 ? Number((stockQty / velocity).toFixed(1)) : null;
 
@@ -278,21 +289,47 @@ export async function POST(req: NextRequest) {
 
   const today = getTodayDateWIB();
   const poNumber = `PO-RST-${today.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
-  const totalQty = items.reduce((s, it) => s + Math.round(Number(it.qty)), 0);
-  const subtotal = items.reduce(
-    (s, it) => s + Math.round(Number(it.qty)) * Number(it.unit_cost || 0),
-    0
-  );
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
+    const totalQtyDemo = items.reduce((s, it) => s + Math.round(Number(it.qty)), 0);
     return NextResponse.json({
       ok: true,
       is_demo: true,
       po_number: poNumber,
-      message: `Mode Demo: Draft PO ${poNumber} (${items.length} SKU, ${totalQty} pcs) berhasil dibuat!`,
+      message: `Mode Demo: Draft PO ${poNumber} (${items.length} SKU, ${totalQtyDemo} pcs) berhasil dibuat!`,
     });
   }
+
+  // Auto-isi HPP asli dari DB jika role non-keuangan mengirim unit_cost=0
+  const variantIdsNeedCost = items
+    .filter((it) => it.variant_id && Number(it.unit_cost || 0) <= 0)
+    .map((it) => it.variant_id as string);
+  const dbHppMap = new Map<string, number>();
+  if (variantIdsNeedCost.length > 0) {
+    const { data: vCosts } = await supabase
+      .from('product_variants')
+      .select('id, hpp')
+      .in('id', variantIdsNeedCost);
+    for (const vc of (vCosts ?? []) as Array<{ id: string; hpp: number }>) {
+      dbHppMap.set(String(vc.id), Number(vc.hpp || 0));
+    }
+  }
+
+  const resolvedItems = items.map((it) => {
+    const qty = Math.max(1, Math.round(Number(it.qty)));
+    const passedCost = Math.max(0, Number(it.unit_cost || 0));
+    const cost =
+      passedCost > 0
+        ? passedCost
+        : it.variant_id
+          ? dbHppMap.get(it.variant_id) ?? 0
+          : 0;
+    return { ...it, qty, unit_cost: cost };
+  });
+
+  const totalQty = resolvedItems.reduce((s, it) => s + it.qty, 0);
+  const subtotal = resolvedItems.reduce((s, it) => s + it.qty * it.unit_cost, 0);
 
   const { data: po, error: poErr } = await supabase
     .from('konveksi_purchases')
@@ -325,21 +362,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const itemPayloads = items.map((it) => {
-    const qty = Math.max(1, Math.round(Number(it.qty)));
-    const cost = Math.max(0, Number(it.unit_cost || 0));
-    return {
-      purchase_id: po.id,
-      variant_id: it.variant_id || null,
-      sku: String(it.sku || '').toUpperCase() || null,
-      item_name: it.product_name || it.sku,
-      color: it.color || '-',
-      size: it.size || 'All Size',
-      qty,
-      unit_cost: cost,
-      subtotal: qty * cost,
-    };
-  });
+  const itemPayloads = resolvedItems.map((it) => ({
+    purchase_id: po.id,
+    variant_id: it.variant_id || null,
+    sku: String(it.sku || '').toUpperCase() || null,
+    item_name: it.product_name || it.sku,
+    color: it.color || '-',
+    size: it.size || 'All Size',
+    qty: it.qty,
+    unit_cost: it.unit_cost,
+    subtotal: it.qty * it.unit_cost,
+  }));
 
   const { error: itemErr } = await supabase
     .from('konveksi_purchase_items')

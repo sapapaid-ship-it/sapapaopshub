@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requireRole } from '@/lib/auth';
+import { requirePermission } from '@/lib/auth';
+import { PermissionKey } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { formatRupiah } from '@/lib/format';
 import { UserRole } from '@/lib/types';
 
@@ -103,7 +105,8 @@ const SOP_KB: Array<{
 
 async function tryLiveLookup(
   message: string,
-  role: UserRole
+  role: UserRole,
+  permissions: PermissionKey[]
 ): Promise<string | null> {
   const supabase = getSupabaseAdmin();
   if (!supabase) return null;
@@ -111,6 +114,9 @@ async function tryLiveLookup(
   const q = message.trim();
   const lower = q.toLowerCase();
   const isOwner = role === 'owner';
+  const canSeeFinance = isOwner || permissions.includes('keuangan');
+  const canSeeKonveksi = isOwner || permissions.includes('konveksi');
+  const canSeeRekonsiliasi = isOwner || permissions.includes('rekonsiliasi');
 
   // 1. Cek stok menipis
   if (
@@ -138,7 +144,7 @@ async function tryLiveLookup(
     /(?:cek|cari|lacak|status|info)\s+(?:resi|pesanan|order)\s+([A-Za-z0-9\-_]{5,})/i
   );
   if (resiMatch) {
-    const code = resiMatch[1].trim().toUpperCase();
+    const code = resiMatch[1].trim().toUpperCase().replace(/[,()\\]/g, '');
     const { data: shpRows } = await supabase
       .from('shipments')
       .select('*')
@@ -185,7 +191,7 @@ async function tryLiveLookup(
 
     if (vars && vars.length > 0) {
       const lines = vars.map((v: Record<string, unknown>) => {
-        const hppPart = isOwner ? ` | HPP: ${formatRupiah(Number(v.hpp || 0))}` : '';
+        const hppPart = canSeeFinance ? ` | HPP: ${formatRupiah(Number(v.hpp || 0))}` : '';
         return (
           `- **${v.sku}** — Stok: **${v.stock_qty} pcs** | ` +
           `Shopee/TikTok: ${formatRupiah(Number(v.harga_jual_shopee || v.harga_jual_tiktok || 0))} | ` +
@@ -197,8 +203,11 @@ async function tryLiveLookup(
     return `Tidak ditemukan SKU yang cocok dengan **"${term}"**. Coba ketik kata kunci yang lebih singkat (misal: *"cek stok barton"* atau *"cek stok pixel"*).`;
   }
 
-  // 4. Cek Hutang Konveksi & Jatuh Tempo
+  // 4. Cek Hutang Konveksi & Jatuh Tempo (hanya role yang punya izin konveksi / keuangan)
   if (lower.includes('konveksi') && (lower.includes('hutang') || lower.includes('tagihan') || lower.includes('jatuh tempo') || lower.includes('cek'))) {
+    if (!canSeeKonveksi && !canSeeFinance) {
+      return 'Data hutang & tagihan konveksi dibatasi khusus role yang memiliki izin **Konveksi / Keuangan**.';
+    }
     const { data: poRows } = await supabase
       .from('konveksi_purchases')
       .select('po_number, supplier_name, due_date, remaining_amount, payment_status')
@@ -249,8 +258,11 @@ async function tryLiveLookup(
     return `**Radar Selisih Klaim Retur (${discrepancies.length} paket — MP klaim selesai tapi belum scan kantor):**\n${lines.join('\n')}\n\nBuka **/resi → Tab Retur → klik kartu Selisih Klaim** untuk export Excel bahan banding.`;
   }
 
-  // 6. Cek Pesanan Minus Rekonsiliasi
+  // 6. Cek Pesanan Minus Rekonsiliasi (hanya role dengan izin rekonsiliasi / keuangan)
   if (lower.includes('minus') || (lower.includes('selisih') && lower.includes('berat'))) {
+    if (!canSeeRekonsiliasi && !canSeeFinance) {
+      return 'Data pesanan minus & rekonsiliasi penghasilan dibatasi khusus role dengan izin **Rekonsiliasi / Keuangan**.';
+    }
     const { data: negRows } = await supabase
       .from('settlement_items')
       .select('order_no, store_name, settlement_amount, reason_detail')
@@ -268,17 +280,22 @@ async function tryLiveLookup(
     return `**Pesanan Minus Belum Ditindak (${negRows.length} teratas):**\n${lines.join('\n')}\n\nBuka **/rekonsiliasi** untuk menindaklanjuti & export klaim.`;
   }
 
-  // 7. Cek Produk Terlaris (7 hari terakhir)
+  // 7. Cek Produk Terlaris (7 hari terakhir — paginasi penuh)
   if (lower.includes('terlaris') || lower.includes('paling laku') || lower.includes('best seller')) {
     const d7 = new Date(Date.now() + 7 * 3600_000 - 6 * 86400_000).toISOString().slice(0, 10);
-    const { data: ordRows } = await supabase
-      .from('orders')
-      .select('order_items(product_name, qty, subtotal)')
-      .neq('status', 'cancelled')
-      .gte('order_date', d7)
-      .limit(1000);
+    const { data: ordRows } = await fetchAllRows<{
+      order_items?: Array<{ product_name?: string; qty?: number; subtotal?: number }>;
+    }>((from, to) =>
+      supabase
+        .from('orders')
+        .select('id, order_items(product_name, qty, subtotal)')
+        .neq('status', 'cancelled')
+        .gte('order_date', d7)
+        .order('id', { ascending: true })
+        .range(from, to)
+    );
     const agg = new Map<string, { qty: number; omzet: number }>();
-    for (const o of (ordRows ?? []) as Array<{ order_items?: Array<{ product_name?: string; qty?: number; subtotal?: number }> }>) {
+    for (const o of ordRows) {
       for (const it of o.order_items ?? []) {
         const name = String(it.product_name || 'Produk');
         const cur = agg.get(name) ?? { qty: 0, omzet: 0 };
@@ -295,7 +312,7 @@ async function tryLiveLookup(
     }
     const lines = top5.map(
       ([name, v], i) =>
-        `${i + 1}. **${name}** — **${v.qty} pcs**${isOwner ? ` (${formatRupiah(v.omzet)})` : ''}`
+        `${i + 1}. **${name}** — **${v.qty} pcs**${canSeeFinance ? ` (${formatRupiah(v.omzet)})` : ''}`
     );
     return `**Top 5 Produk Terlaris (7 Hari Terakhir):**\n${lines.join('\n')}\n\nLihat rincian lengkap & rasio warna/ukuran di **/produk → Data Penjualan Berdasarkan Produk**.`;
   }
@@ -318,8 +335,8 @@ async function tryLiveLookup(
       `- Retur belum datang: **${resiSum?.retur_belum_datang ?? 0} paket**\n` +
       `- Retur sudah datang (pending validasi): **${resiSum?.retur_sudah_datang_pending ?? 0} paket**`;
 
-    if (!isOwner) {
-      return `${baseText}\n\n*(Data omzet & profit hanya ditampilkan untuk akun Owner.)*`;
+    if (!canSeeFinance) {
+      return `${baseText}\n\n*(Data omzet & profit hanya ditampilkan untuk role dengan izin Keuangan / Owner.)*`;
     }
 
     const { data: inv } = await supabase
@@ -389,7 +406,7 @@ async function tryGeminiReply(
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
+  const auth = await requirePermission('dashboard');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { message?: string };
@@ -408,10 +425,11 @@ export async function POST(req: NextRequest) {
   }
 
   const role = auth.user.role;
+  const canSeeFinance = role === 'owner' || auth.permissions.includes('keuangan');
   const lower = message.toLowerCase();
 
-  // 1. Cek query data live dari Supabase (stok, resi, ringkasan)
-  const liveAnswer = await tryLiveLookup(message, role);
+  // 1. Cek query data live dari Supabase (stok, resi, ringkasan — sesuai RBAC role)
+  const liveAnswer = await tryLiveLookup(message, role, auth.permissions);
 
   // 2. Jika ada GEMINI_API_KEY, pakai Gemini untuk jawaban natural + konteks live
   let reply = await tryGeminiReply(message, role, liveAnswer);
@@ -425,7 +443,7 @@ export async function POST(req: NextRequest) {
         item.keywords.some((kw) => lower.includes(kw))
       );
       if (matched.length > 0) {
-        const allowed = matched.filter((m) => !m.ownerOnly || role === 'owner');
+        const allowed = matched.filter((m) => !m.ownerOnly || canSeeFinance);
         if (allowed.length === 0) {
           reply =
             'Menu pengaturan biaya, HPP, dan laporan keuangan khusus dapat diakses oleh akun **Owner**. Silakan hubungi Owner jika membutuhkan informasi tersebut.';

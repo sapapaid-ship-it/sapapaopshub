@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import {
   DEMO_BALANCE_SHEET_ITEMS,
   DEMO_INCOME_STATEMENT,
@@ -65,30 +66,27 @@ export async function GET(req: NextRequest) {
       .order('group_type', { ascending: true })
       .order('id', { ascending: true }),
     supabase.from('v_monthly_income_statement').select('*'),
-    supabase
-      .from('konveksi_purchases')
-      .select('remaining_amount')
-      .in('payment_status', ['unpaid', 'partial'])
-      .limit(1000),
+    fetchAllRows<{ remaining_amount?: number }>((from, to) =>
+      supabase
+        .from('konveksi_purchases')
+        .select('id, remaining_amount')
+        .in('payment_status', ['unpaid', 'partial'])
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
     (async () => {
-      let totalRec = 0;
-      let countOrders = 0;
-      for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase
+      const { data } = await fetchAllRows<{ net_amount?: number }>((from, to) =>
+        supabase
           .from('orders')
-          .select('net_amount')
+          .select('id, net_amount')
           .neq('status', 'cancelled')
           .in('channel', ['shopee', 'tiktok', 'lazada'])
           .eq('settlement_status', 'unpaid')
-          .range(from, from + 999);
-        if (error || !data || data.length === 0) break;
-        for (const r of data) {
-          totalRec += Number(r.net_amount || 0);
-          countOrders += 1;
-        }
-        if (data.length < 1000) break;
-      }
-      return { totalRec: Math.round(totalRec), countOrders };
+          .order('id', { ascending: true })
+          .range(from, to)
+      );
+      const totalRec = data.reduce((s, r) => s + Number(r.net_amount || 0), 0);
+      return { totalRec: Math.round(totalRec), countOrders: data.length };
     })(),
   ]);
 
@@ -108,65 +106,63 @@ export async function GET(req: NextRequest) {
   let incomeStatement: IncomeStatementData;
 
   if (startParam && endParam) {
-    // Hitung Laba Rugi berdasarkan rentang tanggal spesifik (PAGINASI PENUH agar >1.000 order tidak terpotong!)
-    const fetchPagedOrders = async () => {
-      const acc: Array<{
+    // Hitung Laba Rugi berdasarkan rentang tanggal spesifik (PAGINASI DETERMINISTIK PENUH agar >1.000 transaksi tidak terpotong!)
+    const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+      fetchAllRows<{
         channel: string;
         gross_amount: number;
         admin_fee: number;
         total_hpp: number;
-      }> = [];
-      for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase
+      }>((from, to) =>
+        supabase
           .from('orders')
-          .select('channel, gross_amount, admin_fee, total_hpp')
+          .select('id, channel, gross_amount, admin_fee, total_hpp')
           .neq('status', 'cancelled')
           .gte('order_date', startParam)
           .lte('order_date', endParam)
-          .range(from, from + 999);
-        if (error || !data || data.length === 0) break;
-        acc.push(
-          ...(data as Array<{
-            channel: string;
-            gross_amount: number;
-            admin_fee: number;
-            total_hpp: number;
-          }>)
-        );
-        if (data.length < 1000) break;
-      }
-      return acc;
-    };
-
-    const [orders, retRes, adsRes, hostRes, cfRes] = await Promise.all([
-      fetchPagedOrders(),
-      supabase
-        .from('returns')
-        .select('refund_amount')
-        .in('status', ['valid_restock', 'valid_damaged'])
-        .gte('created_at', `${startParam}T00:00:00+07:00`)
-        .lte('created_at', `${endParam}T23:59:59+07:00`)
-        .limit(5000),
-      supabase
-        .from('ad_spends')
-        .select('spend_amount')
-        .gte('ad_date', startParam)
-        .lte('ad_date', endParam)
-        .limit(2000),
-      supabase
-        .from('hosts_affiliates')
-        .select('base_fee, commission_amount')
-        .gte('session_date', startParam)
-        .lte('session_date', endParam)
-        .limit(2000),
-      supabase
-        .from('cashflow')
-        .select('amount')
-        .eq('flow_type', 'out')
-        .gte('flow_date', startParam)
-        .lte('flow_date', endParam)
-        .limit(5000),
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ refund_amount: number }>((from, to) =>
+        supabase
+          .from('returns')
+          .select('id, refund_amount')
+          .in('status', ['valid_restock', 'valid_damaged'])
+          .gte('created_at', `${startParam}T00:00:00+07:00`)
+          .lte('created_at', `${endParam}T23:59:59+07:00`)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ spend_amount: number }>((from, to) =>
+        supabase
+          .from('ad_spends')
+          .select('id, spend_amount')
+          .gte('ad_date', startParam)
+          .lte('ad_date', endParam)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ base_fee: number; commission_amount: number }>((from, to) =>
+        supabase
+          .from('hosts_affiliates')
+          .select('id, base_fee, commission_amount')
+          .gte('session_date', startParam)
+          .lte('session_date', endParam)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllRows<{ amount: number }>((from, to) =>
+        supabase
+          .from('cashflow')
+          .select('id, amount')
+          .eq('flow_type', 'out')
+          .gte('flow_date', startParam)
+          .lte('flow_date', endParam)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
     ]);
+    const orders = ordersRes.data;
     const sumCh = (ch: string) =>
       orders
         .filter((o: { channel: string }) => o.channel === ch)

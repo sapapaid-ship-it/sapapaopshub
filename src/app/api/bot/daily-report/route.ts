@@ -20,7 +20,10 @@ export async function GET(req: NextRequest) {
   const authError = verifyBotApiKey(req);
   if (authError) return authError;
 
-  const dateParam = req.nextUrl.searchParams.get('date') || getTodayDateWIB();
+  const rawDateParam = (req.nextUrl.searchParams.get('date') || '').trim();
+  const dateParam = /^\d{4}-\d{2}-\d{2}$/.test(rawDateParam)
+    ? rawDateParam
+    : getTodayDateWIB();
   const supabase = getSupabaseAdmin();
 
   let channels: DailyReportRow[] = [];

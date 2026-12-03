@@ -10,8 +10,8 @@ function isValidDateStr(v: string | null): v is string {
 }
 
 function getDaysAgoWIB(todayStr: string, days: number): string {
-  const dt = new Date(`${todayStr}T00:00:00+07:00`);
-  dt.setDate(dt.getDate() - days);
+  const dt = new Date(`${todayStr}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() - days);
   return dt.toISOString().slice(0, 10);
 }
 
@@ -205,6 +205,7 @@ export async function GET(req: NextRequest) {
       .select(
         'id, product_id, sku, color, size, hpp, packing_cost, stock_qty, products!inner(name, category)'
       )
+      .order('id', { ascending: true })
       .range(from, from + 999);
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
@@ -257,6 +258,7 @@ export async function GET(req: NextRequest) {
       .neq('status', 'cancelled')
       .gte('order_date', startDate)
       .lte('order_date', endDate)
+      .order('id', { ascending: true })
       .range(from, from + 999);
 
     if (channelFilter !== 'all' && ['shopee', 'tiktok', 'lazada', 'reseller'].includes(channelFilter)) {

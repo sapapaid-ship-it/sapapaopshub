@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Award,
   Download,
@@ -26,6 +26,7 @@ export default function PayrollKpiTab() {
   const [dailyRate, setDailyRate] = useState<number>(100000);
   const [bonusPerResi, setBonusPerResi] = useState<number>(200);
   const [lateDeduction, setLateDeduction] = useState<number>(15000);
+  const ratesLoadedRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -42,10 +43,13 @@ export default function PayrollKpiTab() {
       }
     } catch {
       // Abaikan
+    } finally {
+      ratesLoadedRef.current = true;
     }
   }, []);
 
   useEffect(() => {
+    if (!ratesLoadedRef.current) return;
     try {
       localStorage.setItem(
         'sapapa_payroll_rates',

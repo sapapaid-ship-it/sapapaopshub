@@ -18,6 +18,8 @@ export async function GET(req: NextRequest) {
   const auth = await requirePermission('dashboard');
   if (auth.errorResponse) return auth.errorResponse;
   const isOwner = auth.user.role === 'owner' || auth.permissions.includes('keuangan');
+  const canSeeKonveksi = isOwner || auth.permissions.includes('konveksi');
+  const canSeeRekonsiliasi = isOwner || auth.permissions.includes('rekonsiliasi');
 
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);
@@ -141,21 +143,25 @@ export async function GET(req: NextRequest) {
       .eq('arrival_status', 'belum_datang')
       .order('created_at', { ascending: false })
       .limit(400),
-    supabase
-      .from('settlement_items')
-      .select('id, order_no, channel, store_name, settlement_amount, reason_detail, transaction_date')
-      .eq('needs_action', true)
-      .in('action_status', ['open', 'investigating'])
-      .order('settlement_amount', { ascending: true })
-      .limit(200),
-    supabase
-      .from('konveksi_purchases')
-      .select('id, po_number, supplier_name, due_date, remaining_amount, payment_status')
-      .in('payment_status', ['unpaid', 'partial'])
-      .not('due_date', 'is', null)
-      .lte('due_date', dueSoonLimit)
-      .order('due_date', { ascending: true })
-      .limit(50),
+    canSeeRekonsiliasi
+      ? supabase
+          .from('settlement_items')
+          .select('id, order_no, channel, store_name, settlement_amount, reason_detail, transaction_date')
+          .eq('needs_action', true)
+          .in('action_status', ['open', 'investigating'])
+          .order('settlement_amount', { ascending: true })
+          .limit(200)
+      : Promise.resolve({ data: [], error: null }),
+    canSeeKonveksi
+      ? supabase
+          .from('konveksi_purchases')
+          .select('id, po_number, supplier_name, due_date, remaining_amount, payment_status')
+          .in('payment_status', ['unpaid', 'partial'])
+          .not('due_date', 'is', null)
+          .lte('due_date', dueSoonLimit)
+          .order('due_date', { ascending: true })
+          .limit(50)
+      : Promise.resolve({ data: [], error: null }),
     supabase.from('v_low_stock_alerts').select('*').limit(15),
     trendOrdersPromise,
     trendAdsPromise,

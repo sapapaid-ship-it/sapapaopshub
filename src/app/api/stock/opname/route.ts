@@ -1,12 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'stok');
+  const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
+  if (auth.user.role === 'admin_cs') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Role Admin CS tidak memiliki akses Stock Opname.' },
+      { status: 403 }
+    );
+  }
+  const canSeeHpp =
+    auth.user.role === 'owner' || auth.permissions.includes('keuangan');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -35,16 +43,38 @@ export async function GET() {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
 
+  const sanitized = (data ?? []).map((op: Record<string, unknown>) =>
+    canSeeHpp
+      ? op
+      : {
+          ...op,
+          total_diff_value: 0,
+          stock_opname_items: Array.isArray(op.stock_opname_items)
+            ? (op.stock_opname_items as Array<Record<string, unknown>>).map((it) => ({
+                ...it,
+                unit_hpp: 0,
+                diff_value: 0,
+              }))
+            : [],
+        }
+  );
+
   return NextResponse.json({
     ok: true,
     is_demo: false,
-    opnames: data ?? [],
+    opnames: sanitized,
   });
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'stok');
+  const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
+  if (auth.user.role === 'admin_cs') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Role Admin CS tidak dapat mengubah stok via Opname.' },
+      { status: 403 }
+    );
+  }
 
   let body: {
     action?: 'save_opname' | 'apply_opname';
@@ -119,21 +149,37 @@ export async function POST(req: NextRequest) {
         created_by: actorName,
       }));
 
-    if (movements.length > 0) {
-      const { error: mvErr } = await supabase.from('inventory_movements').insert(movements);
-      if (mvErr) {
-        return NextResponse.json({ ok: false, error: mvErr.message }, { status: 500 });
-      }
-    }
-
-    await supabase
+    // Kunci status secara atomik ('draft' -> 'applied') SEBELUM insert mutasi agar double-click tidak menerapkan 2x
+    const { data: locked, error: lockErr } = await supabase
       .from('stock_opnames')
       .update({
         status: 'applied',
         applied_by: actorName,
         applied_at: new Date().toISOString(),
       })
-      .eq('id', op.id);
+      .eq('id', op.id)
+      .eq('status', 'draft')
+      .select('id')
+      .maybeSingle();
+
+    if (lockErr || !locked) {
+      return NextResponse.json(
+        { ok: false, error: 'Stock opname ini sudah pernah diterapkan ke stok.' },
+        { status: 409 }
+      );
+    }
+
+    if (movements.length > 0) {
+      const { error: mvErr } = await supabase.from('inventory_movements').insert(movements);
+      if (mvErr) {
+        // Rollback status ke draft jika mutasi stok gagal
+        await supabase
+          .from('stock_opnames')
+          .update({ status: 'draft', applied_by: null, applied_at: null })
+          .eq('id', op.id);
+        return NextResponse.json({ ok: false, error: mvErr.message }, { status: 500 });
+      }
+    }
 
     await logActivity(auth.user, {
       module: 'opname',
