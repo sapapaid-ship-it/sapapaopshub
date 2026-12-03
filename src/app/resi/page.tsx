@@ -28,12 +28,35 @@ import {
 import {
   ArrivalStatus,
   Channel,
+  DeliveryStatus,
   ResiSummary,
   ReturnRow,
   ReturnStatus,
   ShipmentRow,
   UserRole,
 } from '@/lib/types';
+
+const DELIVERY_STATUS_META: Record<
+  DeliveryStatus,
+  { label: string; badgeClass: string }
+> = {
+  delivered: {
+    label: 'Selesai',
+    badgeClass: 'bg-emerald-100 text-emerald-700',
+  },
+  shipped: {
+    label: 'Dikirim',
+    badgeClass: 'bg-sky-100 text-sky-700',
+  },
+  returned: {
+    label: 'Diretur (Pengembalian)',
+    badgeClass: 'bg-amber-100 text-amber-800',
+  },
+  cancelled: {
+    label: 'Dibatalkan',
+    badgeClass: 'bg-rose-100 text-rose-700',
+  },
+};
 
 interface ScanLogItem {
   id: string;
@@ -106,12 +129,15 @@ export default function ResiPage() {
   const [editOrderNo, setEditOrderNo] = useState('');
   const [editItemSummary, setEditItemSummary] = useState('');
   const [editOrderNote, setEditOrderNote] = useState('');
+  const [editDeliveryStatus, setEditDeliveryStatus] =
+    useState<DeliveryStatus>('shipped');
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Filter Resi Terkirim
   const [filterDate, setFilterDate] = useState('');
   const [filterChannel, setFilterChannel] = useState<string>('all');
   const [filterCourier, setFilterCourier] = useState<string>('all');
+  const [filterDeliveryStatus, setFilterDeliveryStatus] = useState<string>('all');
   const [searchShipment, setSearchShipment] = useState('');
 
   // Scan Kedatangan Retur
@@ -455,6 +481,7 @@ export default function ResiPage() {
     setEditOrderNo(s.order_no || '');
     setEditItemSummary(s.item_summary || '');
     setEditOrderNote(s.order_note || '');
+    setEditDeliveryStatus(s.delivery_status || 'shipped');
   }
 
   async function handleSaveShipmentEdit(e: React.FormEvent) {
@@ -472,6 +499,7 @@ export default function ResiPage() {
                   order_no: editOrderNo.trim() || null,
                   item_summary: editItemSummary.trim() || null,
                   order_note: editOrderNote.trim() || null,
+                  delivery_status: editDeliveryStatus,
                 }
               : s
           )
@@ -492,6 +520,7 @@ export default function ResiPage() {
           order_no: editOrderNo,
           item_summary: editItemSummary,
           order_note: editOrderNote,
+          delivery_status: editDeliveryStatus,
         }),
       });
       const json = await res.json();
@@ -513,9 +542,10 @@ export default function ResiPage() {
       'ID Pesanan': s.order_no || '-',
       'Nama Barang': s.item_summary || '-',
       'Catatan Pesanan': s.order_note || '-',
+      'Status Pesanan':
+        DELIVERY_STATUS_META[s.delivery_status]?.label || s.delivery_status,
       Channel: s.channel.toUpperCase(),
       Ekspedisi: s.courier,
-      'Status Kirim': s.delivery_status,
       'Status Kurir Terakhir': s.courier_last_status || '-',
       'Admin Packing': s.scanned_by || '-',
       'Waktu Scan': formatTanggalID(s.shipped_at),
@@ -684,6 +714,9 @@ export default function ResiPage() {
     if (filterDate && !s.shipped_at.startsWith(filterDate)) return false;
     if (filterChannel !== 'all' && s.channel !== filterChannel) return false;
     if (filterCourier !== 'all' && s.courier !== filterCourier) return false;
+    if (filterDeliveryStatus !== 'all' && s.delivery_status !== filterDeliveryStatus) {
+      return false;
+    }
     if (searchShipment) {
       const q = searchShipment.toLowerCase();
       return (
@@ -1066,6 +1099,17 @@ export default function ResiPage() {
                     </option>
                   ))}
                 </select>
+                <select
+                  value={filterDeliveryStatus}
+                  onChange={(e) => setFilterDeliveryStatus(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white font-medium"
+                >
+                  <option value="all">Semua Status</option>
+                  <option value="delivered">Selesai</option>
+                  <option value="shipped">Dikirim</option>
+                  <option value="returned">Diretur (Pengembalian)</option>
+                  <option value="cancelled">Dibatalkan</option>
+                </select>
                 <button
                   type="button"
                   onClick={handleExportShipmentsExcel}
@@ -1141,8 +1185,14 @@ export default function ResiPage() {
                           </div>
                         </td>
                         <td className="px-4 py-3">
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 text-sky-700">
-                            {s.delivery_status}
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                              DELIVERY_STATUS_META[s.delivery_status]?.badgeClass ||
+                              'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {DELIVERY_STATUS_META[s.delivery_status]?.label ||
+                              s.delivery_status}
                           </span>
                           {s.courier_last_status && (
                             <div className="text-xs text-slate-600 mt-1">
@@ -1212,16 +1262,35 @@ export default function ResiPage() {
                 </div>
 
                 <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      ID Pesanan / No. Order
-                    </label>
-                    <input
-                      value={editOrderNo}
-                      onChange={(e) => setEditOrderNo(e.target.value)}
-                      placeholder="Contoh: 261203ABCD9011"
-                      className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        ID Pesanan / No. Order
+                      </label>
+                      <input
+                        value={editOrderNo}
+                        onChange={(e) => setEditOrderNo(e.target.value)}
+                        placeholder="Contoh: 261203ABCD9011"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Status Pesanan
+                      </label>
+                      <select
+                        value={editDeliveryStatus}
+                        onChange={(e) =>
+                          setEditDeliveryStatus(e.target.value as DeliveryStatus)
+                        }
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white font-medium"
+                      >
+                        <option value="shipped">Dikirim</option>
+                        <option value="delivered">Selesai</option>
+                        <option value="returned">Diretur (Pengembalian)</option>
+                        <option value="cancelled">Dibatalkan</option>
+                      </select>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">

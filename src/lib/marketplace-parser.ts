@@ -364,24 +364,35 @@ export function parseMarketplaceFile(
     ]);
 
     const statusStr = String(statusRaw ?? 'completed').toLowerCase();
+    let normalizedStatus: 'completed' | 'cancelled' | 'returned' = 'completed';
     if (statusStr.includes('batal') || statusStr.includes('cancel')) {
-      continue; // Lewati order yang dibatalkan
+      normalizedStatus = 'cancelled';
+    } else if (
+      statusStr.includes('retur') ||
+      statusStr.includes('kembali') ||
+      statusStr.includes('return') ||
+      statusStr.includes('refund') ||
+      statusStr.includes('gagal kirim')
+    ) {
+      normalizedStatus = 'returned';
     }
 
     const qty = Math.max(1, Math.round(parseCurrency(qtyRaw) || 1));
-    const grossAmount = parseCurrency(grossRaw);
-    const adminFee = parseCurrency(adminRaw);
+    const grossAmount = normalizedStatus === 'cancelled' ? 0 : parseCurrency(grossRaw);
+    const adminFee = normalizedStatus === 'cancelled' ? 0 : parseCurrency(adminRaw);
     const netAmount =
-      netRaw !== undefined && netRaw !== ''
-        ? parseCurrency(netRaw)
-        : Math.max(0, grossAmount - adminFee);
+      normalizedStatus === 'cancelled'
+        ? 0
+        : netRaw !== undefined && netRaw !== ''
+          ? parseCurrency(netRaw)
+          : Math.max(0, grossAmount - adminFee);
 
     parsedRows.push({
       order_no: orderNo,
       channel,
       order_date: parseDate(dateRaw),
       customer_name: String(customerRaw ?? 'Customer Marketplace').trim(),
-      status: 'completed',
+      status: normalizedStatus,
       sku: String(skuRaw ?? 'UNKNOWN').trim().toUpperCase(),
       product_name: String(productRaw ?? 'Produk Fashion').trim(),
       qty,

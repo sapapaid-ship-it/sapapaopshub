@@ -637,6 +637,7 @@ export async function PATCH(req: NextRequest) {
     order_no?: string;
     item_summary?: string;
     order_note?: string;
+    delivery_status?: 'shipped' | 'delivered' | 'returned' | 'cancelled';
     return_id?: string;
     arrival_status?: ArrivalStatus;
     status?: ReturnStatus;
@@ -649,35 +650,54 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
   }
 
-  // Update rincian barang & catatan pesanan pada resi terkirim
+  // Update rincian barang, status pesanan & catatan pesanan pada resi terkirim
   if (body.shipment_id) {
     const supabase = getSupabaseAdmin();
     if (!supabase) {
       return NextResponse.json({
         ok: true,
         is_demo: true,
-        message: 'Mode Demo: Rincian catatan pesanan pada resi diperbarui.',
+        message: 'Mode Demo: Rincian & status pesanan pada resi diperbarui.',
       });
+    }
+
+    const updateFields: Record<string, unknown> = {};
+    if (body.order_no !== undefined) updateFields.order_no = body.order_no.trim() || null;
+    if (body.item_summary !== undefined) updateFields.item_summary = body.item_summary.trim() || null;
+    if (body.order_note !== undefined) updateFields.order_note = body.order_note.trim() || null;
+    if (
+      body.delivery_status &&
+      ['shipped', 'delivered', 'returned', 'cancelled'].includes(body.delivery_status)
+    ) {
+      updateFields.delivery_status = body.delivery_status;
     }
 
     const { error } = await supabase
       .from('shipments')
-      .update({
-        order_no: body.order_no !== undefined ? body.order_no.trim() || null : undefined,
-        item_summary:
-          body.item_summary !== undefined ? body.item_summary.trim() || null : undefined,
-        order_note:
-          body.order_note !== undefined ? body.order_note.trim() || null : undefined,
-      })
+      .update(updateFields)
       .eq('id', body.shipment_id);
 
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
 
+    // Sinkronkan status ke tabel orders jika ada ID Pesanan terkait
+    if (body.order_no && body.delivery_status) {
+      const mappedOrderStatus =
+        body.delivery_status === 'cancelled'
+          ? 'cancelled'
+          : body.delivery_status === 'returned'
+            ? 'returned'
+            : 'completed';
+      await supabase
+        .from('orders')
+        .update({ status: mappedOrderStatus })
+        .eq('order_no', body.order_no.trim());
+    }
+
     return NextResponse.json({
       ok: true,
-      message: 'Rincian barang & catatan pesanan pada resi berhasil disimpan.',
+      message: 'Rincian & status pesanan pada resi berhasil disimpan.',
     });
   }
 

@@ -263,12 +263,22 @@ export async function POST(req: NextRequest) {
     }
 
     const first = items[0];
-    const grossAmount = items.reduce((s, i) => s + Number(i.gross_amount || 0), 0);
-    let adminFee = items.reduce((s, i) => s + Number(i.admin_fee || 0), 0);
-    let netAmount = items.reduce((s, i) => s + Number(i.net_amount || 0), 0);
+    const orderStatus = first.status || 'completed';
+    const isCancelled = orderStatus === 'cancelled';
+    const isReturned = orderStatus === 'returned';
+
+    const grossAmount = isCancelled
+      ? 0
+      : items.reduce((s, i) => s + Number(i.gross_amount || 0), 0);
+    let adminFee = isCancelled
+      ? 0
+      : items.reduce((s, i) => s + Number(i.admin_fee || 0), 0);
+    let netAmount = isCancelled
+      ? 0
+      : items.reduce((s, i) => s + Number(i.net_amount || 0), 0);
 
     // Jika file Excel tidak menyertakan kolom biaya admin (0), hitung otomatis dari marketplace_fee_settings
-    if (adminFee === 0 && grossAmount > 0) {
+    if (!isCancelled && adminFee === 0 && grossAmount > 0) {
       const feeCfg = feeMap.get(first.channel);
       if (feeCfg) {
         const pct = feeCfg.admin_fee_pct + feeCfg.extra_program_fee_pct;
@@ -308,7 +318,9 @@ export async function POST(req: NextRequest) {
       const subtotal = Number(item.gross_amount || 0);
       const unitPrice = qty > 0 ? subtotal / qty : subtotal;
 
-      totalHpp += unitHpp * qty;
+      if (!isCancelled) {
+        totalHpp += unitHpp * qty;
+      }
 
       if (!matched && skuUpper) {
         unmatchedSkus.add(skuUpper);
@@ -319,12 +331,12 @@ export async function POST(req: NextRequest) {
         sku: matched ? matched.sku : skuUpper || 'UNKNOWN',
         product_name: item.product_name || skuUpper || 'Produk Marketplace',
         qty,
-        unit_price: unitPrice,
-        unit_hpp: unitHpp,
-        subtotal,
+        unit_price: isCancelled ? 0 : unitPrice,
+        unit_hpp: isCancelled ? 0 : unitHpp,
+        subtotal: isCancelled ? 0 : subtotal,
       });
 
-      if (matched) {
+      if (matched && !isCancelled) {
         movementPayloads.push({
           variant_id: matched.id,
           movement_type: 'out',
@@ -384,9 +396,14 @@ export async function POST(req: NextRequest) {
       stockDeductedItems += movementPayloads.length;
     }
 
-    // Otomatis simpan nomor resi terkirim + rincian barang & catatan pesanan jika ada di file Excel
+    // Otomatis simpan nomor resi terkirim + rincian barang, status & catatan pesanan jika ada di file Excel
     if (first.tracking_no) {
       const trackingNo = String(first.tracking_no).trim().toUpperCase();
+      const shipmentStatus = isCancelled
+        ? 'cancelled'
+        : isReturned
+          ? 'returned'
+          : 'delivered';
       if (trackingNo) {
         await supabase
           .from('shipments')
@@ -397,7 +414,7 @@ export async function POST(req: NextRequest) {
               channel: first.channel,
               courier: first.courier || 'Lainnya',
               scanned_by: 'excel-import',
-              delivery_status: 'shipped',
+              delivery_status: shipmentStatus,
               item_summary: itemSummaryText || null,
               order_note: combinedOrderNote || null,
             },
