@@ -221,11 +221,13 @@ export default function ResiPage() {
   const [editIssueTag, setEditIssueTag] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // Filter Resi Terkirim
+  // Filter Resi Terkirim (9 kriteria lengkap)
   const [filterDate, setFilterDate] = useState('');
+  const [filterStore, setFilterStore] = useState<string>('all');
   const [filterChannel, setFilterChannel] = useState<string>('all');
   const [filterCourier, setFilterCourier] = useState<string>('all');
   const [filterDeliveryStatus, setFilterDeliveryStatus] = useState<string>('all');
+  const [filterColor, setFilterColor] = useState<string>('');
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [searchShipment, setSearchShipment] = useState('');
 
@@ -745,14 +747,16 @@ export default function ResiPage() {
     const rows = filteredShipments.map((s) => ({
       'No. Resi': s.tracking_no,
       'ID Pesanan': s.order_no || '-',
+      'Nama Pembeli': s.customer_name || '-',
+      'Nama Toko': s.store_name || 'SAPAPA',
       'Pin Bermasalah': s.is_pinned ? 'DI-PIN' : '-',
       'Kategori Masalah': s.issue_tag || '-',
       'Nama Barang': s.item_summary || '-',
       'Catatan Pesanan': s.order_note || '-',
       'Status Pesanan':
         DELIVERY_STATUS_META[s.delivery_status]?.label || s.delivery_status,
-      Channel: s.channel.toUpperCase(),
-      Ekspedisi: s.courier,
+      Marketplace: s.channel.toUpperCase(),
+      'Jasa Kirim': s.courier,
       'Lokasi Terakhir': s.courier_last_location || '-',
       'Status Kurir Terakhir': s.courier_last_status || '-',
       'Admin Packing': s.scanned_by || '-',
@@ -1042,21 +1046,64 @@ export default function ResiPage() {
   const pendingScanCount = shipments.filter(
     (s) => s.delivery_status === 'pending_scan'
   ).length;
+  const availableStores = Array.from(
+    new Set([
+      'SAPAPA',
+      'By.Fanna',
+      'your.outwear',
+      ...shipments
+        .map((s) => (s.store_name || '').trim())
+        .filter(Boolean),
+    ])
+  ).sort();
+
+  const hasActiveFilter = Boolean(
+    searchShipment ||
+      filterDate ||
+      filterStore !== 'all' ||
+      filterChannel !== 'all' ||
+      filterCourier !== 'all' ||
+      filterDeliveryStatus !== 'all' ||
+      filterColor ||
+      onlyPinned
+  );
 
   const filteredShipments = shipments.filter((s) => {
     if (onlyPinned && !s.is_pinned) return false;
     if (filterDate && !s.shipped_at.startsWith(filterDate)) return false;
+    if (filterStore !== 'all' && (s.store_name || 'SAPAPA') !== filterStore) {
+      return false;
+    }
     if (filterChannel !== 'all' && s.channel !== filterChannel) return false;
     if (filterCourier !== 'all' && s.courier !== filterCourier) return false;
     if (filterDeliveryStatus !== 'all' && s.delivery_status !== filterDeliveryStatus) {
       return false;
     }
+    if (filterColor) {
+      const c = filterColor.toLowerCase();
+      const itemBlob = [
+        s.item_summary ?? '',
+        ...(s.items ?? []).map((it) => `${it.sku} ${it.product_name}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!itemBlob.includes(c)) return false;
+    }
     if (searchShipment) {
       const q = searchShipment.toLowerCase();
+      const itemsText = (s.items ?? [])
+        .map((it) => `${it.sku} ${it.product_name}`)
+        .join(' ')
+        .toLowerCase();
       return (
         s.tracking_no.toLowerCase().includes(q) ||
         (s.order_no ?? '').toLowerCase().includes(q) ||
+        (s.customer_name ?? '').toLowerCase().includes(q) ||
+        (s.store_name ?? '').toLowerCase().includes(q) ||
+        s.channel.toLowerCase().includes(q) ||
+        s.courier.toLowerCase().includes(q) ||
         (s.item_summary ?? '').toLowerCase().includes(q) ||
+        itemsText.includes(q) ||
         (s.order_note ?? '').toLowerCase().includes(q) ||
         (s.issue_tag ?? '').toLowerCase().includes(q)
       );
@@ -1518,13 +1565,13 @@ export default function ResiPage() {
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
-                <div className="relative">
+                <div className="relative flex-1 min-w-[240px]">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     value={searchShipment}
                     onChange={(e) => setSearchShipment(e.target.value)}
-                    placeholder="Cari resi / ID pesanan / barang / catatan..."
-                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-60"
+                    placeholder="Cari No. Pesanan, Pembeli, Resi, Barang, SKU, Warna..."
+                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-full"
                   />
                 </div>
                 <input
@@ -1534,13 +1581,25 @@ export default function ResiPage() {
                   className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm"
                 />
                 <select
+                  value={filterStore}
+                  onChange={(e) => setFilterStore(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white font-medium"
+                >
+                  <option value="all">Semua Toko</option>
+                  {availableStores.map((st) => (
+                    <option key={st} value={st}>
+                      Toko: {st}
+                    </option>
+                  ))}
+                </select>
+                <select
                   value={filterChannel}
                   onChange={(e) => setFilterChannel(e.target.value)}
                   className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white"
                 >
-                  <option value="all">Semua Channel</option>
+                  <option value="all">Semua Marketplace</option>
                   <option value="shopee">Shopee</option>
-                  <option value="tiktok">TikTok</option>
+                  <option value="tiktok">TikTok Shop</option>
                   <option value="lazada">Lazada</option>
                   <option value="reseller">Reseller</option>
                 </select>
@@ -1549,13 +1608,35 @@ export default function ResiPage() {
                   onChange={(e) => setFilterCourier(e.target.value)}
                   className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white"
                 >
-                  <option value="all">Semua Ekspedisi</option>
+                  <option value="all">Semua Jasa Kirim</option>
                   {COURIER_LIST.map((c) => (
                     <option key={c} value={c}>
                       {c}
                     </option>
                   ))}
                 </select>
+                <input
+                  list="sapapa-color-presets"
+                  value={filterColor}
+                  onChange={(e) => setFilterColor(e.target.value)}
+                  placeholder="Filter Warna..."
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm w-36 bg-white"
+                />
+                <datalist id="sapapa-color-presets">
+                  <option value="Hitam" />
+                  <option value="Putih" />
+                  <option value="Maroon" />
+                  <option value="Cream" />
+                  <option value="Abu Misty" />
+                  <option value="Abu Muda" />
+                  <option value="Navy" />
+                  <option value="Denim" />
+                  <option value="Dusty" />
+                  <option value="Kopi" />
+                  <option value="Beige" />
+                  <option value="Moka" />
+                  <option value="Mint" />
+                </datalist>
                 <select
                   value={filterDeliveryStatus}
                   onChange={(e) => setFilterDeliveryStatus(e.target.value)}
@@ -1595,6 +1676,25 @@ export default function ResiPage() {
                   <Pin className="w-3.5 h-3.5" />
                   Di-Pin / Bermasalah ({pinnedCount})
                 </button>
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchShipment('');
+                      setFilterDate('');
+                      setFilterStore('all');
+                      setFilterChannel('all');
+                      setFilterCourier('all');
+                      setFilterDeliveryStatus('all');
+                      setFilterColor('');
+                      setOnlyPinned(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Reset Filter
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleExportShipmentsExcel}
@@ -1655,6 +1755,11 @@ export default function ResiPage() {
                           <div className="text-xs text-indigo-700 font-medium mt-0.5">
                             ID: {s.order_no || '-'}
                           </div>
+                          {s.customer_name && (
+                            <div className="text-[11px] text-slate-600 mt-0.5">
+                              Pembeli: <span className="font-medium text-slate-800">{s.customer_name}</span>
+                            </div>
+                          )}
                           {s.issue_tag && (
                             <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-semibold">
                               <AlertTriangle className="w-3 h-3" />

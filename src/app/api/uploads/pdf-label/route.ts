@@ -81,9 +81,27 @@ function extractStoreName(pageText: string, fallback = 'SAPAPA'): string {
   return fallback;
 }
 
+function extractBuyerName(pageText: string, fallback: string): string {
+  const flat = pageText.replace(/\r/g, '\n');
+  const m =
+    flat.match(/(?:Penerima|Receiver)\s*[:：]\s*([^\n(+]{2,40})/i) ||
+    flat.match(/(?:Penerima|Receiver)\s*[:：]?\s*\n\s*(?:\d+\s*\n\s*)?([A-Za-z*][A-Za-z*\s.]{1,35})/i);
+  if (m) {
+    const cleaned = m[1]
+      .replace(/\(\+62\).*$/i, '')
+      .replace(/\b(?:DKI|JAWA|BANTEN|SULAWESI|SUMATERA|KALIMANTAN)\b.*$/i, '')
+      .trim();
+    if (cleaned && cleaned.length >= 2 && !/^\d+$/.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return fallback;
+}
+
 function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
   const flat = pageText.replace(/\r/g, '\n');
   const storeName = extractStoreName(flat, 'SAPAPA');
+  const buyerName = extractBuyerName(flat, 'Customer TikTok Shop');
 
   // Tracking number (JY..., GTL..., 0069..., SPXID..., JP..., JX..., NLID...)
   const trackMatch =
@@ -166,7 +184,7 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
     order_no: orderNo || `TT-${trackingNo}`,
     channel: 'tiktok' as Channel,
     order_date: orderDate,
-    customer_name: 'Customer TikTok Shop',
+    customer_name: buyerName,
     status: 'completed',
     sku: buildCatalogSku(it.seller_sku, it.variation).toUpperCase(),
     product_name: it.product_name,
@@ -184,6 +202,7 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
 function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
   const flat = pageText.replace(/\r/g, '\n');
   const storeName = extractStoreName(flat, 'By.Fanna');
+  const buyerName = extractBuyerName(flat, 'Customer Shopee');
   const batasMatch = flat.match(/Batas\s*Kirim\s*[:：]?\s*(\d{2})[-/](\d{2})[-/](\d{4})/i);
   const orderDate = batasMatch
     ? `${batasMatch[3]}-${batasMatch[2]}-${batasMatch[1]}`
@@ -232,7 +251,7 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
       order_no: ordNo,
       channel: 'shopee',
       order_date: orderDate,
-      customer_name: 'Customer Shopee',
+      customer_name: buyerName,
       status: 'completed',
       sku,
       product_name: varNameMatch ? `${sku} (${varNameMatch[1]})` : sku,
