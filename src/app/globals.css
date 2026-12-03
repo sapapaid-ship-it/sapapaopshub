@@ -1,12 +1,58 @@
 @import "tailwindcss";
 
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --background: #f6f6f7;
+  --foreground: #141416;
+  --surface: #ffffff;
+  --border-soft: #e6e7eb;
+  --ink-primary: #111214;
+  --ink-muted: #6b7280;
+}
+
+/* Seller Center Monochrome + Soft Palette Override
+   Mengubah aksen indigo bawaan menjadi hitam elegan & abu-abu soft secara konsisten di seluruh halaman */
+@theme inline {
+  --color-indigo-50: #f4f4f6;
+  --color-indigo-100: #e9eaee;
+  --color-indigo-200: #d8dae0;
+  --color-indigo-300: #b8bcc6;
+  --color-indigo-400: #717684;
+  --color-indigo-500: #2a2c32;
+  --color-indigo-600: #141518;
+  --color-indigo-700: #26282e;
+  --color-indigo-800: #1c1e22;
+  --color-indigo-900: #111214;
+  --color-indigo-950: #0a0a0c;
+
+  --color-slate-50: #f7f7f8;
+  --color-slate-100: #f0f1f3;
+  --color-slate-200: #e5e7eb;
+  --color-slate-900: #141518;
 }
 
 body {
   background-color: var(--background);
   color: var(--foreground);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+table {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Soft subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d4d6dc;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #a1a6b3;
 }

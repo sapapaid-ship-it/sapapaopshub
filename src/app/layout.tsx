@@ -3,9 +3,9 @@ import './globals.css';
 import AppShell from '@/components/AppShell';
 
 export const metadata: Metadata = {
-  title: 'SAPAPA Ops Hub — Operasional Toko Fashion',
+  title: 'SAPAPA Seller Center — Operasional Toko Fashion',
   description:
-    'Dashboard operasional toko fashion multi-channel (Shopee, TikTok Shop, Lazada, Reseller) tanpa API key marketplace.',
+    'Seller Center operasional toko fashion multi-channel (Shopee, TikTok Shop, Lazada, Reseller) tanpa API key marketplace.',
 };
 
 export default function RootLayout({
@@ -15,7 +15,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="id">
-      <body className="antialiased bg-slate-50 text-slate-900">
+      <body className="antialiased bg-[#f6f6f7] text-[#141518]">
         <AppShell>{children}</AppShell>
       </body>
     </html>

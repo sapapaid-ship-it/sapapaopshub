@@ -45,15 +45,17 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-3xl p-7 shadow-xl space-y-6">
-        <div className="text-center space-y-2">
-          <div className="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center mx-auto shadow-sm">
+    <div className="min-h-screen bg-[#f6f6f7] flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-white rounded-3xl p-8 border border-neutral-200/90 shadow-sm space-y-6">
+        <div className="text-center space-y-2.5">
+          <div className="w-12 h-12 rounded-2xl bg-[#111214] text-white flex items-center justify-center mx-auto shadow-xs">
             <Sparkles className="w-6 h-6" />
           </div>
-          <h1 className="text-2xl font-bold text-slate-900">SAPAPA Ops Hub</h1>
-          <p className="text-sm text-slate-500">
-            Masuk untuk mengakses sistem operasional toko fashion
+          <h1 className="text-2xl font-bold tracking-tight text-[#111214]">
+            SAPAPA Seller Center
+          </h1>
+          <p className="text-sm text-neutral-500">
+            Masuk untuk mengelola operasional toko fashion multi-channel
           </p>
         </div>
 
