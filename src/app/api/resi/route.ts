@@ -623,6 +623,167 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // 4. Bulk Import Resi Retur dari Marketplace (Excel/CSV atau Bulk Paste)
+  if (action === 'bulk_import_returns') {
+    const rawItems = Array.isArray(body.returns)
+      ? (body.returns as Array<{
+          return_tracking_no?: string;
+          original_tracking_no?: string;
+          order_no?: string;
+          channel?: string;
+          courier?: string;
+          sku?: string;
+          qty?: number;
+          reason?: string;
+          refund_amount?: number;
+        }>)
+      : [];
+
+    if (rawItems.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak ada data resi retur untuk diimpor.' },
+        { status: 400 }
+      );
+    }
+
+    const defaultChannel = String(body.channel || 'shopee');
+
+    // Cek duplikat return_tracking_no yang sudah ada di tabel returns
+    const allRetTrackings = Array.from(
+      new Set(
+        rawItems
+          .map((r) => String(r.return_tracking_no || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const existingTrackSet = new Set<string>();
+    for (let i = 0; i < allRetTrackings.length; i += 200) {
+      const chunk = allRetTrackings.slice(i, i + 200);
+      const { data: exRows } = await supabase
+        .from('returns')
+        .select('return_tracking_no')
+        .in('return_tracking_no', chunk);
+      for (const row of exRows ?? []) {
+        if (row.return_tracking_no) {
+          existingTrackSet.add(String(row.return_tracking_no).toUpperCase());
+        }
+      }
+    }
+
+    // Ambil map SKU -> variant_id untuk link otomatis saat restock nanti
+    const allSkus = Array.from(
+      new Set(
+        rawItems
+          .map((r) => String(r.sku || '').trim().toUpperCase())
+          .filter((s) => s && s !== 'UNKNOWN')
+      )
+    );
+    const variantIdMap = new Map<string, string>();
+    for (let i = 0; i < allSkus.length; i += 200) {
+      const chunk = allSkus.slice(i, i + 200);
+      const { data: vRows } = await supabase
+        .from('product_variants')
+        .select('id, sku')
+        .in('sku', chunk);
+      for (const v of vRows ?? []) {
+        variantIdMap.set(String(v.sku).toUpperCase(), String(v.id));
+      }
+    }
+
+    const todayCompact = getTodayDateWIB().replace(/-/g, '');
+    const toInsert: Array<Record<string, unknown>> = [];
+    const origTrackToSync: string[] = [];
+    const orderNoToSync: string[] = [];
+    let skippedDuplicate = 0;
+
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const item = rawItems[idx];
+      const retTrack = String(item.return_tracking_no || '').trim().toUpperCase();
+      const origTrack = String(item.original_tracking_no || '').trim().toUpperCase();
+      const orderNo = String(item.order_no || '').trim() || `ORD-RET-${todayCompact}-${idx + 1}`;
+
+      if (!retTrack && !origTrack) continue;
+      if (retTrack && existingTrackSet.has(retTrack)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+      if (retTrack) existingTrackSet.add(retTrack);
+
+      const courier =
+        item.courier && item.courier !== 'Lainnya'
+          ? item.courier
+          : detectCourier(retTrack || origTrack);
+      const skuUpper = String(item.sku || 'UNKNOWN').trim().toUpperCase() || 'UNKNOWN';
+      const retNo = `RET-${todayCompact}-${Math.floor(1000 + Math.random() * 9000)}-${idx + 1}`;
+
+      toInsert.push({
+        return_no: retNo,
+        order_no: orderNo,
+        channel: item.channel || defaultChannel,
+        variant_id: variantIdMap.get(skuUpper) ?? null,
+        sku: skuUpper,
+        qty: Math.max(1, Math.round(Number(item.qty || 1))),
+        reason: item.reason ? String(item.reason).trim() : 'Upload Resi Retur Marketplace',
+        refund_amount: Number(item.refund_amount || 0),
+        status: 'pending',
+        original_tracking_no: origTrack || null,
+        return_tracking_no: retTrack || null,
+        courier,
+        arrival_status: 'belum_datang',
+        notes: 'Diimpor dari data retur marketplace (siap scan saat paket datang)',
+      });
+
+      if (origTrack) origTrackToSync.push(origTrack);
+      if (orderNo) orderNoToSync.push(orderNo);
+    }
+
+    for (let i = 0; i < toInsert.length; i += 100) {
+      const chunk = toInsert.slice(i, i + 100);
+      const { error: insErr } = await supabase.from('returns').insert(chunk);
+      if (insErr) {
+        return NextResponse.json(
+          { ok: false, error: `Gagal impor resi retur: ${insErr.message}` },
+          { status: 500 }
+        );
+      }
+    }
+
+    // Sinkronkan status di tabel shipments (tandai 'returned' & issue_tag 'Paket Retur Belum Sampai')
+    let syncedShipments = 0;
+    for (let i = 0; i < origTrackToSync.length; i += 200) {
+      const chunk = origTrackToSync.slice(i, i + 200);
+      const { data: upd } = await supabase
+        .from('shipments')
+        .update({
+          delivery_status: 'returned',
+          issue_tag: 'Paket Retur Belum Sampai',
+        })
+        .in('tracking_no', chunk)
+        .select('id');
+      syncedShipments += (upd ?? []).length;
+    }
+    for (let i = 0; i < orderNoToSync.length; i += 200) {
+      const chunk = orderNoToSync.slice(i, i + 200);
+      const { data: upd } = await supabase
+        .from('shipments')
+        .update({
+          delivery_status: 'returned',
+          issue_tag: 'Paket Retur Belum Sampai',
+        })
+        .in('order_no', chunk)
+        .select('id');
+      syncedShipments += (upd ?? []).length;
+    }
+
+    return NextResponse.json({
+      ok: true,
+      inserted: toInsert.length,
+      skipped_duplicate: skippedDuplicate,
+      synced_shipments: syncedShipments,
+      message: `Berhasil upload ${toInsert.length} resi retur marketplace (${skippedDuplicate} duplikat dilewati). Siap langsung di-scan saat paket datang ke gudang!`,
+    });
+  }
+
   return NextResponse.json(
     { ok: false, error: 'Aksi tidak dikenali.' },
     { status: 400 }

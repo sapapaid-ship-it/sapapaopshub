@@ -411,3 +411,143 @@ export function parseMarketplaceFile(
     rows: parsedRows,
   };
 }
+
+export interface ParsedReturnRow {
+  return_tracking_no: string;
+  original_tracking_no?: string;
+  order_no: string;
+  channel: Channel;
+  courier?: string;
+  sku: string;
+  qty: number;
+  reason?: string;
+  refund_amount: number;
+}
+
+export interface ParseReturnResult {
+  detectedChannel: Channel | 'unknown';
+  rows: ParsedReturnRow[];
+}
+
+export function parseMarketplaceReturnsFile(
+  buffer: ArrayBuffer,
+  overrideChannel?: Channel
+): ParseReturnResult {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const firstSheetName = workbook.SheetNames[0];
+  const sheet = workbook.Sheets[firstSheetName];
+  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+    defval: '',
+  });
+
+  if (rawRows.length === 0) {
+    return { detectedChannel: 'unknown', rows: [] };
+  }
+
+  const headers = Object.keys(rawRows[0]);
+  const detected = detectMarketplaceChannel(headers);
+  const channel: Channel =
+    overrideChannel ?? (detected === 'unknown' ? 'shopee' : detected);
+
+  const parsed: ParsedReturnRow[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of rawRows) {
+    const retTrackRaw = pickCol(raw, [
+      'No. Resi Pengembalian',
+      'Nomor Resi Pengembalian',
+      'Return Tracking Number',
+      'Return Tracking ID',
+      'Resi Retur',
+      'No. Resi Retur',
+      'Tracking Number',
+      'No. Resi',
+      'Nomor Resi',
+      'AWB',
+    ]);
+    const origTrackRaw = pickCol(raw, [
+      'No. Resi Pengiriman',
+      'No. Resi Awal',
+      'Original Tracking Number',
+      'Resi Awal',
+      'Forward Tracking Number',
+    ]);
+    const orderNoRaw = pickCol(raw, [
+      'No. Pesanan',
+      'Order ID',
+      'orderNumber',
+      'ID Pesanan',
+      'No Order',
+      'No. Pengembalian',
+      'Return ID',
+    ]);
+
+    const retTrack = String(retTrackRaw ?? '').trim().toUpperCase();
+    const origTrack = String(origTrackRaw ?? '').trim().toUpperCase();
+    const orderNo = String(orderNoRaw ?? '').trim();
+
+    if (!retTrack && !origTrack && !orderNo) continue;
+
+    const dedupKey = retTrack || origTrack || orderNo;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+
+    const skuRaw = pickCol(raw, [
+      'Nomor Referensi SKU',
+      'Seller SKU',
+      'sellerSku',
+      'SKU Induk',
+      'SKU',
+      'Nama Produk',
+      'Product Name',
+      'Produk',
+    ]);
+    const qtyRaw = pickCol(raw, [
+      'Jumlah Dikembalikan',
+      'Return Quantity',
+      'Jumlah',
+      'Quantity',
+      'Qty',
+    ]);
+    const reasonRaw = pickCol(raw, [
+      'Alasan Pengembalian',
+      'Return Reason',
+      'Alasan',
+      'Reason',
+      'Catatan',
+      'Keterangan',
+    ]);
+    const courierRaw = pickCol(raw, [
+      'Ekspedisi Pengembalian',
+      'Return Logistics',
+      'Jasa Kirim',
+      'Opsi Pengiriman',
+      'Shipping Provider',
+      'Kurir',
+      'Ekspedisi',
+    ]);
+    const refundRaw = pickCol(raw, [
+      'Jumlah Pengembalian Dana',
+      'Refund Amount',
+      'Total Pengembalian',
+      'Total Pembayaran',
+    ]);
+
+    parsed.push({
+      return_tracking_no: retTrack,
+      original_tracking_no: origTrack || undefined,
+      order_no: orderNo || `ORD-${retTrack.slice(-8) || Date.now()}`,
+      channel,
+      courier: courierRaw ? normalizeCourier(courierRaw) : undefined,
+      sku: String(skuRaw ?? 'UNKNOWN').trim().toUpperCase() || 'UNKNOWN',
+      qty: Math.max(1, Math.round(parseCurrency(qtyRaw) || 1)),
+      reason: String(reasonRaw ?? '').trim() || undefined,
+      refund_amount: parseCurrency(refundRaw),
+    });
+  }
+
+  return {
+    detectedChannel: detected,
+    rows: parsed,
+  };
+}

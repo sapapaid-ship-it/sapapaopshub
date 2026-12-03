@@ -20,6 +20,7 @@ import {
   X,
   MapPin,
   Pin,
+  UploadCloud,
 } from 'lucide-react';
 import { formatTanggalID } from '@/lib/format';
 import {
@@ -27,6 +28,10 @@ import {
   detectCourier,
   getCourierTrackingUrl,
 } from '@/lib/courier-detector';
+import {
+  ParsedReturnRow,
+  parseMarketplaceReturnsFile,
+} from '@/lib/marketplace-parser';
 import {
   ArrivalStatus,
   Channel,
@@ -154,10 +159,16 @@ export default function ResiPage() {
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [searchShipment, setSearchShipment] = useState('');
 
-  // Scan Kedatangan Retur
+  // Scan Kedatangan Retur & Upload Retur Marketplace
   const [returnScanNo, setReturnScanNo] = useState('');
   const [receivedBy, setReceivedBy] = useState('Admin Gudang');
   const [showAddReturn, setShowAddReturn] = useState(false);
+  const [showUploadReturns, setShowUploadReturns] = useState(false);
+  const [uploadRetChannel, setUploadRetChannel] = useState<Channel>('shopee');
+  const [uploadRetFileName, setUploadRetFileName] = useState('');
+  const [uploadRetRows, setUploadRetRows] = useState<ParsedReturnRow[]>([]);
+  const [uploadRetPaste, setUploadRetPaste] = useState('');
+  const [uploadingReturns, setUploadingReturns] = useState(false);
 
   // Form Tambah Retur Baru
   const [newRetOrderNo, setNewRetOrderNo] = useState('');
@@ -674,6 +685,120 @@ export default function ResiPage() {
     if (!tracking) return;
     setReturnScanNo('');
     await processRapidBatch([tracking]);
+  }
+
+  async function handleReturnFileSelect(file: File) {
+    setFeedback(null);
+    setUploadRetFileName(file.name);
+    const buffer = await file.arrayBuffer();
+    const parsed = parseMarketplaceReturnsFile(buffer, uploadRetChannel);
+    setUploadRetRows(parsed.rows);
+    if (parsed.rows.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Tidak ditemukan kolom Resi Retur / No. Pesanan pada file tersebut. Anda juga bisa pakai mode Paste di bawah.',
+      });
+    }
+  }
+
+  function parseBulkReturnPaste(text: string): ParsedReturnRow[] {
+    const out: ParsedReturnRow[] = [];
+    const seen = new Set<string>();
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const cols = line.split(/\t|\|/).map((c) => c.trim());
+      const retTrack = (cols[0] || '').toUpperCase();
+      if (!retTrack || seen.has(retTrack)) continue;
+      seen.add(retTrack);
+      out.push({
+        return_tracking_no: retTrack,
+        order_no: cols[1] || `ORD-${retTrack.slice(-8)}`,
+        channel: uploadRetChannel,
+        sku: (cols[2] || 'UNKNOWN').toUpperCase(),
+        qty: 1,
+        reason: cols[3] || 'Upload Resi Retur Marketplace',
+        refund_amount: 0,
+      });
+    }
+    return out;
+  }
+
+  async function handleImportReturnsSubmit() {
+    const pasteRows = uploadRetPaste.trim()
+      ? parseBulkReturnPaste(uploadRetPaste)
+      : [];
+    const combined = [...uploadRetRows, ...pasteRows];
+    if (combined.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Upload file Excel/CSV retur atau tempel daftar resi retur terlebih dahulu.',
+      });
+      return;
+    }
+
+    setUploadingReturns(true);
+    setFeedback(null);
+    try {
+      if (isDemo) {
+        const added: ReturnRow[] = combined.map((r, i) => ({
+          id: `ret-imp-${Date.now()}-${i}`,
+          return_no: `RET-IMP-${i + 1}`,
+          order_no: r.order_no,
+          channel: r.channel,
+          variant_id: null,
+          sku: r.sku,
+          qty: r.qty,
+          reason: r.reason || null,
+          status: 'pending',
+          refund_amount: r.refund_amount,
+          validated_by: null,
+          validated_at: null,
+          notes: 'Mode Demo: Diimpor dari retur marketplace',
+          original_tracking_no: r.original_tracking_no || null,
+          return_tracking_no: r.return_tracking_no,
+          courier: r.courier || detectCourier(r.return_tracking_no),
+          arrival_status: 'belum_datang',
+          created_at: new Date().toISOString(),
+        }));
+        setReturns((prev) => [...added, ...prev]);
+        setFeedback({
+          type: 'success',
+          text: `Mode Demo: ${added.length} resi retur marketplace berhasil diimpor & siap di-scan saat paket datang!`,
+        });
+        setUploadRetRows([]);
+        setUploadRetPaste('');
+        setUploadRetFileName('');
+        setShowUploadReturns(false);
+        return;
+      }
+
+      const res = await fetch('/api/resi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'bulk_import_returns',
+          channel: uploadRetChannel,
+          returns: combined,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setUploadRetRows([]);
+        setUploadRetPaste('');
+        setUploadRetFileName('');
+        setShowUploadReturns(false);
+        loadResi();
+      } else {
+        setFeedback({
+          type: 'error',
+          text: json.error || 'Gagal mengimpor resi retur marketplace.',
+        });
+      }
+    } finally {
+      setUploadingReturns(false);
+    }
   }
 
   async function handleCreateReturn(e: React.FormEvent) {
@@ -1532,15 +1657,128 @@ export default function ResiPage() {
                   <PackageCheck className="w-5 h-5 text-emerald-600" />
                   Scan Kedatangan Paket Retur di Gudang
                 </h2>
-                <button
-                  type="button"
-                  onClick={() => setShowAddReturn(!showAddReturn)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Catat Retur Baru
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowUploadReturns(!showUploadReturns);
+                      setShowAddReturn(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    Upload Resi Retur Marketplace
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddReturn(!showAddReturn);
+                      setShowUploadReturns(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Catat Retur Manual
+                  </button>
+                </div>
               </div>
+
+              {showUploadReturns && (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Upload Excel / CSV atau Paste Resi Retur dari Marketplace
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Impor daftar pengembalian dari Shopee / TikTok / Lazada — otomatis masuk daftar <strong>Belum Datang</strong> dan langsung sinkron saat paket fisik di-scan di gudang.
+                      </p>
+                    </div>
+                    <select
+                      value={uploadRetChannel}
+                      onChange={(e) => setUploadRetChannel(e.target.value as Channel)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-white font-semibold"
+                    >
+                      <option value="shopee">Shopee</option>
+                      <option value="tiktok">TikTok Shop</option>
+                      <option value="lazada">Lazada</option>
+                      <option value="reseller">Reseller</option>
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <label className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-slate-300 bg-white hover:bg-slate-50 cursor-pointer text-center">
+                      <UploadCloud className="w-6 h-6 text-slate-500 mb-1" />
+                      <span className="text-xs font-semibold text-slate-800">
+                        {uploadRetFileName
+                          ? `${uploadRetFileName} (${uploadRetRows.length} resi retur)`
+                          : 'Klik untuk pilih file Excel / CSV Retur (.xlsx / .csv)'}
+                      </span>
+                      <span className="text-[11px] text-slate-400 mt-0.5">
+                        Auto-deteksi kolom Resi Pengembalian, No. Pesanan, SKU &amp; Alasan
+                      </span>
+                      <input
+                        type="file"
+                        accept=".xlsx,.xls,.csv"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) handleReturnFileSelect(f);
+                        }}
+                      />
+                    </label>
+
+                    <div>
+                      <textarea
+                        rows={4}
+                        value={uploadRetPaste}
+                        onChange={(e) => setUploadRetPaste(e.target.value)}
+                        placeholder={
+                          'Atau paste langsung resi retur (1 per baris / dari Excel):\nRESI_RETUR | ID_PESANAN | SKU | ALASAN\nContoh: SPXRET00112233 | 261203ABCD | BARTON-L/XL-CREAM | Salah ukuran'
+                        }
+                        className="w-full h-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-600">
+                      Siap impor:{' '}
+                      <strong>
+                        {uploadRetRows.length +
+                          (uploadRetPaste.trim()
+                            ? parseBulkReturnPaste(uploadRetPaste).length
+                            : 0)}{' '}
+                        resi retur
+                      </strong>
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowUploadReturns(false);
+                          setUploadRetRows([]);
+                          setUploadRetPaste('');
+                          setUploadRetFileName('');
+                        }}
+                        className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-600 hover:bg-slate-100"
+                      >
+                        Tutup
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uploadingReturns}
+                        onClick={handleImportReturnsSubmit}
+                        className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
+                      >
+                        {uploadingReturns
+                          ? 'Mengimpor...'
+                          : 'Import & Sinkronkan Retur'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <form
                 onSubmit={handleScanReturnArrival}
