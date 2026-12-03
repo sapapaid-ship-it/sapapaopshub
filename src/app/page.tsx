@@ -19,8 +19,9 @@ import {
   Megaphone,
   ExternalLink,
   Download,
+  Calendar,
 } from 'lucide-react';
-import { formatNumber, formatRupiah } from '@/lib/format';
+import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
   Channel,
   DailyProfitSummary,
@@ -35,6 +36,8 @@ interface DashboardResponse {
   is_demo: boolean;
   role?: UserRole;
   date: string;
+  start_date?: string;
+  end_date?: string;
   today_packages_count?: number;
   channels: DailyReportRow[];
   low_stock: LowStockAlertRow[];
@@ -42,6 +45,15 @@ interface DashboardResponse {
   resi_summary?: ResiSummary;
   profit_today?: DailyProfitSummary;
   profit_month?: DailyProfitSummary;
+}
+
+function shiftDateWIB(baseDate: string, diffDays: number): string {
+  const dt = new Date(`${baseDate}T00:00:00+07:00`);
+  dt.setDate(dt.getDate() + diffDays);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 const CHANNEL_META: Record<
@@ -71,6 +83,12 @@ const CHANNEL_META: Record<
 };
 
 export default function DashboardPage() {
+  const todayWib = getTodayDateWIB();
+  const [startDate, setStartDate] = useState(todayWib);
+  const [endDate, setEndDate] = useState(todayWib);
+  const [activePreset, setActivePreset] = useState<
+    'today' | 'yesterday' | '7d' | 'month' | 'custom'
+  >('today');
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [exportingSheets, setExportingSheets] = useState(false);
@@ -95,10 +113,14 @@ export default function DashboardPage() {
     }
   }
 
-  async function loadDashboard() {
+  async function loadDashboard(sDate = startDate, eDate = endDate) {
     setLoading(true);
     try {
-      const res = await fetch('/api/dashboard', { cache: 'no-store' });
+      const qs = new URLSearchParams({
+        start_date: sDate,
+        end_date: eDate,
+      }).toString();
+      const res = await fetch(`/api/dashboard?${qs}`, { cache: 'no-store' });
       const json = await res.json();
       if (json.ok) {
         setData(json);
@@ -110,8 +132,29 @@ export default function DashboardPage() {
     }
   }
 
+  function applyPreset(preset: 'today' | 'yesterday' | '7d' | 'month') {
+    const t = getTodayDateWIB();
+    let s = t;
+    let e = t;
+    if (preset === 'yesterday') {
+      s = shiftDateWIB(t, -1);
+      e = s;
+    } else if (preset === '7d') {
+      s = shiftDateWIB(t, -6);
+      e = t;
+    } else if (preset === 'month') {
+      s = `${t.slice(0, 7)}-01`;
+      e = t;
+    }
+    setActivePreset(preset);
+    setStartDate(s);
+    setEndDate(e);
+    loadDashboard(s, e);
+  }
+
   useEffect(() => {
-    loadDashboard();
+    loadDashboard(todayWib, todayWib);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const channels = data?.channels ?? [];
@@ -152,7 +195,7 @@ export default function DashboardPage() {
             </span>
           )}
           <button
-            onClick={loadDashboard}
+            onClick={() => loadDashboard(startDate, endDate)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -188,6 +231,67 @@ export default function DashboardPage() {
               Upload Excel
             </Link>
           )}
+        </div>
+      </div>
+
+      {/* Filter Tanggal Seller Center */}
+      <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 mr-1">
+            <Calendar className="w-3.5 h-3.5" />
+            Periode:
+          </span>
+          {(
+            [
+              { id: 'today', label: 'Hari Ini' },
+              { id: 'yesterday', label: 'Kemarin' },
+              { id: '7d', label: '7 Hari' },
+              { id: 'month', label: 'Bulan Ini' },
+            ] as const
+          ).map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => applyPreset(p.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                activePreset === p.id
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="date"
+            value={startDate}
+            onChange={(e) => {
+              const val = e.target.value;
+              setActivePreset('custom');
+              setStartDate(val);
+              const nextEnd = val > endDate ? val : endDate;
+              setEndDate(nextEnd);
+              if (val) loadDashboard(val, nextEnd);
+            }}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
+          />
+          <span className="text-xs text-slate-400">s/d</span>
+          <input
+            type="date"
+            value={endDate}
+            onChange={(e) => {
+              const val = e.target.value;
+              setActivePreset('custom');
+              setEndDate(val);
+              const nextStart = val < startDate ? val : startDate;
+              setStartDate(nextStart);
+              if (val) loadDashboard(nextStart, val);
+            }}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
+          />
         </div>
       </div>
 
