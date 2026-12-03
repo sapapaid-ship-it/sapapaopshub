@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import {
   Calculator,
   Plus,
@@ -13,6 +14,14 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  Layers,
+  Table2,
+  Save,
+  X,
+  Download,
+  UploadCloud,
+  BarChart3,
+  Package,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -24,6 +33,7 @@ import {
   MarketplaceFeeSetting,
   ProductVariantWithProduct,
 } from '@/lib/types';
+import ProductSalesTab from '@/components/ProductSalesTab';
 
 interface DraftVariant {
   sku: string;
@@ -63,17 +73,31 @@ type ProductSortKey =
   | 'lazada_price'
   | 'reseller_price';
 
+interface InlineEditDraft {
+  hpp: number;
+  packing_cost: number;
+  harga_jual_shopee: number;
+  harga_jual_tiktok: number;
+  harga_jual_lazada: number;
+  harga_reseller: number;
+  min_stock_alert: number;
+}
+
+type BulkAdjustMode = 'set' | 'delta_rp' | 'delta_pct';
+
 export default function ProdukMarginPage() {
+  const [activeTab, setActiveTab] = useState<'master' | 'sales'>('master');
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [feeSettings, setFeeSettings] = useState<Record<Channel, MarketplaceFeeSetting>>(
     DEFAULT_MARKETPLACE_FEES
   );
   const [isDemo, setIsDemo] = useState(false);
   const [search, setSearch] = useState('');
+  const [filterProduct, setFilterProduct] = useState('all');
   const [sortBy, setSortBy] = useState<ProductSortKey>('product_name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [showForm, setShowForm] = useState(false);
-  const [showCalc, setShowCalc] = useState(true);
+  const [showCalc, setShowCalc] = useState(false);
   const [calcHpp, setCalcHpp] = useState('65000');
   const [calcPacking, setCalcPacking] = useState('2500');
   const [calcAdsPerPcs, setCalcAdsPerPcs] = useState('5000');
@@ -85,6 +109,24 @@ export default function ProdukMarginPage() {
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  // Edit Massal: Checklist + Panel Massal + Mode Tabel Inline + Import Excel
+  const excelInputRef = useRef<HTMLInputElement>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkMode, setBulkMode] = useState<BulkAdjustMode>('set');
+  const [bulkHpp, setBulkHpp] = useState('');
+  const [bulkPacking, setBulkPacking] = useState('');
+  const [bulkShopee, setBulkShopee] = useState('');
+  const [bulkTiktok, setBulkTiktok] = useState('');
+  const [bulkLazada, setBulkLazada] = useState('');
+  const [bulkReseller, setBulkReseller] = useState('');
+  const [bulkMinStock, setBulkMinStock] = useState('');
+  const [bulkCategory, setBulkCategory] = useState('');
+  const [savingBulk, setSavingBulk] = useState(false);
+
+  const [inlineEditMode, setInlineEditMode] = useState(false);
+  const [inlineDrafts, setInlineDrafts] = useState<Record<string, InlineEditDraft>>({});
+  const [savingInline, setSavingInline] = useState(false);
 
   // Add Product Multi-Variant Form
   const [productName, setProductName] = useState('');
@@ -255,14 +297,22 @@ export default function ProdukMarginPage() {
     );
   }
 
+  const productNames = Array.from(
+    new Set(variants.map((v) => v.product_name).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b, 'id'));
+
   const filtered = variants
     .filter((v) => {
+      if (filterProduct !== 'all' && v.product_name !== filterProduct) {
+        return false;
+      }
       const q = search.toLowerCase();
       return (
         !q ||
         v.sku.toLowerCase().includes(q) ||
         v.product_name.toLowerCase().includes(q) ||
-        v.color.toLowerCase().includes(q)
+        v.color.toLowerCase().includes(q) ||
+        v.category.toLowerCase().includes(q)
       );
     })
     .slice()
@@ -312,6 +362,448 @@ export default function ProdukMarginPage() {
       }
     });
 
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((v) => selectedIds.has(v.id));
+
+  function toggleSelectAllFiltered() {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const v of filtered) next.delete(v.id);
+      } else {
+        for (const v of filtered) next.add(v.id);
+      }
+      return next;
+    });
+  }
+
+  function selectAllVariantsOfProduct(prodName: string) {
+    const matching = variants.filter((v) => v.product_name === prodName);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const v of matching) next.add(v.id);
+      return next;
+    });
+  }
+
+  function applyBulkMath(current: number, rawInput: string, mode: BulkAdjustMode): number {
+    const num = Number(rawInput);
+    if (!Number.isFinite(num)) return current;
+    if (mode === 'set') return Math.max(0, Math.round(num));
+    if (mode === 'delta_rp') return Math.max(0, Math.round(current + num));
+    // delta_pct: bulatkan rapi ke kelipatan 500 terdekat jika harga >= 10000
+    const nextRaw = current * (1 + num / 100);
+    if (nextRaw >= 10000) return Math.max(0, Math.round(nextRaw / 500) * 500);
+    return Math.max(0, Math.round(nextRaw));
+  }
+
+  async function handleBulkApply(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedIds.size === 0) return;
+
+    const hasAnyField = Boolean(
+      bulkHpp.trim() ||
+        bulkPacking.trim() ||
+        bulkShopee.trim() ||
+        bulkTiktok.trim() ||
+        bulkLazada.trim() ||
+        bulkReseller.trim() ||
+        bulkMinStock.trim() ||
+        bulkCategory.trim()
+    );
+    if (!hasAnyField) {
+      setFeedback({
+        type: 'error',
+        text: 'Isi minimal satu kolom (HPP, Packing, Harga Channel, Min Stok, atau Kategori) untuk diedit massal.',
+      });
+      return;
+    }
+
+    setSavingBulk(true);
+    setFeedback(null);
+    const selectedList = variants.filter((v) => selectedIds.has(v.id));
+
+    try {
+      if (isDemo) {
+        setVariants((prev) =>
+          prev.map((v) => {
+            if (!selectedIds.has(v.id)) return v;
+            const nextShopee = bulkShopee.trim()
+              ? applyBulkMath(v.harga_jual_shopee ?? v.harga_fix, bulkShopee, bulkMode)
+              : v.harga_jual_shopee ?? v.harga_fix;
+            return {
+              ...v,
+              category: bulkCategory.trim() || v.category,
+              hpp: bulkHpp.trim() ? applyBulkMath(v.hpp, bulkHpp, bulkMode) : v.hpp,
+              packing_cost: bulkPacking.trim()
+                ? applyBulkMath(v.packing_cost ?? 0, bulkPacking, bulkMode)
+                : v.packing_cost ?? 0,
+              harga_jual_shopee: nextShopee,
+              harga_fix: bulkShopee.trim() ? nextShopee : v.harga_fix,
+              harga_jual_tiktok: bulkTiktok.trim()
+                ? applyBulkMath(v.harga_jual_tiktok ?? v.harga_fix, bulkTiktok, bulkMode)
+                : v.harga_jual_tiktok ?? v.harga_fix,
+              harga_jual_lazada: bulkLazada.trim()
+                ? applyBulkMath(v.harga_jual_lazada ?? v.harga_fix, bulkLazada, bulkMode)
+                : v.harga_jual_lazada ?? v.harga_fix,
+              harga_reseller: bulkReseller.trim()
+                ? applyBulkMath(v.harga_reseller, bulkReseller, bulkMode)
+                : v.harga_reseller,
+              min_stock_alert: bulkMinStock.trim()
+                ? Math.max(0, Math.round(Number(bulkMinStock)))
+                : v.min_stock_alert,
+            };
+          })
+        );
+        setFeedback({
+          type: 'success',
+          text: `Mode Demo: ${selectedList.length} SKU berhasil diperbarui massal!`,
+        });
+        setSelectedIds(new Set());
+        setBulkHpp('');
+        setBulkPacking('');
+        setBulkShopee('');
+        setBulkTiktok('');
+        setBulkLazada('');
+        setBulkReseller('');
+        setBulkMinStock('');
+        setBulkCategory('');
+        return;
+      }
+
+      let res: Response;
+      if (bulkMode === 'set') {
+        const fields: Record<string, number> = {};
+        if (bulkHpp.trim()) fields.hpp = Number(bulkHpp);
+        if (bulkPacking.trim()) fields.packing_cost = Number(bulkPacking);
+        if (bulkShopee.trim()) {
+          fields.harga_jual_shopee = Number(bulkShopee);
+          fields.harga_fix = Number(bulkShopee);
+        }
+        if (bulkTiktok.trim()) fields.harga_jual_tiktok = Number(bulkTiktok);
+        if (bulkLazada.trim()) fields.harga_jual_lazada = Number(bulkLazada);
+        if (bulkReseller.trim()) fields.harga_reseller = Number(bulkReseller);
+        if (bulkMinStock.trim()) fields.min_stock_alert = Number(bulkMinStock);
+
+        res = await fetch('/api/produk', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'bulk_set',
+            variant_ids: selectedList.map((v) => v.id),
+            fields,
+            category: bulkCategory.trim() || undefined,
+          }),
+        });
+      } else {
+        const updates = selectedList.map((v) => {
+          const row: Record<string, unknown> = { variant_id: v.id };
+          if (bulkHpp.trim()) row.hpp = applyBulkMath(v.hpp, bulkHpp, bulkMode);
+          if (bulkPacking.trim()) {
+            row.packing_cost = applyBulkMath(v.packing_cost ?? 0, bulkPacking, bulkMode);
+          }
+          if (bulkShopee.trim()) {
+            const val = applyBulkMath(
+              v.harga_jual_shopee ?? v.harga_fix,
+              bulkShopee,
+              bulkMode
+            );
+            row.harga_jual_shopee = val;
+            row.harga_fix = val;
+          }
+          if (bulkTiktok.trim()) {
+            row.harga_jual_tiktok = applyBulkMath(
+              v.harga_jual_tiktok ?? v.harga_fix,
+              bulkTiktok,
+              bulkMode
+            );
+          }
+          if (bulkLazada.trim()) {
+            row.harga_jual_lazada = applyBulkMath(
+              v.harga_jual_lazada ?? v.harga_fix,
+              bulkLazada,
+              bulkMode
+            );
+          }
+          if (bulkReseller.trim()) {
+            row.harga_reseller = applyBulkMath(v.harga_reseller, bulkReseller, bulkMode);
+          }
+          if (bulkMinStock.trim()) {
+            row.min_stock_alert = Math.max(0, Math.round(Number(bulkMinStock)));
+          }
+          return row;
+        });
+
+        // Jika kategori juga diubah, kirim lewat bulk_set kategori sekalian
+        if (bulkCategory.trim()) {
+          await fetch('/api/produk', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'bulk_set',
+              variant_ids: selectedList.map((v) => v.id),
+              fields: {},
+              category: bulkCategory.trim(),
+            }),
+          });
+        }
+
+        res = await fetch('/api/produk', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'bulk_rows', updates }),
+        });
+      }
+
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setSelectedIds(new Set());
+        setBulkHpp('');
+        setBulkPacking('');
+        setBulkShopee('');
+        setBulkTiktok('');
+        setBulkLazada('');
+        setBulkReseller('');
+        setBulkMinStock('');
+        setBulkCategory('');
+        loadData();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal edit massal.' });
+      }
+    } finally {
+      setSavingBulk(false);
+    }
+  }
+
+  function enterInlineEditMode() {
+    const drafts: Record<string, InlineEditDraft> = {};
+    for (const v of variants) {
+      drafts[v.id] = {
+        hpp: v.hpp,
+        packing_cost: v.packing_cost ?? 0,
+        harga_jual_shopee: v.harga_jual_shopee ?? v.harga_fix,
+        harga_jual_tiktok: v.harga_jual_tiktok ?? v.harga_fix,
+        harga_jual_lazada: v.harga_jual_lazada ?? v.harga_fix,
+        harga_reseller: v.harga_reseller,
+        min_stock_alert: v.min_stock_alert,
+      };
+    }
+    setInlineDrafts(drafts);
+    setInlineEditMode(true);
+  }
+
+  function updateInlineField(id: string, field: keyof InlineEditDraft, val: number) {
+    setInlineDrafts((prev) => {
+      const cur = prev[id];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [id]: { ...cur, [field]: Number.isFinite(val) ? val : 0 },
+      };
+    });
+  }
+
+  const modifiedInlineVariants = inlineEditMode
+    ? variants.filter((v) => {
+        const d = inlineDrafts[v.id];
+        if (!d) return false;
+        return (
+          d.hpp !== v.hpp ||
+          d.packing_cost !== (v.packing_cost ?? 0) ||
+          d.harga_jual_shopee !== (v.harga_jual_shopee ?? v.harga_fix) ||
+          d.harga_jual_tiktok !== (v.harga_jual_tiktok ?? v.harga_fix) ||
+          d.harga_jual_lazada !== (v.harga_jual_lazada ?? v.harga_fix) ||
+          d.harga_reseller !== v.harga_reseller ||
+          d.min_stock_alert !== v.min_stock_alert
+        );
+      })
+    : [];
+
+  async function handleSaveInlineBulk() {
+    if (modifiedInlineVariants.length === 0) {
+      setInlineEditMode(false);
+      return;
+    }
+    setSavingInline(true);
+    setFeedback(null);
+    try {
+      const updates = modifiedInlineVariants.map((v) => {
+        const d = inlineDrafts[v.id];
+        return {
+          variant_id: v.id,
+          hpp: d.hpp,
+          packing_cost: d.packing_cost,
+          harga_jual_shopee: d.harga_jual_shopee,
+          harga_fix: d.harga_jual_shopee,
+          harga_jual_tiktok: d.harga_jual_tiktok,
+          harga_jual_lazada: d.harga_jual_lazada,
+          harga_reseller: d.harga_reseller,
+          min_stock_alert: d.min_stock_alert,
+        };
+      });
+
+      if (isDemo) {
+        const modMap = new Map(updates.map((u) => [u.variant_id, u]));
+        setVariants((prev) =>
+          prev.map((v) => {
+            const u = modMap.get(v.id);
+            return u ? { ...v, ...u } : v;
+          })
+        );
+        setFeedback({
+          type: 'success',
+          text: `Mode Demo: ${updates.length} SKU yang diubah berhasil disimpan!`,
+        });
+        setInlineEditMode(false);
+        return;
+      }
+
+      const res = await fetch('/api/produk', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bulk_rows', updates }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setInlineEditMode(false);
+        loadData();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal simpan perubahan tabel.' });
+      }
+    } finally {
+      setSavingInline(false);
+    }
+  }
+
+  function handleExportCatalogExcel() {
+    const rows = filtered.map((v) => ({
+      SKU: v.sku,
+      'Nama Produk': v.product_name,
+      Kategori: v.category,
+      Warna: v.color,
+      Ukuran: v.size,
+      Stok: v.stock_qty,
+      'Min Stok': v.min_stock_alert,
+      HPP: v.hpp,
+      'Biaya Packing': v.packing_cost ?? 0,
+      'Harga Shopee': v.harga_jual_shopee ?? v.harga_fix,
+      'Harga TikTok': v.harga_jual_tiktok ?? v.harga_fix,
+      'Harga Lazada': v.harga_jual_lazada ?? v.harga_fix,
+      'Harga Reseller': v.harga_reseller,
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Master Produk');
+    XLSX.writeFile(wb, `SAPAPA-Master-Produk-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  async function handleImportBulkExcel(file: File) {
+    setFeedback(null);
+    setSavingBulk(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+
+      const pickNum = (row: Record<string, unknown>, keys: string[]): number | undefined => {
+        for (const k of Object.keys(row)) {
+          const kl = k.trim().toLowerCase();
+          if (keys.some((cand) => kl === cand || kl.includes(cand))) {
+            const raw = row[k];
+            if (raw === '' || raw === null || raw === undefined) continue;
+            const n = Number(String(raw).replace(/[^0-9.-]/g, ''));
+            if (Number.isFinite(n)) return n;
+          }
+        }
+        return undefined;
+      };
+      const pickStr = (row: Record<string, unknown>, keys: string[]): string => {
+        for (const k of Object.keys(row)) {
+          const kl = k.trim().toLowerCase();
+          if (keys.some((cand) => kl === cand || kl.includes(cand))) {
+            const val = String(row[k] ?? '').trim();
+            if (val) return val;
+          }
+        }
+        return '';
+      };
+
+      const updates: Array<Record<string, unknown>> = [];
+      for (const r of rawRows) {
+        const sku = pickStr(r, ['sku', 'kode sku']).toUpperCase();
+        if (!sku) continue;
+        const item: Record<string, unknown> = { sku };
+        const hpp = pickNum(r, ['hpp']);
+        const pack = pickNum(r, ['packing', 'biaya packing']);
+        const sh = pickNum(r, ['harga shopee', 'shopee']);
+        const tt = pickNum(r, ['harga tiktok', 'tiktok']);
+        const lz = pickNum(r, ['harga lazada', 'lazada']);
+        const rsl = pickNum(r, ['harga reseller', 'reseller']);
+        const minSt = pickNum(r, ['min stok', 'min_stock']);
+        const cat = pickStr(r, ['kategori', 'category']);
+
+        if (hpp !== undefined) item.hpp = hpp;
+        if (pack !== undefined) item.packing_cost = pack;
+        if (sh !== undefined) {
+          item.harga_jual_shopee = sh;
+          item.harga_fix = sh;
+        }
+        if (tt !== undefined) item.harga_jual_tiktok = tt;
+        if (lz !== undefined) item.harga_jual_lazada = lz;
+        if (rsl !== undefined) item.harga_reseller = rsl;
+        if (minSt !== undefined) item.min_stock_alert = minSt;
+        if (cat) item.category = cat;
+
+        if (Object.keys(item).length > 1) updates.push(item);
+      }
+
+      if (updates.length === 0) {
+        setFeedback({
+          type: 'error',
+          text: 'Tidak ada baris valid dengan kolom SKU + harga/HPP pada file Excel tersebut. Export dulu katalog lalu edit dan upload ulang.',
+        });
+        return;
+      }
+
+      if (isDemo) {
+        setFeedback({
+          type: 'success',
+          text: `Mode Demo: ${updates.length} baris SKU siap diperbarui dari "${file.name}".`,
+        });
+        return;
+      }
+
+      const res = await fetch('/api/produk', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bulk_rows', updates }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        loadData();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal import edit massal Excel.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: `Gagal membaca file "${file.name}".` });
+    } finally {
+      setSavingBulk(false);
+    }
+  }
+
   function renderMarginBadge(
     sellingPrice: number,
     hpp: number,
@@ -349,31 +841,74 @@ export default function ProdukMarginPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">
-            Master Produk &amp; Kalkulator Margin
+            Master Produk, Edit Massal &amp; Penjualan Produk
           </h1>
           <p className="text-sm text-slate-500">
-            Atur HPP, biaya packing, harga jual per channel, dan pantau margin
-            bersih (merah jika &lt; 15%).{isDemo && ' (Mode Demo)'}
+            Atur HPP &amp; harga channel secara massal, kalkulasi margin bersih, dan pantau
+            performa penjualan berdasarkan produk.{isDemo && ' (Mode Demo)'}
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => setShowCalc(!showCalc)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
-          >
-            <Calculator className="w-4 h-4 text-indigo-600" />
-            {showCalc ? 'Sembunyikan Kalkulator' : 'Kalkulator Marketplace'}
-          </button>
-          <button
-            onClick={() => setShowForm(!showForm)}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
-          >
-            <Plus className="w-4 h-4" />
-            {showForm ? 'Tutup Form Produk' : 'Tambah Produk & Multi-Varian'}
-          </button>
-        </div>
+        {activeTab === 'master' && (
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCalc(!showCalc)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+            >
+              <Calculator className="w-4 h-4 text-indigo-600" />
+              {showCalc ? 'Tutup Kalkulator' : 'Kalkulator Margin'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowForm(!showForm)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+              {showForm ? 'Tutup Form' : 'Tambah Produk'}
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Tabs Utama */}
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('master');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            activeTab === 'master'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Package className="w-4 h-4" />
+          Master Produk &amp; Edit Massal ({variants.length} SKU)
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('sales');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            activeTab === 'sales'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <BarChart3 className="w-4 h-4" />
+          Data Penjualan Berdasarkan Produk
+        </button>
+      </div>
+
+      {activeTab === 'sales' ? (
+        <ProductSalesTab />
+      ) : (
+        <div className="space-y-6">
 
       {/* Kalkulator Marketplace Standalone */}
       {showCalc && (
@@ -962,57 +1497,317 @@ export default function ProdukMarginPage() {
         </form>
       )}
 
-      {/* Tabel Master Produk & Margin */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <h2 className="text-base font-bold text-slate-900">
-            Daftar Produk &amp; Simulasi Margin ({filtered.length} SKU)
-          </h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-medium text-slate-500">Urutkan:</span>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as ProductSortKey)}
-                className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700"
-              >
-                <option value="product_name">Nama Produk</option>
-                <option value="sku">Kode SKU</option>
-                <option value="stock_qty">Stok</option>
-                <option value="hpp_total">HPP + Packing</option>
-                <option value="shopee_price">Harga Shopee</option>
-                <option value="shopee_margin">Margin Shopee (%)</option>
-                <option value="tiktok_price">Harga TikTok</option>
-                <option value="tiktok_margin">Margin TikTok (%)</option>
-                <option value="lazada_price">Harga Lazada</option>
-                <option value="reseller_price">Harga Reseller</option>
-              </select>
+      {/* Panel Edit Massal (muncul otomatis saat ada SKU yang dicentang) */}
+      {selectedIds.size > 0 && !inlineEditMode && (
+        <form
+          onSubmit={handleBulkApply}
+          className="bg-indigo-50/90 rounded-2xl p-5 border-2 border-indigo-300 shadow-xs space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
+                <Layers className="w-4 h-4 text-indigo-600" />
+                Edit Massal Produk ({selectedIds.size} SKU Terpilih)
+              </h3>
+              <p className="text-xs text-indigo-800/80">
+                Isi hanya kolom yang ingin diubah — kolom yang dikosongkan tidak akan berubah.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl bg-white border border-indigo-200 p-0.5 text-xs">
+                {[
+                  { id: 'set', label: 'Tetapkan Nilai (Rp)' },
+                  { id: 'delta_rp', label: '+/- Nominal (Rp)' },
+                  { id: 'delta_pct', label: '+/- Persen (%)' },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setBulkMode(m.id as BulkAdjustMode)}
+                    className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${
+                      bulkMode === m.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-600 hover:text-indigo-700'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
-                onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
-                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                title={sortDir === 'asc' ? 'Urutan Naik (A-Z / Terendah)' : 'Urutan Turun (Z-A / Tertinggi)'}
+                onClick={() => setSelectedIds(new Set())}
+                className="p-1.5 rounded-lg text-indigo-700 hover:bg-indigo-100"
+                title="Batal pilih semua"
               >
-                {sortDir === 'asc' ? (
-                  <>
-                    <ArrowUp className="w-3.5 h-3.5 text-indigo-600" />
-                    Naik
-                  </>
-                ) : (
-                  <>
-                    <ArrowDown className="w-3.5 h-3.5 text-indigo-600" />
-                    Turun
-                  </>
-                )}
+                <X className="w-4 h-4" />
               </button>
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                HPP {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkHpp}
+                onChange={(e) => setBulkHpp(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Packing {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkPacking}
+                onChange={(e) => setBulkPacking(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-orange-700 mb-1">
+                Shopee {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkShopee}
+                onChange={(e) => setBulkShopee(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-800 mb-1">
+                TikTok {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkTiktok}
+                onChange={(e) => setBulkTiktok(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-blue-700 mb-1">
+                Lazada {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkLazada}
+                onChange={(e) => setBulkLazada(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-emerald-700 mb-1">
+                Reseller {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+              </label>
+              <input
+                type="number"
+                value={bulkReseller}
+                onChange={(e) => setBulkReseller(e.target.value)}
+                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Min Stok Alert
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={bulkMinStock}
+                onChange={(e) => setBulkMinStock(e.target.value)}
+                placeholder="Tetap"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Kategori Produk
+              </label>
+              <input
+                value={bulkCategory}
+                onChange={(e) => setBulkCategory(e.target.value)}
+                placeholder="Tetap"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-indigo-800">
+              {bulkMode === 'delta_pct'
+                ? 'Contoh: ketik 10 untuk naik +10% atau -5 untuk turun -5% (dibulatkan rapi ke kelipatan Rp 500).'
+                : bulkMode === 'delta_rp'
+                  ? 'Contoh: ketik 5000 untuk naik +Rp 5.000 atau -3000 untuk turun -Rp 3.000.'
+                  : 'Nilai yang diisi akan diterapkan ke seluruh SKU terpilih.'}
+            </span>
+            <button
+              type="submit"
+              disabled={savingBulk}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 shadow-xs"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingBulk
+                ? 'Menyimpan...'
+                : `Terapkan ke ${selectedIds.size} SKU Terpilih`}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Tabel Master Produk & Margin */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        <div className="p-4 border-b border-slate-200 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Daftar Produk &amp; Simulasi Margin ({filtered.length} SKU)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Centang SKU untuk Edit Massal, aktifkan Mode Tabel Langsung, atau Export/Import Excel.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {inlineEditMode ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setInlineEditMode(false)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal Mode Tabel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingInline || modifiedInlineVariants.length === 0}
+                    onClick={handleSaveInlineBulk}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 shadow-xs"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {savingInline
+                      ? 'Menyimpan...'
+                      : `Simpan Semua Perubahan (${modifiedInlineVariants.length} SKU)`}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={enterInlineEditMode}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                  >
+                    <Table2 className="w-3.5 h-3.5" />
+                    Edit Massal (Mode Tabel)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportCatalogExcel}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+                    title="Export katalog ke Excel untuk diedit massal"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Export Excel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBulk}
+                    onClick={() => excelInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                    title="Upload file Excel (kolom SKU + HPP/Harga) untuk update massal"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    Import Edit Excel
+                  </button>
+                  <input
+                    ref={excelInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleImportBulkExcel(f);
+                      e.target.value = '';
+                    }}
+                  />
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={filterProduct}
+                onChange={(e) => setFilterProduct(e.target.value)}
+                className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 max-w-[220px]"
+              >
+                <option value="all">Semua Produk Induk ({productNames.length})</option>
+                {productNames.map((pn) => (
+                  <option key={pn} value={pn}>
+                    {pn}
+                  </option>
+                ))}
+              </select>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-medium text-slate-500">Urutkan:</span>
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as ProductSortKey)}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                >
+                  <option value="product_name">Nama Produk</option>
+                  <option value="sku">Kode SKU</option>
+                  <option value="stock_qty">Stok</option>
+                  <option value="hpp_total">HPP + Packing</option>
+                  <option value="shopee_price">Harga Shopee</option>
+                  <option value="shopee_margin">Margin Shopee (%)</option>
+                  <option value="tiktok_price">Harga TikTok</option>
+                  <option value="tiktok_margin">Margin TikTok (%)</option>
+                  <option value="lazada_price">Harga Lazada</option>
+                  <option value="reseller_price">Harga Reseller</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  title={sortDir === 'asc' ? 'Urutan Naik (A-Z / Terendah)' : 'Urutan Turun (Z-A / Tertinggi)'}
+                >
+                  {sortDir === 'asc' ? (
+                    <>
+                      <ArrowUp className="w-3.5 h-3.5 text-indigo-600" />
+                      Naik
+                    </>
+                  ) : (
+                    <>
+                      <ArrowDown className="w-3.5 h-3.5 text-indigo-600" />
+                      Turun
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
             <div className="relative w-full sm:w-64">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari SKU, produk, warna..."
-                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
+                placeholder="Cari SKU, produk, warna, kategori..."
+                className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs"
               />
             </div>
           </div>
@@ -1022,6 +1817,17 @@ export default function ProdukMarginPage() {
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
               <tr>
+                {!inlineEditMode && (
+                  <th className="px-3 py-3 w-10 text-center">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      title="Pilih semua SKU yang tampil"
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                  </th>
+                )}
                 <th className="px-4 py-3">
                   <button
                     type="button"
@@ -1089,69 +1895,256 @@ export default function ProdukMarginPage() {
                     {renderSortIcon('reseller_price')}
                   </button>
                 </th>
-                <th className="px-4 py-3 text-right">Aksi</th>
+                <th className="px-4 py-3 text-right">
+                  {inlineEditMode ? 'Min Stok' : 'Aksi'}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map((v) => {
                 const pack = v.packing_cost ?? 0;
+                const isSelected = selectedIds.has(v.id);
+                const draft = inlineDrafts[v.id];
+                const isRowModified =
+                  inlineEditMode &&
+                  Boolean(draft) &&
+                  (draft.hpp !== v.hpp ||
+                    draft.packing_cost !== pack ||
+                    draft.harga_jual_shopee !== (v.harga_jual_shopee ?? v.harga_fix) ||
+                    draft.harga_jual_tiktok !== (v.harga_jual_tiktok ?? v.harga_fix) ||
+                    draft.harga_jual_lazada !== (v.harga_jual_lazada ?? v.harga_fix) ||
+                    draft.harga_reseller !== v.harga_reseller ||
+                    draft.min_stock_alert !== v.min_stock_alert);
+
                 return (
-                  <tr key={v.id} className="hover:bg-slate-50">
+                  <tr
+                    key={v.id}
+                    className={
+                      isRowModified
+                        ? 'bg-amber-50/70'
+                        : isSelected
+                          ? 'bg-indigo-50/60'
+                          : 'hover:bg-slate-50'
+                    }
+                  >
+                    {!inlineEditMode && (
+                      <td className="px-3 py-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelect(v.id)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                        />
+                      </td>
+                    )}
                     <td className="px-4 py-3">
-                      <div className="font-mono text-xs font-bold text-indigo-700">
-                        {v.sku}
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-xs font-bold text-indigo-700">
+                          {v.sku}
+                        </span>
+                        {isRowModified && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 text-[10px] font-bold">
+                            Diubah
+                          </span>
+                        )}
                       </div>
                       <div className="font-medium text-slate-900">
                         {v.product_name}
                       </div>
-                      <div className="text-xs text-slate-500">
-                        {v.color} / {v.size} • Stok: {v.stock_qty}
+                      <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5">
+                        <span>
+                          {v.color} / {v.size} • Stok: {v.stock_qty}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600">
+                          {v.category}
+                        </span>
+                        {!inlineEditMode && (
+                          <button
+                            type="button"
+                            onClick={() => selectAllVariantsOfProduct(v.product_name)}
+                            className="text-[10px] text-indigo-600 hover:underline font-semibold"
+                            title={`Centang semua varian warna/ukuran dari ${v.product_name}`}
+                          >
+                            + Pilih semua varian
+                          </button>
+                        )}
                       </div>
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="font-semibold text-slate-800">
-                        {formatRupiah(v.hpp + pack)}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        ({formatRupiah(v.hpp)} + {formatRupiah(pack)})
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      {renderMarginBadge(
-                        v.harga_jual_shopee ?? v.harga_fix,
-                        v.hpp,
-                        pack,
-                        'shopee'
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {renderMarginBadge(
-                        v.harga_jual_tiktok ?? v.harga_fix,
-                        v.hpp,
-                        pack,
-                        'tiktok'
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {renderMarginBadge(
-                        v.harga_jual_lazada ?? v.harga_fix,
-                        v.hpp,
-                        pack,
-                        'lazada'
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {renderMarginBadge(v.harga_reseller, v.hpp, pack, 'reseller')}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => setEditingVariant(v)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        Edit
-                      </button>
-                    </td>
+
+                    {inlineEditMode && draft ? (
+                      <>
+                        <td className="px-3 py-2 text-right">
+                          <div className="space-y-1">
+                            <input
+                              type="number"
+                              value={draft.hpp}
+                              onChange={(e) =>
+                                updateInlineField(v.id, 'hpp', Number(e.target.value))
+                              }
+                              aria-label="HPP"
+                              className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs text-right font-semibold"
+                            />
+                            <input
+                              type="number"
+                              value={draft.packing_cost}
+                              onChange={(e) =>
+                                updateInlineField(
+                                  v.id,
+                                  'packing_cost',
+                                  Number(e.target.value)
+                                )
+                              }
+                              aria-label="Packing"
+                              placeholder="Pack"
+                              className="w-24 px-2 py-1 rounded-lg border border-slate-200 text-[11px] text-right text-slate-600"
+                            />
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            value={draft.harga_jual_shopee}
+                            onChange={(e) =>
+                              updateInlineField(
+                                v.id,
+                                'harga_jual_shopee',
+                                Number(e.target.value)
+                              )
+                            }
+                            className="w-24 px-2 py-1 rounded-lg border border-orange-300 text-xs font-semibold"
+                          />
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Margin:{' '}
+                            {
+                              calculateChannelMargin(
+                                draft.harga_jual_shopee,
+                                draft.hpp,
+                                draft.packing_cost,
+                                feeSettings.shopee
+                              ).marginPct
+                            }
+                            %
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            value={draft.harga_jual_tiktok}
+                            onChange={(e) =>
+                              updateInlineField(
+                                v.id,
+                                'harga_jual_tiktok',
+                                Number(e.target.value)
+                              )
+                            }
+                            className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs font-semibold"
+                          />
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            Margin:{' '}
+                            {
+                              calculateChannelMargin(
+                                draft.harga_jual_tiktok,
+                                draft.hpp,
+                                draft.packing_cost,
+                                feeSettings.tiktok
+                              ).marginPct
+                            }
+                            %
+                          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            value={draft.harga_jual_lazada}
+                            onChange={(e) =>
+                              updateInlineField(
+                                v.id,
+                                'harga_jual_lazada',
+                                Number(e.target.value)
+                              )
+                            }
+                            className="w-24 px-2 py-1 rounded-lg border border-blue-300 text-xs font-semibold"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            value={draft.harga_reseller}
+                            onChange={(e) =>
+                              updateInlineField(
+                                v.id,
+                                'harga_reseller',
+                                Number(e.target.value)
+                              )
+                            }
+                            className="w-24 px-2 py-1 rounded-lg border border-emerald-300 text-xs font-semibold"
+                          />
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <input
+                            type="number"
+                            min={0}
+                            value={draft.min_stock_alert}
+                            onChange={(e) =>
+                              updateInlineField(
+                                v.id,
+                                'min_stock_alert',
+                                Number(e.target.value)
+                              )
+                            }
+                            className="w-16 px-2 py-1 rounded-lg border border-slate-200 text-xs text-right"
+                          />
+                        </td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="px-4 py-3 text-right">
+                          <div className="font-semibold text-slate-800">
+                            {formatRupiah(v.hpp + pack)}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            ({formatRupiah(v.hpp)} + {formatRupiah(pack)})
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          {renderMarginBadge(
+                            v.harga_jual_shopee ?? v.harga_fix,
+                            v.hpp,
+                            pack,
+                            'shopee'
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {renderMarginBadge(
+                            v.harga_jual_tiktok ?? v.harga_fix,
+                            v.hpp,
+                            pack,
+                            'tiktok'
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {renderMarginBadge(
+                            v.harga_jual_lazada ?? v.harga_fix,
+                            v.hpp,
+                            pack,
+                            'lazada'
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {renderMarginBadge(v.harga_reseller, v.hpp, pack, 'reseller')}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setEditingVariant(v)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            Edit
+                          </button>
+                        </td>
+                      </>
+                    )}
                   </tr>
                 );
               })}
@@ -1159,6 +2152,8 @@ export default function ProdukMarginPage() {
           </table>
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 }

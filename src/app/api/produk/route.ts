@@ -221,22 +221,315 @@ export async function POST(req: NextRequest) {
   });
 }
 
+interface BulkRowUpdate {
+  variant_id?: string;
+  sku?: string;
+  hpp?: number;
+  packing_cost?: number;
+  harga_jual_shopee?: number;
+  harga_jual_tiktok?: number;
+  harga_jual_lazada?: number;
+  harga_fix?: number;
+  harga_reseller?: number;
+  min_stock_alert?: number;
+  category?: string;
+}
+
 export async function PATCH(req: NextRequest) {
   const auth = await requireRole(['owner'], 'produk');
   if (auth.errorResponse) return auth.errorResponse;
 
-  let body: Partial<VariantInput> & { variant_id?: string };
+  let body: Partial<VariantInput> & {
+    variant_id?: string;
+    action?: 'bulk_set' | 'bulk_rows';
+    variant_ids?: string[];
+    fields?: {
+      hpp?: number;
+      packing_cost?: number;
+      harga_jual_shopee?: number;
+      harga_jual_tiktok?: number;
+      harga_jual_lazada?: number;
+      harga_fix?: number;
+      harga_reseller?: number;
+      min_stock_alert?: number;
+    };
+    category?: string;
+    updates?: BulkRowUpdate[];
+  };
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
   }
 
+  const supabase = getSupabaseAdmin();
+
+  // MODE 1: Edit Massal Seragam (set nilai yang sama ke banyak variant_ids sekaligus)
+  if (body.action === 'bulk_set') {
+    const ids = Array.isArray(body.variant_ids)
+      ? Array.from(new Set(body.variant_ids.filter(Boolean)))
+      : [];
+    if (ids.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pilih minimal 1 varian produk untuk diedit massal.' },
+        { status: 400 }
+      );
+    }
+
+    const fields = body.fields ?? {};
+    const updatePayload: Record<string, unknown> = {};
+    if (fields.hpp !== undefined && Number.isFinite(Number(fields.hpp))) {
+      updatePayload.hpp = Math.max(0, Number(fields.hpp));
+    }
+    if (fields.packing_cost !== undefined && Number.isFinite(Number(fields.packing_cost))) {
+      updatePayload.packing_cost = Math.max(0, Number(fields.packing_cost));
+    }
+    if (
+      fields.harga_jual_shopee !== undefined &&
+      Number.isFinite(Number(fields.harga_jual_shopee))
+    ) {
+      updatePayload.harga_jual_shopee = Math.max(0, Number(fields.harga_jual_shopee));
+      if (fields.harga_fix === undefined) {
+        updatePayload.harga_fix = Math.max(0, Number(fields.harga_jual_shopee));
+      }
+    }
+    if (
+      fields.harga_jual_tiktok !== undefined &&
+      Number.isFinite(Number(fields.harga_jual_tiktok))
+    ) {
+      updatePayload.harga_jual_tiktok = Math.max(0, Number(fields.harga_jual_tiktok));
+    }
+    if (
+      fields.harga_jual_lazada !== undefined &&
+      Number.isFinite(Number(fields.harga_jual_lazada))
+    ) {
+      updatePayload.harga_jual_lazada = Math.max(0, Number(fields.harga_jual_lazada));
+    }
+    if (fields.harga_fix !== undefined && Number.isFinite(Number(fields.harga_fix))) {
+      updatePayload.harga_fix = Math.max(0, Number(fields.harga_fix));
+    }
+    if (fields.harga_reseller !== undefined && Number.isFinite(Number(fields.harga_reseller))) {
+      updatePayload.harga_reseller = Math.max(0, Number(fields.harga_reseller));
+    }
+    if (
+      fields.min_stock_alert !== undefined &&
+      Number.isFinite(Number(fields.min_stock_alert))
+    ) {
+      updatePayload.min_stock_alert = Math.max(0, Math.round(Number(fields.min_stock_alert)));
+    }
+
+    const cleanCategory = body.category ? String(body.category).trim() : '';
+    if (Object.keys(updatePayload).length === 0 && !cleanCategory) {
+      return NextResponse.json(
+        { ok: false, error: 'Isi minimal satu kolom yang ingin diubah.' },
+        { status: 400 }
+      );
+    }
+
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        updated_count: ids.length,
+        message: `Mode Demo: ${ids.length} varian berhasil diperbarui massal.`,
+      });
+    }
+
+    if (Object.keys(updatePayload).length > 0) {
+      updatePayload.updated_at = new Date().toISOString();
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        const { error } = await supabase
+          .from('product_variants')
+          .update(updatePayload)
+          .in('id', chunk);
+        if (error) {
+          return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+        }
+      }
+    }
+
+    if (cleanCategory) {
+      const productIds = new Set<string>();
+      for (let i = 0; i < ids.length; i += 200) {
+        const chunk = ids.slice(i, i + 200);
+        const { data: vRows } = await supabase
+          .from('product_variants')
+          .select('product_id')
+          .in('id', chunk);
+        for (const r of vRows ?? []) {
+          if (r.product_id) productIds.add(String(r.product_id));
+        }
+      }
+      const prodIdList = Array.from(productIds);
+      for (let i = 0; i < prodIdList.length; i += 200) {
+        const chunk = prodIdList.slice(i, i + 200);
+        await supabase
+          .from('products')
+          .update({ category: cleanCategory })
+          .in('id', chunk);
+      }
+    }
+
+    return NextResponse.json({
+      ok: true,
+      updated_count: ids.length,
+      message: `Edit massal berhasil! ${ids.length} SKU diperbarui.`,
+    });
+  }
+
+  // MODE 2: Edit Massal Per Baris (dipakai Mode Tabel Inline, Naik/Turun % atau Nominal, & Import Excel Edit Massal)
+  if (body.action === 'bulk_rows') {
+    const rows = Array.isArray(body.updates) ? body.updates : [];
+    if (rows.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak ada baris perubahan untuk disimpan.' },
+        { status: 400 }
+      );
+    }
+
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        updated_count: rows.length,
+        not_found_skus: [],
+        message: `Mode Demo: ${rows.length} SKU berhasil diperbarui.`,
+      });
+    }
+
+    // Jika ada baris yang hanya mengirim SKU (misal dari import Excel), resolve SKU -> variant_id + product_id
+    const skusToResolve = Array.from(
+      new Set(
+        rows
+          .filter((r) => !r.variant_id && r.sku)
+          .map((r) => String(r.sku).trim().toUpperCase())
+      )
+    );
+    const skuMap = new Map<string, { id: string; product_id: string }>();
+    for (let i = 0; i < skusToResolve.length; i += 200) {
+      const chunk = skusToResolve.slice(i, i + 200);
+      const { data: found } = await supabase
+        .from('product_variants')
+        .select('id, sku, product_id')
+        .in('sku', chunk);
+      for (const f of found ?? []) {
+        skuMap.set(String(f.sku).toUpperCase(), {
+          id: String(f.id),
+          product_id: String(f.product_id),
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const tasks: Array<{ id: string; payload: Record<string, unknown> }> = [];
+    const categoryByProdId = new Map<string, string>();
+    const notFoundSkus: string[] = [];
+
+    for (const r of rows) {
+      let targetId = r.variant_id || '';
+      if (!targetId && r.sku) {
+        const hit = skuMap.get(String(r.sku).trim().toUpperCase());
+        if (hit) {
+          targetId = hit.id;
+          if (r.category && r.category.trim()) {
+            categoryByProdId.set(hit.product_id, r.category.trim());
+          }
+        } else {
+          notFoundSkus.push(String(r.sku).trim().toUpperCase());
+          continue;
+        }
+      }
+      if (!targetId) continue;
+
+      const payload: Record<string, unknown> = { updated_at: nowIso };
+      if (r.hpp !== undefined && Number.isFinite(Number(r.hpp))) {
+        payload.hpp = Math.max(0, Number(r.hpp));
+      }
+      if (r.packing_cost !== undefined && Number.isFinite(Number(r.packing_cost))) {
+        payload.packing_cost = Math.max(0, Number(r.packing_cost));
+      }
+      if (
+        r.harga_jual_shopee !== undefined &&
+        Number.isFinite(Number(r.harga_jual_shopee))
+      ) {
+        payload.harga_jual_shopee = Math.max(0, Number(r.harga_jual_shopee));
+        if (r.harga_fix === undefined) {
+          payload.harga_fix = Math.max(0, Number(r.harga_jual_shopee));
+        }
+      }
+      if (
+        r.harga_jual_tiktok !== undefined &&
+        Number.isFinite(Number(r.harga_jual_tiktok))
+      ) {
+        payload.harga_jual_tiktok = Math.max(0, Number(r.harga_jual_tiktok));
+      }
+      if (
+        r.harga_jual_lazada !== undefined &&
+        Number.isFinite(Number(r.harga_jual_lazada))
+      ) {
+        payload.harga_jual_lazada = Math.max(0, Number(r.harga_jual_lazada));
+      }
+      if (r.harga_fix !== undefined && Number.isFinite(Number(r.harga_fix))) {
+        payload.harga_fix = Math.max(0, Number(r.harga_fix));
+      }
+      if (r.harga_reseller !== undefined && Number.isFinite(Number(r.harga_reseller))) {
+        payload.harga_reseller = Math.max(0, Number(r.harga_reseller));
+      }
+      if (
+        r.min_stock_alert !== undefined &&
+        Number.isFinite(Number(r.min_stock_alert))
+      ) {
+        payload.min_stock_alert = Math.max(0, Math.round(Number(r.min_stock_alert)));
+      }
+
+      if (Object.keys(payload).length > 1) {
+        tasks.push({ id: targetId, payload });
+      }
+    }
+
+    let updatedCount = 0;
+    let failedCount = 0;
+    for (let i = 0; i < tasks.length; i += 15) {
+      const batch = tasks.slice(i, i + 15);
+      const resList = await Promise.all(
+        batch.map((t) =>
+          supabase.from('product_variants').update(t.payload).eq('id', t.id)
+        )
+      );
+      for (const res of resList) {
+        if (res.error) failedCount += 1;
+        else updatedCount += 1;
+      }
+    }
+
+    // Update kategori produk jika ada
+    if (categoryByProdId.size > 0) {
+      const entries = Array.from(categoryByProdId.entries());
+      for (let i = 0; i < entries.length; i += 15) {
+        const batch = entries.slice(i, i + 15);
+        await Promise.all(
+          batch.map(([pid, cat]) =>
+            supabase.from('products').update({ category: cat }).eq('id', pid)
+          )
+        );
+      }
+    }
+
+    return NextResponse.json({
+      ok: true,
+      updated_count: updatedCount,
+      failed_count: failedCount,
+      not_found_skus: notFoundSkus.slice(0, 30),
+      message: `Edit massal selesai: ${updatedCount} SKU diperbarui${notFoundSkus.length > 0 ? ` (${notFoundSkus.length} SKU tidak ditemukan di katalog)` : ''}${failedCount > 0 ? ` (${failedCount} gagal)` : ''}.`,
+    });
+  }
+
+  // MODE 3: Edit 1 varian (kompatibilitas lama)
   if (!body.variant_id) {
     return NextResponse.json({ ok: false, error: 'variant_id wajib diisi.' }, { status: 400 });
   }
 
-  const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,
@@ -245,18 +538,23 @@ export async function PATCH(req: NextRequest) {
     });
   }
 
+  const singlePayload: Record<string, unknown> = {
+    hpp: Number(body.hpp || 0),
+    packing_cost: Number(body.packing_cost || 0),
+    harga_jual_shopee: Number(body.harga_jual_shopee || 0),
+    harga_jual_tiktok: Number(body.harga_jual_tiktok || 0),
+    harga_jual_lazada: Number(body.harga_jual_lazada || 0),
+    harga_fix: Number(body.harga_fix || body.harga_jual_shopee || 0),
+    harga_reseller: Number(body.harga_reseller || 0),
+    updated_at: new Date().toISOString(),
+  };
+  if (body.min_stock_alert !== undefined) {
+    singlePayload.min_stock_alert = Math.max(0, Math.round(Number(body.min_stock_alert)));
+  }
+
   const { error } = await supabase
     .from('product_variants')
-    .update({
-      hpp: Number(body.hpp || 0),
-      packing_cost: Number(body.packing_cost || 0),
-      harga_jual_shopee: Number(body.harga_jual_shopee || 0),
-      harga_jual_tiktok: Number(body.harga_jual_tiktok || 0),
-      harga_jual_lazada: Number(body.harga_jual_lazada || 0),
-      harga_fix: Number(body.harga_fix || body.harga_jual_shopee || 0),
-      harga_reseller: Number(body.harga_reseller || 0),
-      updated_at: new Date().toISOString(),
-    })
+    .update(singlePayload)
     .eq('id', body.variant_id);
 
   if (error) {
