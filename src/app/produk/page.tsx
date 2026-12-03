@@ -10,6 +10,9 @@ import {
   AlertCircle,
   AlertTriangle,
   Pencil,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -48,6 +51,18 @@ const EMPTY_VARIANT: DraftVariant = {
   initial_stock: '20',
 };
 
+type ProductSortKey =
+  | 'sku'
+  | 'product_name'
+  | 'stock_qty'
+  | 'hpp_total'
+  | 'shopee_price'
+  | 'shopee_margin'
+  | 'tiktok_price'
+  | 'tiktok_margin'
+  | 'lazada_price'
+  | 'reseller_price';
+
 export default function ProdukMarginPage() {
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [feeSettings, setFeeSettings] = useState<Record<Channel, MarketplaceFeeSetting>>(
@@ -55,6 +70,8 @@ export default function ProdukMarginPage() {
   );
   const [isDemo, setIsDemo] = useState(false);
   const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<ProductSortKey>('product_name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [showForm, setShowForm] = useState(false);
   const [showCalc, setShowCalc] = useState(true);
   const [calcHpp, setCalcHpp] = useState('65000');
@@ -214,15 +231,86 @@ export default function ProdukMarginPage() {
     }
   }
 
-  const filtered = variants.filter((v) => {
-    const q = search.toLowerCase();
-    return (
-      !q ||
-      v.sku.toLowerCase().includes(q) ||
-      v.product_name.toLowerCase().includes(q) ||
-      v.color.toLowerCase().includes(q)
+  function toggleSort(key: ProductSortKey) {
+    if (sortBy === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(key);
+      setSortDir(
+        key === 'sku' || key === 'product_name' || key === 'stock_qty'
+          ? 'asc'
+          : 'desc'
+      );
+    }
+  }
+
+  function renderSortIcon(key: ProductSortKey) {
+    if (sortBy !== key) {
+      return <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 inline ml-1" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3.5 h-3.5 text-indigo-600 inline ml-1" />
+    ) : (
+      <ArrowDown className="w-3.5 h-3.5 text-indigo-600 inline ml-1" />
     );
-  });
+  }
+
+  const filtered = variants
+    .filter((v) => {
+      const q = search.toLowerCase();
+      return (
+        !q ||
+        v.sku.toLowerCase().includes(q) ||
+        v.product_name.toLowerCase().includes(q) ||
+        v.color.toLowerCase().includes(q)
+      );
+    })
+    .slice()
+    .sort((a, b) => {
+      const dir = sortDir === 'asc' ? 1 : -1;
+      const packA = a.packing_cost ?? 0;
+      const packB = b.packing_cost ?? 0;
+      const shA = a.harga_jual_shopee ?? a.harga_fix;
+      const shB = b.harga_jual_shopee ?? b.harga_fix;
+      const ttA = a.harga_jual_tiktok ?? a.harga_fix;
+      const ttB = b.harga_jual_tiktok ?? b.harga_fix;
+      const lzA = a.harga_jual_lazada ?? a.harga_fix;
+      const lzB = b.harga_jual_lazada ?? b.harga_fix;
+
+      switch (sortBy) {
+        case 'sku':
+          return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
+        case 'product_name':
+          return (
+            a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
+              dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
+          );
+        case 'stock_qty':
+          return (a.stock_qty - b.stock_qty) * dir;
+        case 'hpp_total':
+          return (a.hpp + packA - (b.hpp + packB)) * dir;
+        case 'shopee_price':
+          return (shA - shB) * dir;
+        case 'shopee_margin': {
+          const mA = calculateChannelMargin(shA, a.hpp, packA, feeSettings.shopee).marginPct;
+          const mB = calculateChannelMargin(shB, b.hpp, packB, feeSettings.shopee).marginPct;
+          return (mA - mB) * dir;
+        }
+        case 'tiktok_price':
+          return (ttA - ttB) * dir;
+        case 'tiktok_margin': {
+          const mA = calculateChannelMargin(ttA, a.hpp, packA, feeSettings.tiktok).marginPct;
+          const mB = calculateChannelMargin(ttB, b.hpp, packB, feeSettings.tiktok).marginPct;
+          return (mA - mB) * dir;
+        }
+        case 'lazada_price':
+          return (lzA - lzB) * dir;
+        case 'reseller_price':
+          return (a.harga_reseller - b.harga_reseller) * dir;
+        default:
+          return 0;
+      }
+    });
 
   function renderMarginBadge(
     sellingPrice: number,
@@ -876,18 +964,57 @@ export default function ProdukMarginPage() {
 
       {/* Tabel Master Produk & Margin */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <h2 className="text-base font-bold text-slate-900">
             Daftar Produk &amp; Simulasi Margin ({filtered.length} SKU)
           </h2>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari SKU, produk, warna..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium text-slate-500">Urutkan:</span>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as ProductSortKey)}
+                className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+              >
+                <option value="product_name">Nama Produk</option>
+                <option value="sku">Kode SKU</option>
+                <option value="stock_qty">Stok</option>
+                <option value="hpp_total">HPP + Packing</option>
+                <option value="shopee_price">Harga Shopee</option>
+                <option value="shopee_margin">Margin Shopee (%)</option>
+                <option value="tiktok_price">Harga TikTok</option>
+                <option value="tiktok_margin">Margin TikTok (%)</option>
+                <option value="lazada_price">Harga Lazada</option>
+                <option value="reseller_price">Harga Reseller</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                title={sortDir === 'asc' ? 'Urutan Naik (A-Z / Terendah)' : 'Urutan Turun (Z-A / Tertinggi)'}
+              >
+                {sortDir === 'asc' ? (
+                  <>
+                    <ArrowUp className="w-3.5 h-3.5 text-indigo-600" />
+                    Naik
+                  </>
+                ) : (
+                  <>
+                    <ArrowDown className="w-3.5 h-3.5 text-indigo-600" />
+                    Turun
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari SKU, produk, warna..."
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
           </div>
         </div>
 
@@ -895,12 +1022,73 @@ export default function ProdukMarginPage() {
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
               <tr>
-                <th className="px-4 py-3">SKU &amp; Produk</th>
-                <th className="px-4 py-3 text-right">HPP + Pack</th>
-                <th className="px-4 py-3">Shopee (Profit / Margin)</th>
-                <th className="px-4 py-3">TikTok (Profit / Margin)</th>
-                <th className="px-4 py-3">Lazada (Profit / Margin)</th>
-                <th className="px-4 py-3">Reseller</th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('product_name')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    SKU &amp; Produk
+                    {renderSortIcon('product_name')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('stock_qty')}
+                    className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 hover:bg-indigo-100 hover:text-indigo-700 normal-case font-semibold"
+                  >
+                    Stok {sortBy === 'stock_qty' ? (sortDir === 'asc' ? '↑' : '↓') : '↕'}
+                  </button>
+                </th>
+                <th className="px-4 py-3 text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('hpp_total')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    HPP + Pack
+                    {renderSortIcon('hpp_total')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('shopee_margin')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Shopee (Margin)
+                    {renderSortIcon('shopee_margin')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('tiktok_margin')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    TikTok (Margin)
+                    {renderSortIcon('tiktok_margin')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('lazada_price')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Lazada
+                    {renderSortIcon('lazada_price')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('reseller_price')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Reseller
+                    {renderSortIcon('reseller_price')}
+                  </button>
+                </th>
                 <th className="px-4 py-3 text-right">Aksi</th>
               </tr>
             </thead>

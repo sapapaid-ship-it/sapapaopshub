@@ -9,6 +9,9 @@ import {
   Boxes,
   CheckCircle2,
   AlertCircle,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -17,12 +20,23 @@ import {
   UserRole,
 } from '@/lib/types';
 
+type StockSortKey =
+  | 'sku'
+  | 'product_name'
+  | 'color'
+  | 'hpp'
+  | 'harga_fix'
+  | 'harga_reseller'
+  | 'stock_qty';
+
 export default function StokPage() {
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
   const [role, setRole] = useState<UserRole>('admin_cs');
   const [isDemo, setIsDemo] = useState(false);
   const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<StockSortKey>('sku');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [activeForm, setActiveForm] = useState<'none' | 'add_product' | 'stock_in'>('none');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -123,15 +137,65 @@ export default function StokPage() {
     }
   }
 
-  const filtered = variants.filter((v) => {
-    const q = search.toLowerCase();
-    return (
-      !q ||
-      v.sku.toLowerCase().includes(q) ||
-      v.product_name.toLowerCase().includes(q) ||
-      v.color.toLowerCase().includes(q)
+  function toggleSort(key: StockSortKey) {
+    if (sortBy === key) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(key);
+      setSortDir(
+        key === 'sku' || key === 'product_name' || key === 'color' || key === 'stock_qty'
+          ? 'asc'
+          : 'desc'
+      );
+    }
+  }
+
+  function renderSortIcon(key: StockSortKey) {
+    if (sortBy !== key) {
+      return <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 inline ml-1" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="w-3.5 h-3.5 text-indigo-600 inline ml-1" />
+    ) : (
+      <ArrowDown className="w-3.5 h-3.5 text-indigo-600 inline ml-1" />
     );
-  });
+  }
+
+  const filtered = variants
+    .filter((v) => {
+      const q = search.toLowerCase();
+      return (
+        !q ||
+        v.sku.toLowerCase().includes(q) ||
+        v.product_name.toLowerCase().includes(q) ||
+        v.color.toLowerCase().includes(q)
+      );
+    })
+    .slice()
+    .sort((a, b) => {
+      const dir = sortDir === 'asc' ? 1 : -1;
+      switch (sortBy) {
+        case 'sku':
+          return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
+        case 'product_name':
+          return (
+            a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
+              dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
+          );
+        case 'color':
+          return a.color.localeCompare(b.color, 'id', { numeric: true }) * dir;
+        case 'hpp':
+          return (a.hpp - b.hpp) * dir;
+        case 'harga_fix':
+          return (a.harga_fix - b.harga_fix) * dir;
+        case 'harga_reseller':
+          return (a.harga_reseller - b.harga_reseller) * dir;
+        case 'stock_qty':
+          return (a.stock_qty - b.stock_qty) * dir;
+        default:
+          return 0;
+      }
+    });
 
   const isOwner = role === 'owner';
   const canEditStock = role === 'owner' || role === 'admin_gudang';
@@ -407,19 +471,54 @@ export default function StokPage() {
 
       {/* Search & Daftar Stok */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <Boxes className="w-5 h-5 text-indigo-600" />
-            Daftar Varian & Harga ({filtered.length})
+            Daftar Varian &amp; Harga ({filtered.length})
           </h2>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari SKU, nama produk, warna..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium text-slate-500">Urutkan:</span>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as StockSortKey)}
+                className="px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+              >
+                <option value="sku">Kode SKU</option>
+                <option value="product_name">Nama Produk</option>
+                <option value="color">Warna</option>
+                <option value="stock_qty">Stok</option>
+                {isOwner && <option value="hpp">HPP</option>}
+                <option value="harga_fix">Harga Fix</option>
+                <option value="harga_reseller">Harga Reseller</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                {sortDir === 'asc' ? (
+                  <>
+                    <ArrowUp className="w-3.5 h-3.5 text-indigo-600" />
+                    Naik
+                  </>
+                ) : (
+                  <>
+                    <ArrowDown className="w-3.5 h-3.5 text-indigo-600" />
+                    Turun
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari SKU, nama produk, warna..."
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
           </div>
         </div>
 
@@ -427,13 +526,71 @@ export default function StokPage() {
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
               <tr>
-                <th className="px-4 py-3">SKU</th>
-                <th className="px-4 py-3">Produk</th>
-                <th className="px-4 py-3">Warna / Size</th>
-                {isOwner && <th className="px-4 py-3 text-right">HPP</th>}
-                <th className="px-4 py-3 text-right">Harga Fix</th>
-                <th className="px-4 py-3 text-right">Harga Reseller</th>
-                <th className="px-4 py-3 text-right">Stok</th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('sku')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    SKU{renderSortIcon('sku')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('product_name')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Produk{renderSortIcon('product_name')}
+                  </button>
+                </th>
+                <th className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('color')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Warna / Size{renderSortIcon('color')}
+                  </button>
+                </th>
+                {isOwner && (
+                  <th className="px-4 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('hpp')}
+                      className="hover:text-indigo-700 font-semibold uppercase"
+                    >
+                      HPP{renderSortIcon('hpp')}
+                    </button>
+                  </th>
+                )}
+                <th className="px-4 py-3 text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('harga_fix')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Harga Fix{renderSortIcon('harga_fix')}
+                  </button>
+                </th>
+                <th className="px-4 py-3 text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('harga_reseller')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Harga Reseller{renderSortIcon('harga_reseller')}
+                  </button>
+                </th>
+                <th className="px-4 py-3 text-right">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('stock_qty')}
+                    className="hover:text-indigo-700 font-semibold uppercase"
+                  >
+                    Stok{renderSortIcon('stock_qty')}
+                  </button>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
