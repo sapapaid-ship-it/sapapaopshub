@@ -12,6 +12,7 @@ import {
   Save,
   Trash2,
   Loader2,
+  History,
 } from 'lucide-react';
 import { AppUserRow, UserRole } from '@/lib/types';
 import {
@@ -19,6 +20,7 @@ import {
   PermissionKey,
   RoleDefinition,
 } from '@/lib/permissions-catalog';
+import ActivityLogTab from '@/components/ActivityLogTab';
 
 const SECTION_ORDER = [
   'Utama',
@@ -29,7 +31,7 @@ const SECTION_ORDER = [
 ];
 
 export default function UsersPage() {
-  const [activeTab, setActiveTab] = useState<'users' | 'roles'>('users');
+  const [activeTab, setActiveTab] = useState<'users' | 'roles' | 'logs'>('users');
   const [users, setUsers] = useState<AppUserRow[]>([]);
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
   const [catalog, setCatalog] = useState<PermissionDefinition[]>([]);
@@ -295,6 +297,17 @@ export default function UsersPage() {
           >
             <ShieldCheck className="w-4 h-4" />
             Role &amp; Hak Akses ({roles.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('logs')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'logs'
+                ? 'bg-white text-emerald-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            Audit Log Aktivitas
           </button>
         </div>
       </div>
@@ -737,6 +750,8 @@ export default function UsersPage() {
           )}
         </div>
       )}
+      {/* ==================== TAB 3: AUDIT LOG AKTIVITAS TIM ==================== */}
+      {activeTab === 'logs' && <ActivityLogTab />}
     </div>
   );
 }

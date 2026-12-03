@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
 import {
   DEMO_RESI_SUMMARY,
@@ -1252,6 +1253,18 @@ export async function POST(req: NextRequest) {
         ? scanResults[0].message
         : `Scan harian selesai (${scanResults.length} resi): ${matchedCount} cocok data marketplace, ${unmatchedCount} dicatat tunggu file mingguan, ${dupCount} duplikat.`;
 
+    await logActivity(auth.user, {
+      module: 'retur',
+      action: 'scan_return_arrival',
+      target_id: trackingList.length === 1 ? trackingList[0] : `${trackingList.length} resi`,
+      summary: summaryMsg,
+      metadata: {
+        matched_count: matchedCount,
+        recorded_unmatched_count: unmatchedCount,
+        duplicate_count: dupCount,
+      },
+    });
+
     return NextResponse.json({
       ok: true,
       matched_count: matchedCount,
@@ -1635,6 +1648,14 @@ export async function POST(req: NextRequest) {
       syncedShipments += (upd ?? []).length;
     }
 
+    await logActivity(auth.user, {
+      module: 'retur',
+      action: 'bulk_import_returns',
+      target_id: `${insertedCount + reconciledWithOfficeScan} paket`,
+      summary: `Upload mingguan retur/gagal kirim: ${insertedCount} baru, ${reconciledWithOfficeScan} rekonsiliasi scan kantor, ${updatedExisting} update`,
+      metadata: { inserted: insertedCount, reconciled: reconciledWithOfficeScan, updated: updatedExisting },
+    });
+
     return NextResponse.json({
       ok: true,
       inserted: insertedCount,
@@ -1829,6 +1850,14 @@ export async function PATCH(req: NextRequest) {
       created_by: body.received_by || 'Admin Gudang',
     });
   }
+
+  await logActivity(auth.user, {
+    module: 'retur',
+    action: body.status ? `validate_${body.status}` : `arrival_${body.arrival_status}`,
+    target_id: existing.return_tracking_no || existing.return_no,
+    summary: `Update retur ${existing.return_no} (${existing.order_no}): ${body.status || body.arrival_status}`,
+    metadata: { return_id: body.return_id, status: body.status, arrival_status: body.arrival_status },
+  });
 
   return NextResponse.json({
     ok: true,

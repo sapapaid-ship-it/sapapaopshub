@@ -9,8 +9,10 @@ import {
   LogOut,
   Clock,
   UserCheck,
+  Award,
 } from 'lucide-react';
 import { AttendanceRow } from '@/lib/types';
+import PayrollKpiTab from '@/components/PayrollKpiTab';
 
 function compressImageToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -43,6 +45,7 @@ function compressImageToDataUrl(file: File): Promise<string> {
 }
 
 export default function AbsensiPage() {
+  const [activeTab, setActiveTab] = useState<'selfie' | 'payroll'>('selfie');
   const [records, setRecords] = useState<AttendanceRow[]>([]);
   const [isDemo, setIsDemo] = useState(false);
   const [shiftStatus, setShiftStatus] = useState<'hadir' | 'terlambat' | 'izin' | 'sakit'>('hadir');
@@ -173,15 +176,49 @@ export default function AbsensiPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">
-          Absensi Tim (Selfie)
-        </h1>
-        <p className="text-sm text-slate-500">
-          Catat kehadiran masuk &amp; pulang tim dengan verifikasi foto selfie.
-          {isDemo && ' (Mode Demo)'}
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            Absensi Selfie &amp; Rekap Produktivitas Tim
+          </h1>
+          <p className="text-sm text-slate-500">
+            Catat kehadiran selfie harian, pantau KPI scan resi per admin, dan hitung rekap payroll bulanan.
+            {isDemo && ' (Mode Demo)'}
+          </p>
+        </div>
+
+        <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200 self-start">
+          <button
+            type="button"
+            onClick={() => setActiveTab('selfie')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'selfie'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Camera className="w-4 h-4" />
+            Absensi Selfie Harian
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('payroll')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'payroll'
+                ? 'bg-white text-indigo-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Award className="w-4 h-4" />
+            Rekap KPI &amp; Payroll
+          </button>
+        </div>
       </div>
+
+      {activeTab === 'payroll' ? (
+        <PayrollKpiTab />
+      ) : (
+        <div className="space-y-6">
 
       {feedback && (
         <div
@@ -418,6 +455,8 @@ export default function AbsensiPage() {
           </table>
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 }

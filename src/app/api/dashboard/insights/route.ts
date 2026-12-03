@@ -1,0 +1,331 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requireRole } from '@/lib/auth';
+import { getTodayDateWIB } from '@/lib/format';
+
+function isValidDateStr(v: string | null): v is string {
+  return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
+}
+
+function shiftDateYmd(ymd: string, deltaDays: number): string {
+  const dt = new Date(`${ymd}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+export async function GET(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
+  if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
+
+  const today = getTodayDateWIB();
+  const { searchParams } = new URL(req.url);
+  const storeFilter = (searchParams.get('store') || 'all').trim();
+  const trendDays = Math.min(30, Math.max(7, Number(searchParams.get('days') || 14)));
+  const startParam = searchParams.get('start_date');
+  const endParam = searchParams.get('end_date');
+
+  const endDate = isValidDateStr(endParam) ? endParam : today;
+  const startDate = isValidDateStr(startParam)
+    ? startParam
+    : shiftDateYmd(endDate, -(trendDays - 1));
+
+  // Pastikan grafik tren minimal 7 hari agar grafik garis bermakna
+  const trendStart =
+    startDate === endDate ? shiftDateYmd(endDate, -(trendDays - 1)) : startDate;
+  const dueSoonLimit = shiftDateYmd(today, 3);
+  const hasStoreFilter = storeFilter !== '' && storeFilter !== 'all';
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    const demoSeries = Array.from({ length: 14 }, (_, i) => {
+      const d = shiftDateYmd(today, -(13 - i));
+      const omzet = 4_200_000 + ((i * 730_000) % 2_600_000);
+      const ads = 420_000 + ((i * 95_000) % 260_000);
+      const admin = Math.round(omzet * 0.13);
+      const hpp = Math.round(omzet * 0.52);
+      return {
+        date: d,
+        omzet,
+        ads,
+        admin_fee: admin,
+        hpp,
+        profit_bersih: omzet - admin - hpp - ads,
+      };
+    });
+    const totOmzet = demoSeries.reduce((s, r) => s + r.omzet, 0);
+    const totAds = demoSeries.reduce((s, r) => s + r.ads, 0);
+    const totBeforeAds = demoSeries.reduce(
+      (s, r) => s + (r.omzet - r.admin_fee - r.hpp),
+      0
+    );
+    const grossMarginBeforeAds = totOmzet > 0 ? totBeforeAds / totOmzet : 0;
+
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      action_center: {
+        return_discrepancies: { count: 3, items: [] },
+        negative_settlements: { count: 2, total_minus: -185000, items: [] },
+        konveksi_due: { count: 1, total_remaining: 4500000, items: [] },
+        low_stock_critical: { count: 4, items: [] },
+      },
+      trend: {
+        start_date: demoSeries[0].date,
+        end_date: demoSeries[demoSeries.length - 1].date,
+        series: isOwner ? demoSeries : [],
+      },
+      true_roas: isOwner
+        ? {
+            omzet: totOmzet,
+            total_ads: totAds,
+            actual_roas: totAds > 0 ? Number((totOmzet / totAds).toFixed(2)) : 0,
+            margin_before_ads_pct: Number((grossMarginBeforeAds * 100).toFixed(1)),
+            break_even_roas:
+              grossMarginBeforeAds > 0
+                ? Number((1 / grossMarginBeforeAds).toFixed(2))
+                : 0,
+            net_profit_real: totBeforeAds - totAds,
+            is_profitable_ads:
+              totAds === 0 ||
+              (grossMarginBeforeAds > 0 && totOmzet / totAds >= 1 / grossMarginBeforeAds),
+          }
+        : null,
+    });
+  }
+
+  let trendOrdersQuery = supabase
+    .from('orders')
+    .select('order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name')
+    .neq('status', 'cancelled')
+    .gte('order_date', trendStart)
+    .lte('order_date', endDate)
+    .limit(5000);
+  if (hasStoreFilter) {
+    trendOrdersQuery = trendOrdersQuery.eq('store_name', storeFilter);
+  }
+
+  let trendAdsQuery = supabase
+    .from('ad_spends')
+    .select('ad_date, spend_amount, store_name')
+    .gte('ad_date', trendStart)
+    .lte('ad_date', endDate)
+    .limit(2000);
+  if (hasStoreFilter) {
+    trendAdsQuery = trendAdsQuery.eq('store_name', storeFilter);
+  }
+
+  const [
+    unscannedReturnsRes,
+    negSettlementRes,
+    konveksiDueRes,
+    lowStockRes,
+    trendOrdersRes,
+    trendAdsRes,
+    trendHostRes,
+  ] = await Promise.all([
+    supabase
+      .from('returns')
+      .select(
+        'id, order_no, return_tracking_no, channel, marketplace_status, refund_amount, created_at'
+      )
+      .eq('arrival_status', 'belum_datang')
+      .order('created_at', { ascending: false })
+      .limit(400),
+    supabase
+      .from('settlement_items')
+      .select('id, order_no, channel, store_name, settlement_amount, reason_detail, transaction_date')
+      .eq('needs_action', true)
+      .in('action_status', ['open', 'investigating'])
+      .order('settlement_amount', { ascending: true })
+      .limit(200),
+    supabase
+      .from('konveksi_purchases')
+      .select('id, po_number, supplier_name, due_date, remaining_amount, payment_status')
+      .in('payment_status', ['unpaid', 'partial'])
+      .not('due_date', 'is', null)
+      .lte('due_date', dueSoonLimit)
+      .order('due_date', { ascending: true })
+      .limit(50),
+    supabase.from('v_low_stock_alerts').select('*').limit(15),
+    isOwner ? trendOrdersQuery : Promise.resolve({ data: [], error: null }),
+    isOwner ? trendAdsQuery : Promise.resolve({ data: [], error: null }),
+    isOwner && !hasStoreFilter
+      ? supabase
+          .from('hosts_affiliates')
+          .select('session_date, base_fee, commission_amount')
+          .gte('session_date', trendStart)
+          .lte('session_date', endDate)
+          .limit(500)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  // 1. Selisih Klaim Retur (marketplace klaim selesai / hilang-rusak tapi belum discan fisik kantor)
+  const rawReturns = (unscannedReturnsRes.data ?? []) as Array<Record<string, unknown>>;
+  const discrepancies = rawReturns.filter((r) => {
+    const st = String(r.marketplace_status || '').toLowerCase();
+    return (
+      st.includes('selesai dikirim ke penjual') ||
+      st.includes('pengiriman pengembalian barang selesai') ||
+      st === 'completed' ||
+      st.includes('hilang') ||
+      st.includes('rusak')
+    );
+  });
+
+  // 2. Pesanan Minus belum di-take action (graceful if settlement table empty)
+  const negRows = (negSettlementRes.error ? [] : negSettlementRes.data ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const negTotal = negRows.reduce((s, r) => s + Number(r.settlement_amount || 0), 0);
+
+  // 3. Hutang Konveksi jatuh tempo <= 3 hari / lewat jatuh tempo
+  const konvRows = (konveksiDueRes.error ? [] : konveksiDueRes.data ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const konvTotal = konvRows.reduce((s, r) => s + Number(r.remaining_amount || 0), 0);
+
+  // 4. Stok kritis
+  const lowRows = (lowStockRes.data ?? []) as Array<Record<string, unknown>>;
+
+  // 5. Grafik Tren Harian + True ROAS & Break-Even ROAS (khusus Owner)
+  const dailyMap = new Map<
+    string,
+    {
+      date: string;
+      omzet: number;
+      admin_fee: number;
+      hpp: number;
+      ads: number;
+      host: number;
+      profit_bersih: number;
+    }
+  >();
+
+  // Isi seluruh tanggal agar grafik tidak bolong
+  let cursor = trendStart;
+  let guard = 0;
+  while (cursor <= endDate && guard < 62) {
+    dailyMap.set(cursor, {
+      date: cursor,
+      omzet: 0,
+      admin_fee: 0,
+      hpp: 0,
+      ads: 0,
+      host: 0,
+      profit_bersih: 0,
+    });
+    cursor = shiftDateYmd(cursor, 1);
+    guard += 1;
+  }
+
+  for (const o of (trendOrdersRes.data ?? []) as Array<Record<string, unknown>>) {
+    const d = String(o.order_date || '').slice(0, 10);
+    const slot = dailyMap.get(d);
+    if (!slot) continue;
+    slot.omzet += Number(o.gross_amount || 0);
+    slot.admin_fee += Number(o.admin_fee || 0);
+    slot.hpp += Number(o.total_hpp || 0);
+  }
+  for (const a of (trendAdsRes.data ?? []) as Array<Record<string, unknown>>) {
+    const d = String(a.ad_date || '').slice(0, 10);
+    const slot = dailyMap.get(d);
+    if (!slot) continue;
+    slot.ads += Number(a.spend_amount || 0);
+  }
+  for (const h of (trendHostRes.data ?? []) as Array<Record<string, unknown>>) {
+    const d = String(h.session_date || '').slice(0, 10);
+    const slot = dailyMap.get(d);
+    if (!slot) continue;
+    slot.host += Number(h.base_fee || 0) + Number(h.commission_amount || 0);
+  }
+
+  const series = Array.from(dailyMap.values()).map((s) => ({
+    date: s.date,
+    omzet: Math.round(s.omzet),
+    admin_fee: Math.round(s.admin_fee),
+    hpp: Math.round(s.hpp),
+    ads: Math.round(s.ads),
+    profit_bersih: Math.round(s.omzet - s.admin_fee - s.hpp - s.ads - s.host),
+  }));
+
+  const sumOmzet = series.reduce((s, r) => s + r.omzet, 0);
+  const sumAds = series.reduce((s, r) => s + r.ads, 0);
+  const sumAdmin = series.reduce((s, r) => s + r.admin_fee, 0);
+  const sumHpp = series.reduce((s, r) => s + r.hpp, 0);
+  const sumHost = Array.from(dailyMap.values()).reduce((s, r) => s + r.host, 0);
+  const profitBeforeAds = sumOmzet - sumAdmin - sumHpp - sumHost;
+  const marginBeforeAds = sumOmzet > 0 ? profitBeforeAds / sumOmzet : 0;
+  const actualRoas = sumAds > 0 ? sumOmzet / sumAds : 0;
+  const breakEvenRoas = marginBeforeAds > 0 ? 1 / marginBeforeAds : 0;
+
+  return NextResponse.json({
+    ok: true,
+    is_demo: false,
+    action_center: {
+      return_discrepancies: {
+        count: discrepancies.length,
+        items: discrepancies.slice(0, 5).map((r) => ({
+          id: r.id,
+          order_no: r.order_no,
+          tracking_no: r.return_tracking_no,
+          channel: r.channel,
+          marketplace_status: r.marketplace_status,
+          refund_amount: Number(r.refund_amount || 0),
+        })),
+      },
+      negative_settlements: {
+        count: negRows.length,
+        total_minus: Math.round(negTotal),
+        items: negRows.slice(0, 5).map((r) => ({
+          id: r.id,
+          order_no: r.order_no,
+          channel: r.channel,
+          store_name: r.store_name,
+          settlement_amount: Number(r.settlement_amount || 0),
+          reason_detail: r.reason_detail,
+        })),
+      },
+      konveksi_due: {
+        count: konvRows.length,
+        total_remaining: Math.round(konvTotal),
+        items: konvRows.slice(0, 5).map((r) => ({
+          id: r.id,
+          po_number: r.po_number,
+          supplier_name: r.supplier_name,
+          due_date: r.due_date,
+          remaining_amount: Number(r.remaining_amount || 0),
+          is_overdue: String(r.due_date || '') < today,
+        })),
+      },
+      low_stock_critical: {
+        count: lowRows.length,
+        items: lowRows.slice(0, 5).map((r) => ({
+          sku: r.sku,
+          product_name: r.product_name,
+          color: r.color,
+          size: r.size,
+          stock_qty: Number(r.stock_qty || 0),
+          min_stock_alert: Number(r.min_stock_alert || 5),
+        })),
+      },
+    },
+    trend: {
+      start_date: trendStart,
+      end_date: endDate,
+      series: isOwner ? series : [],
+    },
+    true_roas: isOwner
+      ? {
+          omzet: sumOmzet,
+          total_ads: sumAds,
+          actual_roas: Number(actualRoas.toFixed(2)),
+          margin_before_ads_pct: Number((marginBeforeAds * 100).toFixed(1)),
+          break_even_roas: Number(breakEvenRoas.toFixed(2)),
+          net_profit_real: Math.round(profitBeforeAds - sumAds),
+          is_profitable_ads:
+            sumAds === 0 || (breakEvenRoas > 0 && actualRoas >= breakEvenRoas),
+        }
+      : null,
+  });
+}

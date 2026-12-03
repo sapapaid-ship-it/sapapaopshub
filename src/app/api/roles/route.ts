@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requirePermission } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import {
   ALL_PERMISSIONS,
   getAllRoles,
@@ -97,6 +98,14 @@ export async function POST(req: NextRequest) {
   }
 
   invalidateRolesCache();
+  await logActivity(auth.user, {
+    module: 'roles',
+    action: 'create_role',
+    target_id: slug,
+    summary: `Buat role baru "${label}" (${permissions.length} hak akses)`,
+    metadata: { slug, permissions },
+  });
+
   return NextResponse.json({
     ok: true,
     slug,
@@ -176,6 +185,13 @@ export async function PATCH(req: NextRequest) {
   }
 
   invalidateRolesCache();
+  await logActivity(auth.user, {
+    module: 'roles',
+    action: 'update_role',
+    target_id: slug,
+    summary: `Ubah hak akses role "${updates.label || slug}"`,
+    metadata: { slug, permissions: updates.permissions },
+  });
   return NextResponse.json({
     ok: true,
     message: `Hak akses role "${updates.label || slug}" berhasil disimpan!`,

@@ -12,10 +12,14 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
+  Sparkles,
+  ClipboardCheck,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import TablePagination from '@/components/TablePagination';
+import SmartRestockTab from '@/components/SmartRestockTab';
+import StockOpnameTab from '@/components/StockOpnameTab';
 import {
   InventoryMovementRow,
   ProductVariantWithProduct,
@@ -32,6 +36,7 @@ type StockSortKey =
   | 'stock_qty';
 
 export default function StokPage() {
+  const [activeTab, setActiveTab] = useState<'list' | 'restock' | 'opname'>('list');
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
   const [role, setRole] = useState<UserRole>('admin_cs');
@@ -236,7 +241,7 @@ export default function StokPage() {
           </p>
         </div>
 
-        {canEditStock && (
+        {canEditStock && activeTab === 'list' && (
           <div className="flex flex-wrap gap-2">
             <button
               onClick={() =>
@@ -259,6 +264,59 @@ export default function StokPage() {
           </div>
         )}
       </div>
+
+      {/* Tabs Stok: Daftar Stok | Smart Restock PO | Stock Opname */}
+      {canEditStock && (
+        <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab('list')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'list'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Boxes className="w-4 h-4" />
+            Daftar Stok &amp; Mutasi ({variants.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('restock')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'restock'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            Smart Restock &amp; PO Konveksi
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('opname')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'opname'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <ClipboardCheck className="w-4 h-4" />
+            Stock Opname Gudang
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'restock' && canEditStock ? (
+        <SmartRestockTab />
+      ) : activeTab === 'opname' && canEditStock ? (
+        <StockOpnameTab
+          variants={variants}
+          isOwner={isOwner}
+          onStockUpdated={loadStock}
+        />
+      ) : (
+        <div className="space-y-6">
 
       {feedback && (
         <div
@@ -720,6 +778,8 @@ export default function StokPage() {
           </table>
         </div>
       </div>
+      )}
+        </div>
       )}
     </div>
   );

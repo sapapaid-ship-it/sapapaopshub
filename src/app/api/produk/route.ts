@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 
 export async function GET() {
@@ -388,6 +389,14 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
+    await logActivity(auth.user, {
+      module: 'produk',
+      action: 'bulk_set',
+      target_id: `${ids.length} SKU`,
+      summary: `Edit massal seragam pada ${ids.length} SKU (${[...Object.keys(updatePayload).filter((k) => k !== 'updated_at'), ...(cleanCategory ? ['category'] : [])].join(', ')})`,
+      metadata: { count: ids.length, fields: updatePayload, category: cleanCategory || null },
+    });
+
     return NextResponse.json({
       ok: true,
       updated_count: ids.length,
@@ -532,6 +541,14 @@ export async function PATCH(req: NextRequest) {
         );
       }
     }
+
+    await logActivity(auth.user, {
+      module: 'produk',
+      action: 'bulk_rows',
+      target_id: `${updatedCount} SKU`,
+      summary: `Edit massal per-baris / Excel pada ${updatedCount} SKU`,
+      metadata: { updated_count: updatedCount, not_found_count: notFoundSkus.length },
+    });
 
     return NextResponse.json({
       ok: true,

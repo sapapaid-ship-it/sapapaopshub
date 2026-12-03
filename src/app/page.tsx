@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
+import DashboardInsightsPanel from '@/components/DashboardInsightsPanel';
 import {
   AlertTriangle,
   ArrowRight,
@@ -336,6 +337,13 @@ export default function DashboardPage() {
           />
         </div>
       </div>
+
+      {/* Action Center (Radar Masalah) + Grafik Tren Harian & True ROAS */}
+      <DashboardInsightsPanel
+        startDate={startDate}
+        endDate={endDate}
+        store={selectedStore}
+      />
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { hashPassword, requirePermission } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { getAllRoles } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { AppUserRow, UserRole } from '@/lib/types';
@@ -127,6 +128,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 400 });
   }
 
+  await logActivity(auth.user, {
+    module: 'users',
+    action: 'create_user',
+    target_id: username,
+    summary: `Tambah anggota tim "${fullName}" (@${username}) dengan role ${role}`,
+    metadata: { username, role },
+  });
+
   return NextResponse.json({
     ok: true,
     message: `Akun "${username}" berhasil dibuat.`,
@@ -197,6 +206,14 @@ export async function PATCH(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+
+  await logActivity(auth.user, {
+    module: 'users',
+    action: 'update_user',
+    target_id: String(body.id),
+    summary: `Perbarui akun user #${body.id} (${Object.keys(updates).filter((k) => k !== 'password_hash').join(', ') || 'reset password'})`,
+    metadata: { user_id: body.id, role: updates.role, is_active: updates.is_active },
+  });
 
   return NextResponse.json({
     ok: true,

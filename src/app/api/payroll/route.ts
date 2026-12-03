@@ -1,0 +1,261 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requireRole } from '@/lib/auth';
+import { getTodayDateWIB } from '@/lib/format';
+
+export interface EmployeePayrollRow {
+  employee_name: string;
+  username: string | null;
+  role: string;
+  hadir_days: number;
+  terlambat_days: number;
+  izin_days: number;
+  sakit_days: number;
+  total_attendance_days: number;
+  scanned_shipments_count: number;
+  scanned_returns_count: number;
+}
+
+export interface HostPayoutSummaryRow {
+  name: string;
+  handle: string | null;
+  role: 'host_live' | 'affiliate';
+  sessions_count: number;
+  total_hours: number;
+  total_content: number;
+  total_sales: number;
+  total_base_fee: number;
+  total_commission: number;
+  total_payout: number;
+  unpaid_amount: number;
+}
+
+export async function GET(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'absensi');
+  if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
+
+  const today = getTodayDateWIB();
+  const { searchParams } = new URL(req.url);
+  const monthParam = (searchParams.get('month') || today.slice(0, 7)).trim();
+  const month = /^\d{4}-\d{2}$/.test(monthParam) ? monthParam : today.slice(0, 7);
+
+  const [yStr, mStr] = month.split('-');
+  const lastDayNum = new Date(Date.UTC(Number(yStr), Number(mStr), 0)).getUTCDate();
+  const startDate = `${month}-01`;
+  const endDate = `${month}-${String(lastDayNum).padStart(2, '0')}`;
+  const startIsoWib = `${startDate}T00:00:00+07:00`;
+  const endIsoWib = `${endDate}T23:59:59.999+07:00`;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      month,
+      is_owner: isOwner,
+      employees: [
+        {
+          employee_name: 'Admin Gudang',
+          username: 'gudang',
+          role: 'admin_gudang',
+          hadir_days: 22,
+          terlambat_days: 1,
+          izin_days: 0,
+          sakit_days: 1,
+          total_attendance_days: 23,
+          scanned_shipments_count: 840,
+          scanned_returns_count: 34,
+        },
+        {
+          employee_name: 'Admin CS',
+          username: 'cs',
+          role: 'admin_cs',
+          hadir_days: 24,
+          terlambat_days: 0,
+          izin_days: 0,
+          sakit_days: 0,
+          total_attendance_days: 24,
+          scanned_shipments_count: 112,
+          scanned_returns_count: 10,
+        },
+      ],
+      hosts: isOwner
+        ? [
+            {
+              name: 'Host Rara',
+              handle: '@rara.live',
+              role: 'host_live',
+              sessions_count: 18,
+              total_hours: 54,
+              total_content: 12,
+              total_sales: 45_000_000,
+              total_base_fee: 2_700_000,
+              total_commission: 1_350_000,
+              total_payout: 4_050_000,
+              unpaid_amount: 1_200_000,
+            },
+          ]
+        : [],
+    });
+  }
+
+  const [usersRes, attRes, shipRes, retRes, hostRes] = await Promise.all([
+    supabase
+      .from('app_users')
+      .select('username, full_name, role, is_active')
+      .eq('is_active', true),
+    supabase
+      .from('attendance')
+      .select('employee_name, role, attendance_date, shift_status')
+      .gte('attendance_date', startDate)
+      .lte('attendance_date', endDate)
+      .limit(2000),
+    supabase
+      .from('shipments')
+      .select('scanned_by')
+      .gte('shipped_at', startIsoWib)
+      .lte('shipped_at', endIsoWib)
+      .limit(10000),
+    supabase
+      .from('returns')
+      .select('received_by')
+      .eq('arrival_status', 'sudah_datang')
+      .gte('arrived_at', startIsoWib)
+      .lte('arrived_at', endIsoWib)
+      .limit(5000),
+    isOwner
+      ? supabase
+          .from('hosts_affiliates')
+          .select(
+            'name, handle, role, session_hours, content_uploaded_count, base_fee, sales_generated, commission_amount, status'
+          )
+          .gte('session_date', startDate)
+          .lte('session_date', endDate)
+          .limit(1000)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  const empMap = new Map<string, EmployeePayrollRow>();
+  const ensureEmp = (name: string, role = 'staff', username: string | null = null) => {
+    const clean = (name || '').trim();
+    if (!clean) return null;
+    const key = clean.toLowerCase();
+    let row = empMap.get(key);
+    if (!row) {
+      row = {
+        employee_name: clean,
+        username,
+        role,
+        hadir_days: 0,
+        terlambat_days: 0,
+        izin_days: 0,
+        sakit_days: 0,
+        total_attendance_days: 0,
+        scanned_shipments_count: 0,
+        scanned_returns_count: 0,
+      };
+      empMap.set(key, row);
+    } else {
+      if (username && !row.username) row.username = username;
+      if (role && row.role === 'staff') row.role = role;
+    }
+    return row;
+  };
+
+  for (const u of (usersRes.data ?? []) as Array<{
+    username: string;
+    full_name: string;
+    role: string;
+  }>) {
+    ensureEmp(u.full_name || u.username, u.role, u.username);
+  }
+
+  for (const a of (attRes.data ?? []) as Array<{
+    employee_name: string;
+    role: string;
+    shift_status: string;
+  }>) {
+    const row = ensureEmp(a.employee_name, a.role);
+    if (!row) continue;
+    if (a.shift_status === 'hadir') {
+      row.hadir_days += 1;
+      row.total_attendance_days += 1;
+    } else if (a.shift_status === 'terlambat') {
+      row.terlambat_days += 1;
+      row.total_attendance_days += 1;
+    } else if (a.shift_status === 'izin') {
+      row.izin_days += 1;
+    } else if (a.shift_status === 'sakit') {
+      row.sakit_days += 1;
+    }
+  }
+
+  for (const s of (shipRes.data ?? []) as Array<{ scanned_by: string | null }>) {
+    if (!s.scanned_by) continue;
+    const row = ensureEmp(s.scanned_by, 'admin_gudang');
+    if (row) row.scanned_shipments_count += 1;
+  }
+
+  for (const r of (retRes.data ?? []) as Array<{ received_by: string | null }>) {
+    if (!r.received_by) continue;
+    const row = ensureEmp(r.received_by, 'admin_gudang');
+    if (row) row.scanned_returns_count += 1;
+  }
+
+  const employees = Array.from(empMap.values()).sort(
+    (a, b) =>
+      b.scanned_shipments_count - a.scanned_shipments_count ||
+      b.total_attendance_days - a.total_attendance_days ||
+      a.employee_name.localeCompare(b.employee_name, 'id')
+  );
+
+  // Agregasi Host Live & Affiliate bulanan
+  const hostMap = new Map<string, HostPayoutSummaryRow>();
+  for (const h of (hostRes.data ?? []) as Array<Record<string, unknown>>) {
+    const name = String(h.name || '-').trim();
+    const role = (h.role === 'affiliate' ? 'affiliate' : 'host_live') as
+      | 'host_live'
+      | 'affiliate';
+    const key = `${name.toLowerCase()}|${role}`;
+    const cur = hostMap.get(key) ?? {
+      name,
+      handle: h.handle ? String(h.handle) : null,
+      role,
+      sessions_count: 0,
+      total_hours: 0,
+      total_content: 0,
+      total_sales: 0,
+      total_base_fee: 0,
+      total_commission: 0,
+      total_payout: 0,
+      unpaid_amount: 0,
+    };
+    const baseFee = Number(h.base_fee || 0);
+    const comm = Number(h.commission_amount || 0);
+    cur.sessions_count += 1;
+    cur.total_hours += Number(h.session_hours || 0);
+    cur.total_content += Number(h.content_uploaded_count || 0);
+    cur.total_sales += Number(h.sales_generated || 0);
+    cur.total_base_fee += baseFee;
+    cur.total_commission += comm;
+    cur.total_payout += baseFee + comm;
+    if (h.status !== 'paid') {
+      cur.unpaid_amount += baseFee + comm;
+    }
+    hostMap.set(key, cur);
+  }
+
+  const hosts = Array.from(hostMap.values()).sort(
+    (a, b) => b.total_payout - a.total_payout
+  );
+
+  return NextResponse.json({
+    ok: true,
+    is_demo: false,
+    month,
+    is_owner: isOwner,
+    employees,
+    hosts,
+  });
+}
