@@ -32,6 +32,7 @@ import {
 } from '@/lib/courier-detector';
 import {
   ParsedReturnRow,
+  ParseReturnResult,
   parseMarketplaceReturnsFile,
 } from '@/lib/marketplace-parser';
 import {
@@ -196,6 +197,30 @@ function isOverdue7Days(createdAt: string, arrivalStatus: ArrivalStatus): boolea
   return Date.now() - createdMs > 7 * 24 * 60 * 60 * 1000;
 }
 
+function isMarketplaceClaimedDelivered(r: ReturnRow): boolean {
+  if (r.arrival_status !== 'belum_datang') return false;
+  const st = (r.marketplace_status || '').toLowerCase();
+  return (
+    st.includes('selesai dikirim ke penjual') ||
+    st.includes('pengiriman pengembalian barang selesai') ||
+    st === 'completed'
+  );
+}
+
+function isMarketplaceLostOrDamaged(r: ReturnRow): boolean {
+  const st = (r.marketplace_status || '').toLowerCase();
+  return st.includes('hilang') || st.includes('rusak');
+}
+
+interface ReturnScanLogItem {
+  id: string;
+  tracking_no: string;
+  courier: string;
+  status: 'matched' | 'recorded_unmatched' | 'duplicate' | 'error';
+  message: string;
+  time: string;
+}
+
 export default function ResiPage() {
   const [tab, setTab] = useState<'shipments' | 'returns'>('shipments');
   const [shipments, setShipments] = useState<ShipmentRow[]>([]);
@@ -248,13 +273,19 @@ export default function ResiPage() {
   const [onlyPinned, setOnlyPinned] = useState(false);
   const [searchShipment, setSearchShipment] = useState('');
 
-  // Scan Kedatangan Retur & Upload Retur Marketplace
+  // Scan Kedatangan Retur & Upload Retur Marketplace (Mingguan vs Scan Harian Kantor)
+  const returnScanInputRef = useRef<HTMLInputElement>(null);
+  const [returnScanMode, setReturnScanMode] = useState<'single' | 'bulk'>('single');
   const [returnScanNo, setReturnScanNo] = useState('');
+  const [returnBulkScanText, setReturnBulkScanText] = useState('');
+  const [scanningReturn, setScanningReturn] = useState(false);
+  const [returnScanLogs, setReturnScanLogs] = useState<ReturnScanLogItem[]>([]);
   const [receivedBy, setReceivedBy] = useState('Admin Gudang');
   const [showAddReturn, setShowAddReturn] = useState(false);
   const [showUploadReturns, setShowUploadReturns] = useState(false);
   const [uploadRetChannel, setUploadRetChannel] = useState<Channel>('shopee');
   const [uploadRetFileName, setUploadRetFileName] = useState('');
+  const [uploadRetMeta, setUploadRetMeta] = useState<Omit<ParseReturnResult, 'rows'> | null>(null);
   const [uploadRetRows, setUploadRetRows] = useState<ParsedReturnRow[]>([]);
   const [uploadRetPaste, setUploadRetPaste] = useState('');
   const [uploadingReturns, setUploadingReturns] = useState(false);
@@ -272,6 +303,9 @@ export default function ResiPage() {
   // Filter Retur
   const [filterArrival, setFilterArrival] = useState<string>('all');
   const [filterStatus, setFilterStatus] = useState<string>('all');
+  const [filterReturnKind, setFilterReturnKind] = useState<string>('all');
+  const [filterReturnChannel, setFilterReturnChannel] = useState<string>('all');
+  const [onlyDiscrepancy, setOnlyDiscrepancy] = useState(false);
   const [searchReturn, setSearchReturn] = useState('');
   const [userPerms, setUserPerms] = useState<string[]>([]);
   const [bulkReport, setBulkReport] = useState<BulkValidationReport | null>(null);
@@ -916,24 +950,232 @@ export default function ResiPage() {
     }
   }
 
+  async function processOfficeReturnScan(trackingNos: string[]) {
+    const cleanList = Array.from(
+      new Set(
+        trackingNos
+          .map((t) => t.trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    if (cleanList.length === 0) return;
+
+    setScanningReturn(true);
+    setFeedback(null);
+    const nowTime = new Date().toLocaleTimeString('id-ID');
+
+    try {
+      if (isDemo) {
+        const logs: ReturnScanLogItem[] = [];
+        let hasDup = false;
+        const nowIso = new Date().toISOString();
+        const newlyAdded: ReturnRow[] = [];
+
+        setReturns((prev) => {
+          const next = [...prev];
+          for (const tn of cleanList) {
+            const idx = next.findIndex(
+              (r) =>
+                (r.return_tracking_no ?? '').toUpperCase() === tn ||
+                (r.original_tracking_no ?? '').toUpperCase() === tn
+            );
+            if (idx >= 0) {
+              const cur = next[idx];
+              if (cur.arrival_status === 'sudah_datang' && cur.office_scanned !== false) {
+                hasDup = true;
+                logs.push({
+                  id: `${Date.now()}-${Math.random()}`,
+                  tracking_no: tn,
+                  courier: cur.courier || detectCourier(tn),
+                  status: 'duplicate',
+                  message: `DUPLIKAT SCAN! Resi ${tn} sudah pernah discan di kantor.`,
+                  time: nowTime,
+                });
+              } else {
+                next[idx] = {
+                  ...cur,
+                  arrival_status: 'sudah_datang',
+                  arrived_at: nowIso,
+                  received_by: receivedBy,
+                  office_scanned: true,
+                  office_scanned_at: nowIso,
+                };
+                logs.push({
+                  id: `${Date.now()}-${Math.random()}`,
+                  tracking_no: tn,
+                  courier: cur.courier || detectCourier(tn),
+                  status: 'matched',
+                  message: `VALID SCAN KANTOR! ${tn} (Order ${cur.order_no}) diterima.`,
+                  time: nowTime,
+                });
+              }
+            } else {
+              const addedRow: ReturnRow = {
+                id: `ret-scan-${Date.now()}-${Math.random()}`,
+                return_no: `RET-SCAN-${tn.slice(-6)}`,
+                order_no: `SCAN-${tn.slice(-8)}`,
+                channel: uploadRetChannel,
+                variant_id: null,
+                sku: 'MENUNGGU-DATA-MP',
+                qty: 1,
+                reason: 'Scan fisik harian kantor (menunggu data mingguan marketplace)',
+                status: 'pending',
+                refund_amount: 0,
+                validated_by: null,
+                validated_at: null,
+                notes: 'Scan kantor sebelum file mingguan diupload',
+                return_tracking_no: tn,
+                original_tracking_no: null,
+                courier: detectCourier(tn),
+                arrival_status: 'sudah_datang',
+                arrived_at: nowIso,
+                received_by: receivedBy,
+                return_kind: 'unmatched_scan',
+                marketplace_status: 'Menunggu Upload Mingguan Marketplace',
+                office_scanned: true,
+                office_scanned_at: nowIso,
+                source_format: 'office_daily_scan',
+                created_at: nowIso,
+              };
+              newlyAdded.push(addedRow);
+              logs.push({
+                id: `${Date.now()}-${Math.random()}`,
+                tracking_no: tn,
+                courier: detectCourier(tn),
+                status: 'recorded_unmatched',
+                message: `TERCATAT SCAN KANTOR! Resi ${tn} disimpan tunggu file mingguan.`,
+                time: nowTime,
+              });
+            }
+          }
+          return [...newlyAdded, ...next];
+        });
+
+        setReturnScanLogs((prev) => [...logs, ...prev].slice(0, 60));
+        playBeep(hasDup ? 'duplicate' : 'retur', soundEnabled);
+        setFeedback({
+          type: hasDup ? 'error' : 'success',
+          text:
+            logs.length === 1
+              ? logs[0].message
+              : `Mode Demo: ${logs.length} resi retur selesai discan harian di kantor.`,
+        });
+        return;
+      }
+
+      const res = await fetch('/api/resi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'scan_return_arrival',
+          tracking_nos: cleanList,
+          received_by: receivedBy,
+          channel: uploadRetChannel,
+        }),
+      });
+      const json = await res.json();
+      if (!json.ok) {
+        playBeep('error', soundEnabled);
+        setFeedback({
+          type: 'error',
+          text: json.error || 'Gagal memproses scan kedatangan retur.',
+        });
+        return;
+      }
+
+      const apiResults = Array.isArray(json.results)
+        ? (json.results as Array<{
+            tracking_no: string;
+            courier: string;
+            status: 'matched' | 'recorded_unmatched' | 'duplicate' | 'error';
+            message: string;
+          }>)
+        : [];
+
+      const newLogs: ReturnScanLogItem[] = apiResults.map((r) => ({
+        id: `${Date.now()}-${Math.random()}`,
+        tracking_no: r.tracking_no,
+        courier: r.courier,
+        status: r.status,
+        message: r.message,
+        time: nowTime,
+      }));
+      setReturnScanLogs((prev) => [...newLogs, ...prev].slice(0, 80));
+
+      const hasError = apiResults.some((r) => r.status === 'error');
+      const hasDup = apiResults.some((r) => r.status === 'duplicate');
+      if (hasError) {
+        playBeep('error', soundEnabled);
+      } else if (hasDup && apiResults.length === 1) {
+        playBeep('duplicate', soundEnabled);
+      } else {
+        playBeep('retur', soundEnabled);
+      }
+
+      setFeedback({
+        type: hasError || (hasDup && apiResults.length === 1) ? 'error' : 'success',
+        text: json.message || 'Scan kedatangan retur berhasil diproses.',
+      });
+      loadResi();
+    } catch {
+      playBeep('error', soundEnabled);
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server scan retur.' });
+    } finally {
+      setScanningReturn(false);
+    }
+  }
+
   async function handleScanReturnArrival(e: React.FormEvent) {
     e.preventDefault();
     const tracking = returnScanNo.trim().toUpperCase();
     if (!tracking) return;
     setReturnScanNo('');
-    await processRapidBatch([tracking]);
+    await processOfficeReturnScan([tracking]);
+    returnScanInputRef.current?.focus();
+  }
+
+  async function handleBulkReturnScan(e: React.FormEvent) {
+    e.preventDefault();
+    const list = returnBulkScanText
+      .split(/[\r\n,;\t|]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (list.length === 0) return;
+    await processOfficeReturnScan(list);
+    setReturnBulkScanText('');
   }
 
   async function handleReturnFileSelect(file: File) {
     setFeedback(null);
     setUploadRetFileName(file.name);
-    const buffer = await file.arrayBuffer();
-    const parsed = parseMarketplaceReturnsFile(buffer, uploadRetChannel);
-    setUploadRetRows(parsed.rows);
-    if (parsed.rows.length === 0) {
+    try {
+      const buffer = await file.arrayBuffer();
+      const parsed = parseMarketplaceReturnsFile(buffer, uploadRetChannel);
+      if (parsed.detectedChannel !== 'unknown') {
+        setUploadRetChannel(parsed.detectedChannel);
+      }
+      setUploadRetMeta({
+        detectedChannel: parsed.detectedChannel,
+        detectedFormat: parsed.detectedFormat,
+        formatLabel: parsed.formatLabel,
+        totalRawRows: parsed.totalRawRows,
+        groupedParcels: parsed.groupedParcels,
+        skippedNonPhysical: parsed.skippedNonPhysical,
+        skippedNoTracking: parsed.skippedNoTracking,
+      });
+      setUploadRetRows(parsed.rows);
+      if (parsed.rows.length === 0) {
+        setFeedback({
+          type: 'error',
+          text: 'Tidak ditemukan resi retur/gagal kirim fisik pada file tersebut. Pastikan file berasal dari Shopee atau TikTok Shop.',
+        });
+      }
+    } catch {
+      setUploadRetMeta(null);
+      setUploadRetRows([]);
       setFeedback({
         type: 'error',
-        text: 'Tidak ditemukan kolom Resi Retur / No. Pesanan pada file tersebut. Anda juga bisa pakai mode Paste di bawah.',
+        text: `Gagal membaca file "${file.name}". Pastikan format .xlsx / .xls / .csv valid.`,
       });
     }
   }
@@ -952,6 +1194,8 @@ export default function ResiPage() {
         return_tracking_no: retTrack,
         order_no: cols[1] || `ORD-${retTrack.slice(-8)}`,
         channel: uploadRetChannel,
+        return_kind: 'customer_return',
+        source_format: 'manual',
         sku: (cols[2] || 'UNKNOWN').toUpperCase(),
         qty: 1,
         reason: cols[3] || 'Upload Resi Retur Marketplace',
@@ -969,7 +1213,7 @@ export default function ResiPage() {
     if (combined.length === 0) {
       setFeedback({
         type: 'error',
-        text: 'Upload file Excel/CSV retur atau tempel daftar resi retur terlebih dahulu.',
+        text: 'Upload file Excel/CSV retur/failed delivery atau tempel daftar resi terlebih dahulu.',
       });
       return;
     }
@@ -985,25 +1229,35 @@ export default function ResiPage() {
           channel: r.channel,
           variant_id: null,
           sku: r.sku,
+          item_summary: r.item_summary || null,
           qty: r.qty,
           reason: r.reason || null,
           status: 'pending',
           refund_amount: r.refund_amount,
+          compensation_amount: r.compensation_amount || 0,
           validated_by: null,
           validated_at: null,
-          notes: 'Mode Demo: Diimpor dari retur marketplace',
+          notes: 'Mode Demo: Data mingguan marketplace (menunggu scan fisik kantor)',
           original_tracking_no: r.original_tracking_no || null,
           return_tracking_no: r.return_tracking_no,
           courier: r.courier || detectCourier(r.return_tracking_no),
           arrival_status: 'belum_datang',
+          office_scanned: false,
+          return_kind: r.return_kind,
+          source_format: r.source_format,
+          marketplace_return_no: r.marketplace_return_no || null,
+          marketplace_status: r.marketplace_status || null,
+          marketplace_sub_status: r.marketplace_sub_status || null,
+          buyer_username: r.buyer_username || null,
           created_at: new Date().toISOString(),
         }));
         setReturns((prev) => [...added, ...prev]);
         setFeedback({
           type: 'success',
-          text: `Mode Demo: ${added.length} resi retur marketplace berhasil diimpor & siap di-scan saat paket datang!`,
+          text: `Mode Demo: ${added.length} paket dari data mingguan marketplace masuk daftar Belum Datang (wajib scan fisik kantor untuk status Diterima).`,
         });
         setUploadRetRows([]);
+        setUploadRetMeta(null);
         setUploadRetPaste('');
         setUploadRetFileName('');
         setShowUploadReturns(false);
@@ -1023,6 +1277,7 @@ export default function ResiPage() {
       if (json.ok) {
         setFeedback({ type: 'success', text: json.message });
         setUploadRetRows([]);
+        setUploadRetMeta(null);
         setUploadRetPaste('');
         setUploadRetFileName('');
         setShowUploadReturns(false);
@@ -1030,12 +1285,56 @@ export default function ResiPage() {
       } else {
         setFeedback({
           type: 'error',
-          text: json.error || 'Gagal mengimpor resi retur marketplace.',
+          text: json.error || 'Gagal mengimpor data mingguan marketplace.',
         });
       }
     } finally {
       setUploadingReturns(false);
     }
+  }
+
+  function handleExportReturnsExcel() {
+    const rows = filteredReturns.map((r) => ({
+      'Jenis':
+        r.return_kind === 'failed_delivery'
+          ? 'Pengiriman Gagal (RTS)'
+          : r.return_kind === 'unmatched_scan'
+            ? 'Scan Kantor (Tunggu Upload MP)'
+            : 'Pengembalian Pembeli',
+      'Channel': r.channel.toUpperCase(),
+      'Resi Retur / RTS': r.return_tracking_no || '-',
+      'Resi Pengiriman Awal': r.original_tracking_no || '-',
+      'No. Pesanan': r.order_no,
+      'No. Pengembalian MP': r.marketplace_return_no || '-',
+      'Kurir': r.courier || '-',
+      'SKU': r.sku,
+      'Rincian Barang': r.item_summary || r.sku,
+      'Qty': r.qty,
+      'Alasan': r.reason || '-',
+      'Nilai Refund': Number(r.refund_amount || 0),
+      'Kompensasi': Number(r.compensation_amount || 0),
+      'Status Marketplace': r.marketplace_status || '-',
+      'Sub-Status Marketplace': r.marketplace_sub_status || '-',
+      'Validasi Scan Kantor':
+        r.arrival_status === 'sudah_datang' && r.office_scanned !== false
+          ? 'SUDAH SCAN FISIK KANTOR'
+          : r.arrival_status === 'tidak_datang_klaim'
+            ? 'KLAIM HILANG / BANDING'
+            : 'BELUM SCAN FISIK KANTOR',
+      'Selisih Klaim (MP Selesai tapi Belum Scan)': isMarketplaceClaimedDelivered(r)
+        ? 'YA - AJUKAN KLAIM'
+        : 'TIDAK',
+      'Waktu Scan Kantor': r.office_scanned_at || r.arrived_at || '-',
+      'Penerima Kantor': r.received_by || '-',
+      'Approval Kondisi': r.status,
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Tracking Retur & Failed');
+    XLSX.writeFile(
+      wb,
+      `SAPAPA-Retur-Failed-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
   }
 
   async function handleCreateReturn(e: React.FormEvent) {
@@ -1229,16 +1528,40 @@ export default function ResiPage() {
     return true;
   });
 
+  const discrepancyCount = returns.filter((r) => isMarketplaceClaimedDelivered(r)).length;
+  const unmatchedOfficeScanCount = returns.filter(
+    (r) => r.return_kind === 'unmatched_scan'
+  ).length;
+  const belumScanKantorCount = returns.filter(
+    (r) => r.arrival_status === 'belum_datang'
+  ).length;
+  const siapValidasiCount = returns.filter(
+    (r) =>
+      r.arrival_status === 'sudah_datang' &&
+      r.office_scanned !== false &&
+      r.status === 'pending'
+  ).length;
+
   const filteredReturns = returns.filter((r) => {
+    if (onlyDiscrepancy && !isMarketplaceClaimedDelivered(r)) return false;
     if (filterArrival !== 'all' && r.arrival_status !== filterArrival) return false;
     if (filterStatus !== 'all' && r.status !== filterStatus) return false;
+    if (filterReturnChannel !== 'all' && r.channel !== filterReturnChannel) return false;
+    if (filterReturnKind !== 'all') {
+      const kind = r.return_kind || 'customer_return';
+      if (kind !== filterReturnKind) return false;
+    }
     if (searchReturn) {
       const q = searchReturn.toLowerCase();
       return (
         (r.return_tracking_no ?? '').toLowerCase().includes(q) ||
         (r.original_tracking_no ?? '').toLowerCase().includes(q) ||
+        (r.marketplace_return_no ?? '').toLowerCase().includes(q) ||
         r.order_no.toLowerCase().includes(q) ||
-        r.sku.toLowerCase().includes(q)
+        r.sku.toLowerCase().includes(q) ||
+        (r.item_summary ?? '').toLowerCase().includes(q) ||
+        (r.buyer_username ?? '').toLowerCase().includes(q) ||
+        (r.marketplace_status ?? '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -1843,8 +2166,8 @@ export default function ResiPage() {
                 >
                   <option value="all">Semua Status</option>
                   <option value="pending_scan">Belum Di-Scan / Pending</option>
-                  <option value="shipped">Dikirim</option>
-                  <option value="delivered">Selesai</option>
+                  <option value="shipped">Dikirim (Belum Cair)</option>
+                  <option value="delivered">Selesai (Uang Masuk)</option>
                   <option value="returned">Diretur (Pengembalian)</option>
                   <option value="cancelled">Dibatalkan</option>
                 </select>
@@ -2225,16 +2548,42 @@ export default function ResiPage() {
         </div>
       )}
 
-      {/* TAB 2: CEK KEDATANGAN RESI RETUR */}
+      {/* TAB 2: CEK KEDATANGAN RESI RETUR & PENGIRIMAN GAGAL */}
       {tab === 'returns' && (
         <div className="space-y-6">
+          {/* Aturan Alur Kerja: Upload Mingguan Marketplace vs Scan Fisik Harian Kantor */}
+          <div className="p-4 rounded-2xl bg-indigo-50/70 border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-indigo-900 uppercase tracking-wide">
+                Alur Validasi Retur &amp; Pengiriman Gagal (Shopee &amp; TikTok)
+              </div>
+              <p className="text-xs text-indigo-800 leading-relaxed">
+                <strong>1. Upload Mingguan Marketplace</strong> hanya mendaftarkan paket retur/gagal kirim ke daftar tunggu (status <strong>Belum Scan Kantor</strong>) &amp; tidak otomatis disetujui diterima.{' '}
+                <strong>2. Scan Fisik Harian Kantor</strong> adalah satu-satunya validasi status <strong>Diterima</strong> — paket yang discan sebelum file mingguan diupload akan otomatis direkonsiliasi.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleExportReturnsExcel}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Excel ({filteredReturns.length})
+            </button>
+          </div>
+
           {canWriteResi && (
             <div className="bg-white rounded-2xl p-5 border-2 border-emerald-200 shadow-xs space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <PackageCheck className="w-5 h-5 text-emerald-600" />
-                  Scan Kedatangan Paket Retur di Gudang
-                </h2>
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <PackageCheck className="w-5 h-5 text-emerald-600" />
+                    Scan Fisik Harian Kantor (Paket Retur &amp; Gagal Kirim Datang)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Scan setiap paket retur/failed delivery yang tiba hari ini (meskipun file mingguan marketplace belum diupload).
+                  </p>
+                </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -2245,7 +2594,7 @@ export default function ResiPage() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
                   >
                     <UploadCloud className="w-3.5 h-3.5" />
-                    Upload Resi Retur Marketplace
+                    Upload Mingguan Shopee / TikTok
                   </button>
                   <button
                     type="button"
@@ -2256,7 +2605,7 @@ export default function ResiPage() {
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    Catat Retur Manual
+                    Catat Manual
                   </button>
                 </div>
               </div>
@@ -2266,10 +2615,10 @@ export default function ResiPage() {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">
-                        Upload Excel / CSV atau Paste Resi Retur dari Marketplace
+                        Upload File Mingguan Marketplace (4 Format Auto-Deteksi)
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Impor daftar pengembalian dari Shopee / TikTok / Lazada — otomatis masuk daftar <strong>Belum Datang</strong> dan langsung sinkron saat paket fisik di-scan di gudang.
+                        Mendukung: <strong>Shopee Pengiriman Gagal (.xlsx)</strong>, <strong>Shopee Pengembalian (.xls/.xlsx)</strong>, <strong>TikTok Pengembalian (.csv)</strong>, dan <strong>TikTok Pengiriman Gagal (.csv)</strong>. Status diterima tetap menunggu hasil scan fisik kantor!
                       </p>
                     </div>
                     <select
@@ -2285,15 +2634,15 @@ export default function ResiPage() {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <label className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-slate-300 bg-white hover:bg-slate-50 cursor-pointer text-center">
-                      <UploadCloud className="w-6 h-6 text-slate-500 mb-1" />
+                    <label className="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-dashed border-indigo-300 bg-white hover:bg-indigo-50/40 cursor-pointer text-center">
+                      <UploadCloud className="w-6 h-6 text-indigo-500 mb-1" />
                       <span className="text-xs font-semibold text-slate-800">
                         {uploadRetFileName
-                          ? `${uploadRetFileName} (${uploadRetRows.length} resi retur)`
-                          : 'Klik untuk pilih file Excel / CSV Retur (.xlsx / .csv)'}
+                          ? `${uploadRetFileName} (${uploadRetRows.length} paket fisik)`
+                          : 'Klik untuk pilih file Excel / CSV (.xlsx, .xls, .csv)'}
                       </span>
                       <span className="text-[11px] text-slate-400 mt-0.5">
-                        Auto-deteksi kolom Resi Pengembalian, No. Pesanan, SKU &amp; Alasan
+                        Auto-deteksi Shopee/TikTok, gabung multi-item per resi, &amp; lewati Refund Only / Dibatalkan
                       </span>
                       <input
                         type="file"
@@ -2302,6 +2651,7 @@ export default function ResiPage() {
                         onChange={(e) => {
                           const f = e.target.files?.[0];
                           if (f) handleReturnFileSelect(f);
+                          e.target.value = '';
                         }}
                       />
                     </label>
@@ -2312,22 +2662,51 @@ export default function ResiPage() {
                         value={uploadRetPaste}
                         onChange={(e) => setUploadRetPaste(e.target.value)}
                         placeholder={
-                          'Atau paste langsung resi retur (1 per baris / dari Excel):\nRESI_RETUR | ID_PESANAN | SKU | ALASAN\nContoh: SPXRET00112233 | 261203ABCD | BARTON-L/XL-CREAM | Salah ukuran'
+                          'Atau paste langsung resi retur (1 per baris):\nRESI_RETUR | ID_PESANAN | SKU | ALASAN\nContoh: ID262435327741K | 261029UQ4G7PMU | WONDERFULL 81 | Produk tidak lengkap'
                         }
                         className="w-full h-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono"
                       />
                     </div>
                   </div>
 
+                  {uploadRetMeta && (
+                    <div className="p-3 rounded-xl bg-white border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-indigo-900">
+                          Terdeteksi: {uploadRetMeta.formatLabel}
+                        </div>
+                        <div className="text-slate-600">
+                          {uploadRetMeta.totalRawRows} baris mentah &rarr;{' '}
+                          <strong className="text-emerald-700">
+                            {uploadRetMeta.groupedParcels} paket fisik unik
+                          </strong>
+                          {uploadRetMeta.skippedNonPhysical > 0 && (
+                            <span className="ml-2 text-amber-700">
+                              ({uploadRetMeta.skippedNonPhysical} Refund Only / Dibatalkan dilewati)
+                            </span>
+                          )}
+                          {uploadRetMeta.skippedNoTracking > 0 && (
+                            <span className="ml-2 text-slate-500">
+                              ({uploadRetMeta.skippedNoTracking} tanpa resi dilewati)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 font-semibold text-[11px]">
+                        Status awal: Belum Scan Kantor (kecuali sudah discan harian)
+                      </span>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs text-slate-600">
-                      Siap impor:{' '}
+                      Siap impor &amp; rekonsiliasi:{' '}
                       <strong>
                         {uploadRetRows.length +
                           (uploadRetPaste.trim()
                             ? parseBulkReturnPaste(uploadRetPaste).length
                             : 0)}{' '}
-                        resi retur
+                        paket fisik
                       </strong>
                     </span>
                     <div className="flex gap-2">
@@ -2336,6 +2715,7 @@ export default function ResiPage() {
                         onClick={() => {
                           setShowUploadReturns(false);
                           setUploadRetRows([]);
+                          setUploadRetMeta(null);
                           setUploadRetPaste('');
                           setUploadRetFileName('');
                         }}
@@ -2350,38 +2730,134 @@ export default function ResiPage() {
                         className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
                       >
                         {uploadingReturns
-                          ? 'Mengimpor...'
-                          : 'Import & Sinkronkan Retur'}
+                          ? 'Mengimpor & Rekonsiliasi...'
+                          : 'Import Data Mingguan'}
                       </button>
                     </div>
                   </div>
                 </div>
               )}
 
-              <form
-                onSubmit={handleScanReturnArrival}
-                className="flex flex-col sm:flex-row gap-3"
-              >
-                <input
-                  required
-                  value={returnScanNo}
-                  onChange={(e) => setReturnScanNo(e.target.value)}
-                  placeholder="Scan / ketik Resi Retur atau Resi Awal untuk tandai SUDAH DATANG..."
-                  className="flex-1 px-3.5 py-2.5 rounded-xl border border-emerald-300 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                />
-                <input
-                  value={receivedBy}
-                  onChange={(e) => setReceivedBy(e.target.value)}
-                  placeholder="Penerima Gudang"
-                  className="sm:w-44 px-3 py-2.5 rounded-xl border border-slate-200 text-sm"
-                />
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 shrink-0"
+              {/* Mode Switcher Scan Harian: Satuan Barcode Gun vs Paste Massal */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setReturnScanMode('single')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                      returnScanMode === 'single'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Scan Barcode Satuan (Harian)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReturnScanMode('bulk')}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                      returnScanMode === 'bulk'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Scan / Paste Massal Harian
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <span>Penerima Kantor:</span>
+                  <input
+                    value={receivedBy}
+                    onChange={(e) => setReceivedBy(e.target.value)}
+                    placeholder="Nama Penerima"
+                    className="w-40 px-2.5 py-1 rounded-lg border border-slate-200 text-xs text-slate-800 font-medium"
+                  />
+                </div>
+              </div>
+
+              {returnScanMode === 'single' ? (
+                <form
+                  onSubmit={handleScanReturnArrival}
+                  className="flex flex-col sm:flex-row gap-3"
                 >
-                  Tandai Sudah Datang
-                </button>
-              </form>
+                  <input
+                    ref={returnScanInputRef}
+                    required
+                    value={returnScanNo}
+                    onChange={(e) => setReturnScanNo(e.target.value)}
+                    placeholder="Scan barcode Resi Retur (ID26/JX/TG/CM) atau Resi Awal (SPXID/JY/GTL/0069)..."
+                    className="flex-1 px-3.5 py-2.5 rounded-xl border-2 border-emerald-300 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={scanningReturn}
+                    className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60 shrink-0"
+                  >
+                    {scanningReturn ? 'Memvalidasi...' : 'Validasi Scan Kantor'}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleBulkReturnScan} className="space-y-2">
+                  <textarea
+                    rows={4}
+                    required
+                    value={returnBulkScanText}
+                    onChange={(e) => setReturnBulkScanText(e.target.value)}
+                    placeholder={
+                      'Tempel daftar resi paket retur / failed delivery yang datang hari ini di kantor (1 resi per baris):\nSPXID06218959672B\nID262435327741K\nJX4528442254\nJY2465544310'
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl border-2 border-emerald-300 text-xs font-mono uppercase focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-slate-500">
+                      Otomatis cocokkan data marketplace, atau catat sebagai Scan Harian jika file mingguan belum diupload.
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={scanningReturn}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-60"
+                    >
+                      {scanningReturn ? 'Memvalidasi...' : 'Validasi Semua Scan Harian'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Log Scan Harian Retur Terbaru */}
+              {returnScanLogs.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                    <span>Log Scan Fisik Kantor Sesi Ini ({returnScanLogs.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setReturnScanLogs([])}
+                      className="text-[11px] text-slate-400 hover:text-slate-600"
+                    >
+                      Bersihkan Log
+                    </button>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto space-y-1">
+                    {returnScanLogs.slice(0, 12).map((log) => (
+                      <div
+                        key={log.id}
+                        className={`px-3 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 ${
+                          log.status === 'matched'
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : log.status === 'recorded_unmatched'
+                              ? 'bg-sky-50 text-sky-800 border border-sky-200'
+                              : 'bg-rose-50 text-rose-800 border border-rose-200'
+                        }`}
+                      >
+                        <div className="truncate">
+                          <span className="font-mono font-bold mr-2">{log.tracking_no}</span>
+                          <span>{log.message}</span>
+                        </div>
+                        <span className="text-[10px] opacity-75 shrink-0">{log.time}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {showAddReturn && (
                 <form
@@ -2464,16 +2940,121 @@ export default function ResiPage() {
             </div>
           )}
 
+          {/* Ringkasan Cepat Rekonsiliasi Marketplace vs Scan Kantor */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyDiscrepancy(false);
+                setFilterReturnKind('all');
+                setFilterArrival(filterArrival === 'belum_datang' ? 'all' : 'belum_datang');
+              }}
+              className={`p-3.5 rounded-2xl border text-left transition-all ${
+                filterArrival === 'belum_datang' && !onlyDiscrepancy
+                  ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-200'
+                  : 'bg-white border-slate-200 hover:border-amber-300'
+              }`}
+            >
+              <div className="text-[11px] font-semibold text-slate-500">
+                Belum Scan Kantor
+              </div>
+              <div className="text-2xl font-bold text-amber-700 mt-0.5">
+                {belumScanKantorCount}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Menunggu paket tiba &amp; discan
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !onlyDiscrepancy;
+                setOnlyDiscrepancy(next);
+                if (next) {
+                  setFilterArrival('all');
+                  setFilterReturnKind('all');
+                }
+              }}
+              className={`p-3.5 rounded-2xl border text-left transition-all ${
+                onlyDiscrepancy
+                  ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
+                  : 'bg-white border-rose-200 hover:border-rose-400'
+              }`}
+            >
+              <div className="text-[11px] font-bold text-rose-700 flex items-center gap-1">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Selisih Klaim (MP Selesai!)
+              </div>
+              <div className="text-2xl font-bold text-rose-700 mt-0.5">
+                {discrepancyCount}
+              </div>
+              <div className="text-[11px] text-rose-600/80 mt-0.5">
+                MP bilang selesai, belum scan kantor
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyDiscrepancy(false);
+                setFilterReturnKind('all');
+                setFilterArrival('sudah_datang');
+                setFilterStatus(filterStatus === 'pending' ? 'all' : 'pending');
+              }}
+              className={`p-3.5 rounded-2xl border text-left transition-all ${
+                filterArrival === 'sudah_datang' && filterStatus === 'pending'
+                  ? 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-200'
+                  : 'bg-white border-slate-200 hover:border-emerald-300'
+              }`}
+            >
+              <div className="text-[11px] font-semibold text-slate-500">
+                Sudah Scan Kantor (Siap Approve)
+              </div>
+              <div className="text-2xl font-bold text-emerald-700 mt-0.5">
+                {siapValidasiCount}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Tervalidasi fisik, siap restock/rusak
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOnlyDiscrepancy(false);
+                setFilterArrival('all');
+                setFilterReturnKind(
+                  filterReturnKind === 'unmatched_scan' ? 'all' : 'unmatched_scan'
+                );
+              }}
+              className={`p-3.5 rounded-2xl border text-left transition-all ${
+                filterReturnKind === 'unmatched_scan'
+                  ? 'bg-sky-50 border-sky-400 ring-2 ring-sky-200'
+                  : 'bg-white border-slate-200 hover:border-sky-300'
+              }`}
+            >
+              <div className="text-[11px] font-semibold text-slate-500">
+                Scan Harian Tunggu File MP
+              </div>
+              <div className="text-2xl font-bold text-sky-700 mt-0.5">
+                {unmatchedOfficeScanCount}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                Otomatis cocok saat upload mingguan
+              </div>
+            </button>
+          </div>
+
           {/* Filter & Tabel Retur */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  Daftar Tracking Retur ({filteredReturns.length})
+                  Daftar Retur &amp; Pengiriman Gagal ({filteredReturns.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Baris merah menandakan retur belum datang &gt; 7 hari (segera
-                  ajukan klaim/banding ke marketplace).
+                  Status <strong>Diterima</strong> hanya aktif setelah scan manual kantor. Baris merah = marketplace klaim selesai atau &gt;7 hari tapi belum discan fisik di kantor.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -2482,26 +3063,50 @@ export default function ResiPage() {
                   <input
                     value={searchReturn}
                     onChange={(e) => setSearchReturn(e.target.value)}
-                    placeholder="Cari resi / order / SKU..."
-                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-48"
+                    placeholder="Cari resi / order / SKU / pembeli..."
+                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-52"
                   />
                 </div>
                 <select
-                  value={filterArrival}
-                  onChange={(e) => setFilterArrival(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white"
+                  value={filterReturnChannel}
+                  onChange={(e) => setFilterReturnChannel(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
                 >
-                  <option value="all">Semua Kedatangan</option>
-                  <option value="belum_datang">Belum Datang</option>
-                  <option value="sudah_datang">Sudah Datang</option>
-                  <option value="tidak_datang_klaim">Tidak Datang / Klaim</option>
+                  <option value="all">Semua Channel</option>
+                  <option value="shopee">Shopee</option>
+                  <option value="tiktok">TikTok Shop</option>
+                  <option value="lazada">Lazada</option>
+                  <option value="reseller">Reseller</option>
+                </select>
+                <select
+                  value={filterReturnKind}
+                  onChange={(e) => setFilterReturnKind(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
+                >
+                  <option value="all">Semua Jenis</option>
+                  <option value="failed_delivery">Pengiriman Gagal (RTS)</option>
+                  <option value="customer_return">Pengembalian Pembeli</option>
+                  <option value="unmatched_scan">Scan Kantor (Tunggu File MP)</option>
+                </select>
+                <select
+                  value={filterArrival}
+                  onChange={(e) => {
+                    setFilterArrival(e.target.value);
+                    setOnlyDiscrepancy(false);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
+                >
+                  <option value="all">Semua Scan Kantor</option>
+                  <option value="belum_datang">Belum Scan Kantor</option>
+                  <option value="sudah_datang">Sudah Scan Kantor (Diterima)</option>
+                  <option value="tidak_datang_klaim">Klaim Hilang / Banding</option>
                 </select>
                 <select
                   value={filterStatus}
                   onChange={(e) => setFilterStatus(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-slate-200 text-sm bg-white"
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
                 >
-                  <option value="all">Semua Validasi</option>
+                  <option value="all">Semua Approval</option>
                   <option value="pending">Pending</option>
                   <option value="valid_restock">Valid Restock</option>
                   <option value="valid_damaged">Valid Rusak</option>
@@ -2514,153 +3119,281 @@ export default function ResiPage() {
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
                   <tr>
-                    <th className="px-4 py-3">Resi Retur / Order</th>
-                    <th className="px-4 py-3">SKU &amp; Qty</th>
-                    <th className="px-4 py-3">Kedatangan Fisik</th>
-                    <th className="px-4 py-3">Validasi</th>
+                    <th className="px-4 py-3">Resi &amp; Jenis</th>
+                    <th className="px-4 py-3">Barang / SKU &amp; Alasan</th>
+                    <th className="px-4 py-3">Status Marketplace</th>
+                    <th className="px-4 py-3">Validasi Scan Kantor</th>
                     <th className="px-4 py-3 text-right">Lacak &amp; Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredReturns.map((r) => {
-                    const overdue = isOverdue7Days(r.created_at, r.arrival_status);
-                    const trackNo = r.return_tracking_no || r.original_tracking_no;
-                    return (
-                      <tr
-                        key={r.id}
-                        className={
-                          overdue
-                            ? 'bg-rose-50/80 hover:bg-rose-100/70'
-                            : 'hover:bg-slate-50'
-                        }
+                  {filteredReturns.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className="px-4 py-10 text-center text-xs text-slate-400"
                       >
-                        <td className="px-4 py-3">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono text-xs font-bold text-slate-900">
-                              {r.return_tracking_no || r.return_no}
-                            </span>
-                            {overdue && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
-                                <AlertTriangle className="w-3 h-3" />
-                                &gt;7 HARI!
+                        Tidak ada data retur / pengiriman gagal yang cocok dengan filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredReturns.map((r) => {
+                      const overdue = isOverdue7Days(r.created_at, r.arrival_status);
+                      const claimedDelivered = isMarketplaceClaimedDelivered(r);
+                      const mpLost = isMarketplaceLostOrDamaged(r);
+                      const isOfficeValidated =
+                        r.arrival_status === 'sudah_datang' &&
+                        r.office_scanned !== false;
+                      const trackNo = r.return_tracking_no || r.original_tracking_no;
+                      const kind = r.return_kind || 'customer_return';
+
+                      return (
+                        <tr
+                          key={r.id}
+                          className={
+                            claimedDelivered || overdue || mpLost
+                              ? 'bg-rose-50/70 hover:bg-rose-100/60'
+                              : kind === 'unmatched_scan'
+                                ? 'bg-sky-50/40 hover:bg-sky-50/80'
+                                : 'hover:bg-slate-50'
+                          }
+                        >
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${
+                                  kind === 'failed_delivery'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : kind === 'unmatched_scan'
+                                      ? 'bg-sky-100 text-sky-800'
+                                      : 'bg-indigo-100 text-indigo-800'
+                                }`}
+                              >
+                                {kind === 'failed_delivery'
+                                  ? 'Failed Delivery'
+                                  : kind === 'unmatched_scan'
+                                    ? 'Scan Harian'
+                                    : 'Pengembalian'}
                               </span>
-                            )}
-                          </div>
-                          <div className="text-xs text-slate-500 mt-0.5">
-                            Order: {r.order_no} ({r.channel.toUpperCase()} •{' '}
-                            {r.courier || '-'})
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="font-mono text-xs font-semibold">
-                            {r.sku} ({r.qty} pcs)
-                          </div>
-                          <div className="text-xs text-slate-500">
-                            {r.reason || '-'}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                              r.arrival_status === 'sudah_datang'
-                                ? 'bg-emerald-100 text-emerald-700'
-                                : r.arrival_status === 'tidak_datang_klaim'
-                                  ? 'bg-rose-100 text-rose-700'
-                                  : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {r.arrival_status === 'sudah_datang'
-                              ? 'Sudah Datang'
-                              : r.arrival_status === 'tidak_datang_klaim'
-                                ? 'Klaim Hilang'
-                                : 'Belum Datang'}
-                          </span>
-                          {r.arrived_at && (
-                            <div className="text-[11px] text-slate-500 mt-1">
-                              {formatTanggalID(r.arrived_at)} ({r.received_by})
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                              r.status === 'valid_restock'
-                                ? 'bg-emerald-100 text-emerald-700'
-                                : r.status === 'pending'
-                                  ? 'bg-slate-100 text-slate-700'
-                                  : 'bg-rose-100 text-rose-700'
-                            }`}
-                          >
-                            {r.status}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
-                          {trackNo && (
-                            <a
-                              href={getCourierTrackingUrl(
-                                r.courier || 'Lainnya',
-                                trackNo
+                              <span className="font-mono text-xs font-bold text-slate-900">
+                                {r.return_tracking_no || r.return_no}
+                              </span>
+                              {overdue && (
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                                  &gt;7 HARI
+                                </span>
                               )}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                            </div>
+                            {r.original_tracking_no &&
+                              r.original_tracking_no !== r.return_tracking_no && (
+                                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                                  Resi Awal: {r.original_tracking_no}
+                                </div>
+                              )}
+                            <div className="text-[11px] text-slate-600 mt-0.5">
+                              Order: <span className="font-medium">{r.order_no}</span> •{' '}
+                              <span className="uppercase font-bold text-indigo-600">
+                                {r.channel}
+                              </span>{' '}
+                              • {r.courier || '-'}
+                            </div>
+                            {r.marketplace_return_no && (
+                              <div className="text-[10px] text-slate-400 font-mono">
+                                ID Retur MP: {r.marketplace_return_no}
+                              </div>
+                            )}
+                            {r.buyer_username && (
+                              <div className="text-[10px] text-slate-500">
+                                Pembeli: {r.buyer_username}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 max-w-xs">
+                            <div className="text-xs font-semibold text-slate-800 leading-snug">
+                              {r.item_summary || r.sku}{' '}
+                              <span className="text-indigo-700 font-bold">
+                                ({r.qty} pcs)
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">
+                              {r.reason || '-'}
+                            </div>
+                            {(Number(r.refund_amount || 0) > 0 ||
+                              Number(r.compensation_amount || 0) > 0) && (
+                              <div className="flex flex-wrap gap-1.5 mt-1">
+                                {Number(r.refund_amount || 0) > 0 && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                    Nilai: {formatRupiah(Number(r.refund_amount))}
+                                  </span>
+                                )}
+                                {Number(r.compensation_amount || 0) > 0 && (
+                                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                                    Kompensasi: {formatRupiah(Number(r.compensation_amount))}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 max-w-[220px]">
+                            <div
+                              className={`text-xs font-semibold ${
+                                mpLost
+                                  ? 'text-rose-700'
+                                  : claimedDelivered
+                                    ? 'text-rose-700'
+                                    : 'text-slate-700'
+                              }`}
                             >
-                              Lacak
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                          {canWriteResi && r.arrival_status === 'belum_datang' && (
-                            <>
-                              <button
-                                onClick={() =>
-                                  handleQuickAction(r.id, {
-                                    arrival_status: 'sudah_datang',
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-sky-600 text-white hover:bg-sky-700"
+                              {r.marketplace_status || '-'}
+                            </div>
+                            {r.marketplace_sub_status && (
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {r.marketplace_sub_status}
+                              </div>
+                            )}
+                            {claimedDelivered && (
+                              <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold">
+                                <AlertTriangle className="w-3 h-3" />
+                                Selisih: Belum Scan Kantor!
+                              </div>
+                            )}
+                            {mpLost && (
+                              <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-700 text-white text-[10px] font-bold">
+                                <AlertTriangle className="w-3 h-3" />
+                                Paket Hilang/Rusak — Klaim!
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3">
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                                  isOfficeValidated
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : r.arrival_status === 'tidak_datang_klaim'
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : 'bg-amber-100 text-amber-800'
+                                }`}
                               >
-                                Tandai Datang
-                              </button>
-                              <button
-                                onClick={() =>
-                                  handleQuickAction(r.id, {
-                                    arrival_status: 'tidak_datang_klaim',
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700"
+                                {isOfficeValidated
+                                  ? 'Tervalidasi Scan Kantor'
+                                  : r.arrival_status === 'tidak_datang_klaim'
+                                    ? 'Klaim Hilang / Banding'
+                                    : 'Belum Scan Kantor'}
+                              </span>
+                              {(r.office_scanned_at || r.arrived_at) && isOfficeValidated && (
+                                <div className="text-[10px] text-slate-500">
+                                  {formatTanggalID(r.office_scanned_at || r.arrived_at || '')} •{' '}
+                                  {r.received_by || 'Kantor'}
+                                </div>
+                              )}
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                  r.status === 'valid_restock'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : r.status === 'pending'
+                                      ? 'bg-slate-100 text-slate-600'
+                                      : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                }`}
                               >
-                                Klaim
-                              </button>
-                            </>
-                          )}
-                          {canWriteResi && r.status === 'pending' && (
-                            <>
-                              <button
-                                onClick={() =>
-                                  handleQuickAction(r.id, {
-                                    status: 'valid_restock',
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
-                              >
-                                Valid &amp; Restock
-                              </button>
-                              <button
-                                onClick={() =>
-                                  handleQuickAction(r.id, {
-                                    status: 'valid_damaged',
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600"
-                              >
-                                Rusak
-                              </button>
-                            </>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                                Approval:{' '}
+                                {r.status === 'valid_restock'
+                                  ? 'Valid & Restock'
+                                  : r.status === 'valid_damaged'
+                                    ? 'Valid Rusak'
+                                    : r.status === 'rejected'
+                                      ? 'Ditolak'
+                                      : isOfficeValidated
+                                        ? 'Siap Cek Fisik'
+                                        : 'Tunggu Scan Kantor'}
+                              </span>
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {trackNo && (
+                                <a
+                                  href={getCourierTrackingUrl(
+                                    r.courier || 'Lainnya',
+                                    trackNo
+                                  )}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                                >
+                                  Lacak
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                              {canWriteResi && !isOfficeValidated && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setReturnScanMode('single');
+                                      returnScanInputRef.current?.focus();
+                                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                                      setFeedback({
+                                        type: 'info',
+                                        text: `Silakan scan barcode fisik resi ${trackNo || r.order_no} pada kotak Scan Fisik Harian Kantor di atas untuk validasi diterima.`,
+                                      });
+                                    }}
+                                    className="px-2 py-1 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100"
+                                    title="Wajib scan barcode fisik di kantor"
+                                  >
+                                    Scan Kantor
+                                  </button>
+                                  {r.arrival_status === 'belum_datang' && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleQuickAction(r.id, {
+                                          arrival_status: 'tidak_datang_klaim',
+                                        })
+                                      }
+                                      className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700"
+                                    >
+                                      Klaim
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                              {canWriteResi && isOfficeValidated && r.status === 'pending' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleQuickAction(r.id, {
+                                        status: 'valid_restock',
+                                      })
+                                    }
+                                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                                  >
+                                    Valid &amp; Restock
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleQuickAction(r.id, {
+                                        status: 'valid_damaged',
+                                      })
+                                    }
+                                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600"
+                                  >
+                                    Rusak
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>

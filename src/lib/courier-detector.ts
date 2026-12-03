@@ -4,6 +4,7 @@ export const COURIER_LIST = [
   'GTL (GoTo Logistics)',
   'JNE',
   'SiCepat',
+  'Pos Indonesia',
   'Ninja Xpress',
   'Lazada Logistics (LEX)',
   'AnterAja',
@@ -17,13 +18,22 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   const code = trackingNo.trim().toUpperCase();
   if (!code) return 'Lainnya';
 
-  // SPX Express
-  if (code.startsWith('SPXID') || code.startsWith('SPX')) {
+  // SPX Express (forward SPXID... & Shopee SPX return ID26...A)
+  if (
+    code.startsWith('SPXID') ||
+    code.startsWith('SPX') ||
+    /^ID\d{10,}[A-Z]$/.test(code)
+  ) {
     return 'SPX Express';
   }
 
-  // GTL (GoTo Logistics / Tokopedia-TikTok)
-  if (code.startsWith('GTL')) {
+  // Shopee Pos Reguler Cashless (SHPE...)
+  if (code.startsWith('SHPE')) {
+    return 'Pos Indonesia';
+  }
+
+  // GTL (GoTo Logistics / Tokopedia-TikTok forward GTL... & TikTok return TG...)
+  if (code.startsWith('GTL') || /^TG\d{8,}$/.test(code)) {
     return 'GTL (GoTo Logistics)';
   }
 

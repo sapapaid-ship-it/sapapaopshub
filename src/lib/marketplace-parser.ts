@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
-import { Channel } from './types';
+import { Channel, ReturnKind, ReturnSourceFormat } from './types';
 import { getTodayDateWIB } from './format';
+import { detectCourier } from './courier-detector';
 
 export interface ParsedMarketplaceRow {
   order_no: string;
@@ -413,142 +414,647 @@ export function parseMarketplaceFile(
   };
 }
 
+function cleanCellString(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/\uFEFF/g, '')
+    .replace(/[\t\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanTrackingOrId(val: unknown): string {
+  return cleanCellString(val).replace(/\s+/g, '');
+}
+
+function parseReturnCurrency(val: unknown): number {
+  if (typeof val === 'number') return Number.isFinite(val) ? Math.abs(val) : 0;
+  const cleaned = cleanCellString(val);
+  if (!cleaned) return 0;
+  const str = cleaned
+    .replace(/Rp|IDR/gi, '')
+    .replace(/\s+/g, '')
+    .replace(/\.(?=\d{3}(\D|$))/g, '')
+    .replace(/,/g, '.');
+  const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+  return Number.isFinite(num) ? Math.abs(num) : 0;
+}
+
+function normalizeReturnCourier(raw: unknown, trackingNo: string): string {
+  const s = cleanCellString(raw).toUpperCase();
+  if (s) {
+    if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX Express';
+    if (s.includes('GTL') || s.includes('GOTO')) return 'GTL (GoTo Logistics)';
+    if (s.includes('J&T') || s.includes('JNT')) return 'J&T Express';
+    if (s.includes('JNE')) return 'JNE';
+    if (s.includes('SICEPAT')) return 'SiCepat';
+    if (s.includes('POS')) return 'Pos Indonesia';
+    if (s.includes('NINJA')) return 'Ninja Xpress';
+    if (s.includes('ANTERAJA')) return 'AnterAja';
+    if (s.includes('ID EXPRESS')) return 'ID Express';
+    if (s.includes('LAZADA') || s.includes('LEX')) return 'Lazada Logistics (LEX)';
+  }
+  const detected = detectCourier(trackingNo);
+  return detected;
+}
+
 export interface ParsedReturnRow {
   return_tracking_no: string;
   original_tracking_no?: string;
+  marketplace_return_no?: string;
   order_no: string;
   channel: Channel;
+  return_kind: ReturnKind;
+  source_format: ReturnSourceFormat;
   courier?: string;
   sku: string;
+  item_summary?: string;
   qty: number;
   reason?: string;
   refund_amount: number;
+  compensation_amount?: number;
+  marketplace_status?: string;
+  marketplace_sub_status?: string;
+  buyer_username?: string;
 }
 
 export interface ParseReturnResult {
   detectedChannel: Channel | 'unknown';
+  detectedFormat: ReturnSourceFormat | 'unknown';
+  formatLabel: string;
+  totalRawRows: number;
+  groupedParcels: number;
+  skippedNonPhysical: number;
+  skippedNoTracking: number;
   rows: ParsedReturnRow[];
+}
+
+function detectReturnFormat(headers: string[]): {
+  format: ReturnSourceFormat | 'unknown';
+  channel: Channel | 'unknown';
+  label: string;
+} {
+  const lowerSet = new Set(
+    headers.map((h) => cleanCellString(h).toLowerCase())
+  );
+  const joined = Array.from(lowerSet).join(' | ');
+
+  // 1. Shopee Pengiriman Gagal (Failed Delivery / RTS)
+  if (
+    lowerSet.has('status pengiriman gagal') ||
+    (joined.includes('status pengiriman gagal') && joined.includes('no. pesanan'))
+  ) {
+    return {
+      format: 'shopee_failed',
+      channel: 'shopee',
+      label: 'Shopee Pengiriman Gagal (Failed Delivery / RTS)',
+    };
+  }
+
+  // 2. Shopee Pengembalian Barang/Dana
+  if (
+    lowerSet.has('no. pengembalian') ||
+    joined.includes('no. resi pengembalian barang') ||
+    joined.includes('solusi pengembalian barang/dana')
+  ) {
+    return {
+      format: 'shopee_return',
+      channel: 'shopee',
+      label: 'Shopee Pengembalian Barang/Dana',
+    };
+  }
+
+  // 3. TikTok Shop Pengembalian Barang/Dana
+  if (
+    lowerSet.has('return order id') ||
+    joined.includes('return logistics tracking id') ||
+    (joined.includes('return status') && joined.includes('return type'))
+  ) {
+    return {
+      format: 'tiktok_return',
+      channel: 'tiktok',
+      label: 'TikTok Shop Pengembalian Barang/Dana',
+    };
+  }
+
+  // 4. TikTok Shop Pengiriman Gagal (Failed Delivery / Cancel)
+  if (
+    lowerSet.has('cancelation/return type') ||
+    (joined.includes('cancel reason') &&
+      joined.includes('tracking id') &&
+      joined.includes('order id'))
+  ) {
+    return {
+      format: 'tiktok_failed',
+      channel: 'tiktok',
+      label: 'TikTok Shop Pengiriman Gagal (Failed Delivery / RTS)',
+    };
+  }
+
+  return {
+    format: 'unknown',
+    channel: detectMarketplaceChannel(headers),
+    label: 'Format Retur Umum / Custom',
+  };
 }
 
 export function parseMarketplaceReturnsFile(
   buffer: ArrayBuffer,
   overrideChannel?: Channel
 ): ParseReturnResult {
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  // PENTING: raw: true agar ID 18-19 digit TikTok (Order ID / Return Order ID) TIDAK rusak jadi float!
+  const workbook = XLSX.read(buffer, { type: 'array', raw: true });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+  const rawRowsRaw = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
     defval: '',
+    raw: true,
   });
 
-  if (rawRows.length === 0) {
-    return { detectedChannel: 'unknown', rows: [] };
+  if (rawRowsRaw.length === 0) {
+    return {
+      detectedChannel: 'unknown',
+      detectedFormat: 'unknown',
+      formatLabel: 'File Kosong',
+      totalRawRows: 0,
+      groupedParcels: 0,
+      skippedNonPhysical: 0,
+      skippedNoTracking: 0,
+      rows: [],
+    };
   }
 
-  const headers = Object.keys(rawRows[0]);
-  const detected = detectMarketplaceChannel(headers);
-  const channel: Channel =
-    overrideChannel ?? (detected === 'unknown' ? 'shopee' : detected);
+  // Normalisasi nama header (hapus BOM \uFEFF & spasi berlebih)
+  const rawRows = rawRowsRaw.map((r) => {
+    const cleanObj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(r)) {
+      const ck = cleanCellString(k);
+      if (!(ck in cleanObj)) {
+        cleanObj[ck] = v;
+      }
+    }
+    return cleanObj;
+  });
 
-  const parsed: ParsedReturnRow[] = [];
-  const seen = new Set<string>();
+  const headers = Object.keys(rawRows[0]);
+  const formatInfo = detectReturnFormat(headers);
+  const channel: Channel =
+    formatInfo.channel !== 'unknown'
+      ? formatInfo.channel
+      : overrideChannel ?? 'shopee';
+
+  const byParcel = new Map<
+    string,
+    ParsedReturnRow & { _orderSet: Set<string>; _itemParts: string[] }
+  >();
+  let skippedNonPhysical = 0;
+  let skippedNoTracking = 0;
+
+  const upsertParcel = (
+    key: string,
+    row: ParsedReturnRow,
+    itemPart: string,
+    orderLevelRefund: boolean
+  ) => {
+    const existing = byParcel.get(key);
+    if (!existing) {
+      byParcel.set(key, {
+        ...row,
+        _orderSet: new Set(row.order_no ? [row.order_no] : []),
+        _itemParts: itemPart ? [itemPart] : [],
+      });
+      return;
+    }
+    existing.qty += row.qty;
+    if (itemPart) existing._itemParts.push(itemPart);
+    if (row.order_no && !existing._orderSet.has(row.order_no)) {
+      existing._orderSet.add(row.order_no);
+      existing.refund_amount += row.refund_amount;
+    } else if (!orderLevelRefund) {
+      existing.refund_amount += row.refund_amount;
+    } else {
+      existing.refund_amount = Math.max(existing.refund_amount, row.refund_amount);
+    }
+    if (row.compensation_amount) {
+      existing.compensation_amount = Math.max(
+        existing.compensation_amount || 0,
+        row.compensation_amount
+      );
+    }
+    if (!existing.original_tracking_no && row.original_tracking_no) {
+      existing.original_tracking_no = row.original_tracking_no;
+    }
+    if (!existing.marketplace_return_no && row.marketplace_return_no) {
+      existing.marketplace_return_no = row.marketplace_return_no;
+    }
+  };
 
   for (const raw of rawRows) {
-    const retTrackRaw = pickCol(raw, [
-      'No. Resi Pengembalian',
-      'Nomor Resi Pengembalian',
-      'Return Tracking Number',
-      'Return Tracking ID',
-      'Resi Retur',
-      'No. Resi Retur',
-      'Tracking Number',
-      'No. Resi',
-      'Nomor Resi',
-      'AWB',
-    ]);
-    const origTrackRaw = pickCol(raw, [
-      'No. Resi Pengiriman',
-      'No. Resi Awal',
-      'Original Tracking Number',
-      'Resi Awal',
-      'Forward Tracking Number',
-    ]);
-    const orderNoRaw = pickCol(raw, [
-      'No. Pesanan',
-      'Order ID',
-      'orderNumber',
-      'ID Pesanan',
-      'No Order',
-      'No. Pengembalian',
-      'Return ID',
-    ]);
+    if (formatInfo.format === 'shopee_failed') {
+      const retTrack = cleanTrackingOrId(raw['No. Resi']).toUpperCase();
+      const orderNo = cleanTrackingOrId(raw['No. Pesanan']);
+      if (!orderNo && !retTrack) continue;
+      if (!retTrack) {
+        skippedNoTracking += 1;
+        continue;
+      }
 
-    const retTrack = String(retTrackRaw ?? '').trim().toUpperCase();
-    const origTrack = String(origTrackRaw ?? '').trim().toUpperCase();
-    const orderNo = String(orderNoRaw ?? '').trim();
+      const failStatus = cleanCellString(raw['Status pengiriman gagal']);
+      const orderStatus = cleanCellString(raw['Status Pesanan']);
+      const skuInduk = cleanCellString(raw['SKU Induk']);
+      const refSku = cleanCellString(raw['Nomor Referensi SKU']);
+      const variasi = cleanCellString(raw['Nama Variasi']);
+      const prodName = cleanCellString(raw['Nama Produk']);
+      const sku = buildSkuFromVariation(skuInduk || prodName, refSku, variasi).toUpperCase();
+      const qty = Math.max(1, Math.round(parseReturnCurrency(raw['Jumlah']) || 1));
+      const itemPart = `${skuInduk || refSku || prodName}${variasi ? ` (${variasi})` : ''} x${qty}`;
+      const refundAmount =
+        parseReturnCurrency(raw['Subtotal Pesanan']) ||
+        parseReturnCurrency(raw['Total Pembayaran']) ||
+        parseReturnCurrency(raw['Harga Setelah Diskon']) * qty;
+      const buyer = cleanCellString(raw['Username (Pembeli)']);
+      const courier = normalizeReturnCourier(raw['Opsi Pengiriman'], retTrack);
+
+      upsertParcel(
+        retTrack,
+        {
+          return_tracking_no: retTrack,
+          original_tracking_no: retTrack,
+          order_no: orderNo || `SHP-FAIL-${retTrack.slice(-8)}`,
+          channel: 'shopee',
+          return_kind: 'failed_delivery',
+          source_format: 'shopee_failed',
+          courier,
+          sku,
+          qty,
+          reason: failStatus
+            ? `Pengiriman Gagal (RTS) — ${failStatus}`
+            : 'Pengiriman Gagal (RTS Shopee)',
+          refund_amount: refundAmount,
+          marketplace_status: failStatus || 'Pengiriman Gagal',
+          marketplace_sub_status: orderStatus || undefined,
+          buyer_username: buyer || undefined,
+        },
+        itemPart,
+        true
+      );
+      continue;
+    }
+
+    if (formatInfo.format === 'shopee_return') {
+      const orderNo = cleanTrackingOrId(raw['No. Pesanan']);
+      const retNo = cleanTrackingOrId(raw['No. Pengembalian']);
+      if (!orderNo && !retNo) continue;
+
+      const solusi = cleanCellString(raw['Solusi Pengembalian Barang/Dana']);
+      const statusPembatalan = cleanCellString(raw['Status Pembatalan/ Pengembalian']);
+      const statusPengembalian = cleanCellString(raw['Status Pengembalian Barang']);
+      const retTrack = cleanTrackingOrId(raw['No. Resi Pengembalian Barang']).toUpperCase();
+      const origTrack = cleanTrackingOrId(raw['No. Resi Pengiriman Terusan']).toUpperCase();
+
+      // Lewati Pengembalian Dana Saja (tanpa pengiriman fisik) atau permintaan yang dibatalkan tanpa resi retur
+      const isRefundOnly = solusi.toLowerCase().includes('dana saja');
+      const isCancelled = statusPembatalan.toLowerCase().includes('dibatalkan');
+      if (isRefundOnly || (isCancelled && !statusPengembalian)) {
+        skippedNonPhysical += 1;
+        continue;
+      }
+      if (!retTrack) {
+        skippedNoTracking += 1;
+        continue;
+      }
+
+      const skuInduk = cleanCellString(raw['SKU Induk']);
+      const kodeVar = cleanCellString(raw['Kode Variasi']);
+      const variasi = cleanCellString(raw['Variasi']);
+      const prodName = cleanCellString(raw['Nama Produk']);
+      const sku = buildSkuFromVariation(skuInduk || prodName, kodeVar, variasi).toUpperCase();
+      const qty = Math.max(
+        1,
+        Math.round(parseReturnCurrency(raw['Jumlah Produk Dikembalikan']) || 1)
+      );
+      const itemPart = `${skuInduk || kodeVar || prodName}${variasi ? ` (${variasi})` : ''} x${qty}`;
+      const refundAmount =
+        parseReturnCurrency(raw['Total Pengembalian Dana']) ||
+        parseReturnCurrency(raw['Harga Satuan']) * qty;
+      const compAmount = parseReturnCurrency(raw['Jumlah Kompensasi']);
+      const alasan = cleanCellString(raw['Alasan Pengembalian']);
+      const catatan = cleanCellString(raw['Catatan Pengembalian Barang']);
+      const reason = [alasan, catatan].filter(Boolean).join(' — ') || 'Pengembalian Pembeli Shopee';
+      const buyer = cleanCellString(raw['Username (Pembeli)']);
+      const courier = normalizeReturnCourier(
+        raw['Pilihan Jasa Kirim Pengembalian Barang'],
+        retTrack
+      );
+
+      upsertParcel(
+        retTrack,
+        {
+          return_tracking_no: retTrack,
+          original_tracking_no: origTrack || undefined,
+          marketplace_return_no: retNo || undefined,
+          order_no: orderNo || retNo,
+          channel: 'shopee',
+          return_kind: 'customer_return',
+          source_format: 'shopee_return',
+          courier,
+          sku,
+          qty,
+          reason,
+          refund_amount: refundAmount,
+          compensation_amount: compAmount || undefined,
+          marketplace_status: statusPengembalian || statusPembatalan || 'Pengembalian Shopee',
+          marketplace_sub_status: statusPembatalan || undefined,
+          buyer_username: buyer || undefined,
+        },
+        itemPart,
+        true
+      );
+      continue;
+    }
+
+    if (formatInfo.format === 'tiktok_return') {
+      const retOrderId = cleanTrackingOrId(raw['Return Order ID']);
+      const orderNo = cleanTrackingOrId(raw['Order ID']);
+      if (!retOrderId && !orderNo) continue;
+
+      const returnType = cleanCellString(raw['Return Type']);
+      const returnStatus = cleanCellString(raw['Return Status']);
+      const returnSubStatus = cleanCellString(raw['Return Sub Status']);
+      const retTrack = cleanTrackingOrId(raw['Return Logistics Tracking ID']).toUpperCase();
+
+      const isRefundOnly = returnType.toLowerCase().includes('refund only');
+      const isCanceled = returnSubStatus.toLowerCase().includes('canceled') ||
+        returnSubStatus.toLowerCase().includes('cancelled');
+      if (isRefundOnly || isCanceled) {
+        skippedNonPhysical += 1;
+        continue;
+      }
+      if (!retTrack) {
+        skippedNoTracking += 1;
+        continue;
+      }
+
+      const sellerSku = cleanCellString(raw['Seller SKU']);
+      const skuName = cleanCellString(raw['SKU Name']);
+      const prodName = cleanCellString(raw['Product Name']);
+      const sku = buildSkuFromVariation(sellerSku || prodName, '', skuName).toUpperCase();
+      const qty = Math.max(
+        1,
+        Math.round(parseReturnCurrency(raw['Return Quantity']) || 1)
+      );
+      const itemPart = `${sellerSku || prodName}${skuName ? ` (${skuName})` : ''} x${qty}`;
+      const unitPrice = parseReturnCurrency(raw['Return unit price']);
+      const refundAmount =
+        unitPrice > 0
+          ? unitPrice * qty
+          : parseReturnCurrency(raw['Order Amount']);
+      const compAmount = parseReturnCurrency(raw['Compensation Amount']);
+      const appealStatus = cleanCellString(raw['Appeal Status']);
+      const compStatus = cleanCellString(raw['Compensation Status']);
+      const disputeStatus = cleanCellString(raw['Dispute Status']);
+      const subParts = [returnSubStatus, disputeStatus, appealStatus, compStatus].filter(Boolean);
+      const reason =
+        [cleanCellString(raw['Return Reason']), cleanCellString(raw['Buyer Note'])]
+          .filter(Boolean)
+          .join(' — ') || 'Pengembalian Pembeli TikTok';
+      const buyer = cleanCellString(raw['Buyer Username']);
+      const courier = detectCourier(retTrack);
+
+      upsertParcel(
+        retTrack,
+        {
+          return_tracking_no: retTrack,
+          marketplace_return_no: retOrderId || undefined,
+          order_no: orderNo || retOrderId,
+          channel: 'tiktok',
+          return_kind: 'customer_return',
+          source_format: 'tiktok_return',
+          courier,
+          sku,
+          qty,
+          reason,
+          refund_amount: refundAmount,
+          compensation_amount: compAmount || undefined,
+          marketplace_status: returnStatus || 'Return TikTok',
+          marketplace_sub_status: subParts.join(' | ') || undefined,
+          buyer_username: buyer || undefined,
+        },
+        itemPart,
+        false
+      );
+      continue;
+    }
+
+    if (formatInfo.format === 'tiktok_failed') {
+      const orderNo = cleanTrackingOrId(raw['Order ID']);
+      const trackId = cleanTrackingOrId(raw['Tracking ID']).toUpperCase();
+      if (!orderNo && !trackId) continue;
+
+      const cancelReason = cleanCellString(raw['Cancel Reason']);
+      const shippedTime = cleanCellString(raw['Shipped Time']);
+      const orderStatus = cleanCellString(raw['Order Status']);
+      const cancelBy = cleanCellString(raw['Cancel By']);
+
+      const isFailedOrShipped =
+        Boolean(shippedTime) ||
+        /gagal|failed|return|rts|tidak terkirim/i.test(cancelReason);
+      if (!isFailedOrShipped) {
+        skippedNonPhysical += 1;
+        continue;
+      }
+      if (!trackId) {
+        skippedNoTracking += 1;
+        continue;
+      }
+
+      const sellerSku = cleanCellString(raw['Seller SKU']);
+      const variation = cleanCellString(raw['Variation']);
+      const prodName = cleanCellString(raw['Product Name']);
+      const sku = buildSkuFromVariation(sellerSku || prodName, '', variation).toUpperCase();
+      const qty = Math.max(
+        1,
+        Math.round(
+          parseReturnCurrency(raw['Sku Quantity of return']) ||
+            parseReturnCurrency(raw['Quantity']) ||
+            1
+        )
+      );
+      const itemPart = `${sellerSku || prodName}${variation ? ` (${variation})` : ''} x${qty}`;
+      const refundAmount =
+        parseReturnCurrency(raw['Order Refund Amount']) ||
+        parseReturnCurrency(raw['SKU Subtotal After Discount']);
+      const buyer = cleanCellString(raw['Buyer Username']);
+      const courier = normalizeReturnCourier(raw['Shipping Provider Name'], trackId);
+
+      upsertParcel(
+        trackId,
+        {
+          return_tracking_no: trackId,
+          original_tracking_no: trackId,
+          order_no: orderNo || `TT-FAIL-${trackId.slice(-8)}`,
+          channel: 'tiktok',
+          return_kind: 'failed_delivery',
+          source_format: 'tiktok_failed',
+          courier,
+          sku,
+          qty,
+          reason: cancelReason || 'Pengiriman paket gagal (TikTok)',
+          refund_amount: refundAmount,
+          marketplace_status: cancelReason || orderStatus || 'Pengiriman paket gagal',
+          marketplace_sub_status: [orderStatus, cancelBy].filter(Boolean).join(' | ') || undefined,
+          buyer_username: buyer || undefined,
+        },
+        itemPart,
+        true
+      );
+      continue;
+    }
+
+    // Fallback: format retur custom / umum
+    const retTrack = cleanTrackingOrId(
+      pickCol(raw, [
+        'No. Resi Pengembalian Barang',
+        'No. Resi Pengembalian',
+        'Nomor Resi Pengembalian',
+        'Return Logistics Tracking ID',
+        'Return Tracking Number',
+        'Return Tracking ID',
+        'Resi Retur',
+        'No. Resi Retur',
+        'Tracking ID',
+        'Tracking Number',
+        'No. Resi',
+        'Nomor Resi',
+        'AWB',
+      ])
+    ).toUpperCase();
+    const origTrack = cleanTrackingOrId(
+      pickCol(raw, [
+        'No. Resi Pengiriman Terusan',
+        'No. Resi Pengiriman',
+        'No. Resi Awal',
+        'Original Tracking Number',
+        'Resi Awal',
+        'Forward Tracking Number',
+      ])
+    ).toUpperCase();
+    const orderNo = cleanTrackingOrId(
+      pickCol(raw, [
+        'No. Pesanan',
+        'Order ID',
+        'orderNumber',
+        'ID Pesanan',
+        'No Order',
+        'No. Pengembalian',
+        'Return Order ID',
+        'Return ID',
+      ])
+    );
 
     if (!retTrack && !origTrack && !orderNo) continue;
+    const parcelKey = retTrack || origTrack || orderNo;
 
-    const dedupKey = retTrack || origTrack || orderNo;
-    if (seen.has(dedupKey)) continue;
-    seen.add(dedupKey);
-
-    const skuRaw = pickCol(raw, [
-      'Nomor Referensi SKU',
-      'Seller SKU',
-      'sellerSku',
-      'SKU Induk',
-      'SKU',
-      'Nama Produk',
-      'Product Name',
-      'Produk',
-    ]);
-    const qtyRaw = pickCol(raw, [
-      'Jumlah Dikembalikan',
-      'Return Quantity',
-      'Jumlah',
-      'Quantity',
-      'Qty',
-    ]);
-    const reasonRaw = pickCol(raw, [
-      'Alasan Pengembalian',
-      'Return Reason',
-      'Alasan',
-      'Reason',
-      'Catatan',
-      'Keterangan',
-    ]);
+    const skuRaw = cleanCellString(
+      pickCol(raw, [
+        'Nomor Referensi SKU',
+        'Seller SKU',
+        'sellerSku',
+        'SKU Induk',
+        'SKU',
+        'Nama Produk',
+        'Product Name',
+        'Produk',
+      ])
+    );
+    const qty = Math.max(
+      1,
+      Math.round(
+        parseReturnCurrency(
+          pickCol(raw, [
+            'Jumlah Produk Dikembalikan',
+            'Jumlah Dikembalikan',
+            'Return Quantity',
+            'Jumlah',
+            'Quantity',
+            'Qty',
+          ])
+        ) || 1
+      )
+    );
+    const reason = cleanCellString(
+      pickCol(raw, [
+        'Alasan Pengembalian',
+        'Return Reason',
+        'Cancel Reason',
+        'Alasan',
+        'Reason',
+        'Catatan',
+        'Keterangan',
+      ])
+    );
     const courierRaw = pickCol(raw, [
+      'Pilihan Jasa Kirim Pengembalian Barang',
       'Ekspedisi Pengembalian',
       'Return Logistics',
+      'Shipping Provider Name',
       'Jasa Kirim',
       'Opsi Pengiriman',
       'Shipping Provider',
       'Kurir',
       'Ekspedisi',
     ]);
-    const refundRaw = pickCol(raw, [
-      'Jumlah Pengembalian Dana',
-      'Refund Amount',
-      'Total Pengembalian',
-      'Total Pembayaran',
-    ]);
+    const refundAmount = parseReturnCurrency(
+      pickCol(raw, [
+        'Total Pengembalian Dana',
+        'Jumlah Pengembalian Dana',
+        'Order Refund Amount',
+        'Refund Amount',
+        'Total Pengembalian',
+        'Total Pembayaran',
+      ])
+    );
 
-    parsed.push({
-      return_tracking_no: retTrack,
-      original_tracking_no: origTrack || undefined,
-      order_no: orderNo || `ORD-${retTrack.slice(-8) || Date.now()}`,
-      channel,
-      courier: courierRaw ? normalizeCourier(courierRaw) : undefined,
-      sku: String(skuRaw ?? 'UNKNOWN').trim().toUpperCase() || 'UNKNOWN',
-      qty: Math.max(1, Math.round(parseCurrency(qtyRaw) || 1)),
-      reason: String(reasonRaw ?? '').trim() || undefined,
-      refund_amount: parseCurrency(refundRaw),
-    });
+    upsertParcel(
+      parcelKey,
+      {
+        return_tracking_no: retTrack || origTrack,
+        original_tracking_no: origTrack || undefined,
+        order_no: orderNo || `ORD-${parcelKey.slice(-8)}`,
+        channel,
+        return_kind: 'customer_return',
+        source_format: 'manual',
+        courier: normalizeReturnCourier(courierRaw, retTrack || origTrack),
+        sku: (skuRaw || 'UNKNOWN').toUpperCase(),
+        qty,
+        reason: reason || undefined,
+        refund_amount: refundAmount,
+      },
+      skuRaw ? `${skuRaw} x${qty}` : '',
+      true
+    );
+  }
+
+  const parsed: ParsedReturnRow[] = [];
+  for (const item of byParcel.values()) {
+    const { _orderSet, _itemParts, ...cleanRow } = item;
+    const extraOrders = Array.from(_orderSet).slice(1);
+    const summaryText = _itemParts.join('; ');
+    cleanRow.item_summary =
+      extraOrders.length > 0
+        ? `${summaryText} (+${extraOrders.length} order lain: ${extraOrders.join(', ')})`
+        : summaryText || undefined;
+    parsed.push(cleanRow);
   }
 
   return {
-    detectedChannel: detected,
+    detectedChannel: formatInfo.channel,
+    detectedFormat: formatInfo.format,
+    formatLabel: formatInfo.label,
+    totalRawRows: rawRows.length,
+    groupedParcels: parsed.length,
+    skippedNonPhysical,
+    skippedNoTracking,
     rows: parsed,
   };
 }

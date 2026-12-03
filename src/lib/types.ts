@@ -1,6 +1,14 @@
 export type Channel = 'shopee' | 'tiktok' | 'lazada' | 'reseller';
 export type ReturnStatus = 'pending' | 'valid_restock' | 'valid_damaged' | 'rejected';
 export type ArrivalStatus = 'belum_datang' | 'sudah_datang' | 'tidak_datang_klaim';
+export type ReturnKind = 'failed_delivery' | 'customer_return' | 'unmatched_scan';
+export type ReturnSourceFormat =
+  | 'shopee_failed'
+  | 'shopee_return'
+  | 'tiktok_failed'
+  | 'tiktok_return'
+  | 'office_daily_scan'
+  | 'manual';
 export type DeliveryStatus =
   | 'pending_scan'
   | 'shipped'
@@ -189,6 +197,16 @@ export interface ReturnRow {
   courier_last_status?: string | null;
   courier_last_location?: string | null;
   courier_last_checked_at?: string | null;
+  return_kind?: ReturnKind | null;
+  marketplace_return_no?: string | null;
+  marketplace_status?: string | null;
+  marketplace_sub_status?: string | null;
+  item_summary?: string | null;
+  buyer_username?: string | null;
+  compensation_amount?: number | null;
+  office_scanned?: boolean | null;
+  office_scanned_at?: string | null;
+  source_format?: ReturnSourceFormat | null;
   created_at: string;
 }
 
