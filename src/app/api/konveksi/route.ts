@@ -1,0 +1,576 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { requireRole } from '@/lib/auth';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { getTodayDateWIB } from '@/lib/format';
+
+interface KonveksiItemInput {
+  variant_id?: string | null;
+  sku?: string;
+  item_name: string;
+  color?: string;
+  size?: string;
+  qty: number;
+  unit_cost: number;
+}
+
+export async function GET(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const sp = req.nextUrl.searchParams;
+  const supplier = (sp.get('supplier') || 'all').trim();
+  const paymentStatus = (sp.get('payment_status') || 'all').trim();
+  const search = (sp.get('search') || '').trim().toLowerCase();
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      kpi: {
+        total_purchases: 0,
+        total_qty: 0,
+        total_amount: 0,
+        total_paid: 0,
+        total_remaining: 0,
+        unpaid_count: 0,
+      },
+      suppliers: [],
+      variants: [],
+      purchases: [],
+    });
+  }
+
+  try {
+    let q = supabase
+      .from('konveksi_purchases')
+      .select(
+        `
+        id,
+        po_number,
+        purchase_date,
+        supplier_name,
+        supplier_phone,
+        payment_status,
+        total_qty,
+        subtotal_amount,
+        shipping_cost,
+        other_cost,
+        total_amount,
+        paid_amount,
+        remaining_amount,
+        due_date,
+        stock_synced,
+        pdf_file_name,
+        pdf_data_url,
+        notes,
+        created_by,
+        created_at,
+        konveksi_purchase_items (
+          id, variant_id, sku, item_name, color, size, qty, unit_cost, subtotal
+        ),
+        konveksi_payments (
+          id, payment_date, amount, payment_method, notes, created_by, created_at
+        )
+      `
+      )
+      .order('purchase_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(200);
+
+    if (supplier !== 'all') q = q.eq('supplier_name', supplier);
+    if (paymentStatus !== 'all') q = q.eq('payment_status', paymentStatus);
+
+    const [purchRes, allSuppRes, varRes] = await Promise.all([
+      q,
+      supabase.from('konveksi_purchases').select('supplier_name'),
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, hpp, stock_qty, products(name)')
+        .order('sku', { ascending: true })
+        .limit(1500),
+    ]);
+
+    if (purchRes.error) {
+      return NextResponse.json({
+        ok: false,
+        needs_migration: true,
+        error: `Tabel pembelian konveksi belum dimigrasi (${purchRes.error.message}). Jalankan migration_konveksi.sql di Supabase.`,
+      });
+    }
+
+    let purchases = purchRes.data ?? [];
+    if (search) {
+      purchases = purchases.filter((p) => {
+        const itemsText = (
+          (p.konveksi_purchase_items as Array<{
+            sku?: string;
+            item_name?: string;
+            color?: string;
+          }>) || []
+        )
+          .map((i) => `${i.sku || ''} ${i.item_name || ''} ${i.color || ''}`)
+          .join(' ')
+          .toLowerCase();
+        return (
+          String(p.po_number || '').toLowerCase().includes(search) ||
+          String(p.supplier_name || '').toLowerCase().includes(search) ||
+          String(p.notes || '').toLowerCase().includes(search) ||
+          itemsText.includes(search)
+        );
+      });
+    }
+
+    const totalQty = purchases.reduce((s, p) => s + Number(p.total_qty || 0), 0);
+    const totalAmount = purchases.reduce(
+      (s, p) => s + Number(p.total_amount || 0),
+      0
+    );
+    const totalPaid = purchases.reduce(
+      (s, p) => s + Number(p.paid_amount || 0),
+      0
+    );
+    const totalRemaining = purchases.reduce(
+      (s, p) => s + Number(p.remaining_amount || 0),
+      0
+    );
+    const unpaidCount = purchases.filter(
+      (p) => p.payment_status !== 'paid'
+    ).length;
+
+    const suppliers = Array.from(
+      new Set(
+        (allSuppRes.data ?? [])
+          .map((s) => String(s.supplier_name || '').trim())
+          .filter(Boolean)
+      )
+    ).sort();
+
+    const variants = (varRes.data ?? []).map((v: Record<string, unknown>) => {
+      const prod = v.products as { name?: string } | null;
+      return {
+        id: String(v.id),
+        sku: String(v.sku || ''),
+        color: String(v.color || '-'),
+        size: String(v.size || 'All Size'),
+        hpp: Number(v.hpp || 0),
+        stock_qty: Number(v.stock_qty || 0),
+        product_name: prod?.name || '-',
+      };
+    });
+
+    return NextResponse.json({
+      ok: true,
+      kpi: {
+        total_purchases: purchases.length,
+        total_qty: totalQty,
+        total_amount: totalAmount,
+        total_paid: totalPaid,
+        total_remaining: totalRemaining,
+        unpaid_count: unpaidCount,
+      },
+      suppliers,
+      variants,
+      purchases,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat data pembelian konveksi.',
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: true, is_demo: true });
+  }
+
+  let body: {
+    po_number?: string;
+    purchase_date?: string;
+    supplier_name?: string;
+    supplier_phone?: string;
+    shipping_cost?: number;
+    other_cost?: number;
+    paid_amount?: number;
+    payment_method?: string;
+    due_date?: string | null;
+    sync_stock_now?: boolean;
+    update_variant_hpp?: boolean;
+    pdf_file_name?: string | null;
+    pdf_data_url?: string | null;
+    notes?: string;
+    items?: KonveksiItemInput[];
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Payload JSON tidak valid.' },
+      { status: 400 }
+    );
+  }
+
+  const supplierName = String(body.supplier_name || '').trim();
+  const items = Array.isArray(body.items) ? body.items : [];
+  if (!supplierName) {
+    return NextResponse.json(
+      { ok: false, error: 'Nama Konveksi / Supplier wajib diisi.' },
+      { status: 400 }
+    );
+  }
+  if (items.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Minimal 1 barang pembelian wajib diisi.' },
+      { status: 400 }
+    );
+  }
+
+  const cleanItems = items
+    .map((it) => {
+      const qty = Math.max(1, Math.round(Number(it.qty || 1)));
+      const unitCost = Math.max(0, Math.round(Number(it.unit_cost || 0)));
+      return {
+        variant_id: it.variant_id || null,
+        sku: String(it.sku || '').trim() || null,
+        item_name: String(it.item_name || '').trim(),
+        color: String(it.color || '-').trim() || '-',
+        size: String(it.size || 'All Size').trim() || 'All Size',
+        qty,
+        unit_cost: unitCost,
+        subtotal: qty * unitCost,
+      };
+    })
+    .filter((it) => it.item_name.length > 0);
+
+  if (cleanItems.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Nama barang tidak boleh kosong.' },
+      { status: 400 }
+    );
+  }
+
+  const purchaseDate = body.purchase_date || getTodayDateWIB();
+  const poNumber =
+    String(body.po_number || '').trim() ||
+    `KNV-${purchaseDate.replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
+
+  const totalQty = cleanItems.reduce((s, i) => s + i.qty, 0);
+  const subtotalAmount = cleanItems.reduce((s, i) => s + i.subtotal, 0);
+  const shippingCost = Math.max(0, Math.round(Number(body.shipping_cost || 0)));
+  const otherCost = Math.max(0, Math.round(Number(body.other_cost || 0)));
+  const totalAmount = subtotalAmount + shippingCost + otherCost;
+  const paidAmount = Math.min(
+    totalAmount,
+    Math.max(0, Math.round(Number(body.paid_amount || 0)))
+  );
+  const remainingAmount = Math.max(0, totalAmount - paidAmount);
+  const paymentStatus =
+    remainingAmount === 0
+      ? 'paid'
+      : paidAmount > 0
+        ? 'partial'
+        : 'unpaid';
+
+  const syncStockNow = body.sync_stock_now !== false;
+  const updateHpp = Boolean(body.update_variant_hpp);
+
+  try {
+    const { data: purchase, error: pErr } = await supabase
+      .from('konveksi_purchases')
+      .insert({
+        po_number: poNumber,
+        purchase_date: purchaseDate,
+        supplier_name: supplierName,
+        supplier_phone: String(body.supplier_phone || '').trim() || null,
+        payment_status: paymentStatus,
+        total_qty: totalQty,
+        subtotal_amount: subtotalAmount,
+        shipping_cost: shippingCost,
+        other_cost: otherCost,
+        total_amount: totalAmount,
+        paid_amount: paidAmount,
+        remaining_amount: remainingAmount,
+        due_date: body.due_date || null,
+        stock_synced: syncStockNow,
+        pdf_file_name: body.pdf_file_name || null,
+        pdf_data_url: body.pdf_data_url || null,
+        notes: String(body.notes || '').trim() || null,
+        created_by: auth.user.full_name,
+      })
+      .select('id')
+      .single();
+
+    if (pErr || !purchase) {
+      throw new Error(pErr?.message || 'Gagal menyimpan nota pembelian konveksi.');
+    }
+
+    const purchaseId = String(purchase.id);
+
+    // 1. Simpan detail item
+    const itemRows = cleanItems.map((it) => ({
+      purchase_id: purchaseId,
+      ...it,
+    }));
+    const { error: iErr } = await supabase
+      .from('konveksi_purchase_items')
+      .insert(itemRows);
+    if (iErr) throw new Error(`Gagal menyimpan detail barang: ${iErr.message}`);
+
+    // 2. Catat pembayaran awal / DP jika ada
+    if (paidAmount > 0) {
+      await supabase.from('konveksi_payments').insert({
+        purchase_id: purchaseId,
+        payment_date: purchaseDate,
+        amount: paidAmount,
+        payment_method: body.payment_method || 'Transfer Bank',
+        notes:
+          paymentStatus === 'paid'
+            ? `Pelunasan awal nota ${poNumber}`
+            : `DP / Pembayaran awal nota ${poNumber}`,
+        created_by: auth.user.full_name,
+      });
+    }
+
+    // 3. Sinkron stok masuk (inventory_movements) jika diminta
+    let stockAddedCount = 0;
+    if (syncStockNow) {
+      const movements = cleanItems
+        .filter((it) => Boolean(it.variant_id))
+        .map((it) => ({
+          variant_id: it.variant_id as string,
+          movement_type: 'in',
+          qty_change: it.qty,
+          reference_type: 'konveksi',
+          reference_id: poNumber,
+          notes: `Pembelian Konveksi ${supplierName} (${poNumber}) — ${it.item_name}`,
+          created_by: auth.user.full_name,
+        }));
+
+      if (movements.length > 0) {
+        const { error: mErr } = await supabase
+          .from('inventory_movements')
+          .insert(movements);
+        if (!mErr) stockAddedCount = movements.length;
+      }
+    }
+
+    // 4. Opsional update HPP varian di master produk
+    if (updateHpp) {
+      const hppUpdates = cleanItems.filter(
+        (it) => Boolean(it.variant_id) && it.unit_cost > 0
+      );
+      await Promise.all(
+        hppUpdates.map((it) =>
+          supabase
+            .from('product_variants')
+            .update({
+              hpp: it.unit_cost,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', it.variant_id as string)
+        )
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      id: purchaseId,
+      po_number: poNumber,
+      stock_added_items: stockAddedCount,
+      message: `Nota Konveksi ${poNumber} (${supplierName}, ${totalQty} pcs, Rp${totalAmount.toLocaleString('id-ID')}) berhasil disimpan!${stockAddedCount > 0 ? ` Stok gudang otomatis bertambah untuk ${stockAddedCount} varian.` : ''}`,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pembelian konveksi.',
+      },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return NextResponse.json({ ok: true, is_demo: true });
+
+  let body: {
+    action?: 'add_payment' | 'sync_stock';
+    purchase_id?: string;
+    amount?: number;
+    payment_date?: string;
+    payment_method?: string;
+    notes?: string;
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: 'Payload JSON tidak valid.' },
+      { status: 400 }
+    );
+  }
+
+  if (!body.purchase_id) {
+    return NextResponse.json(
+      { ok: false, error: 'purchase_id wajib diisi.' },
+      { status: 400 }
+    );
+  }
+
+  if (body.action === 'sync_stock') {
+    const { data: purchase } = await supabase
+      .from('konveksi_purchases')
+      .select(
+        'id, po_number, supplier_name, stock_synced, konveksi_purchase_items(variant_id, item_name, qty)'
+      )
+      .eq('id', body.purchase_id)
+      .single();
+
+    if (!purchase) {
+      return NextResponse.json(
+        { ok: false, error: 'Nota konveksi tidak ditemukan.' },
+        { status: 404 }
+      );
+    }
+    if (purchase.stock_synced) {
+      return NextResponse.json(
+        { ok: false, error: 'Stok nota ini sudah pernah dimasukkan ke gudang.' },
+        { status: 400 }
+      );
+    }
+
+    const items = (purchase.konveksi_purchase_items || []) as Array<{
+      variant_id: string | null;
+      item_name: string;
+      qty: number;
+    }>;
+    const movements = items
+      .filter((i) => Boolean(i.variant_id))
+      .map((i) => ({
+        variant_id: i.variant_id as string,
+        movement_type: 'in',
+        qty_change: i.qty,
+        reference_type: 'konveksi',
+        reference_id: purchase.po_number,
+        notes: `Terima Barang Konveksi ${purchase.supplier_name} (${purchase.po_number}) — ${i.item_name}`,
+        created_by: auth.user.full_name,
+      }));
+
+    if (movements.length > 0) {
+      await supabase.from('inventory_movements').insert(movements);
+    }
+    await supabase
+      .from('konveksi_purchases')
+      .update({ stock_synced: true, updated_at: new Date().toISOString() })
+      .eq('id', body.purchase_id);
+
+    return NextResponse.json({
+      ok: true,
+      message: `Stok masuk dari nota ${purchase.po_number} berhasil ditambahkan (${movements.length} varian cocok katalog).`,
+    });
+  }
+
+  // Default: add_payment (cicilan / pelunasan)
+  const payAmount = Math.round(Number(body.amount || 0));
+  if (payAmount <= 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Nominal pembayaran harus lebih dari 0.' },
+      { status: 400 }
+    );
+  }
+
+  const { data: purchase, error: fErr } = await supabase
+    .from('konveksi_purchases')
+    .select('id, po_number, total_amount, paid_amount, remaining_amount')
+    .eq('id', body.purchase_id)
+    .single();
+
+  if (fErr || !purchase) {
+    return NextResponse.json(
+      { ok: false, error: 'Nota konveksi tidak ditemukan.' },
+      { status: 404 }
+    );
+  }
+
+  const nextPaid = Math.min(
+    Number(purchase.total_amount),
+    Number(purchase.paid_amount || 0) + payAmount
+  );
+  const nextRemaining = Math.max(0, Number(purchase.total_amount) - nextPaid);
+  const nextStatus = nextRemaining === 0 ? 'paid' : 'partial';
+
+  await supabase.from('konveksi_payments').insert({
+    purchase_id: body.purchase_id,
+    payment_date: body.payment_date || getTodayDateWIB(),
+    amount: payAmount,
+    payment_method: body.payment_method || 'Transfer Bank',
+    notes: body.notes || `Pembayaran nota ${purchase.po_number}`,
+    created_by: auth.user.full_name,
+  });
+
+  await supabase
+    .from('konveksi_purchases')
+    .update({
+      paid_amount: nextPaid,
+      remaining_amount: nextRemaining,
+      payment_status: nextStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', body.purchase_id);
+
+  return NextResponse.json({
+    ok: true,
+    message:
+      nextRemaining === 0
+        ? `Pembayaran Rp${payAmount.toLocaleString('id-ID')} dicatat — Nota ${purchase.po_number} sekarang LUNAS!`
+        : `Pembayaran Rp${payAmount.toLocaleString('id-ID')} dicatat — Sisa tagihan Rp${nextRemaining.toLocaleString('id-ID')}.`,
+  });
+}
+
+export async function DELETE(req: NextRequest) {
+  const auth = await requireRole(['owner']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const id = req.nextUrl.searchParams.get('id');
+  if (!id) {
+    return NextResponse.json(
+      { ok: false, error: 'Parameter id wajib diisi.' },
+      { status: 400 }
+    );
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return NextResponse.json({ ok: true, is_demo: true });
+
+  const { error } = await supabase
+    .from('konveksi_purchases')
+    .delete()
+    .eq('id', id);
+  if (error) {
+    return NextResponse.json(
+      { ok: false, error: error.message },
+      { status: 500 }
+    );
+  }
+
+  return NextResponse.json({ ok: true });
+}

@@ -18,6 +18,7 @@ import {
   Store,
   ChevronRight,
   Scale,
+  Factory,
 } from 'lucide-react';
 import { SessionUser, UserRole } from '@/lib/types';
 import AssistantChatbox from './AssistantChatbox';
@@ -71,6 +72,14 @@ const NAV_ITEMS: NavItem[] = [
     section: 'Katalog & Gudang',
     icon: Boxes,
     roles: ['owner', 'admin_gudang', 'admin_cs'],
+  },
+  {
+    href: '/konveksi',
+    label: 'Pembelian Konveksi',
+    shortLabel: 'Konveksi',
+    section: 'Katalog & Gudang',
+    icon: Factory,
+    roles: ['owner', 'admin_gudang'],
   },
   {
     href: '/operasional',
