@@ -10,20 +10,9 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 import { ArrivalStatus, ReturnStatus } from '@/lib/types';
 
-async function checkBinderbyteLiveSingle(
-  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
-  trackingNo: string,
-  courier: string
-): Promise<{
-  isCancelled: boolean;
-  isReturned: boolean;
-  isDelivered: boolean;
-  lastStatus: string | null;
-  lastLocation: string | null;
-} | null> {
-  const code = mapBinderbyteCourier(courier);
-  if (!code) return null;
-
+async function resolveBinderbyteApiKey(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+): Promise<string> {
   let apiKey = (process.env.BINDERBYTE_API_KEY || '').trim();
   const { data } = await supabase
     .from('app_settings')
@@ -33,7 +22,23 @@ async function checkBinderbyteLiveSingle(
   if (data?.value && String(data.value).trim()) {
     apiKey = String(data.value).trim();
   }
+  return apiKey;
+}
+
+async function checkBinderbyteLiveWithKey(
+  apiKey: string,
+  trackingNo: string,
+  courier: string
+): Promise<{
+  isCancelled: boolean;
+  isReturned: boolean;
+  isDelivered: boolean;
+  lastStatus: string | null;
+  lastLocation: string | null;
+} | null> {
   if (!apiKey) return null;
+  const code = mapBinderbyteCourier(courier);
+  if (!code) return null;
 
   try {
     const controller = new AbortController();
@@ -69,6 +74,13 @@ async function checkBinderbyteLiveSingle(
   } catch {
     return null;
   }
+}
+
+function isValidTrackingFormat(tn: string): boolean {
+  if (!tn || tn.length < 6 || tn.length > 42) return false;
+  if (!/^[A-Z0-9_-]+$/.test(tn)) return false;
+  if (!/\d/.test(tn)) return false;
+  return true;
 }
 
 export async function GET() {
@@ -341,11 +353,13 @@ export async function POST(req: NextRequest) {
       { order_no: string | null; item_summary: string | null; order_note: string | null }
     >();
     const rawList: string[] = [];
+    const batchDuplicateCount = new Map<string, number>();
 
     if (rawEntries.length > 0) {
       for (const e of rawEntries) {
         const tn = String(e?.tracking_no || '').trim().toUpperCase();
         if (!tn) continue;
+        batchDuplicateCount.set(tn, (batchDuplicateCount.get(tn) || 0) + 1);
         rawList.push(tn);
         if (!entryMap.has(tn)) {
           entryMap.set(tn, {
@@ -363,7 +377,9 @@ export async function POST(req: NextRequest) {
           : [];
       for (const x of arr) {
         const tn = String(x || '').trim().toUpperCase();
-        if (tn) rawList.push(tn);
+        if (!tn) continue;
+        batchDuplicateCount.set(tn, (batchDuplicateCount.get(tn) || 0) + 1);
+        rawList.push(tn);
       }
     }
 
@@ -383,6 +399,10 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+
+    // Pisahkan resi yang formatnya tidak valid agar HANYA resi bermasalah yang ditandai (tidak menggagalkan batch!)
+    const invalidFormatList = list.filter((tn) => !isValidTrackingFormat(tn));
+    const validFormatList = list.filter((tn) => isValidTrackingFormat(tn));
 
     const overrideCourier = body.courier ? String(body.courier) : '';
     const scannedBy = String(body.scanned_by || auth.user.full_name);
@@ -407,7 +427,7 @@ export async function POST(req: NextRequest) {
       string,
       { id: string; return_no: string; courier: string | null }
     >();
-    for (const chunk of chunkArray(list, CHUNK_SIZE)) {
+    for (const chunk of chunkArray(validFormatList, CHUNK_SIZE)) {
       const [r1, r2] = await Promise.all([
         supabase
           .from('returns')
@@ -443,7 +463,7 @@ export async function POST(req: NextRequest) {
     }
 
     // 2) Batch-query tabel shipments untuk cek duplikat, pending_scan, & status batal
-    const nonReturnList = list.filter((tn) => !matchedReturnMap.has(tn));
+    const nonReturnList = validFormatList.filter((tn) => !matchedReturnMap.has(tn));
     const existingShipmentMap = new Map<
       string,
       {
@@ -467,6 +487,67 @@ export async function POST(req: NextRequest) {
           delivery_status: String(row.delivery_status || 'shipped'),
           courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
         });
+      }
+    }
+
+    // 2b) Batch-query tabel orders untuk cek apakah order_no terkait sudah berstatus cancelled di DB
+    const candidateOrderNos = Array.from(
+      new Set(
+        nonReturnList
+          .map((tn) => {
+            const ex = existingShipmentMap.get(tn);
+            const meta = entryMap.get(tn);
+            return ex?.order_no || meta?.order_no || (list.length === 1 ? linkedOrderNo : null);
+          })
+          .filter((x): x is string => Boolean(x))
+      )
+    );
+    const cancelledOrderSet = new Set<string>();
+    for (const chunk of chunkArray(candidateOrderNos, CHUNK_SIZE)) {
+      const { data: ordRows } = await supabase
+        .from('orders')
+        .select('order_no, status, settlement_status')
+        .in('order_no', chunk);
+      for (const o of ordRows ?? []) {
+        if (o.status === 'cancelled' || o.settlement_status === 'cancelled_zero') {
+          cancelledOrderSet.add(String(o.order_no));
+        }
+      }
+    }
+
+    // 2c) Validasi live BinderByte per resi (termasuk saat Bulk Upload, paralel 6 resi sekaligus, maks 60 resi)
+    const binderApiKey =
+      scanIntent === 'ship' ? await resolveBinderbyteApiKey(supabase) : '';
+    const liveCheckMap = new Map<
+      string,
+      {
+        isCancelled: boolean;
+        isReturned: boolean;
+        isDelivered: boolean;
+        lastStatus: string | null;
+        lastLocation: string | null;
+      }
+    >();
+
+    if (binderApiKey && scanIntent === 'ship') {
+      const toLiveCheck = nonReturnList
+        .filter((tn) => {
+          const ex = existingShipmentMap.get(tn);
+          return !ex || ex.delivery_status === 'pending_scan';
+        })
+        .slice(0, 60);
+
+      for (const liveChunk of chunkArray(toLiveCheck, 6)) {
+        await Promise.all(
+          liveChunk.map(async (tn) => {
+            const det =
+              overrideCourier && overrideCourier !== 'auto'
+                ? overrideCourier
+                : detectCourier(tn);
+            const live = await checkBinderbyteLiveWithKey(binderApiKey, tn, det);
+            if (live) liveCheckMap.set(tn, live);
+          })
+        );
       }
     }
 
@@ -530,16 +611,32 @@ export async function POST(req: NextRequest) {
     const results: Array<{
       tracking_no: string;
       courier: string;
-      kind: 'retur_datang' | 'terkirim' | 'batal';
-      status: 'success' | 'duplicate' | 'cancelled' | 'error';
+      kind: 'retur_datang' | 'terkirim' | 'batal' | 'bermasalah';
+      status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
       message: string;
+      issue_tag?: string | null;
     }> = [];
 
-    for (const trackingNo of list) {
+    // Laporkan resi dengan format tidak valid (tanpa menghentikan resi valid lainnya)
+    for (const badTn of invalidFormatList) {
+      results.push({
+        tracking_no: badTn,
+        courier: '-',
+        kind: 'bermasalah',
+        status: 'error',
+        issue_tag: 'Format Resi Tidak Valid',
+        message: `FORMAT TIDAK VALID! "${badTn}" dilewati (minimal 6 karakter alfanumerik & mengandung angka).`,
+      });
+    }
+
+    let syncedFromPendingCount = 0;
+
+    for (const trackingNo of validFormatList) {
       const detected =
         overrideCourier && overrideCourier !== 'auto'
           ? overrideCourier
           : detectCourier(trackingNo);
+      const dupInSameBatch = (batchDuplicateCount.get(trackingNo) || 1) > 1;
 
       // MODE VALIDASI BATAL / CANCEL
       if (scanIntent === 'cancel') {
@@ -577,6 +674,7 @@ export async function POST(req: NextRequest) {
           courier: detected,
           kind: 'batal',
           status: 'cancelled',
+          issue_tag: 'Dibatalkan (Validasi Scan)',
           message: `VALIDASI BATAL! Resi ${trackingNo} ditandai DIBATALKAN & stok otomatis dikembalikan.`,
         });
         continue;
@@ -596,30 +694,51 @@ export async function POST(req: NextRequest) {
 
       const existingShp = existingShipmentMap.get(trackingNo);
       if (existingShp) {
-        if (existingShp.delivery_status === 'cancelled') {
+        const orderCancelledInDb = Boolean(
+          existingShp.order_no && cancelledOrderSet.has(existingShp.order_no)
+        );
+        if (existingShp.delivery_status === 'cancelled' || orderCancelledInDb) {
+          await supabase
+            .from('shipments')
+            .update({
+              delivery_status: 'cancelled',
+              is_pinned: true,
+              issue_tag: 'Pesanan Dibatalkan — Jangan Dikirim',
+            })
+            .eq('id', existingShp.id);
           results.push({
             tracking_no: trackingNo,
             courier: detected,
             kind: 'batal',
             status: 'cancelled',
-            message: `BATAL! Pesanan resi ${trackingNo} berstatus DIBATALKAN — JANGAN DIKIRIM!`,
+            issue_tag: 'Pesanan Dibatalkan — Jangan Dikirim',
+            message: `BATAL! Pesanan resi ${trackingNo} berstatus DIBATALKAN — DITANDAI BERMASALAH, JANGAN DIKIRIM!`,
           });
         } else if (existingShp.delivery_status === 'pending_scan') {
           // Resi hasil upload PDF/label -> sekarang divalidasi & disinkronkan sebagai TERKIRIM!
-          let nextStatus: 'shipped' | 'cancelled' | 'returned' | 'delivered' = 'shipped';
+          // PENTING: status 'delivered' (Selesai) HANYA datang dari rekonsiliasi uang masuk mingguan!
+          let nextStatus: 'shipped' | 'cancelled' | 'returned' = 'shipped';
           let lastDesc = existingShp.courier_last_status;
           let lastLoc: string | null = null;
           let checkedAt: string | null = null;
+          let pinFlag = false;
+          let issueTag: string | null = null;
 
-          if (list.length === 1) {
-            const live = await checkBinderbyteLiveSingle(supabase, trackingNo, detected);
-            if (live) {
-              lastDesc = live.lastStatus;
-              lastLoc = live.lastLocation;
-              checkedAt = new Date().toISOString();
-              if (live.isCancelled) nextStatus = 'cancelled';
-              else if (live.isReturned) nextStatus = 'returned';
-              else if (live.isDelivered) nextStatus = 'delivered';
+          const live = liveCheckMap.get(trackingNo);
+          if (live) {
+            lastDesc = live.isDelivered
+              ? `[Sampai Pembeli — Menunggu Uang Cair] ${live.lastStatus || 'Delivered'}`
+              : live.lastStatus;
+            lastLoc = live.lastLocation;
+            checkedAt = new Date().toISOString();
+            if (live.isCancelled) {
+              nextStatus = 'cancelled';
+              pinFlag = true;
+              issueTag = 'Dibatalkan Kurir';
+            } else if (live.isReturned) {
+              nextStatus = 'returned';
+              pinFlag = true;
+              issueTag = 'Retur / RTS Kurir';
             }
           }
 
@@ -632,9 +751,7 @@ export async function POST(req: NextRequest) {
               courier_last_status: lastDesc,
               courier_last_location: lastLoc,
               courier_last_checked_at: checkedAt,
-              ...(nextStatus === 'cancelled'
-                ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan' }
-                : {}),
+              ...(pinFlag ? { is_pinned: true, issue_tag: issueTag } : {}),
             })
             .eq('id', existingShp.id);
 
@@ -645,15 +762,26 @@ export async function POST(req: NextRequest) {
               courier: detected,
               kind: 'batal',
               status: 'cancelled',
-              message: `BATAL! Kurir mendeteksi resi ${trackingNo} DIBATALKAN — JANGAN DIKIRIM!`,
+              issue_tag: issueTag,
+              message: `BATAL! Kurir mendeteksi resi ${trackingNo} DIBATALKAN — DITANDAI BERMASALAH!`,
+            });
+          } else if (nextStatus === 'returned') {
+            results.push({
+              tracking_no: trackingNo,
+              courier: detected,
+              kind: 'bermasalah',
+              status: 'warning',
+              issue_tag: issueTag,
+              message: `RETUR/RTS! Kurir mendeteksi resi ${trackingNo} diretur — DITANDAI BERMASALAH!`,
             });
           } else {
+            syncedFromPendingCount += 1;
             results.push({
               tracking_no: trackingNo,
               courier: detected,
               kind: 'terkirim',
               status: 'success',
-              message: `Sinkronisasi OK! Resi ${trackingNo} (${detected}) divalidasi TERKIRIM.`,
+              message: `Validasi OK! Resi ${trackingNo} (${detected}) disinkronkan TERKIRIM.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
             });
           }
         } else {
@@ -662,44 +790,60 @@ export async function POST(req: NextRequest) {
             courier: detected,
             kind: 'terkirim',
             status: 'duplicate',
-            message: `DUPLIKAT! Resi ${trackingNo} sudah pernah di-scan.`,
+            issue_tag: 'Resi Duplikat',
+            message: `DUPLIKAT! Resi ${trackingNo} sudah pernah di-scan (${existingShp.delivery_status}).`,
           });
         }
         continue;
       }
 
-      // Jika scan satuan (barcode scanner), auto-cek live ke BinderByte untuk deteksi BATAL & posisi paket!
-      let liveStatus: 'shipped' | 'delivered' | 'returned' | 'cancelled' = 'shipped';
+      // Resi baru -> validasi terhadap status order di DB + live tracking kurir + deteksi kurir
+      const meta = entryMap.get(trackingNo);
+      const effectiveOrderNo = meta?.order_no ?? linkedOrderNo;
+      const orderCancelledInDb = Boolean(
+        effectiveOrderNo && cancelledOrderSet.has(effectiveOrderNo)
+      );
+
+      let liveStatus: 'shipped' | 'returned' | 'cancelled' = 'shipped';
       let lastDesc: string | null = null;
       let lastLoc: string | null = null;
       let checkedAt: string | null = null;
       let pinFlag = false;
       let issueTag: string | null = null;
 
-      if (list.length === 1) {
-        const live = await checkBinderbyteLiveSingle(supabase, trackingNo, detected);
+      if (orderCancelledInDb) {
+        liveStatus = 'cancelled';
+        pinFlag = true;
+        issueTag = 'Pesanan Dibatalkan — Jangan Dikirim';
+      } else {
+        const live = liveCheckMap.get(trackingNo);
         if (live) {
-          lastDesc = live.lastStatus;
+          lastDesc = live.isDelivered
+            ? `[Sampai Pembeli — Menunggu Uang Cair] ${live.lastStatus || 'Delivered'}`
+            : live.lastStatus;
           lastLoc = live.lastLocation;
           checkedAt = new Date().toISOString();
           if (live.isCancelled) {
             liveStatus = 'cancelled';
             pinFlag = true;
-            issueTag = 'Pesanan Dibatalkan';
+            issueTag = 'Dibatalkan Kurir';
           } else if (live.isReturned) {
             liveStatus = 'returned';
             pinFlag = true;
-            issueTag = 'Pengembalian Bermasalah';
-          } else if (live.isDelivered) {
-            liveStatus = 'delivered';
+            issueTag = 'Retur / RTS Kurir';
           }
         }
       }
 
-      const meta = entryMap.get(trackingNo);
+      // Jika ekspedisi tidak terdeteksi ("Lainnya"), tetap simpan tetapi tandai resi ini saja untuk dicek
+      if (!pinFlag && detected === 'Lainnya') {
+        pinFlag = true;
+        issueTag = 'Kurir Tidak Terdeteksi (Cek Resi)';
+      }
+
       toInsert.push({
         tracking_no: trackingNo,
-        order_no: meta?.order_no ?? linkedOrderNo,
+        order_no: effectiveOrderNo,
         channel,
         courier: detected,
         scanned_by: scannedBy,
@@ -719,7 +863,17 @@ export async function POST(req: NextRequest) {
           courier: detected,
           kind: 'batal',
           status: 'cancelled',
-          message: `BATAL! Kurir mendeteksi resi ${trackingNo} DIBATALKAN (${lastDesc || 'Cancelled'}) — JANGAN DIKIRIM!`,
+          issue_tag: issueTag,
+          message: `BATAL! Resi ${trackingNo} berstatus DIBATALKAN (${lastDesc || issueTag}) — DITANDAI BERMASALAH, JANGAN DIKIRIM!`,
+        });
+      } else if (liveStatus === 'returned' || pinFlag) {
+        results.push({
+          tracking_no: trackingNo,
+          courier: detected,
+          kind: 'bermasalah',
+          status: 'warning',
+          issue_tag: issueTag,
+          message: `PERLU CEK! Resi ${trackingNo} tersimpan namun ditandai bermasalah (${issueTag}).`,
         });
       } else {
         results.push({
@@ -728,29 +882,60 @@ export async function POST(req: NextRequest) {
           kind: 'terkirim',
           status: 'success',
           message: lastLoc
-            ? `Resi terkirim (${detected}) tersimpan • Posisi: ${lastLoc}`
-            : `Resi terkirim (${detected}) tersimpan.`,
+            ? `Validasi OK (${detected}) tersimpan • Posisi: ${lastLoc}`
+            : `Validasi OK (${detected}) tersimpan.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
         });
       }
     }
 
-    // 4) Bulk insert dalam chunk 200 baris
-    for (const insertChunk of chunkArray(toInsert, CHUNK_SIZE)) {
+    // 4) Resilient Bulk Insert: jika 1 chunk gagal DB, otomatis fallback insert per-resi
+    //    agar semua resi valid tetap tersimpan dan HANYA resi bermasalah yang ditandai error!
+    const failedInsertMap = new Map<string, string>();
+    for (const insertChunk of chunkArray(toInsert, 100)) {
       const { error: insErr } = await supabase
         .from('shipments')
         .insert(insertChunk);
       if (insErr) {
-        return NextResponse.json(
-          { ok: false, error: `Gagal bulk insert: ${insErr.message}` },
-          { status: 500 }
-        );
+        // Fallback 1-per-1 agar resi valid lainnya tetap masuk!
+        for (const singleRow of insertChunk) {
+          const { error: singleErr } = await supabase
+            .from('shipments')
+            .insert(singleRow);
+          if (singleErr) {
+            failedInsertMap.set(singleRow.tracking_no, singleErr.message);
+          }
+        }
       }
     }
+
+    if (failedInsertMap.size > 0) {
+      for (const r of results) {
+        const failMsg = failedInsertMap.get(r.tracking_no);
+        if (failMsg) {
+          r.kind = 'bermasalah';
+          r.status = failMsg.toLowerCase().includes('duplicate') ? 'duplicate' : 'error';
+          r.issue_tag = 'Gagal Simpan DB';
+          r.message = `GAGAL SIMPAN! Resi ${r.tracking_no}: ${failMsg}`;
+        }
+      }
+    }
+
+    const validationSummary = {
+      total: results.length,
+      valid_saved: results.filter((r) => r.status === 'success').length,
+      synced_from_pending: syncedFromPendingCount,
+      retur_datang: results.filter((r) => r.kind === 'retur_datang').length,
+      problem_count: results.filter(
+        (r) => r.status === 'cancelled' || r.status === 'warning' || r.status === 'error'
+      ).length,
+      duplicate_count: results.filter((r) => r.status === 'duplicate').length,
+    };
 
     return NextResponse.json({
       ok: true,
       is_demo: false,
       results,
+      validation_summary: validationSummary,
     });
   }
 

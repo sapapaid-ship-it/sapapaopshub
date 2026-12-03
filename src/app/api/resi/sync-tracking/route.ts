@@ -105,6 +105,7 @@ export async function POST(req: NextRequest) {
         const lastLoc = String(lastHistory?.location || '');
 
         let nextDeliveryStatus = s.delivery_status;
+        let displayLastDesc = lastDesc;
         const combinedUpper = `${summaryStatus} ${lastDesc}`.toUpperCase();
         if (
           combinedUpper.includes('CANCEL') ||
@@ -120,18 +121,26 @@ export async function POST(req: NextRequest) {
         ) {
           nextDeliveryStatus = 'returned';
         } else if (combinedUpper.includes('DELIVERED')) {
-          nextDeliveryStatus = 'delivered';
+          // PENTING: Status "Selesai" (delivered) HANYA diberikan jika uang sudah masuk
+          // berdasarkan laporan penghasilan mingguan (/rekonsiliasi). Tracking kurir hanya mencatat
+          // bahwa fisik paket sudah diterima pembeli dan masih menunggu uang cair.
+          if (!displayLastDesc.includes('Menunggu Uang Cair')) {
+            displayLastDesc = `[Sampai Pembeli — Menunggu Uang Cair] ${displayLastDesc}`;
+          }
         }
 
         const updatePayload: Record<string, unknown> = {
           delivery_status: nextDeliveryStatus,
-          courier_last_status: lastDesc,
+          courier_last_status: displayLastDesc,
           courier_last_location: lastLoc || null,
           courier_last_checked_at: new Date().toISOString(),
         };
         if (nextDeliveryStatus === 'cancelled') {
           updatePayload.is_pinned = true;
           updatePayload.issue_tag = 'Pesanan Dibatalkan';
+        } else if (nextDeliveryStatus === 'returned') {
+          updatePayload.is_pinned = true;
+          updatePayload.issue_tag = 'Retur / RTS Kurir';
         }
 
         await supabase
@@ -139,16 +148,14 @@ export async function POST(req: NextRequest) {
           .update(updatePayload)
           .eq('id', s.id);
 
-        if (s.order_no && nextDeliveryStatus !== s.delivery_status) {
-          const mappedOrderStatus =
-            nextDeliveryStatus === 'cancelled'
-              ? 'cancelled'
-              : nextDeliveryStatus === 'returned'
-                ? 'returned'
-                : 'completed';
+        if (
+          s.order_no &&
+          nextDeliveryStatus !== s.delivery_status &&
+          (nextDeliveryStatus === 'cancelled' || nextDeliveryStatus === 'returned')
+        ) {
           await supabase
             .from('orders')
-            .update({ status: mappedOrderStatus })
+            .update({ status: nextDeliveryStatus })
             .eq('order_no', s.order_no);
         }
 

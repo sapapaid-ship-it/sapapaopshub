@@ -24,7 +24,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { formatTanggalID } from '@/lib/format';
+import { formatRupiah, formatTanggalID } from '@/lib/format';
 import {
   COURIER_LIST,
   detectCourier,
@@ -54,11 +54,11 @@ const DELIVERY_STATUS_META: Record<
     badgeClass: 'bg-neutral-200 text-neutral-800',
   },
   delivered: {
-    label: 'Selesai',
+    label: 'Selesai (Uang Masuk)',
     badgeClass: 'bg-emerald-100 text-emerald-700',
   },
   shipped: {
-    label: 'Dikirim',
+    label: 'Dikirim (Belum Cair)',
     badgeClass: 'bg-sky-100 text-sky-700',
   },
   returned: {
@@ -84,10 +84,27 @@ interface ScanLogItem {
   id: string;
   tracking_no: string;
   courier: string;
-  kind: 'retur_datang' | 'terkirim' | 'batal';
-  status: 'success' | 'duplicate' | 'cancelled' | 'error';
+  kind: 'retur_datang' | 'terkirim' | 'batal' | 'bermasalah';
+  status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
   message: string;
+  issue_tag?: string | null;
   time: string;
+}
+
+interface BulkValidationReport {
+  total: number;
+  valid_saved: number;
+  synced_from_pending: number;
+  retur_datang: number;
+  problem_count: number;
+  duplicate_count: number;
+  problems: Array<{
+    tracking_no: string;
+    courier: string;
+    status: string;
+    issue_tag?: string | null;
+    message: string;
+  }>;
 }
 
 function speakAlert(text: string) {
@@ -256,8 +273,11 @@ export default function ResiPage() {
   const [filterArrival, setFilterArrival] = useState<string>('all');
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [searchReturn, setSearchReturn] = useState('');
+  const [userPerms, setUserPerms] = useState<string[]>([]);
+  const [bulkReport, setBulkReport] = useState<BulkValidationReport | null>(null);
 
-  const canWriteResi = role === 'owner' || role === 'admin_gudang';
+  const canWriteResi =
+    role === 'owner' || role === 'admin_gudang' || userPerms.includes('resi');
   const liveDetectedCourier =
     overrideCourier !== 'auto'
       ? overrideCourier
@@ -273,6 +293,7 @@ export default function ResiPage() {
       const meJson = await meRes.json();
       if (meJson.ok && meJson.user) {
         setRole(meJson.user.role);
+        setUserPerms(Array.isArray(meJson.user.permissions) ? meJson.user.permissions : []);
         setScannedBy(meJson.user.full_name || 'Admin Packing');
         setReceivedBy(meJson.user.full_name || 'Admin Gudang');
       }
@@ -484,9 +505,10 @@ export default function ResiPage() {
     const results = (json.results ?? []) as Array<{
       tracking_no: string;
       courier: string;
-      kind: 'retur_datang' | 'terkirim' | 'batal';
-      status: 'success' | 'duplicate' | 'cancelled' | 'error';
+      kind: 'retur_datang' | 'terkirim' | 'batal' | 'bermasalah';
+      status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
       message: string;
+      issue_tag?: string | null;
     }>;
 
     const newLogs: ScanLogItem[] = results.map((r) => ({
@@ -496,18 +518,43 @@ export default function ResiPage() {
       kind: r.kind,
       status: r.status,
       message: r.message,
+      issue_tag: r.issue_tag,
       time: new Date().toLocaleTimeString('id-ID'),
     }));
 
-    setScanLogs((prev) => [...newLogs.reverse(), ...prev].slice(0, 30));
+    setScanLogs((prev) => [...newLogs.reverse(), ...prev].slice(0, 40));
 
     const okCount = results.filter((r) => r.status === 'success').length;
     const cancelledItems = results.filter((r) => r.status === 'cancelled');
+    const problemItems = results.filter(
+      (r) =>
+        r.status === 'cancelled' ||
+        r.status === 'warning' ||
+        r.status === 'error'
+    );
     const dupItems = results.filter((r) => r.status === 'duplicate');
-    const dupCount = results.filter((r) => r.status !== 'success').length;
     const hasRetur = results.some(
       (r) => r.kind === 'retur_datang' && r.status === 'success'
     );
+
+    if (results.length > 1 || scanMode === 'bulk') {
+      const vs = json.validation_summary;
+      setBulkReport({
+        total: vs?.total ?? results.length,
+        valid_saved: vs?.valid_saved ?? okCount,
+        synced_from_pending: vs?.synced_from_pending ?? 0,
+        retur_datang: vs?.retur_datang ?? 0,
+        problem_count: vs?.problem_count ?? problemItems.length,
+        duplicate_count: vs?.duplicate_count ?? dupItems.length,
+        problems: [...problemItems, ...dupItems].map((p) => ({
+          tracking_no: p.tracking_no,
+          courier: p.courier,
+          status: p.status,
+          issue_tag: p.issue_tag,
+          message: p.message,
+        })),
+      });
+    }
 
     if (cancelledItems.length > 0) {
       setCancelledAlertResi(
@@ -515,7 +562,7 @@ export default function ResiPage() {
       );
       setDuplicateAlertResi(null);
       playBeep('cancelled', soundEnabled);
-    } else if (dupItems.length > 0) {
+    } else if (dupItems.length > 0 && problemItems.length === 0) {
       setDuplicateAlertResi(dupItems.map((d) => d.tracking_no).slice(0, 3).join(', '));
       setCancelledAlertResi(null);
       playBeep('duplicate', soundEnabled);
@@ -526,16 +573,16 @@ export default function ResiPage() {
     } else {
       setDuplicateAlertResi(null);
       setCancelledAlertResi(null);
-      playBeep(dupCount > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
+      playBeep(problemItems.length > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
     }
 
-    if (dupCount > 0) {
+    if (problemItems.length > 0 || dupItems.length > 0) {
       setFeedback({
-        type: 'error',
+        type: okCount > 0 ? 'info' : 'error',
         text:
           results.length === 1
             ? results[0].message
-            : `${okCount} berhasil, ${dupCount} duplikat/gagal.`,
+            : `Validasi selesai: ${okCount} resi valid tersimpan, ${problemItems.length} bermasalah (ditandai pin), ${dupItems.length} duplikat dilewati.`,
       });
     } else {
       setFeedback({
@@ -543,10 +590,81 @@ export default function ResiPage() {
         text:
           results.length === 1
             ? results[0].message
-            : `${okCount} resi berhasil diproses!`,
+            : `Semua ${okCount} resi lolos validasi & tersimpan!`,
       });
     }
     loadResi();
+  }
+
+  async function handleBulkFileImport(file: File) {
+    setFeedback(null);
+    try {
+      if (file.name.toLowerCase().endsWith('.txt') || file.name.toLowerCase().endsWith('.csv')) {
+        const text = await file.text();
+        setBulkText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+        setFeedback({
+          type: 'info',
+          text: `File "${file.name}" dimuat ke kotak Bulk Upload. Klik "Upload & Validasi Per Resi" untuk memproses.`,
+        });
+        return;
+      }
+      const ab = await file.arrayBuffer();
+      const wb = XLSX.read(ab, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+      if (rows.length === 0) return;
+
+      const headerRow = rows[0].map((c) => String(c ?? '').trim().toLowerCase());
+      const resiCol = headerRow.findIndex((h) =>
+        /resi|tracking|awb|waybill|no\.?\s*pengiriman/.test(h)
+      );
+      const orderCol = headerRow.findIndex((h) =>
+        /pesanan|order\s*id|order\s*no/.test(h)
+      );
+      const itemCol = headerRow.findIndex((h) => /barang|produk|sku|item/.test(h));
+      const noteCol = headerRow.findIndex((h) => /catatan|note/.test(h));
+
+      const startIdx = resiCol >= 0 ? 1 : 0;
+      const targetCol = resiCol >= 0 ? resiCol : 0;
+      const extractedLines: string[] = [];
+
+      for (let i = startIdx; i < rows.length; i++) {
+        const r = rows[i];
+        const tn = String(r[targetCol] ?? '').trim();
+        if (!tn) continue;
+        const parts = [
+          tn,
+          orderCol >= 0 ? String(r[orderCol] ?? '').trim() : '',
+          itemCol >= 0 ? String(r[itemCol] ?? '').trim() : '',
+          noteCol >= 0 ? String(r[noteCol] ?? '').trim() : '',
+        ];
+        while (parts.length > 1 && !parts[parts.length - 1]) parts.pop();
+        extractedLines.push(parts.join(' | '));
+      }
+
+      if (extractedLines.length === 0) {
+        setFeedback({
+          type: 'error',
+          text: `Tidak ditemukan nomor resi di file "${file.name}".`,
+        });
+        return;
+      }
+
+      setBulkText((prev) =>
+        prev.trim()
+          ? `${prev.trim()}\n${extractedLines.join('\n')}`
+          : extractedLines.join('\n')
+      );
+      setFeedback({
+        type: 'info',
+        text: `Berhasil memuat ${extractedLines.length} baris resi dari "${file.name}". Klik "Upload & Validasi Per Resi" untuk memvalidasi satu per satu.`,
+      });
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: `Gagal membaca file "${file.name}". Pastikan format Excel/CSV valid.`,
+      });
+    }
   }
 
   async function handleRapidSubmit(e: React.FormEvent) {
@@ -1257,7 +1375,7 @@ export default function ResiPage() {
                       }`}
                     >
                       <Layers className="w-3.5 h-3.5" />
-                      Bulk Paste (Hingga 1.000 Resi)
+                      Bulk Upload &amp; Validasi (Hingga 1.000 Resi)
                     </button>
                   </div>
 
@@ -1454,12 +1572,31 @@ export default function ResiPage() {
                   </form>
                 ) : (
                   <form onSubmit={handleBulkSubmit} className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50/50 px-3 py-2 text-xs">
+                      <span className="text-indigo-900">
+                        <strong>Validasi Otomatis Per-Resi:</strong> Resi valid langsung tersimpan; jika ada resi batal/format salah/kurir tak dikenal, <strong>hanya resi bermasalah yang ditandai Pin</strong>.
+                      </span>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 shrink-0">
+                        <UploadCloud className="w-3.5 h-3.5" />
+                        Import Excel / CSV Resi
+                        <input
+                          type="file"
+                          accept=".xlsx,.xls,.csv,.txt"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleBulkFileImport(f);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
                     <textarea
                       rows={5}
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={
-                        'Tempel hingga 1.000 resi (1 per baris), atau paste langsung dari Excel:\nNO_RESI [Tab/|] ID_PESANAN [Tab/|] NAMA_BARANG [Tab/|] CATATAN\nContoh:\nSPXID069812345009 | 261203ABCD01 | Barton Cream L/XL (x1) | Packing bubble wrap'
+                        'Tempel hingga 1.000 resi (1 per baris), atau klik "Import Excel / CSV Resi" di atas:\nNO_RESI [Tab/|] ID_PESANAN [Tab/|] NAMA_BARANG [Tab/|] CATATAN\nContoh:\nSPXID069812345009 | 261203ABCD01 | Barton Cream L/XL (x1) | Packing bubble wrap'
                       }
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
@@ -1479,9 +1616,71 @@ export default function ResiPage() {
                         disabled={bulkSubmitting}
                         className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
                       >
-                        {bulkSubmitting ? 'Menyimpan...' : 'Simpan Semua'}
+                        {bulkSubmitting
+                          ? 'Memvalidasi Per Resi...'
+                          : 'Upload & Validasi Per Resi'}
                       </button>
                     </div>
+
+                    {bulkReport && (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 font-semibold">
+                            <span className="rounded-full bg-emerald-100 text-emerald-800 px-2.5 py-0.5">
+                              ✓ Valid Tersimpan: {bulkReport.valid_saved}
+                            </span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 ${
+                                bulkReport.problem_count > 0
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-slate-200 text-slate-600'
+                              }`}
+                            >
+                              ⚠ Bermasalah (Pin): {bulkReport.problem_count}
+                            </span>
+                            {bulkReport.duplicate_count > 0 && (
+                              <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">
+                                Duplikat: {bulkReport.duplicate_count}
+                              </span>
+                            )}
+                          </div>
+                          {bulkReport.problem_count > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setOnlyPinned(true)}
+                              className="text-xs font-semibold text-rose-700 hover:underline"
+                            >
+                              Filter Hanya Resi Bermasalah →
+                            </button>
+                          )}
+                        </div>
+                        {bulkReport.problems.length > 0 && (
+                          <div className="max-h-36 overflow-y-auto rounded-lg border border-rose-200 bg-white divide-y divide-rose-100">
+                            {bulkReport.problems.map((p, idx) => (
+                              <div
+                                key={`${p.tracking_no}-${idx}`}
+                                className="px-2.5 py-1.5 flex items-start justify-between gap-2 text-[11px]"
+                              >
+                                <div>
+                                  <span className="font-mono font-bold text-rose-800">
+                                    {p.tracking_no}
+                                  </span>
+                                  {p.issue_tag && (
+                                    <span className="ml-1.5 rounded bg-rose-50 border border-rose-200 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
+                                      {p.issue_tag}
+                                    </span>
+                                  )}
+                                  <div className="text-slate-600 mt-0.5">{p.message}</div>
+                                </div>
+                                <span className="text-[10px] text-slate-400 shrink-0">
+                                  {p.courier}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </form>
                 )}
               </div>
@@ -1810,6 +2009,18 @@ export default function ResiPage() {
                             {DELIVERY_STATUS_META[s.delivery_status]?.label ||
                               s.delivery_status}
                           </span>
+                          {s.settlement_status === 'settled' &&
+                            Number(s.settled_amount || 0) > 0 && (
+                              <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                                Uang Masuk: {formatRupiah(Number(s.settled_amount))}
+                                {s.settled_at ? ` (${s.settled_at})` : ''}
+                              </div>
+                            )}
+                          {s.settlement_status === 'negative_alert' && (
+                            <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-rose-50 border border-rose-300 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                              Minus: {formatRupiah(Number(s.settled_amount || 0))} (Take Action)
+                            </div>
+                          )}
                           {s.courier_last_location && (
                             <div className="flex items-center gap-1 text-xs font-semibold text-slate-800 mt-1.5">
                               <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0" />
@@ -1922,8 +2133,8 @@ export default function ResiPage() {
                         className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white font-medium"
                       >
                         <option value="pending_scan">Belum Di-Scan / Pending</option>
-                        <option value="shipped">Dikirim</option>
-                        <option value="delivered">Selesai</option>
+                        <option value="shipped">Dikirim (Belum Cair)</option>
+                        <option value="delivered">Selesai (Uang Masuk)</option>
                         <option value="returned">Diretur (Pengembalian)</option>
                         <option value="cancelled">Dibatalkan</option>
                       </select>

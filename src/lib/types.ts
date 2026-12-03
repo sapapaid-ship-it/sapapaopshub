@@ -148,6 +148,10 @@ export interface ShipmentRow {
   items?: ShipmentOrderItem[];
   is_pinned?: boolean;
   issue_tag?: string | null;
+  settlement_status?: string | null;
+  settled_amount?: number | null;
+  settled_at?: string | null;
+  settlement_note?: string | null;
   notes: string | null;
   created_at: string;
 }

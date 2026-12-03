@@ -305,6 +305,9 @@ export async function POST(req: NextRequest) {
     }> = [];
     const matchedShipmentUpdates: Array<{
       order_no: string;
+      delivery_status?: 'delivered' | 'cancelled' | 'returned';
+      is_pinned?: boolean;
+      issue_tag?: string | null;
       settlement_status: string;
       settled_amount: number;
       settled_at: string | null;
@@ -322,6 +325,16 @@ export async function POST(req: NextRequest) {
               ? 'completed'
               : undefined;
 
+      // Status paket 'delivered' (Selesai) HANYA diberikan jika uang benar-benar masuk (settled_paid)
+      const shipmentDeliveryStatus: 'delivered' | 'cancelled' | 'returned' | undefined =
+        agg.category === 'settled_paid'
+          ? 'delivered'
+          : agg.category === 'cancelled_zero'
+            ? 'cancelled'
+            : agg.category === 'negative_refund'
+              ? 'returned'
+              : undefined;
+
       if (existingOrderSet.has(orderNo)) {
         matchedOrderUpdates.push({
           order_no: orderNo,
@@ -335,6 +348,21 @@ export async function POST(req: NextRequest) {
       if (existingShipmentSet.has(orderNo)) {
         matchedShipmentUpdates.push({
           order_no: orderNo,
+          delivery_status: shipmentDeliveryStatus,
+          is_pinned:
+            agg.category === 'negative_alert' || agg.category === 'cancelled_zero'
+              ? true
+              : agg.category === 'settled_paid'
+                ? false
+                : undefined,
+          issue_tag:
+            agg.category === 'negative_alert'
+              ? 'Pesanan Minus (Take Action)'
+              : agg.category === 'cancelled_zero'
+                ? 'Batal (Laporan Mingguan)'
+                : agg.category === 'settled_paid'
+                  ? null
+                  : undefined,
           settlement_status: settlementStatus,
           settled_amount: Math.round(agg.amount),
           settled_at: agg.date,
@@ -367,14 +395,18 @@ export async function POST(req: NextRequest) {
     for (const batch of chunkArray(matchedShipmentUpdates, 25)) {
       await Promise.all(
         batch.map(async (u) => {
+          const shpPatch: Record<string, unknown> = {
+            settlement_status: u.settlement_status,
+            settled_amount: u.settled_amount,
+            settled_at: u.settled_at,
+            settlement_note: u.settlement_note,
+          };
+          if (u.delivery_status) shpPatch.delivery_status = u.delivery_status;
+          if (u.is_pinned !== undefined) shpPatch.is_pinned = u.is_pinned;
+          if (u.issue_tag !== undefined) shpPatch.issue_tag = u.issue_tag;
           const { error } = await supabase
             .from('shipments')
-            .update({
-              settlement_status: u.settlement_status,
-              settled_amount: u.settled_amount,
-              settled_at: u.settled_at,
-              settlement_note: u.settlement_note,
-            })
+            .update(shpPatch)
             .eq('order_no', u.order_no);
           if (!error) shipmentsSynced += 1;
         })
