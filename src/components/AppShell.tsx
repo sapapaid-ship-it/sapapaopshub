@@ -25,6 +25,7 @@ import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
 import { clearSessionCache, fetchSessionMe } from '@/lib/client-cache';
 import AssistantChatbox from './AssistantChatbox';
+import GlobalSearchModal from './GlobalSearchModal';
 
 interface NavItem {
   permKey: PermissionKey;
@@ -361,6 +362,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-3">
+            <GlobalSearchModal />
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/70 text-[11px] font-medium text-emerald-800">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               Toko Aktif

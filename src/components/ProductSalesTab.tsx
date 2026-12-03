@@ -482,6 +482,92 @@ export default function ProductSalesTab() {
         </div>
       )}
 
+      {/* Rasio Ukuran & Warna Terlaris (dinamis mengikuti filter / pencarian produk) */}
+      {(() => {
+        const sizeMap = new Map<string, number>();
+        const colorMap = new Map<string, number>();
+        let totalVarQty = 0;
+        for (const r of filtered) {
+          for (const vb of r.variants_breakdown) {
+            const q = vb.qty || 0;
+            if (q <= 0) continue;
+            totalVarQty += q;
+            const sz = (vb.size || '-').trim() || '-';
+            const cl = (vb.color || '-').trim() || '-';
+            if (sz !== '-') sizeMap.set(sz, (sizeMap.get(sz) || 0) + q);
+            if (cl !== '-') colorMap.set(cl, (colorMap.get(cl) || 0) + q);
+          }
+        }
+        const topSizes = Array.from(sizeMap.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 6);
+        const topColors = Array.from(colorMap.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8);
+        if (totalVarQty === 0 || (topSizes.length === 0 && topColors.length === 0)) {
+          return null;
+        }
+        const sizeTotal = Array.from(sizeMap.values()).reduce((s, v) => s + v, 0) || 1;
+        const colorTotal = Array.from(colorMap.values()).reduce((s, v) => s + v, 0) || 1;
+
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-800">
+                  Proporsi Ukuran Terlaris {search ? `(Filter: "${search}")` : ''}
+                </span>
+                <span className="text-[11px] text-slate-400">Panduan rasio size PO konveksi</span>
+              </div>
+              <div className="space-y-1.5">
+                {topSizes.map(([sz, q]) => {
+                  const pct = Number(((q / sizeTotal) * 100).toFixed(1));
+                  return (
+                    <div key={sz} className="flex items-center gap-2 text-xs">
+                      <span className="w-20 font-semibold text-slate-700 truncate">{sz}</span>
+                      <div className="flex-1 h-2 rounded-full bg-slate-100 overflow-hidden">
+                        <div
+                          className="h-full bg-indigo-500 rounded-full"
+                          style={{ width: `${Math.max(3, pct)}%` }}
+                        />
+                      </div>
+                      <span className="w-24 text-right font-semibold text-slate-800 shrink-0">
+                        {q} pcs ({pct}%)
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-800">
+                  Proporsi Warna Terlaris {search ? `(Filter: "${search}")` : ''}
+                </span>
+                <span className="text-[11px] text-slate-400">Top 8 warna</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {topColors.map(([cl, q]) => {
+                  const pct = Number(((q / colorTotal) * 100).toFixed(1));
+                  return (
+                    <span
+                      key={cl}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-50 border border-slate-200 text-xs"
+                    >
+                      <span className="font-semibold text-slate-800">{cl}</span>
+                      <span className="text-indigo-700 font-bold">
+                        {q} ({pct}%)
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Tabel Data Penjualan per Produk */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">

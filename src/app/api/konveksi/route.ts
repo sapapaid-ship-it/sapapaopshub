@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { getTodayDateWIB } from '@/lib/format';
 
@@ -383,6 +384,14 @@ export async function POST(req: NextRequest) {
         )
       );
     }
+
+    await logActivity(auth.user, {
+      module: 'konveksi',
+      action: 'create_purchase',
+      target_id: poNumber,
+      summary: `Catat Nota Konveksi ${poNumber} (${supplierName}) — ${totalQty} pcs, total Rp ${totalAmount.toLocaleString('id-ID')}`,
+      metadata: { po_number: poNumber, supplier_name: supplierName, total_amount: totalAmount, paid_amount: paidAmount },
+    });
 
     return NextResponse.json({
       ok: true,

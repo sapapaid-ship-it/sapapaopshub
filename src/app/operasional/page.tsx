@@ -8,6 +8,9 @@ import {
   Wallet,
   CheckCircle2,
   AlertCircle,
+  Plus,
+  Trash2,
+  Printer,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -28,6 +31,38 @@ interface VariantOption {
   product_name: string;
 }
 
+interface ResellerCartItem {
+  variant_id: string;
+  sku: string;
+  product_name: string;
+  color: string;
+  size: string;
+  qty: number;
+  unit_price: number;
+  stock_qty: number;
+}
+
+interface ResellerInvoiceData {
+  order_no: string;
+  order_date: string;
+  customer_name: string;
+  customer_phone: string;
+  payment_status: 'lunas' | 'dp' | 'tempo';
+  paid_amount: number;
+  total_amount: number;
+  remaining_amount: number;
+  notes: string;
+  items: Array<{
+    sku: string;
+    product_name: string;
+    color: string;
+    size: string;
+    qty: number;
+    unit_price: number;
+    subtotal: number;
+  }>;
+}
+
 type TabKey = 'reseller' | 'retur' | 'host' | 'keuangan';
 
 export default function OperasionalPage() {
@@ -37,15 +72,21 @@ export default function OperasionalPage() {
   const [hosts, setHosts] = useState<HostAffiliateRow[]>([]);
   const [cashflow, setCashflow] = useState<CashflowRow[]>([]);
   const [role, setRole] = useState<UserRole>('admin_cs');
+  const [canManageAll, setCanManageAll] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Reseller state
+  // Reseller Multi-SKU Cart state
   const [resVariantId, setResVariantId] = useState('');
   const [resQty, setResQty] = useState('1');
+  const [resUnitPrice, setResUnitPrice] = useState('');
+  const [resCart, setResCart] = useState<ResellerCartItem[]>([]);
   const [resName, setResName] = useState('');
   const [resPhone, setResPhone] = useState('');
+  const [resPayStatus, setResPayStatus] = useState<'lunas' | 'dp' | 'tempo'>('lunas');
+  const [resPaidAmount, setResPaidAmount] = useState('');
   const [resNotes, setResNotes] = useState('');
+  const [lastInvoice, setLastInvoice] = useState<ResellerInvoiceData | null>(null);
 
   // Return state
   const [retOrderNo, setRetOrderNo] = useState('');
@@ -75,6 +116,11 @@ export default function OperasionalPage() {
       if (json.ok) {
         setIsDemo(Boolean(json.is_demo));
         setRole(json.role ?? 'admin_cs');
+        setCanManageAll(
+          json.can_manage_all !== undefined
+            ? Boolean(json.can_manage_all)
+            : json.role === 'owner'
+        );
         setVariants(json.variants ?? []);
         setReturns(json.returns ?? []);
         setHosts(json.hosts ?? []);
@@ -93,7 +139,10 @@ export default function OperasionalPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function submitAction(payload: Record<string, unknown>, onDone?: () => void) {
+  async function submitAction(
+    payload: Record<string, unknown>,
+    onDone?: (json: Record<string, unknown>) => void
+  ) {
     setFeedback(null);
     const res = await fetch('/api/operations', {
       method: 'POST',
@@ -103,12 +152,102 @@ export default function OperasionalPage() {
     const json = await res.json();
     if (json.ok) {
       setFeedback({ type: 'success', text: json.message });
-      onDone?.();
+      onDone?.(json);
       loadOps();
     } else {
       setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan data.' });
     }
   }
+
+  function handleAddToResellerCart() {
+    const v = variants.find((x) => x.id === resVariantId);
+    if (!v) return;
+    const qty = Math.max(1, Math.round(Number(resQty || 1)));
+    const price =
+      resUnitPrice.trim() !== '' && Number.isFinite(Number(resUnitPrice))
+        ? Math.max(0, Number(resUnitPrice))
+        : v.harga_reseller;
+
+    setResCart((prev) => {
+      const idx = prev.findIndex((c) => c.variant_id === v.id && c.unit_price === price);
+      if (idx >= 0) {
+        return prev.map((c, i) => (i === idx ? { ...c, qty: c.qty + qty } : c));
+      }
+      return [
+        ...prev,
+        {
+          variant_id: v.id,
+          sku: v.sku,
+          product_name: v.product_name,
+          color: v.color,
+          size: v.size,
+          qty,
+          unit_price: price,
+          stock_qty: v.stock_qty,
+        },
+      ];
+    });
+    setResQty('1');
+    setResUnitPrice('');
+  }
+
+  function handlePrintResellerInvoice(inv: ResellerInvoiceData) {
+    const w = window.open('', '_blank', 'width=640,height=780');
+    if (!w) return;
+    const rowsHtml = inv.items
+      .map(
+        (it, idx) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td><strong>${it.product_name}</strong><br/><span style="font-size:11px;color:#64748b">${it.sku} (${it.color} / ${it.size})</span></td>
+        <td style="text-align:center">${it.qty}</td>
+        <td style="text-align:right">${formatRupiah(it.unit_price)}</td>
+        <td style="text-align:right;font-weight:600">${formatRupiah(it.subtotal)}</td>
+      </tr>`
+      )
+      .join('');
+    w.document.write(`<!doctype html><html><head><title>Invoice ${inv.order_no}</title>
+      <style>
+        body{font-family:system-ui,sans-serif;padding:28px;color:#0f172a;font-size:13px}
+        .hdr{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:16px}
+        h1{margin:0;font-size:20px;letter-spacing:0.5px}
+        .badge{display:inline-block;padding:4px 10px;border-radius:999px;font-weight:700;font-size:11px;text-transform:uppercase;background:${
+          inv.payment_status === 'lunas' ? '#dcfce7;color:#166534' : '#fef3c7;color:#92400e'
+        }}
+        table{width:100%;border-collapse:collapse;margin-top:12px}
+        th{background:#f1f5f9;text-align:left;padding:8px;font-size:11px;text-transform:uppercase;border-bottom:1px solid #cbd5e1}
+        td{padding:8px;border-bottom:1px solid #e2e8f0;vertical-align:top}
+        .sum{margin-top:16px;width:280px;margin-left:auto}
+        .sum div{display:flex;justify-content:space-between;padding:4px 0}
+        .sum .tot{border-top:2px solid #0f172a;font-size:15px;font-weight:800;padding-top:8px;margin-top:4px}
+      </style></head><body>
+      <div class="hdr">
+        <div>
+          <h1>INVOICE RESELLER — SAPAPA</h1>
+          <div style="color:#64748b;font-size:12px;margin-top:2px">No. Nota: <strong>${inv.order_no}</strong> • Tanggal: ${inv.order_date}</div>
+        </div>
+        <span class="badge">${inv.payment_status}</span>
+      </div>
+      <div style="margin-bottom:12px">
+        <div><strong>Kepada:</strong> ${inv.customer_name} ${inv.customer_phone ? `(${inv.customer_phone})` : ''}</div>
+        ${inv.notes ? `<div style="color:#64748b;font-size:12px">Catatan: ${inv.notes}</div>` : ''}
+      </div>
+      <table>
+        <thead><tr><th>#</th><th>Produk &amp; Varian</th><th style="text-align:center">Qty</th><th style="text-align:right">Harga</th><th style="text-align:right">Subtotal</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <div class="sum">
+        <div class="tot"><span>TOTAL TAGIHAN</span><span>${formatRupiah(inv.total_amount)}</span></div>
+        <div><span>Sudah Dibayar</span><span>${formatRupiah(inv.paid_amount)}</span></div>
+        ${inv.remaining_amount > 0 ? `<div style="color:#be123c;font-weight:700"><span>Sisa Tagihan</span><span>${formatRupiah(inv.remaining_amount)}</span></div>` : ''}
+      </div>
+      <div style="margin-top:32px;font-size:11px;color:#64748b;text-align:center">Terima kasih atas kerjasama Anda bersama SAPAPA!</div>
+      <script>window.print();</script></body></html>`);
+    w.document.close();
+  }
+
+  const cartTotalPcs = resCart.reduce((s, c) => s + c.qty, 0);
+  const cartTotalAmount = resCart.reduce((s, c) => s + c.qty * c.unit_price, 0);
 
   async function handleValidateReturn(returnId: string, status: ReturnStatus) {
     setFeedback(null);
@@ -148,8 +287,8 @@ export default function OperasionalPage() {
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {[
-          { key: 'reseller', label: 'Order Reseller', icon: ShoppingCart },
-          ...(role === 'owner'
+          { key: 'reseller', label: 'Order Reseller (Multi-SKU)', icon: ShoppingCart },
+          ...(canManageAll || role === 'owner'
             ? [
                 { key: 'retur', label: 'Retur Valid', icon: RotateCcw },
                 { key: 'host', label: 'Data Host & Affiliate', icon: Users },
@@ -196,105 +335,284 @@ export default function OperasionalPage() {
         </div>
       )}
 
-      {/* TAB 1: ORDER RESELLER */}
+      {/* TAB 1: ORDER RESELLER MULTI-SKU + INVOICE */}
       {tab === 'reseller' && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            submitAction(
-              {
-                type: 'reseller_order',
-                variant_id: resVariantId,
-                qty: Number(resQty),
-                customer_name: resName,
-                customer_phone: resPhone,
-                notes: resNotes,
-              },
-              () => {
-                setResName('');
-                setResPhone('');
-                setResNotes('');
+        <div className="space-y-5 max-w-4xl">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const effectiveItems =
+                resCart.length > 0
+                  ? resCart.map((c) => ({
+                      variant_id: c.variant_id,
+                      qty: c.qty,
+                      unit_price: c.unit_price,
+                    }))
+                  : resVariantId
+                    ? [
+                        {
+                          variant_id: resVariantId,
+                          qty: Math.max(1, Number(resQty || 1)),
+                          unit_price:
+                            resUnitPrice.trim() !== '' ? Number(resUnitPrice) : undefined,
+                        },
+                      ]
+                    : [];
+
+              if (effectiveItems.length === 0) {
+                setFeedback({
+                  type: 'error',
+                  text: 'Tambahkan minimal 1 SKU produk ke keranjang order reseller.',
+                });
+                return;
               }
-            );
-          }}
-          className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-4 max-w-2xl"
-        >
-          <h2 className="text-base font-bold text-slate-900">
-            Input Cepat Order Reseller (Auto Potong Stok)
-          </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Pilih Produk / SKU *
-              </label>
-              <select
-                value={resVariantId}
-                onChange={(e) => setResVariantId(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-              >
-                {variants.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.sku} — {v.product_name} ({v.color}/{v.size}) • Stok:{' '}
-                    {v.stock_qty} • {formatRupiah(v.harga_reseller)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Jumlah (pcs) *
-              </label>
-              <input
-                type="number"
-                min={1}
-                required
-                value={resQty}
-                onChange={(e) => setResQty(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Nama Reseller *
-              </label>
-              <input
-                required
-                value={resName}
-                onChange={(e) => setResName(e.target.value)}
-                placeholder="Contoh: Ibu Rina (Bandung)"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                No. WhatsApp
-              </label>
-              <input
-                value={resPhone}
-                onChange={(e) => setResPhone(e.target.value)}
-                placeholder="0812..."
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Catatan
-              </label>
-              <input
-                value={resNotes}
-                onChange={(e) => setResNotes(e.target.value)}
-                placeholder="Transfer BCA / COD"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-          </div>
-          <button
-            type="submit"
-            className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+
+              submitAction(
+                {
+                  type: 'reseller_order',
+                  items: effectiveItems,
+                  customer_name: resName,
+                  customer_phone: resPhone,
+                  payment_status: resPayStatus,
+                  paid_amount:
+                    resPayStatus === 'dp' ? Number(resPaidAmount || 0) : undefined,
+                  notes: resNotes,
+                },
+                (json) => {
+                  if (json.invoice) {
+                    setLastInvoice(json.invoice as ResellerInvoiceData);
+                  }
+                  setResCart([]);
+                  setResName('');
+                  setResPhone('');
+                  setResNotes('');
+                  setResPaidAmount('');
+                  setResPayStatus('lunas');
+                }
+              );
+            }}
+            className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-5"
           >
-            Simpan Order Reseller & Potong Stok
-          </button>
-        </form>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Order Reseller Multi-SKU (Auto Potong Stok + Cetak Invoice)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Tambahkan banyak warna/ukuran sekaligus ke keranjang, pilih status bayar (Lunas/DP/Tempo), lalu cetak nota PDF.
+                </p>
+              </div>
+              {lastInvoice && (
+                <button
+                  type="button"
+                  onClick={() => handlePrintResellerInvoice(lastInvoice)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Cetak Invoice {lastInvoice.order_no}
+                </button>
+              )}
+            </div>
+
+            {/* Pemilih SKU untuk ditambahkan ke keranjang */}
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="text-xs font-bold text-slate-700 uppercase">
+                1. Pilih Produk &amp; Tambah ke Keranjang
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-6">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Produk / SKU
+                  </label>
+                  <select
+                    value={resVariantId}
+                    onChange={(e) => setResVariantId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white"
+                  >
+                    {variants.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.sku} — {v.product_name} ({v.color}/{v.size}) • Stok:{' '}
+                        {v.stock_qty} • {formatRupiah(v.harga_reseller)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Qty (pcs)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resQty}
+                    onChange={(e) => setResQty(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white font-bold"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Harga Khusus (ops)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={resUnitPrice}
+                    onChange={(e) => setResUnitPrice(e.target.value)}
+                    placeholder="Default"
+                    className="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={handleAddToResellerCart}
+                    className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Tambah
+                  </button>
+                </div>
+              </div>
+
+              {resCart.length > 0 && (
+                <div className="mt-2 bg-white rounded-xl border border-slate-200 overflow-hidden">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-slate-50 text-slate-500 uppercase text-[10px]">
+                      <tr>
+                        <th className="px-3 py-2">SKU &amp; Produk</th>
+                        <th className="px-3 py-2 text-center">Qty</th>
+                        <th className="px-3 py-2 text-right">Harga</th>
+                        <th className="px-3 py-2 text-right">Subtotal</th>
+                        <th className="px-3 py-2 w-8" />
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {resCart.map((c, idx) => (
+                        <tr key={`${c.variant_id}-${idx}`}>
+                          <td className="px-3 py-2">
+                            <span className="font-mono font-bold text-indigo-700">
+                              {c.sku}
+                            </span>{' '}
+                            — {c.product_name} ({c.color}/{c.size})
+                          </td>
+                          <td className="px-3 py-2 text-center font-bold">{c.qty}</td>
+                          <td className="px-3 py-2 text-right">
+                            {formatRupiah(c.unit_price)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-bold text-slate-900">
+                            {formatRupiah(c.qty * c.unit_price)}
+                          </td>
+                          <td className="px-2 py-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setResCart((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="text-slate-400 hover:text-rose-600"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div className="px-3 py-2 bg-indigo-50 border-t border-indigo-100 flex items-center justify-between text-xs font-bold text-indigo-950">
+                    <span>
+                      Total Keranjang: {resCart.length} SKU ({cartTotalPcs} pcs)
+                    </span>
+                    <span>{formatRupiah(cartTotalAmount)}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Info Reseller & Pembayaran */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Nama Reseller *
+                </label>
+                <input
+                  required
+                  value={resName}
+                  onChange={(e) => setResName(e.target.value)}
+                  placeholder="Contoh: Ibu Rina (Bandung)"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  No. WhatsApp
+                </label>
+                <input
+                  value={resPhone}
+                  onChange={(e) => setResPhone(e.target.value)}
+                  placeholder="0812..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Status Pembayaran
+                </label>
+                <select
+                  value={resPayStatus}
+                  onChange={(e) =>
+                    setResPayStatus(e.target.value as 'lunas' | 'dp' | 'tempo')
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white font-semibold"
+                >
+                  <option value="lunas">Lunas (Otomatis Masuk Kas)</option>
+                  <option value="dp">Bayar DP Sebagian</option>
+                  <option value="tempo">Tempo / Belum Bayar</option>
+                </select>
+              </div>
+              {resPayStatus === 'dp' ? (
+                <div>
+                  <label className="block text-xs font-semibold text-indigo-700 mb-1">
+                    Nominal DP Masuk (Rp) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={resPaidAmount}
+                    onChange={(e) => setResPaidAmount(e.target.value)}
+                    placeholder="Contoh: 500000"
+                    className="w-full px-3 py-2 rounded-xl border border-indigo-300 text-sm font-bold"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Catatan Pengiriman / Transfer
+                  </label>
+                  <input
+                    value={resNotes}
+                    onChange={(e) => setResNotes(e.target.value)}
+                    placeholder="Transfer BCA / Cargo"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <span className="text-xs text-slate-500">
+                {resCart.length > 0
+                  ? `Siap simpan ${resCart.length} SKU (${cartTotalPcs} pcs) — Total ${formatRupiah(cartTotalAmount)}`
+                  : 'Tips: klik "+ Tambah" untuk gabungkan beberapa SKU, atau langsung simpan 1 SKU terpilih.'}
+              </span>
+              <button
+                type="submit"
+                className="px-5 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+              >
+                Simpan Order Reseller &amp; Potong Stok
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {/* TAB 2: RETUR VALID */}

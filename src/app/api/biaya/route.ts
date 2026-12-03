@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import {
   DEMO_AD_SPENDS,
   DEMO_FEE_SETTINGS,
@@ -131,6 +132,14 @@ export async function POST(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+
+  await logActivity(auth.user, {
+    module: 'keuangan',
+    action: 'create_ad_spend',
+    target_id: String(body.platform || 'shopee_ads'),
+    summary: `Catat biaya iklan ${body.platform || 'shopee_ads'} Rp ${spend.toLocaleString('id-ID')} (${body.campaign_name || 'Campaign'})`,
+    metadata: { platform: body.platform, spend_amount: spend },
+  });
 
   return NextResponse.json({
     ok: true,

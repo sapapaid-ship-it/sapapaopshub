@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import {
   DEMO_CASHFLOW,
   DEMO_HOSTS,
@@ -15,6 +16,7 @@ export async function GET() {
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
+  const canSeeOpsAll = role !== 'admin_cs' && role !== 'admin_gudang';
 
   const supabase = getSupabaseAdmin();
 
@@ -23,15 +25,13 @@ export async function GET() {
       ok: true,
       is_demo: true,
       role,
-      variants:
-        role === 'admin_gudang'
-          ? []
-          : DEMO_VARIANTS.map((v) =>
-              isOwner ? v : { ...v, hpp: 0, packing_cost: 0 }
-            ),
+      can_manage_all: canSeeOpsAll,
+      variants: DEMO_VARIANTS.map((v) =>
+        isOwner ? v : { ...v, hpp: 0, packing_cost: 0 }
+      ),
       returns: role === 'admin_cs' ? [] : DEMO_RETURNS,
-      hosts: isOwner ? DEMO_HOSTS : [],
-      cashflow: isOwner ? DEMO_CASHFLOW : [],
+      hosts: canSeeOpsAll ? DEMO_HOSTS : [],
+      cashflow: canSeeOpsAll ? DEMO_CASHFLOW : [],
     });
   }
 
@@ -39,7 +39,8 @@ export async function GET() {
     supabase
       .from('product_variants')
       .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
-      .order('sku', { ascending: true }),
+      .order('sku', { ascending: true })
+      .limit(1000),
     supabase
       .from('returns')
       .select('*')
@@ -77,10 +78,11 @@ export async function GET() {
     ok: true,
     is_demo: false,
     role,
-    variants: role === 'admin_gudang' ? [] : variants,
+    can_manage_all: canSeeOpsAll,
+    variants,
     returns: role === 'admin_cs' ? [] : retRes.data ?? [],
-    hosts: isOwner ? hostRes.data ?? [] : [],
-    cashflow: isOwner ? cfRes.data ?? [] : [],
+    hosts: canSeeOpsAll ? hostRes.data ?? [] : [],
+    cashflow: canSeeOpsAll ? cfRes.data ?? [] : [],
   });
 }
 
@@ -106,12 +108,6 @@ export async function POST(req: NextRequest) {
       { status: 403 }
     );
   }
-  if (role === 'admin_gudang' && type !== 'create_return') {
-    return NextResponse.json(
-      { ok: false, error: 'Forbidden: Admin Gudang tidak diizinkan untuk aksi ini.' },
-      { status: 403 }
-    );
-  }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -119,55 +115,175 @@ export async function POST(req: NextRequest) {
       ok: true,
       is_demo: true,
       message: 'Mode Demo: Data berhasil disimulasikan.',
+      invoice:
+        type === 'reseller_order'
+          ? {
+              order_no: `RSL-DEMO-${Date.now().toString().slice(-4)}`,
+              order_date: getTodayDateWIB(),
+              customer_name: String(body.customer_name || 'Reseller'),
+              customer_phone: String(body.customer_phone || ''),
+              payment_status: String(body.payment_status || 'lunas'),
+              paid_amount: Number(body.paid_amount || 0),
+              total_amount: Number(body.paid_amount || 0),
+              remaining_amount: 0,
+              notes: String(body.notes || ''),
+              items: [],
+            }
+          : undefined,
     });
   }
 
-  // 1. Order Reseller Cepat
+  // 1. Order Reseller Multi-SKU (kompatibel juga dengan single variant_id lama)
   if (type === 'reseller_order') {
-    const variantId = String(body.variant_id || '');
-    const qty = Number(body.qty || 1);
-    const customerName = String(body.customer_name || 'Reseller');
-    const customerPhone = String(body.customer_phone || '');
+    const rawItems = Array.isArray(body.items)
+      ? (body.items as Array<{
+          variant_id?: string;
+          qty?: number;
+          unit_price?: number;
+        }>)
+      : body.variant_id
+        ? [
+            {
+              variant_id: String(body.variant_id),
+              qty: Number(body.qty || 1),
+              unit_price:
+                body.unit_price !== undefined ? Number(body.unit_price) : undefined,
+            },
+          ]
+        : [];
 
-    const { data: variant, error: vErr } = await supabase
-      .from('product_variants')
-      .select('id, sku, hpp, harga_reseller, stock_qty, products(name)')
-      .eq('id', variantId)
-      .single();
+    const validItems = rawItems
+      .map((it) => ({
+        variant_id: String(it.variant_id || '').trim(),
+        qty: Math.max(1, Math.round(Number(it.qty || 1))),
+        unit_price:
+          it.unit_price !== undefined && Number.isFinite(Number(it.unit_price))
+            ? Math.max(0, Number(it.unit_price))
+            : undefined,
+      }))
+      .filter((it) => Boolean(it.variant_id));
 
-    if (vErr || !variant) {
-      return NextResponse.json({ ok: false, error: 'SKU tidak ditemukan.' }, { status: 404 });
-    }
-    if (Number(variant.stock_qty) < qty) {
+    if (validItems.length === 0) {
       return NextResponse.json(
-        { ok: false, error: `Stok ${variant.sku} tidak cukup (sisa ${variant.stock_qty}).` },
+        { ok: false, error: 'Pilih minimal 1 SKU produk untuk order reseller.' },
         { status: 400 }
       );
     }
 
-    const unitPrice =
-      body.unit_price !== undefined
-        ? Number(body.unit_price)
-        : Number(variant.harga_reseller);
-    const gross = unitPrice * qty;
-    const totalHpp = Number(variant.hpp) * qty;
-    const orderNo = `RSL-${getTodayDateWIB().replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const prod = variant.products as unknown as { name: string } | null;
+    const customerName = String(body.customer_name || 'Reseller').trim();
+    const customerPhone = String(body.customer_phone || '').trim();
+    const paymentStatus = (['lunas', 'dp', 'tempo'].includes(
+      String(body.payment_status || 'lunas')
+    )
+      ? String(body.payment_status || 'lunas')
+      : 'lunas') as 'lunas' | 'dp' | 'tempo';
+
+    // Ambil seluruh varian yang dipesan dalam 1 query
+    const uniqVarIds = Array.from(new Set(validItems.map((it) => it.variant_id)));
+    const { data: varRows, error: vErr } = await supabase
+      .from('product_variants')
+      .select('id, sku, color, size, hpp, harga_reseller, stock_qty, products(name)')
+      .in('id', uniqVarIds);
+
+    if (vErr || !varRows || varRows.length === 0) {
+      return NextResponse.json({ ok: false, error: 'SKU tidak ditemukan.' }, { status: 404 });
+    }
+
+    const varMap = new Map(varRows.map((v) => [String(v.id), v]));
+
+    // Validasi kecukupan stok (termasuk jika SKU yang sama muncul lebih dari 1x)
+    const reqQtyByVar = new Map<string, number>();
+    for (const it of validItems) {
+      reqQtyByVar.set(it.variant_id, (reqQtyByVar.get(it.variant_id) || 0) + it.qty);
+    }
+    for (const [vid, needQty] of reqQtyByVar.entries()) {
+      const v = varMap.get(vid);
+      if (!v) {
+        return NextResponse.json({ ok: false, error: 'SKU tidak ditemukan.' }, { status: 404 });
+      }
+      if (Number(v.stock_qty) < needQty) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: `Stok ${v.sku} tidak cukup (butuh ${needQty}, sisa ${v.stock_qty}).`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const todayStr = getTodayDateWIB();
+    const orderNo = `RSL-${todayStr.replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+    let totalGross = 0;
+    let totalHpp = 0;
+    let totalPcs = 0;
+    const invoiceItems: Array<{
+      variant_id: string;
+      sku: string;
+      product_name: string;
+      color: string;
+      size: string;
+      qty: number;
+      unit_price: number;
+      unit_hpp: number;
+      subtotal: number;
+    }> = [];
+
+    for (const it of validItems) {
+      const v = varMap.get(it.variant_id)!;
+      const prod = v.products as unknown as { name?: string } | null;
+      const unitPrice =
+        it.unit_price !== undefined ? it.unit_price : Number(v.harga_reseller || 0);
+      const unitHpp = Number(v.hpp || 0);
+      const sub = unitPrice * it.qty;
+      totalGross += sub;
+      totalHpp += unitHpp * it.qty;
+      totalPcs += it.qty;
+      invoiceItems.push({
+        variant_id: String(v.id),
+        sku: String(v.sku),
+        product_name: prod?.name ?? String(v.sku),
+        color: String(v.color || '-'),
+        size: String(v.size || 'All Size'),
+        qty: it.qty,
+        unit_price: unitPrice,
+        unit_hpp: unitHpp,
+        subtotal: sub,
+      });
+    }
+
+    const paidAmount =
+      paymentStatus === 'lunas'
+        ? totalGross
+        : paymentStatus === 'tempo'
+          ? 0
+          : Math.min(totalGross, Math.max(0, Number(body.paid_amount || 0)));
+    const remainingAmount = Math.max(0, totalGross - paidAmount);
+    const payLabel =
+      paymentStatus === 'lunas'
+        ? 'LUNAS'
+        : paymentStatus === 'dp'
+          ? `DP Rp${paidAmount.toLocaleString('id-ID')} (Sisa Rp${remainingAmount.toLocaleString('id-ID')})`
+          : `TEMPO (Belum Bayar Rp${remainingAmount.toLocaleString('id-ID')})`;
+    const cleanNotes = [String(body.notes || '').trim(), `Pembayaran: ${payLabel}`]
+      .filter(Boolean)
+      .join(' | ');
 
     const { data: order, error: oErr } = await supabase
       .from('orders')
       .insert({
         order_no: orderNo,
         channel: 'reseller',
-        order_date: getTodayDateWIB(),
+        order_date: todayStr,
         customer_name: customerName,
         customer_phone: customerPhone || null,
         status: 'completed',
-        gross_amount: gross,
+        gross_amount: totalGross,
         admin_fee: 0,
-        net_amount: gross,
+        net_amount: totalGross,
         total_hpp: totalHpp,
-        notes: String(body.notes || 'Input cepat reseller dashboard'),
+        notes: cleanNotes,
       })
       .select('id')
       .single();
@@ -179,30 +295,66 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await supabase.from('order_items').insert({
-      order_id: order.id,
-      variant_id: variant.id,
-      sku: variant.sku,
-      product_name: prod?.name ?? variant.sku,
-      qty,
-      unit_price: unitPrice,
-      unit_hpp: Number(variant.hpp),
-      subtotal: gross,
-    });
+    await Promise.all([
+      supabase.from('order_items').insert(
+        invoiceItems.map((it) => ({
+          order_id: order.id,
+          variant_id: it.variant_id,
+          sku: it.sku,
+          product_name: it.product_name,
+          qty: it.qty,
+          unit_price: it.unit_price,
+          unit_hpp: it.unit_hpp,
+          subtotal: it.subtotal,
+        }))
+      ),
+      supabase.from('inventory_movements').insert(
+        invoiceItems.map((it) => ({
+          variant_id: it.variant_id,
+          movement_type: 'out',
+          qty_change: -it.qty,
+          reference_type: 'order',
+          reference_id: orderNo,
+          notes: `Order reseller ${orderNo} (${customerName})`,
+          created_by: auth.user.full_name || auth.user.username,
+        }))
+      ),
+      paidAmount > 0
+        ? supabase.from('cashflow').insert({
+            flow_date: todayStr,
+            flow_type: 'in',
+            category: 'Penjualan Reseller',
+            channel: 'reseller',
+            amount: paidAmount,
+            description: `${paymentStatus === 'lunas' ? 'Pelunasan' : 'DP'} Order Reseller ${orderNo} (${customerName}, ${totalPcs} pcs)`,
+            reference_id: orderNo,
+          })
+        : Promise.resolve(),
+    ]);
 
-    await supabase.from('inventory_movements').insert({
-      variant_id: variant.id,
-      movement_type: 'out',
-      qty_change: -qty,
-      reference_type: 'order',
-      reference_id: orderNo,
-      notes: `Order reseller ${orderNo}`,
-      created_by: 'dashboard',
+    await logActivity(auth.user, {
+      module: 'produk',
+      action: 'reseller_order',
+      target_id: orderNo,
+      summary: `Order Reseller ${orderNo} (${customerName}) — ${invoiceItems.length} SKU, ${totalPcs} pcs, total Rp ${totalGross.toLocaleString('id-ID')} (${paymentStatus.toUpperCase()})`,
+      metadata: { order_no: orderNo, total_pcs: totalPcs, total_gross: totalGross, payment_status: paymentStatus },
     });
 
     return NextResponse.json({
       ok: true,
-      message: `Order reseller ${orderNo} tersimpan & stok terpotong.`,
+      message: `Order reseller ${orderNo} (${invoiceItems.length} SKU, ${totalPcs} pcs) tersimpan & stok terpotong.`,
+      invoice: {
+        order_no: orderNo,
+        order_date: todayStr,
+        customer_name: customerName,
+        customer_phone: customerPhone,
+        payment_status: paymentStatus,
+        paid_amount: paidAmount,
+        total_amount: totalGross,
+        remaining_amount: remainingAmount,
+        notes: String(body.notes || ''),
+        items: invoiceItems,
+      },
     });
   }
 
@@ -281,6 +433,13 @@ export async function POST(req: NextRequest) {
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
+    await logActivity(auth.user, {
+      module: 'keuangan',
+      action: 'create_cashflow',
+      target_id: String(body.category || 'Operasional'),
+      summary: `Catat kas ${body.flow_type === 'out' ? 'KELUAR' : 'MASUK'} Rp ${Number(body.amount || 0).toLocaleString('id-ID')} (${body.category || 'Operasional'})`,
+      metadata: { flow_type: body.flow_type, amount: Number(body.amount || 0) },
+    });
     return NextResponse.json({ ok: true, message: 'Transaksi kas berhasil dicatat.' });
   }
 

@@ -14,6 +14,7 @@ import {
   ArrowDown,
   Sparkles,
   ClipboardCheck,
+  Printer,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
@@ -46,6 +47,8 @@ export default function StokPage() {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [stockPage, setStockPage] = useState(1);
   const [stockPageSize, setStockPageSize] = useState(50);
+  const [selectedLabelIds, setSelectedLabelIds] = useState<Set<string>>(new Set());
+  const [labelCopies, setLabelCopies] = useState(1);
   const [activeForm, setActiveForm] = useState<'none' | 'add_product' | 'stock_in'>('none');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -225,6 +228,46 @@ export default function StokPage() {
 
   const isOwner = role === 'owner';
   const canEditStock = role === 'owner' || role === 'admin_gudang';
+
+  function handlePrintSkuLabels(targetVariants: ProductVariantWithProduct[], copies = 1) {
+    if (targetVariants.length === 0) return;
+    const w = window.open('', '_blank', 'width=820,height=700');
+    if (!w) return;
+    const safeCopies = Math.min(50, Math.max(1, Math.round(copies)));
+    const cards: string[] = [];
+    for (const v of targetVariants) {
+      for (let i = 0; i < safeCopies; i++) {
+        cards.push(`
+          <div class="label">
+            <div class="brand">SAPAPA • LABEL SKU GUDANG</div>
+            <div class="sku">${v.sku}</div>
+            <div class="prod">${v.product_name}</div>
+            <div class="meta">
+              <span class="chip">${v.color || '-'}</span>
+              <span class="chip sz">${v.size || 'All Size'}</span>
+            </div>
+            <div class="bars">||||| || ||| | |||| ||| || | ||||| ||| ||||</div>
+          </div>`);
+      }
+    }
+    w.document.write(`<!doctype html><html><head><title>Cetak Label SKU — SAPAPA</title>
+      <style>
+        @page{margin:8mm}
+        body{font-family:system-ui,sans-serif;margin:0;padding:12px;background:#fff;color:#0f172a}
+        .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+        .label{border:1.5px solid #0f172a;border-radius:6px;padding:8px 10px;page-break-inside:avoid;display:flex;flex-direction:column;gap:3px}
+        .brand{font-size:8px;font-weight:700;letter-spacing:1px;color:#475569;border-bottom:1px dashed #cbd5e1;padding-bottom:3px}
+        .sku{font-family:ui-monospace,monospace;font-size:15px;font-weight:900;letter-spacing:0.3px;margin-top:2px;word-break:break-all}
+        .prod{font-size:11px;font-weight:600;color:#1e293b;line-height:1.25}
+        .meta{display:flex;gap:6px;margin-top:3px;flex-wrap:wrap}
+        .chip{font-size:11px;font-weight:800;padding:2px 7px;border-radius:4px;border:1px solid #0f172a;background:#f8fafc}
+        .chip.sz{background:#0f172a;color:#fff}
+        .bars{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:1px;color:#0f172a;margin-top:4px;text-align:center;overflow:hidden;white-space:nowrap}
+      </style></head><body>
+      <div class="grid">${cards.join('')}</div>
+      <script>window.print();</script></body></html>`);
+    w.document.close();
+  }
 
   return (
     <div className="space-y-6">
@@ -589,6 +632,36 @@ export default function StokPage() {
                 )}
               </button>
             </div>
+            {selectedLabelIds.size > 0 && (
+              <div className="inline-flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 rounded-xl px-2.5 py-1">
+                <span className="text-[11px] font-bold text-indigo-900">
+                  {selectedLabelIds.size} SKU
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={labelCopies}
+                  onChange={(e) => setLabelCopies(Math.max(1, Number(e.target.value)))}
+                  title="Jumlah lembar per SKU"
+                  className="w-11 px-1.5 py-0.5 rounded border border-indigo-300 text-xs font-bold text-center bg-white"
+                />
+                <span className="text-[10px] text-indigo-700">×</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handlePrintSkuLabels(
+                      variants.filter((v) => selectedLabelIds.has(v.id)),
+                      labelCopies
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Cetak Label
+                </button>
+              </div>
+            )}
             <div className="relative w-full sm:w-64">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -605,6 +678,30 @@ export default function StokPage() {
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
               <tr>
+                <th className="px-3 py-3 w-9 text-center">
+                  <input
+                    type="checkbox"
+                    checked={
+                      filtered.length > 0 &&
+                      filtered.every((v) => selectedLabelIds.has(v.id))
+                    }
+                    onChange={() => {
+                      const allSel =
+                        filtered.length > 0 &&
+                        filtered.every((v) => selectedLabelIds.has(v.id));
+                      setSelectedLabelIds((prev) => {
+                        const next = new Set(prev);
+                        for (const v of filtered) {
+                          if (allSel) next.delete(v.id);
+                          else next.add(v.id);
+                        }
+                        return next;
+                      });
+                    }}
+                    title="Pilih SKU untuk cetak label stiker gudang"
+                    className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                  />
+                </th>
                 <th className="px-4 py-3">
                   <button
                     type="button"
@@ -683,10 +780,39 @@ export default function StokPage() {
                 : filtered
               ).map((v) => {
                 const isLow = v.stock_qty <= v.min_stock_alert;
+                const isChecked = selectedLabelIds.has(v.id);
                 return (
-                  <tr key={v.id} className="hover:bg-slate-50">
+                  <tr
+                    key={v.id}
+                    className={isChecked ? 'bg-indigo-50/50' : 'hover:bg-slate-50'}
+                  >
+                    <td className="px-3 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() =>
+                          setSelectedLabelIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(v.id)) next.delete(v.id);
+                            else next.add(v.id);
+                            return next;
+                          })
+                        }
+                        className="rounded border-slate-300 text-indigo-600 cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-800">
-                      {v.sku}
+                      <div className="flex items-center gap-1.5">
+                        <span>{v.sku}</span>
+                        <button
+                          type="button"
+                          onClick={() => handlePrintSkuLabels([v], 1)}
+                          title={`Cetak label stiker ${v.sku}`}
+                          className="p-1 rounded text-slate-400 hover:text-indigo-700 hover:bg-indigo-50"
+                        >
+                          <Printer className="w-3 h-3" />
+                        </button>
+                      </div>
                     </td>
                     <td className="px-4 py-3 font-medium text-slate-900">
                       {v.product_name}

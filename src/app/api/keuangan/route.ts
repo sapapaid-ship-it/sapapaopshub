@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import {
   DEMO_BALANCE_SHEET_ITEMS,
@@ -8,6 +9,13 @@ import {
 } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { BalanceSheetGroup, IncomeStatementData } from '@/lib/types';
+
+function getPrevMonthStr(ym: string): string {
+  const [y, m] = ym.split('-').map(Number);
+  if (!y || !m) return ym;
+  const d = new Date(Date.UTC(y, m - 2, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner'], 'keuangan');
@@ -29,13 +37,27 @@ export async function GET(req: NextRequest) {
         period_label:
           startParam && endParam ? `${startParam} s/d ${endParam}` : monthParam,
       },
+      prev_income_statement: {
+        ...DEMO_INCOME_STATEMENT,
+        period_label: getPrevMonthStr(monthParam),
+        pendapatan_kotor: Math.round(DEMO_INCOME_STATEMENT.pendapatan_kotor * 0.91),
+        biaya_ads: Math.round(DEMO_INCOME_STATEMENT.biaya_ads * 0.95),
+        total_hpp: Math.round(DEMO_INCOME_STATEMENT.total_hpp * 0.92),
+        laba_bersih: Math.round(DEMO_INCOME_STATEMENT.laba_bersih * 0.88),
+      },
       inventory_valuation: DEMO_INVENTORY_VALUATION,
+      auto_balance: {
+        konveksi_debt: 4_500_000,
+        konveksi_unpaid_count: 2,
+        marketplace_receivable: 12_850_000,
+        marketplace_unpaid_orders: 98,
+      },
       balance_sheet_items: DEMO_BALANCE_SHEET_ITEMS,
       accumulated_net_profit: DEMO_INCOME_STATEMENT.laba_bersih,
     });
   }
 
-  const [invRes, bsRes, allMonthsRes] = await Promise.all([
+  const [invRes, bsRes, allMonthsRes, konvDebtRes, mpRecRes] = await Promise.all([
     supabase.from('v_inventory_valuation').select('*').maybeSingle(),
     supabase
       .from('balance_sheet_items')
@@ -43,44 +65,108 @@ export async function GET(req: NextRequest) {
       .order('group_type', { ascending: true })
       .order('id', { ascending: true }),
     supabase.from('v_monthly_income_statement').select('*'),
+    supabase
+      .from('konveksi_purchases')
+      .select('remaining_amount')
+      .in('payment_status', ['unpaid', 'partial'])
+      .limit(1000),
+    (async () => {
+      let totalRec = 0;
+      let countOrders = 0;
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase
+          .from('orders')
+          .select('net_amount')
+          .neq('status', 'cancelled')
+          .in('channel', ['shopee', 'tiktok', 'lazada'])
+          .eq('settlement_status', 'unpaid')
+          .range(from, from + 999);
+        if (error || !data || data.length === 0) break;
+        for (const r of data) {
+          totalRec += Number(r.net_amount || 0);
+          countOrders += 1;
+        }
+        if (data.length < 1000) break;
+      }
+      return { totalRec: Math.round(totalRec), countOrders };
+    })(),
   ]);
+
+  const konvRows = (konvDebtRes.error ? [] : konvDebtRes.data ?? []) as Array<{
+    remaining_amount?: number;
+  }>;
+  const autoKonveksiDebt = Math.round(
+    konvRows.reduce((s, r) => s + Number(r.remaining_amount || 0), 0)
+  );
+  const autoBalance = {
+    konveksi_debt: autoKonveksiDebt,
+    konveksi_unpaid_count: konvRows.length,
+    marketplace_receivable: mpRecRes.totalRec,
+    marketplace_unpaid_orders: mpRecRes.countOrders,
+  };
 
   let incomeStatement: IncomeStatementData;
 
   if (startParam && endParam) {
-    // Hitung Laba Rugi berdasarkan rentang tanggal spesifik
-    const [ordRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
-      supabase
-        .from('orders')
-        .select('channel, gross_amount, admin_fee, total_hpp')
-        .neq('status', 'cancelled')
-        .gte('order_date', startParam)
-        .lte('order_date', endParam),
+    // Hitung Laba Rugi berdasarkan rentang tanggal spesifik (PAGINASI PENUH agar >1.000 order tidak terpotong!)
+    const fetchPagedOrders = async () => {
+      const acc: Array<{
+        channel: string;
+        gross_amount: number;
+        admin_fee: number;
+        total_hpp: number;
+      }> = [];
+      for (let from = 0; ; from += 1000) {
+        const { data, error } = await supabase
+          .from('orders')
+          .select('channel, gross_amount, admin_fee, total_hpp')
+          .neq('status', 'cancelled')
+          .gte('order_date', startParam)
+          .lte('order_date', endParam)
+          .range(from, from + 999);
+        if (error || !data || data.length === 0) break;
+        acc.push(
+          ...(data as Array<{
+            channel: string;
+            gross_amount: number;
+            admin_fee: number;
+            total_hpp: number;
+          }>)
+        );
+        if (data.length < 1000) break;
+      }
+      return acc;
+    };
+
+    const [orders, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+      fetchPagedOrders(),
       supabase
         .from('returns')
         .select('refund_amount')
         .in('status', ['valid_restock', 'valid_damaged'])
         .gte('created_at', `${startParam}T00:00:00+07:00`)
-        .lte('created_at', `${endParam}T23:59:59+07:00`),
+        .lte('created_at', `${endParam}T23:59:59+07:00`)
+        .limit(5000),
       supabase
         .from('ad_spends')
         .select('spend_amount')
         .gte('ad_date', startParam)
-        .lte('ad_date', endParam),
+        .lte('ad_date', endParam)
+        .limit(2000),
       supabase
         .from('hosts_affiliates')
         .select('base_fee, commission_amount')
         .gte('session_date', startParam)
-        .lte('session_date', endParam),
+        .lte('session_date', endParam)
+        .limit(2000),
       supabase
         .from('cashflow')
         .select('amount')
         .eq('flow_type', 'out')
         .gte('flow_date', startParam)
-        .lte('flow_date', endParam),
+        .lte('flow_date', endParam)
+        .limit(5000),
     ]);
-
-    const orders = ordRes.data ?? [];
     const sumCh = (ch: string) =>
       orders
         .filter((o: { channel: string }) => o.channel === ch)
@@ -185,6 +271,31 @@ export async function GET(req: NextRequest) {
         };
   }
 
+  const prevMonthKey = getPrevMonthStr(monthParam);
+  const foundPrev = (allMonthsRes.data ?? []).find(
+    (m: { report_month: string }) => m.report_month === prevMonthKey
+  );
+  const prevIncomeStatement: IncomeStatementData | null = foundPrev
+    ? {
+        period_label: foundPrev.report_month,
+        omzet_shopee: Number(foundPrev.omzet_shopee),
+        omzet_tiktok: Number(foundPrev.omzet_tiktok),
+        omzet_lazada: Number(foundPrev.omzet_lazada),
+        omzet_reseller: Number(foundPrev.omzet_reseller),
+        pendapatan_kotor: Number(foundPrev.pendapatan_kotor),
+        potongan_retur: Number(foundPrev.potongan_retur),
+        biaya_marketplace: Number(foundPrev.biaya_marketplace),
+        pendapatan_bersih: Number(foundPrev.pendapatan_bersih),
+        total_hpp: Number(foundPrev.total_hpp),
+        laba_kotor: Number(foundPrev.laba_kotor),
+        biaya_ads: Number(foundPrev.biaya_ads),
+        komisi_host: Number(foundPrev.komisi_host),
+        biaya_operasional: Number(foundPrev.biaya_operasional),
+        laba_bersih: Number(foundPrev.laba_bersih),
+        margin_bersih_pct: Number(foundPrev.margin_bersih_pct),
+      }
+    : null;
+
   const accumulatedNetProfit = (allMonthsRes.data ?? []).reduce(
     (s: number, m: { laba_bersih: number }) => s + Number(m.laba_bersih || 0),
     0
@@ -194,11 +305,13 @@ export async function GET(req: NextRequest) {
     ok: true,
     is_demo: false,
     income_statement: incomeStatement,
+    prev_income_statement: prevIncomeStatement,
     inventory_valuation: invRes.data ?? {
       total_inventory_value: 0,
       total_stock_pcs: 0,
       total_skus: 0,
     },
+    auto_balance: autoBalance,
     balance_sheet_items: (bsRes.data ?? []).map((b: Record<string, unknown>) => ({
       ...b,
       amount: Number(b.amount),
@@ -269,6 +382,14 @@ export async function POST(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+
+  await logActivity(auth.user, {
+    module: 'keuangan',
+    action: 'add_balance_item',
+    target_id: body.group_type,
+    summary: `Tambah pos neraca "${body.account_name.trim()}" sebesar Rp ${Number(body.amount || 0).toLocaleString('id-ID')}`,
+    metadata: { group_type: body.group_type, amount: Number(body.amount || 0) },
+  });
 
   return NextResponse.json({ ok: true, message: 'Pos neraca ditambahkan.' });
 }

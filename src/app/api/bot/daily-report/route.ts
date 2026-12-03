@@ -26,6 +26,10 @@ export async function GET(req: NextRequest) {
   let channels: DailyReportRow[] = [];
   let lowStock: LowStockAlertRow[] = [];
   let pendingReturnsCount = 0;
+  let returnDiscrepancyCount = 0;
+  let negativeSettlementCount = 0;
+  let konveksiDueCount = 0;
+  let konveksiDueTotal = 0;
   let resiSummary: ResiSummary = DEMO_RESI_SUMMARY;
   let profitSummary: DailyProfitSummary = DEMO_PROFIT_TODAY;
   let isDemo = false;
@@ -38,7 +42,20 @@ export async function GET(req: NextRequest) {
     resiSummary = DEMO_RESI_SUMMARY;
     profitSummary = DEMO_PROFIT_TODAY;
   } else {
-    const [reportRes, lowStockRes, returnsRes, resiRes, profitRes] = await Promise.all([
+    const dueLimitDate = new Date(`${dateParam}T00:00:00Z`);
+    dueLimitDate.setUTCDate(dueLimitDate.getUTCDate() + 3);
+    const dueLimitYmd = dueLimitDate.toISOString().slice(0, 10);
+
+    const [
+      reportRes,
+      lowStockRes,
+      returnsRes,
+      resiRes,
+      profitRes,
+      unscannedRetRes,
+      negSettleRes,
+      konvDueRes,
+    ] = await Promise.all([
       supabase
         .from('v_daily_wa_report')
         .select('*')
@@ -54,6 +71,23 @@ export async function GET(req: NextRequest) {
         .select('*')
         .eq('report_date', dateParam)
         .maybeSingle(),
+      supabase
+        .from('returns')
+        .select('marketplace_status')
+        .eq('arrival_status', 'belum_datang')
+        .limit(400),
+      supabase
+        .from('settlement_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('needs_action', true)
+        .in('action_status', ['open', 'investigating']),
+      supabase
+        .from('konveksi_purchases')
+        .select('remaining_amount')
+        .in('payment_status', ['unpaid', 'partial'])
+        .not('due_date', 'is', null)
+        .lte('due_date', dueLimitYmd)
+        .limit(50),
     ]);
 
     if (reportRes.error) {
@@ -66,6 +100,20 @@ export async function GET(req: NextRequest) {
     channels = (reportRes.data ?? []) as DailyReportRow[];
     lowStock = (lowStockRes.data ?? []) as LowStockAlertRow[];
     pendingReturnsCount = returnsRes.count ?? 0;
+    returnDiscrepancyCount = (unscannedRetRes.data ?? []).filter((r: { marketplace_status?: string }) => {
+      const st = String(r.marketplace_status || '').toLowerCase();
+      return (
+        st.includes('selesai dikirim ke penjual') ||
+        st.includes('pengiriman pengembalian barang selesai') ||
+        st === 'completed' ||
+        st.includes('hilang') ||
+        st.includes('rusak')
+      );
+    }).length;
+    negativeSettlementCount = negSettleRes.error ? 0 : negSettleRes.count ?? 0;
+    const kRows = (konvDueRes.error ? [] : konvDueRes.data ?? []) as Array<{ remaining_amount?: number }>;
+    konveksiDueCount = kRows.length;
+    konveksiDueTotal = Math.round(kRows.reduce((s, r) => s + Number(r.remaining_amount || 0), 0));
     resiSummary = (resiRes.data as ResiSummary) ?? {
       total_resi_hari_ini: 0,
       resi_per_kurir: {},
@@ -159,6 +207,10 @@ export async function GET(req: NextRequest) {
     `*Stok Menipis (${lowStock.length} SKU):*`,
     lowStockLines,
     ``,
+    `🚨 *Radar Masalah (Wajib Ditindak):*`,
+    `• Selisih Klaim Retur (MP Selesai tapi Belum Scan): *${returnDiscrepancyCount}* paket`,
+    `• Pesanan Minus Rekonsiliasi Terbuka: *${negativeSettlementCount}* order`,
+    `• Tagihan Konveksi Jatuh Tempo ≤ 3 Hari: *${konveksiDueCount}* nota (${formatRupiah(konveksiDueTotal)})`,
     `📦 Retur Pending Validasi: *${pendingReturnsCount}* paket`,
   ].join('\n');
 
@@ -173,6 +225,12 @@ export async function GET(req: NextRequest) {
       channels,
       low_stock: lowStock,
       pending_returns_count: pendingReturnsCount,
+      action_center: {
+        return_discrepancies: returnDiscrepancyCount,
+        negative_settlements: negativeSettlementCount,
+        konveksi_due_count: konveksiDueCount,
+        konveksi_due_total: konveksiDueTotal,
+      },
       resi_summary: resiSummary,
     },
   });

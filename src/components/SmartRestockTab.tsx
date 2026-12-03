@@ -71,6 +71,14 @@ export default function SmartRestockTab() {
 
   const kritisCount = rows.filter((r) => r.urgency === 'kritis').length;
   const segeraCount = rows.filter((r) => r.urgency === 'segera').length;
+  const deadStockRows = rows.filter(
+    (r) => r.stock_qty > 0 && r.sold_in_window === 0
+  );
+  const deadStockQty = deadStockRows.reduce((s, r) => s + r.stock_qty, 0);
+  const deadStockValue = deadStockRows.reduce(
+    (s, r) => s + r.stock_qty * r.hpp,
+    0
+  );
   const totalRecQty = rows.reduce((s, r) => s + r.recommended_po_qty, 0);
   const totalRecCost = rows.reduce((s, r) => s + r.estimated_po_cost, 0);
 
@@ -79,6 +87,8 @@ export default function SmartRestockTab() {
       if (r.urgency !== 'kritis' && r.urgency !== 'segera' && r.recommended_po_qty <= 0) {
         return false;
       }
+    } else if (urgencyFilter === 'dead_stock') {
+      if (!(r.stock_qty > 0 && r.sold_in_window === 0)) return false;
     } else if (urgencyFilter !== 'all' && r.urgency !== urgencyFilter) {
       return false;
     }
@@ -262,8 +272,8 @@ export default function SmartRestockTab() {
         </div>
       </div>
 
-      {/* KPI Ringkas */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* KPI Ringkas + Dead Stock (Stok Mati) */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-white rounded-2xl p-4 border border-rose-200 shadow-xs">
           <div className="text-[11px] font-bold text-rose-700">SKU Kritis (≤ {leadDays} Hari)</div>
           <div className="text-2xl font-bold text-rose-700 mt-1">{kritisCount}</div>
@@ -295,6 +305,37 @@ export default function SmartRestockTab() {
             + Pilih semua Kritis &amp; Segera ({kritisCount + segeraCount})
           </button>
         </div>
+        <button
+          type="button"
+          onClick={() => {
+            setUrgencyFilter(urgencyFilter === 'dead_stock' ? 'actionable' : 'dead_stock');
+            setPage(1);
+          }}
+          className={`rounded-2xl p-4 border text-left transition-all shadow-xs ${
+            urgencyFilter === 'dead_stock'
+              ? 'bg-slate-900 text-white border-slate-900 ring-2 ring-slate-400'
+              : 'bg-white border-slate-300 hover:border-slate-500'
+          }`}
+        >
+          <div
+            className={`text-[11px] font-bold ${
+              urgencyFilter === 'dead_stock' ? 'text-amber-300' : 'text-slate-700'
+            }`}
+          >
+            Dead Stock ({windowDays} hr = 0 Jual)
+          </div>
+          <div className="text-xl font-bold mt-1">
+            {deadStockRows.length} SKU{' '}
+            <span className="text-xs font-medium opacity-75">({deadStockQty} pcs)</span>
+          </div>
+          <div
+            className={`text-[11px] font-semibold mt-0.5 ${
+              urgencyFilter === 'dead_stock' ? 'text-rose-300' : 'text-rose-700'
+            }`}
+          >
+            Modal macet: {formatRupiah(deadStockValue)}
+          </div>
+        </button>
       </div>
 
       {feedback && (
@@ -391,6 +432,7 @@ export default function SmartRestockTab() {
               <option value="actionable">Perlu Restock (Kritis &amp; Segera)</option>
               <option value="kritis">Hanya Kritis (≤ {leadDays} hr)</option>
               <option value="segera">Hanya Segera</option>
+              <option value="dead_stock">Dead Stock / Stok Mati ({deadStockRows.length} SKU)</option>
               <option value="aman">Stok Aman</option>
               <option value="all">Semua SKU ({rows.length})</option>
             </select>

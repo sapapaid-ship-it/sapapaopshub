@@ -36,11 +36,19 @@ export default function KeuanganPage() {
   const [endDate, setEndDate] = useState('');
   const [isDemo, setIsDemo] = useState(false);
   const [income, setIncome] = useState<IncomeStatementData | null>(null);
+  const [prevIncome, setPrevIncome] = useState<IncomeStatementData | null>(null);
   const [inventory, setInventory] = useState<InventoryValuation>({
     total_inventory_value: 0,
     total_stock_pcs: 0,
     total_skus: 0,
   });
+  const [autoBalance, setAutoBalance] = useState({
+    konveksi_debt: 0,
+    konveksi_unpaid_count: 0,
+    marketplace_receivable: 0,
+    marketplace_unpaid_orders: 0,
+  });
+  const [includeAutoBalance, setIncludeAutoBalance] = useState(true);
   const [items, setItems] = useState<BalanceSheetItem[]>([]);
   const [accumulatedProfit, setAccumulatedProfit] = useState(0);
   const [feedback, setFeedback] = useState<{
@@ -70,7 +78,11 @@ export default function KeuanganPage() {
     if (json.ok) {
       setIsDemo(Boolean(json.is_demo));
       setIncome(json.income_statement);
+      setPrevIncome(json.prev_income_statement ?? null);
       setInventory(json.inventory_valuation);
+      if (json.auto_balance) {
+        setAutoBalance(json.auto_balance);
+      }
       setItems(json.balance_sheet_items ?? []);
       setAccumulatedProfit(Number(json.accumulated_net_profit || 0));
     } else {
@@ -151,18 +163,27 @@ export default function KeuanganPage() {
       .reduce((s, i) => s + Number(i.amount || 0), 0);
 
   const kasBank = sumGroup('aset_kas');
-  const piutangMp = sumGroup('aset_piutang_marketplace');
+  const piutangMpManual = sumGroup('aset_piutang_marketplace');
+  const piutangMpAuto = includeAutoBalance ? Number(autoBalance.marketplace_receivable || 0) : 0;
+  const piutangMp = piutangMpManual + piutangMpAuto;
   const asetTetap = sumGroup('aset_tetap');
   const nilaiStok = Number(inventory.total_inventory_value || 0);
   const totalAset = kasBank + piutangMp + nilaiStok + asetTetap;
 
-  const utangSupplier = sumGroup('kewajiban_utang');
+  const utangSupplierManual = sumGroup('kewajiban_utang');
+  const utangKonveksiAuto = includeAutoBalance ? Number(autoBalance.konveksi_debt || 0) : 0;
+  const utangSupplier = utangSupplierManual + utangKonveksiAuto;
   const modalAwal = sumGroup('ekuitas_modal');
   const priveOwner = sumGroup('ekuitas_prive');
   const totalEkuitas = modalAwal + accumulatedProfit - priveOwner;
   const totalKewajibanEkuitas = utangSupplier + totalEkuitas;
   const selisihNeraca = totalAset - totalKewajibanEkuitas;
   const isBalanced = Math.abs(selisihNeraca) < 1;
+
+  function calcMomPct(curr: number, prev: number): number | null {
+    if (!prev || prev === 0) return null;
+    return Number((((curr - prev) / Math.abs(prev)) * 100).toFixed(1));
+  }
 
   async function handleExportExcel() {
     const XLSX = await import('xlsx');
@@ -338,6 +359,70 @@ export default function KeuanganPage() {
             </div>
           </div>
 
+          {/* Perbandingan Bulan Ini vs Bulan Lalu (MoM) */}
+          {income && prevIncome && !startDate && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              {[
+                {
+                  label: 'Omzet Kotor',
+                  curr: income.pendapatan_kotor,
+                  prev: prevIncome.pendapatan_kotor,
+                  goodWhenUp: true,
+                },
+                {
+                  label: 'Total HPP',
+                  curr: income.total_hpp,
+                  prev: prevIncome.total_hpp,
+                  goodWhenUp: false,
+                },
+                {
+                  label: 'Biaya Ads',
+                  curr: income.biaya_ads,
+                  prev: prevIncome.biaya_ads,
+                  goodWhenUp: false,
+                },
+                {
+                  label: 'Laba Bersih',
+                  curr: income.laba_bersih,
+                  prev: prevIncome.laba_bersih,
+                  goodWhenUp: true,
+                },
+              ].map((m) => {
+                const pct = calcMomPct(m.curr, m.prev);
+                const isPositive = pct !== null && (m.goodWhenUp ? pct >= 0 : pct <= 0);
+                return (
+                  <div
+                    key={m.label}
+                    className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs"
+                  >
+                    <div className="text-[11px] font-semibold text-slate-500">
+                      {m.label} (vs {prevIncome.period_label})
+                    </div>
+                    <div className="text-lg font-bold text-slate-900 mt-0.5">
+                      {formatRupiah(m.curr)}
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] mt-1">
+                      <span className="text-slate-400">
+                        Lalu: {formatRupiah(m.prev)}
+                      </span>
+                      {pct !== null && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-bold ${
+                            isPositive
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-rose-50 text-rose-700'
+                          }`}
+                        >
+                          {pct > 0 ? `+${pct}%` : `${pct}%`}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Tabel Standar Akuntansi Laba Rugi */}
           {income && (
             <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
@@ -494,9 +579,28 @@ export default function KeuanganPage() {
                 </div>
 
                 <div>
-                  <div className="text-xs font-bold uppercase text-slate-500 mb-1.5">
-                    Piutang &amp; Saldo Tertahan Marketplace
+                  <div className="flex items-center justify-between mb-1.5">
+                    <div className="text-xs font-bold uppercase text-sky-700">
+                      Piutang &amp; Saldo Tertahan Marketplace
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 cursor-pointer print:hidden">
+                      <input
+                        type="checkbox"
+                        checked={includeAutoBalance}
+                        onChange={(e) => setIncludeAutoBalance(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      Auto-sinkron MP &amp; Konveksi
+                    </label>
                   </div>
+                  {includeAutoBalance && (
+                    <div className="flex items-center justify-between py-1.5 px-3 rounded-xl bg-sky-50 text-sky-900 font-semibold mb-1.5">
+                      <span>
+                        Saldo Belum Cair Otomatis ({formatNumber(autoBalance.marketplace_unpaid_orders)} order)
+                      </span>
+                      <span>{formatRupiah(autoBalance.marketplace_receivable)}</span>
+                    </div>
+                  )}
                   {items
                     .filter((i) => i.group_type === 'aset_piutang_marketplace')
                     .map((i) => (
@@ -575,6 +679,14 @@ export default function KeuanganPage() {
                   <div className="text-xs font-bold uppercase text-rose-600 mb-1.5">
                     Kewajiban (Utang Supplier / Konveksi)
                   </div>
+                  {includeAutoBalance && (
+                    <div className="flex items-center justify-between py-1.5 px-3 rounded-xl bg-rose-50 text-rose-900 font-semibold mb-1.5">
+                      <span>
+                        Sisa Hutang Konveksi Otomatis ({autoBalance.konveksi_unpaid_count} nota aktif)
+                      </span>
+                      <span>{formatRupiah(autoBalance.konveksi_debt)}</span>
+                    </div>
+                  )}
                   {items
                     .filter((i) => i.group_type === 'kewajiban_utang')
                     .map((i) => (
