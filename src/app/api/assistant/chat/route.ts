@@ -1,0 +1,339 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { requireRole } from '@/lib/auth';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { formatRupiah } from '@/lib/format';
+import { UserRole } from '@/lib/types';
+
+const STATUS_ID_LABEL: Record<string, string> = {
+  delivered: 'Selesai',
+  shipped: 'Dikirim',
+  returned: 'Diretur (Pengembalian)',
+  cancelled: 'Dibatalkan',
+};
+
+const SOP_KB: Array<{
+  keywords: string[];
+  ownerOnly?: boolean;
+  title: string;
+  answer: string;
+}> = [
+  {
+    keywords: ['resi', 'scan', 'barcode', 'bulk', 'paste', 'ekspedisi', 'kurir'],
+    title: 'Cara Scan Resi & Catatan Pesanan',
+    answer:
+      'Buka menu **Pesanan & Resi** (`/resi`):\n' +
+      '1. **Scan Cepat (USB Scanner):** Pilih channel & kurir (atau biarkan *Auto-Deteksi*), arahkan kursor ke kolom scan, lalu scan barcode resi — otomatis tersimpan & bunyi *beep*. Opsional bisa isi ID Pesanan, Nama Barang, dan Catatan Pesanan.\n' +
+      '2. **Bulk Paste (s/d 1.000 resi):** Klik tab *Bulk Paste*, tempel daftar resi 1 baris per resi, atau paste langsung dari Excel dengan format `NO_RESI | ID_PESANAN | NAMA_BARANG | CATATAN`.\n' +
+      '3. **Edit Catatan / Status Pesanan:** Klik tombol **Catatan** pada baris resi untuk mengubah ID Pesanan, Nama Barang, Catatan Pembeli, atau Status (*Selesai / Dikirim / Diretur / Dibatalkan*).',
+  },
+  {
+    keywords: ['retur', 'pengembalian', 'batal', 'dibatalkan', 'cancel', 'rusak', 'restock'],
+    title: 'Cara Tangani Retur & Pesanan Dibatalkan',
+    answer:
+      'Untuk paket **Retur / Pengembalian** atau **Dibatalkan**:\n' +
+      '1. Buka menu **Pesanan & Resi** (`/resi`) → tab **Cek Kedatangan Resi Retur**.\n' +
+      '2. Saat paket fisik datang di gudang, cukup scan nomor resinya — sistem otomatis menandai status **Sudah Datang**.\n' +
+      '3. Setelah dicek fisik (unboxing), klik **Valid (Restock)** jika barang bagus (stok gudang otomatis bertambah) atau **Valid (Rusak)** jika tidak layak jual.\n' +
+      '4. Untuk menandai resi/order sebagai *Dibatalkan* atau *Diretur*, klik tombol **Catatan** di tabel resi lalu pilih statusnya.',
+  },
+  {
+    keywords: ['upload', 'excel', 'csv', 'foto', 'nota', 'import', 'shopee', 'tiktok', 'lazada'],
+    title: 'Cara Upload Data Excel / CSV & Foto Nota',
+    answer:
+      'Buka menu **Upload Data** (`/upload`):\n' +
+      '1. Pilih dulu **Keterangan / Jenis Data**: *Barang Keluar Marketplace*, *Barang Keluar Reseller*, atau *Barang Masuk (Konveksi)*.\n' +
+      '2. **Mode Excel / CSV:** Drag & drop file export dari Shopee (termasuk *Performa Produk*), TikTok Shop, atau Lazada → cek preview → klik **Impor ke Database**. Stok & catatan resi otomatis terupdate (pesanan *Dibatalkan* tidak memotong stok).\n' +
+      '3. **Mode Foto (Olahan Agent):** Pilih tab *Foto*, upload foto nota/surat jalan/rekap tulis tangan + keterangan singkat agar langsung bisa diolah Agent.',
+  },
+  {
+    keywords: ['absen', 'absensi', 'selfie', 'hadir', 'checkin', 'checkout', 'shift'],
+    title: 'Cara Absensi Selfie Harian',
+    answer:
+      'Buka menu **Absensi Selfie** (`/absensi`):\n' +
+      '1. Pilih status kehadiran (*Hadir / Terlambat / Izin / Sakit*) dan isi catatan shift jika perlu.\n' +
+      '2. Klik **Ambil / Upload Selfie** (bisa langsung buka kamera HP/laptop).\n' +
+      '3. Klik **Simpan Absen Masuk**. Saat pulang, tinggal klik tombol **Check-Out** pada riwayat absensi hari ini.',
+  },
+  {
+    keywords: ['stok', 'gudang', 'barang masuk', 'restock', 'menipis', 'habis', 'tambah stok'],
+    title: 'Cara Cek & Tambah Stok Gudang',
+    answer:
+      'Buka menu **Stok & Harga** (`/stok`):\n' +
+      '1. Gunakan kotak pencarian untuk cari berdasarkan nama produk, SKU, warna, atau ukuran.\n' +
+      '2. Untuk menambah stok barang masuk dari konveksi, klik tombol **+ Barang Masuk (Restock)**, pilih varian SKU, isi jumlah pcs, lalu simpan.\n' +
+      '3. Anda juga bisa langsung ketik di chatbox ini, misalnya: *"cek stok barton"* atau *"cek stok menipis"*.',
+  },
+  {
+    keywords: ['host', 'live', 'streaming', 'konten', 'reseller', 'kas'],
+    title: 'Cara Catat Host Live, Order Reseller & Kas',
+    answer:
+      'Buka menu **Reseller, Host & Kas** (`/operasional`):\n' +
+      '1. **Tab Order Reseller:** Input pesanan reseller (pilih SKU & qty → stok otomatis terpotong).\n' +
+      '2. **Tab Host Live:** Catat nama host, **Total Jam Streaming**, dan **Jumlah Konten Diupload** hari itu.\n' +
+      '3. **Tab Kas:** Catat kas masuk/keluar operasional harian.',
+  },
+  {
+    keywords: ['kalkulator', 'margin', 'hpp', 'biaya', 'ads', 'iklan', 'packing', 'operasional', 'admin'],
+    ownerOnly: true,
+    title: 'Kalkulator Marketplace & Pengaturan Biaya (Khusus Owner)',
+    answer:
+      'Khusus **Owner**:\n' +
+      '1. Atur tarif **Biaya Admin (%)**, **Program XTRA (%)**, **Biaya Proses (Rp)**, dan **Biaya Operasional + Packing (Rp)** per channel di menu **Biaya & Iklan Ads** (`/biaya`) → tab *Pengaturan Biaya Marketplace*.\n' +
+      '2. Buka menu **Produk & Kalkulator** (`/produk`) untuk simulasi profit bersih & rekomendasi harga jual otomatis berdasarkan target margin.\n' +
+      '3. Untuk laporan bulanan & neraca, buka menu **Laba Rugi & Neraca** (`/keuangan`).',
+  },
+];
+
+async function tryLiveLookup(
+  message: string,
+  role: UserRole
+): Promise<string | null> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return null;
+
+  const q = message.trim();
+  const lower = q.toLowerCase();
+  const isOwner = role === 'owner';
+
+  // 1. Cek stok menipis
+  if (
+    (lower.includes('menipis') || lower.includes('low stock') || lower.includes('hampir habis')) &&
+    lower.includes('stok')
+  ) {
+    const { data } = await supabase
+      .from('v_low_stock_alerts')
+      .select('sku, product_name, color, size, stock_qty, min_stock_alert')
+      .order('stock_qty', { ascending: true })
+      .limit(10);
+
+    if (!data || data.length === 0) {
+      return 'Aman! Saat ini belum ada SKU yang stoknya di bawah batas minimum alert.';
+    }
+    const lines = data.map(
+      (r: Record<string, unknown>) =>
+        `- **${r.sku}** (${r.product_name} ${r.color}/${r.size}): sisa **${r.stock_qty} pcs** (min ${r.min_stock_alert})`
+    );
+    return `Daftar stok menipis (maks. 10 teratas):\n${lines.join('\n')}`;
+  }
+
+  // 2. Cek resi / pesanan berdasarkan kode resi atau ID pesanan
+  const resiMatch = q.match(
+    /(?:cek|cari|lacak|status|info)\s+(?:resi|pesanan|order)\s+([A-Za-z0-9\-_]{5,})/i
+  );
+  if (resiMatch) {
+    const code = resiMatch[1].trim().toUpperCase();
+    const { data: shpRows } = await supabase
+      .from('shipments')
+      .select('*')
+      .or(`tracking_no.ilike.%${code}%,order_no.ilike.%${code}%`)
+      .limit(5);
+
+    if (shpRows && shpRows.length > 0) {
+      const lines = shpRows.map((s: Record<string, unknown>) => {
+        const st =
+          STATUS_ID_LABEL[String(s.delivery_status || 'shipped')] ||
+          String(s.delivery_status || '-');
+        return (
+          `- **Resi:** \`${s.tracking_no}\` (${String(s.courier || '-')}, ${String(s.channel || '-').toUpperCase()})\n` +
+          `  • **ID Pesanan:** ${s.order_no || '-'}\n` +
+          `  • **Status:** ${st}\n` +
+          `  • **Nama Barang:** ${s.item_summary || 'Belum diisi'}\n` +
+          `  • **Catatan:** ${s.order_note || '-'}`
+        );
+      });
+      return `Hasil pencarian resi/pesanan \`${code}\`:\n${lines.join('\n')}`;
+    }
+    return `Belum ditemukan data resi atau ID pesanan yang cocok dengan \`${code}\`. Pastikan resi sudah di-scan atau di-upload di menu **Pesanan & Resi**.`;
+  }
+
+  // 3. Cek stok / harga produk tertentu
+  const stockMatch = q.match(
+    /(?:cek|cari|info|berapa)?\s*(?:stok|harga|sku)\s+([A-Za-z0-9\s\-/]{2,40})/i
+  );
+  if (
+    stockMatch &&
+    !['menipis', 'gudang', 'masuk', 'cara', 'tambah'].some((w) =>
+      stockMatch[1].toLowerCase().includes(w)
+    )
+  ) {
+    const term = stockMatch[1].trim();
+    const { data: vars } = await supabase
+      .from('product_variants')
+      .select(
+        'sku, color, size, stock_qty, hpp, harga_jual_shopee, harga_jual_tiktok, harga_reseller, products(name)'
+      )
+      .ilike('sku', `%${term}%`)
+      .order('sku', { ascending: true })
+      .limit(8);
+
+    if (vars && vars.length > 0) {
+      const lines = vars.map((v: Record<string, unknown>) => {
+        const hppPart = isOwner ? ` | HPP: ${formatRupiah(Number(v.hpp || 0))}` : '';
+        return (
+          `- **${v.sku}** — Stok: **${v.stock_qty} pcs** | ` +
+          `Shopee/TikTok: ${formatRupiah(Number(v.harga_jual_shopee || v.harga_jual_tiktok || 0))} | ` +
+          `Reseller: ${formatRupiah(Number(v.harga_reseller || 0))}${hppPart}`
+        );
+      });
+      return `Data produk untuk **"${term}"** (menampilkan ${vars.length} hasil):\n${lines.join('\n')}`;
+    }
+    return `Tidak ditemukan SKU yang cocok dengan **"${term}"**. Coba ketik kata kunci yang lebih singkat (misal: *"cek stok barton"* atau *"cek stok pixel"*).`;
+  }
+
+  // 4. Ringkasan operasional hari ini
+  if (
+    lower.includes('ringkasan') ||
+    lower.includes('hari ini') ||
+    lower.includes('omzet') ||
+    lower.includes('laporan')
+  ) {
+    const { data: resiSum } = await supabase
+      .from('v_resi_summary')
+      .select('*')
+      .maybeSingle();
+
+    const baseText =
+      `**Ringkasan Operasional Hari Ini:**\n` +
+      `- Resi terkirim hari ini: **${resiSum?.total_resi_hari_ini ?? 0} resi**\n` +
+      `- Retur belum datang: **${resiSum?.retur_belum_datang ?? 0} paket**\n` +
+      `- Retur sudah datang (pending validasi): **${resiSum?.retur_sudah_datang_pending ?? 0} paket**`;
+
+    if (!isOwner) {
+      return `${baseText}\n\n*(Data omzet & profit hanya ditampilkan untuk akun Owner.)*`;
+    }
+
+    const { data: inv } = await supabase
+      .from('v_inventory_valuation')
+      .select('*')
+      .maybeSingle();
+
+    return (
+      `${baseText}\n` +
+      `- Total SKU aktif: **${inv?.total_skus ?? 0} SKU** (${Number(inv?.total_stock_pcs ?? 0).toLocaleString('id-ID')} pcs)`
+    );
+  }
+
+  return null;
+}
+
+async function tryGeminiReply(
+  message: string,
+  role: UserRole,
+  liveContext: string | null
+): Promise<string | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+
+  try {
+    const roleRule =
+      role === 'owner'
+        ? 'Pengguna adalah OWNER (boleh melihat seluruh info operasional, HPP, biaya, dan laporan keuangan).'
+        : `Pengguna adalah ${role.toUpperCase()} (JANGAN pernah menyebut atau membocorkan angka HPP, profit bersih, atau laporan keuangan).`;
+
+    const prompt =
+      `Kamu adalah Asisten Operasional SAPAPA Seller Center (toko fashion Shopee, TikTok Shop, Lazada, Reseller). ` +
+      `Jawab dalam Bahasa Indonesia yang ramah, ringkas, dan praktis untuk pekerja toko.\n` +
+      `${roleRule}\n` +
+      `Menu aplikasi: Beranda (/), Pesanan & Resi (/resi), Upload Data (/upload), Produk & Kalkulator (/produk - Owner), Stok & Harga (/stok), Reseller Host & Kas (/operasional), Absensi Selfie (/absensi), Biaya & Ads (/biaya - Owner), Laba Rugi & Neraca (/keuangan - Owner).\n` +
+      (liveContext ? `Data live dari database:\n${liveContext}\n\n` : '') +
+      `Pertanyaan pekerja: ${message}`;
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+        }),
+      }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+    return typeof text === 'string' && text.trim() ? text.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  let body: { message?: string };
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+  }
+
+  const message = String(body.message || '').trim();
+  if (!message) {
+    return NextResponse.json(
+      { ok: false, error: 'Pertanyaan tidak boleh kosong.' },
+      { status: 400 }
+    );
+  }
+
+  const role = auth.user.role;
+  const lower = message.toLowerCase();
+
+  // 1. Cek query data live dari Supabase (stok, resi, ringkasan)
+  const liveAnswer = await tryLiveLookup(message, role);
+
+  // 2. Jika ada GEMINI_API_KEY, pakai Gemini untuk jawaban natural + konteks live
+  let reply = await tryGeminiReply(message, role, liveAnswer);
+
+  // 3. Jika belum ada reply dari LLM, gunakan liveAnswer atau Knowledge Base SOP lokal
+  if (!reply) {
+    if (liveAnswer) {
+      reply = liveAnswer;
+    } else {
+      const matched = SOP_KB.filter((item) =>
+        item.keywords.some((kw) => lower.includes(kw))
+      );
+      if (matched.length > 0) {
+        const allowed = matched.filter((m) => !m.ownerOnly || role === 'owner');
+        if (allowed.length === 0) {
+          reply =
+            'Menu pengaturan biaya, HPP, dan laporan keuangan khusus dapat diakses oleh akun **Owner**. Silakan hubungi Owner jika membutuhkan informasi tersebut.';
+        } else {
+          reply = allowed
+            .slice(0, 2)
+            .map((m) => `**${m.title}**\n${m.answer}`)
+            .join('\n\n');
+        }
+      } else {
+        reply =
+          `Halo **${auth.user.full_name}**! Saya Asisten SAPAPA Seller Center. Anda bisa tanya saya hal-hal seperti:\n` +
+          `- *"Cara scan resi & isi catatan pesanan"*\n` +
+          `- *"Cara tangani retur atau pesanan dibatalkan"*\n` +
+          `- *"Cara upload Excel atau foto nota"*\n` +
+          `- *"Cara absen selfie"*\n` +
+          `- *"Cek stok barton"* (langsung cek stok & harga live!)\n` +
+          `- *"Cek resi SPX..."* (langsung cek rincian & catatan pesanan!)`;
+      }
+    }
+  }
+
+  // Log ke chat_logs (best-effort)
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    await supabase
+      .from('chat_logs')
+      .insert({
+        phone_number: auth.user.username,
+        direction: 'in',
+        message_text: `[CHATBOX] ${message}`,
+        command: 'assistant_chat',
+        response_text: reply.slice(0, 1000),
+      })
+      .then(() => {});
+  }
+
+  return NextResponse.json({
+    ok: true,
+    reply,
+  });
+}

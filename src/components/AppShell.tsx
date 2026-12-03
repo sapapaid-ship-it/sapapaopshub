@@ -19,6 +19,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { SessionUser, UserRole } from '@/lib/types';
+import AssistantChatbox from './AssistantChatbox';
 
 interface NavItem {
   href: string;
@@ -360,6 +361,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           );
         })}
       </nav>
+      {/* Floating Agent Chatbox untuk Bantuan Pekerja */}
+      <AssistantChatbox userName={user?.full_name} role={user?.role} />
     </div>
   );
 }
