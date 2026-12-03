@@ -17,6 +17,7 @@ import {
   Camera,
   Store,
   ChevronRight,
+  Scale,
 } from 'lucide-react';
 import { SessionUser, UserRole } from '@/lib/types';
 import AssistantChatbox from './AssistantChatbox';
@@ -86,6 +87,14 @@ const NAV_ITEMS: NavItem[] = [
     section: 'Operasional & Tim',
     icon: Camera,
     roles: ['owner', 'admin_gudang', 'admin_cs'],
+  },
+  {
+    href: '/rekonsiliasi',
+    label: 'Rekonsiliasi Mingguan',
+    shortLabel: 'Rekon',
+    section: 'Keuangan & Admin',
+    icon: Scale,
+    roles: ['owner', 'admin_gudang'],
   },
   {
     href: '/biaya',
