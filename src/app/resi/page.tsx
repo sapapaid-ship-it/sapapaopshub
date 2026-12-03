@@ -80,8 +80,8 @@ interface ScanLogItem {
   id: string;
   tracking_no: string;
   courier: string;
-  kind: 'retur_datang' | 'terkirim';
-  status: 'success' | 'duplicate' | 'error';
+  kind: 'retur_datang' | 'terkirim' | 'batal';
+  status: 'success' | 'duplicate' | 'cancelled' | 'error';
   message: string;
   time: string;
 }
@@ -102,7 +102,7 @@ function speakAlert(text: string) {
 }
 
 function playBeep(
-  type: 'ok' | 'duplicate' | 'error' | 'retur',
+  type: 'ok' | 'duplicate' | 'cancelled' | 'error' | 'retur',
   soundEnabled = true
 ) {
   if (!soundEnabled) return;
@@ -115,18 +115,18 @@ function playBeep(
       const ctx = new AudioCtx();
       const now = ctx.currentTime;
 
-      if (type === 'duplicate') {
-        // 3 bunyi buzzer keras cepat sebelum suara "Double! Double! Double!"
+      if (type === 'duplicate' || type === 'cancelled') {
+        // 3 bunyi buzzer keras cepat sebelum suara "Double! Double! Double!" atau "Batal! Batal! Batal!"
         [0, 0.14, 0.28].forEach((offset) => {
           const osc = ctx.createOscillator();
           const gain = ctx.createGain();
           osc.type = 'sawtooth';
-          osc.frequency.value = 260;
-          gain.gain.value = 0.16;
+          osc.frequency.value = type === 'cancelled' ? 210 : 260;
+          gain.gain.value = 0.18;
           osc.connect(gain);
           gain.connect(ctx.destination);
           osc.start(now + offset);
-          osc.stop(now + offset + 0.1);
+          osc.stop(now + offset + 0.11);
         });
       } else if (type === 'retur') {
         [
@@ -161,6 +161,8 @@ function playBeep(
 
   if (type === 'duplicate') {
     speakAlert('Double! Double! Double! Resi sudah pernah di-scan!');
+  } else if (type === 'cancelled') {
+    speakAlert('Batal! Batal! Batal! Pesanan dibatalkan, jangan dikirim!');
   } else if (type === 'retur') {
     speakAlert('Paket retur datang');
   }
@@ -201,6 +203,7 @@ export default function ResiPage() {
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [duplicateAlertResi, setDuplicateAlertResi] = useState<string | null>(null);
+  const [cancelledAlertResi, setCancelledAlertResi] = useState<string | null>(null);
 
   // Edit Rincian Pesanan per Resi
   const [editingShipment, setEditingShipment] = useState<ShipmentRow | null>(null);
@@ -279,7 +282,7 @@ export default function ResiPage() {
 
   useEffect(() => {
     loadResi();
-    // Auto-sync posisi paket secara senyap di background (cooldown 30 menit per resi)
+    // Auto-sync posisi paket & deteksi batal secara senyap di background (cooldown 30 menit per resi)
     fetch('/api/resi/sync-tracking', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -287,6 +290,10 @@ export default function ResiPage() {
     })
       .then((r) => r.json())
       .then((json) => {
+        if (json?.ok && Array.isArray(json.cancelled_trackings) && json.cancelled_trackings.length > 0) {
+          setCancelledAlertResi(json.cancelled_trackings.slice(0, 3).join(', '));
+          playBeep('cancelled', true);
+        }
         if (json?.ok && json?.updated_count > 0) {
           loadResi();
         }
@@ -469,8 +476,8 @@ export default function ResiPage() {
     const results = (json.results ?? []) as Array<{
       tracking_no: string;
       courier: string;
-      kind: 'retur_datang' | 'terkirim';
-      status: 'success' | 'duplicate' | 'error';
+      kind: 'retur_datang' | 'terkirim' | 'batal';
+      status: 'success' | 'duplicate' | 'cancelled' | 'error';
       message: string;
     }>;
 
@@ -487,20 +494,30 @@ export default function ResiPage() {
     setScanLogs((prev) => [...newLogs.reverse(), ...prev].slice(0, 30));
 
     const okCount = results.filter((r) => r.status === 'success').length;
+    const cancelledItems = results.filter((r) => r.status === 'cancelled');
     const dupItems = results.filter((r) => r.status === 'duplicate');
     const dupCount = results.filter((r) => r.status !== 'success').length;
     const hasRetur = results.some(
       (r) => r.kind === 'retur_datang' && r.status === 'success'
     );
 
-    if (dupItems.length > 0) {
+    if (cancelledItems.length > 0) {
+      setCancelledAlertResi(
+        cancelledItems.map((c) => c.tracking_no).slice(0, 3).join(', ')
+      );
+      setDuplicateAlertResi(null);
+      playBeep('cancelled', soundEnabled);
+    } else if (dupItems.length > 0) {
       setDuplicateAlertResi(dupItems.map((d) => d.tracking_no).slice(0, 3).join(', '));
+      setCancelledAlertResi(null);
       playBeep('duplicate', soundEnabled);
     } else if (hasRetur) {
       setDuplicateAlertResi(null);
+      setCancelledAlertResi(null);
       playBeep('retur', soundEnabled);
     } else {
       setDuplicateAlertResi(null);
+      setCancelledAlertResi(null);
       playBeep(dupCount > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
     }
 
@@ -755,7 +772,13 @@ export default function ResiPage() {
       } else if (json.configured === false) {
         setFeedback({ type: 'info', text: json.message });
       } else {
-        setFeedback({ type: 'success', text: json.message });
+        if (Array.isArray(json.cancelled_trackings) && json.cancelled_trackings.length > 0) {
+          setCancelledAlertResi(json.cancelled_trackings.slice(0, 3).join(', '));
+          playBeep('cancelled', soundEnabled);
+          setFeedback({ type: 'error', text: json.message });
+        } else {
+          setFeedback({ type: 'success', text: json.message });
+        }
         if (!isDemo) loadResi();
       }
     } catch {
@@ -1203,10 +1226,18 @@ export default function ResiPage() {
                     <button
                       type="button"
                       onClick={() => playBeep('duplicate', true)}
-                      className="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
                       title="Tes suara alarm anti-double"
                     >
-                      Tes Suara Double
+                      Tes Double
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => playBeep('cancelled', true)}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                      title="Tes suara alarm resi batal"
+                    >
+                      Tes Batal
                     </button>
                     <select
                       value={scanChannel}
@@ -1232,6 +1263,24 @@ export default function ResiPage() {
                     </select>
                   </div>
                 </div>
+
+                {cancelledAlertResi && (
+                  <div className="p-3.5 rounded-xl bg-red-700 text-white flex items-center justify-between gap-3 animate-pulse border-2 border-red-300">
+                    <div className="flex items-center gap-2.5 text-sm font-bold">
+                      <AlertTriangle className="w-5 h-5 shrink-0" />
+                      <span>
+                        BATAL! BATAL! BATAL! Resi {cancelledAlertResi} berstatus DIBATALKAN — JANGAN DIKIRIM!
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCancelledAlertResi(null)}
+                      className="p-1 rounded-lg hover:bg-white/20"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
 
                 {duplicateAlertResi && (
                   <div className="p-3.5 rounded-xl bg-rose-600 text-white flex items-center justify-between gap-3 animate-pulse">
@@ -1368,14 +1417,18 @@ export default function ResiPage() {
                         <div className="flex items-center justify-between mt-1 text-[11px]">
                           <span
                             className={
-                              log.kind === 'retur_datang'
-                                ? 'text-amber-300 font-semibold'
-                                : 'text-sky-300'
+                              log.kind === 'batal'
+                                ? 'text-rose-300 font-bold'
+                                : log.kind === 'retur_datang'
+                                  ? 'text-amber-300 font-semibold'
+                                  : 'text-sky-300'
                             }
                           >
-                            {log.kind === 'retur_datang'
-                              ? 'RETUR DATANG'
-                              : 'TERKIRIM'}
+                            {log.kind === 'batal'
+                              ? 'DIBATALKAN'
+                              : log.kind === 'retur_datang'
+                                ? 'RETUR DATANG'
+                                : 'TERKIRIM'}
                           </span>
                           <span
                             className={
@@ -1384,7 +1437,11 @@ export default function ResiPage() {
                                 : 'text-rose-300 font-bold'
                             }
                           >
-                            {log.status === 'success' ? 'Sukses' : 'Duplikat'}
+                            {log.status === 'success'
+                              ? 'Sukses'
+                              : log.status === 'cancelled'
+                                ? 'BATAL!'
+                                : 'Duplikat'}
                           </span>
                         </div>
                       </div>

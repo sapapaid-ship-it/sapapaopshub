@@ -77,6 +77,7 @@ export async function POST(req: NextRequest) {
   const nowMs = Date.now();
   const COOLDOWN_MS = 30 * 60 * 1000; // 30 menit cooldown untuk auto-sync agar hemat kuota API
   let updatedCount = 0;
+  const cancelledTrackings: string[] = [];
 
   for (const s of pendingShipments ?? []) {
     if (isAuto && !singleShipmentId && s.courier_last_checked_at) {
@@ -104,23 +105,38 @@ export async function POST(req: NextRequest) {
         const lastLoc = String(lastHistory?.location || '');
 
         let nextDeliveryStatus = s.delivery_status;
-        const upperStatus = summaryStatus.toUpperCase();
-        if (upperStatus.includes('DELIVERED')) {
-          nextDeliveryStatus = 'delivered';
-        } else if (upperStatus.includes('RETURN') || upperStatus.includes('RTS')) {
-          nextDeliveryStatus = 'returned';
-        } else if (upperStatus.includes('CANCEL')) {
+        const combinedUpper = `${summaryStatus} ${lastDesc}`.toUpperCase();
+        if (
+          combinedUpper.includes('CANCEL') ||
+          combinedUpper.includes('BATAL') ||
+          combinedUpper.includes('VOID')
+        ) {
           nextDeliveryStatus = 'cancelled';
+          cancelledTrackings.push(String(s.tracking_no));
+        } else if (
+          combinedUpper.includes('RETURN') ||
+          combinedUpper.includes('RTS') ||
+          combinedUpper.includes('DIKEMBALIKAN')
+        ) {
+          nextDeliveryStatus = 'returned';
+        } else if (combinedUpper.includes('DELIVERED')) {
+          nextDeliveryStatus = 'delivered';
+        }
+
+        const updatePayload: Record<string, unknown> = {
+          delivery_status: nextDeliveryStatus,
+          courier_last_status: lastDesc,
+          courier_last_location: lastLoc || null,
+          courier_last_checked_at: new Date().toISOString(),
+        };
+        if (nextDeliveryStatus === 'cancelled') {
+          updatePayload.is_pinned = true;
+          updatePayload.issue_tag = 'Pesanan Dibatalkan';
         }
 
         await supabase
           .from('shipments')
-          .update({
-            delivery_status: nextDeliveryStatus,
-            courier_last_status: lastDesc,
-            courier_last_location: lastLoc || null,
-            courier_last_checked_at: new Date().toISOString(),
-          })
+          .update(updatePayload)
           .eq('id', s.id);
 
         if (s.order_no && nextDeliveryStatus !== s.delivery_status) {
@@ -147,9 +163,12 @@ export async function POST(req: NextRequest) {
     ok: true,
     configured: true,
     updated_count: updatedCount,
+    cancelled_trackings: cancelledTrackings,
     message:
-      updatedCount > 0
-        ? `Posisi ${updatedCount} paket berhasil diperbarui otomatis dari kurir!`
-        : 'Semua posisi paket aktif sudah up-to-date.',
+      cancelledTrackings.length > 0
+        ? `PERHATIAN! Ditemukan ${cancelledTrackings.length} resi DIBATALKAN (${cancelledTrackings.join(', ')})!`
+        : updatedCount > 0
+          ? `Posisi ${updatedCount} paket berhasil diperbarui otomatis dari kurir!`
+          : 'Semua posisi paket aktif sudah up-to-date.',
   });
 }

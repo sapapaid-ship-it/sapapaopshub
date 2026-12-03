@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
-import { detectCourier } from '@/lib/courier-detector';
+import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
 import {
   DEMO_RESI_SUMMARY,
   DEMO_RETURNS,
@@ -9,6 +9,67 @@ import {
 } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { ArrivalStatus, ReturnStatus } from '@/lib/types';
+
+async function checkBinderbyteLiveSingle(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
+  trackingNo: string,
+  courier: string
+): Promise<{
+  isCancelled: boolean;
+  isReturned: boolean;
+  isDelivered: boolean;
+  lastStatus: string | null;
+  lastLocation: string | null;
+} | null> {
+  const code = mapBinderbyteCourier(courier);
+  if (!code) return null;
+
+  let apiKey = (process.env.BINDERBYTE_API_KEY || '').trim();
+  const { data } = await supabase
+    .from('app_settings')
+    .select('value')
+    .eq('key', 'BINDERBYTE_API_KEY')
+    .maybeSingle();
+  if (data?.value && String(data.value).trim()) {
+    apiKey = String(data.value).trim();
+  }
+  if (!apiKey) return null;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const url = `https://api.binderbyte.com/v1/track?api_key=${encodeURIComponent(
+      apiKey
+    )}&courier=${encodeURIComponent(code)}&awb=${encodeURIComponent(trackingNo)}`;
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json.status !== 200 || !json.data?.summary) return null;
+
+    const summaryStatus = String(json.data.summary.status || '');
+    const lastHistory = Array.isArray(json.data.history) ? json.data.history[0] : null;
+    const lastDesc = String(lastHistory?.desc || summaryStatus || '');
+    const lastLoc = String(lastHistory?.location || '');
+    const combinedUpper = `${summaryStatus} ${lastDesc}`.toUpperCase();
+
+    return {
+      isCancelled:
+        combinedUpper.includes('CANCEL') ||
+        combinedUpper.includes('BATAL') ||
+        combinedUpper.includes('VOID'),
+      isReturned:
+        combinedUpper.includes('RETURN') ||
+        combinedUpper.includes('RTS') ||
+        combinedUpper.includes('DIKEMBALIKAN'),
+      isDelivered: combinedUpper.includes('DELIVERED'),
+      lastStatus: lastDesc || null,
+      lastLocation: lastLoc || null,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function GET() {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
@@ -379,16 +440,23 @@ export async function POST(req: NextRequest) {
         .in('id', idChunk);
     }
 
-    // 2) Batch-query tabel shipments untuk cek duplikat
+    // 2) Batch-query tabel shipments untuk cek duplikat & status batal
     const nonReturnList = list.filter((tn) => !matchedReturnMap.has(tn));
-    const existingShipmentSet = new Set<string>();
+    const existingShipmentMap = new Map<
+      string,
+      { tracking_no: string; delivery_status: string; courier_last_status: string | null }
+    >();
     for (const chunk of chunkArray(nonReturnList, CHUNK_SIZE)) {
       const { data: existingRows } = await supabase
         .from('shipments')
-        .select('tracking_no')
+        .select('tracking_no, delivery_status, courier_last_status')
         .in('tracking_no', chunk);
       for (const row of existingRows ?? []) {
-        existingShipmentSet.add(String(row.tracking_no).toUpperCase());
+        existingShipmentMap.set(String(row.tracking_no).toUpperCase(), {
+          tracking_no: String(row.tracking_no).toUpperCase(),
+          delivery_status: String(row.delivery_status || 'shipped'),
+          courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
+        });
       }
     }
 
@@ -399,16 +467,21 @@ export async function POST(req: NextRequest) {
       channel: string;
       courier: string;
       scanned_by: string;
-      delivery_status: 'shipped';
+      delivery_status: 'shipped' | 'delivered' | 'returned' | 'cancelled';
       item_summary: string | null;
       order_note: string | null;
+      courier_last_status?: string | null;
+      courier_last_location?: string | null;
+      courier_last_checked_at?: string | null;
+      is_pinned?: boolean;
+      issue_tag?: string | null;
     }> = [];
 
     const results: Array<{
       tracking_no: string;
       courier: string;
-      kind: 'retur_datang' | 'terkirim';
-      status: 'success' | 'duplicate' | 'error';
+      kind: 'retur_datang' | 'terkirim' | 'batal';
+      status: 'success' | 'duplicate' | 'cancelled' | 'error';
       message: string;
     }> = [];
 
@@ -430,15 +503,54 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      if (existingShipmentSet.has(trackingNo)) {
-        results.push({
-          tracking_no: trackingNo,
-          courier: detected,
-          kind: 'terkirim',
-          status: 'duplicate',
-          message: `DUPLIKAT! Resi ${trackingNo} sudah pernah di-scan.`,
-        });
+      const existingShp = existingShipmentMap.get(trackingNo);
+      if (existingShp) {
+        if (existingShp.delivery_status === 'cancelled') {
+          results.push({
+            tracking_no: trackingNo,
+            courier: detected,
+            kind: 'batal',
+            status: 'cancelled',
+            message: `BATAL! Pesanan resi ${trackingNo} berstatus DIBATALKAN — JANGAN DIKIRIM!`,
+          });
+        } else {
+          results.push({
+            tracking_no: trackingNo,
+            courier: detected,
+            kind: 'terkirim',
+            status: 'duplicate',
+            message: `DUPLIKAT! Resi ${trackingNo} sudah pernah di-scan.`,
+          });
+        }
         continue;
+      }
+
+      // Jika scan satuan (barcode scanner), auto-cek live ke BinderByte untuk deteksi BATAL & posisi paket!
+      let liveStatus: 'shipped' | 'delivered' | 'returned' | 'cancelled' = 'shipped';
+      let lastDesc: string | null = null;
+      let lastLoc: string | null = null;
+      let checkedAt: string | null = null;
+      let pinFlag = false;
+      let issueTag: string | null = null;
+
+      if (list.length === 1) {
+        const live = await checkBinderbyteLiveSingle(supabase, trackingNo, detected);
+        if (live) {
+          lastDesc = live.lastStatus;
+          lastLoc = live.lastLocation;
+          checkedAt = new Date().toISOString();
+          if (live.isCancelled) {
+            liveStatus = 'cancelled';
+            pinFlag = true;
+            issueTag = 'Pesanan Dibatalkan';
+          } else if (live.isReturned) {
+            liveStatus = 'returned';
+            pinFlag = true;
+            issueTag = 'Pengembalian Bermasalah';
+          } else if (live.isDelivered) {
+            liveStatus = 'delivered';
+          }
+        }
       }
 
       const meta = entryMap.get(trackingNo);
@@ -448,17 +560,35 @@ export async function POST(req: NextRequest) {
         channel,
         courier: detected,
         scanned_by: scannedBy,
-        delivery_status: 'shipped',
+        delivery_status: liveStatus,
         item_summary: meta?.item_summary ?? defaultItemSummary,
         order_note: meta?.order_note ?? defaultOrderNote,
+        courier_last_status: lastDesc,
+        courier_last_location: lastLoc,
+        courier_last_checked_at: checkedAt,
+        is_pinned: pinFlag,
+        issue_tag: issueTag,
       });
-      results.push({
-        tracking_no: trackingNo,
-        courier: detected,
-        kind: 'terkirim',
-        status: 'success',
-        message: `Resi terkirim (${detected}) tersimpan.`,
-      });
+
+      if (liveStatus === 'cancelled') {
+        results.push({
+          tracking_no: trackingNo,
+          courier: detected,
+          kind: 'batal',
+          status: 'cancelled',
+          message: `BATAL! Kurir mendeteksi resi ${trackingNo} DIBATALKAN (${lastDesc || 'Cancelled'}) — JANGAN DIKIRIM!`,
+        });
+      } else {
+        results.push({
+          tracking_no: trackingNo,
+          courier: detected,
+          kind: 'terkirim',
+          status: 'success',
+          message: lastLoc
+            ? `Resi terkirim (${detected}) tersimpan • Posisi: ${lastLoc}`
+            : `Resi terkirim (${detected}) tersimpan.`,
+        });
+      }
     }
 
     // 4) Bulk insert dalam chunk 200 baris
