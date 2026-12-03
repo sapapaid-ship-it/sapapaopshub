@@ -19,26 +19,40 @@ interface ChatMessage {
   time: string;
 }
 
-const QUICK_PROMPTS_BY_ROLE: Record<UserRole, string[]> = {
+const QUICK_PROMPTS_BY_ROLE: Record<string, string[]> = {
   owner: [
     'Ringkasan hari ini',
-    'Cek stok barton',
-    'Cara atur biaya packing & kalkulator',
-    'Cara upload Excel Shopee',
+    'Cek hutang konveksi',
+    'Cek selisih retur',
+    'Cek pesanan minus',
+    'Produk terlaris',
   ],
   admin_gudang: [
+    'Cek selisih retur',
+    'Cek stok menipis',
     'Cara scan resi & bulk paste',
     'Cara tangani retur barang datang',
-    'Cek stok menipis',
-    'Cara absen selfie',
   ],
   admin_cs: [
+    'Cek selisih retur',
+    'Produk terlaris',
     'Cara isi catatan pesanan per resi',
-    'Cara ubah status dibatalkan / diretur',
-    'Cek stok barton',
     'Cara absen selfie',
   ],
+  admin_keuangan: [
+    'Ringkasan hari ini',
+    'Cek hutang konveksi',
+    'Cek pesanan minus',
+    'Produk terlaris',
+  ],
 };
+
+const DEFAULT_QUICK_PROMPTS = [
+  'Ringkasan hari ini',
+  'Cek stok menipis',
+  'Cek selisih retur',
+  'Produk terlaris',
+];
 
 function renderFormattedText(text: string) {
   return text.split('\n').map((line, i) => {
@@ -177,7 +191,8 @@ export default function AssistantChatbox({
     ]);
   }
 
-  const quickPrompts = QUICK_PROMPTS_BY_ROLE[role || 'admin_gudang'];
+  const quickPrompts =
+    (role && QUICK_PROMPTS_BY_ROLE[role]) || DEFAULT_QUICK_PROMPTS;
 
   return (
     <div className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-40 print:hidden">

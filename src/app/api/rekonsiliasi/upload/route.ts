@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { logActivity } from '@/lib/activity-logger';
 import {
   ParsedSettlementItem,
   parseWeeklySettlementBuffer,
@@ -490,6 +491,20 @@ export async function POST(req: NextRequest) {
         console.error('Failed to push weekly ads:', adsErr.message);
       }
     }
+
+    await logActivity(auth.user, {
+      module: 'rekonsiliasi',
+      action: 'upload_settlement',
+      target_id: parsed.batch_key,
+      summary: `Upload rekonsiliasi ${parsed.channel.toUpperCase()} (${parsed.store_name}, ${periodLabel}): ${parsed.orders_settled_count} cair, ${parsed.orders_negative_alert_count} minus`,
+      metadata: {
+        batch_id: batchId,
+        channel: parsed.channel,
+        store_name: parsed.store_name,
+        total_settled_amount: parsed.total_settled_amount,
+        total_ads_amount: parsed.total_ads_amount,
+      },
+    });
 
     return NextResponse.json({
       ok: true,

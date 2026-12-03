@@ -32,10 +32,11 @@ export async function GET() {
       returns: role === 'admin_cs' ? [] : DEMO_RETURNS,
       hosts: canSeeOpsAll ? DEMO_HOSTS : [],
       cashflow: canSeeOpsAll ? DEMO_CASHFLOW : [],
+      reseller_orders: [],
     });
   }
 
-  const [varRes, retRes, hostRes, cfRes] = await Promise.all([
+  const [varRes, retRes, hostRes, cfRes, resOrdersRes] = await Promise.all([
     supabase
       .from('product_variants')
       .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
@@ -57,7 +58,102 @@ export async function GET() {
       .order('flow_date', { ascending: false })
       .order('created_at', { ascending: false })
       .limit(50),
+    supabase
+      .from('orders')
+      .select(
+        `
+        id,
+        order_no,
+        order_date,
+        customer_name,
+        customer_phone,
+        gross_amount,
+        notes,
+        created_at,
+        order_items (
+          sku,
+          product_name,
+          qty,
+          unit_price,
+          subtotal,
+          product_variants ( color, size )
+        )
+      `
+      )
+      .eq('channel', 'reseller')
+      .neq('status', 'cancelled')
+      .order('order_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(60),
   ]);
+
+  const rawResOrders = (resOrdersRes.data ?? []) as Array<Record<string, unknown>>;
+  const resOrderNos = rawResOrders
+    .map((o) => String(o.order_no || ''))
+    .filter(Boolean);
+
+  const paidByOrderNo = new Map<string, number>();
+  if (resOrderNos.length > 0) {
+    const { data: resCf } = await supabase
+      .from('cashflow')
+      .select('reference_id, amount')
+      .eq('channel', 'reseller')
+      .eq('flow_type', 'in')
+      .in('reference_id', resOrderNos);
+    for (const c of (resCf ?? []) as Array<{ reference_id?: string; amount?: number }>) {
+      const ref = String(c.reference_id || '');
+      if (!ref) continue;
+      paidByOrderNo.set(ref, (paidByOrderNo.get(ref) || 0) + Number(c.amount || 0));
+    }
+  }
+
+  const resellerOrders = rawResOrders.map((o) => {
+    const orderNo = String(o.order_no || '');
+    const totalAmount = Number(o.gross_amount || 0);
+    const notes = String(o.notes || '');
+    const cashPaid = paidByOrderNo.get(orderNo) ?? 0;
+    const isMarkedUnpaid =
+      notes.includes('TEMPO') || notes.includes('DP Rp') || notes.includes('Belum Bayar');
+    const paidAmount =
+      cashPaid > 0
+        ? Math.min(totalAmount, cashPaid)
+        : isMarkedUnpaid
+          ? 0
+          : totalAmount;
+    const remainingAmount = Math.max(0, totalAmount - paidAmount);
+    const paymentStatus: 'lunas' | 'dp' | 'tempo' =
+      remainingAmount <= 0 ? 'lunas' : paidAmount > 0 ? 'dp' : 'tempo';
+
+    const rawItems = Array.isArray(o.order_items)
+      ? (o.order_items as Array<Record<string, unknown>>)
+      : [];
+    const items = rawItems.map((it) => {
+      const pv = it.product_variants as { color?: string; size?: string } | null;
+      return {
+        sku: String(it.sku || '-'),
+        product_name: String(it.product_name || '-'),
+        color: String(pv?.color || '-'),
+        size: String(pv?.size || 'All Size'),
+        qty: Number(it.qty || 0),
+        unit_price: Number(it.unit_price || 0),
+        subtotal: Number(it.subtotal || 0),
+      };
+    });
+
+    return {
+      id: String(o.id),
+      order_no: orderNo,
+      order_date: String(o.order_date || ''),
+      customer_name: String(o.customer_name || 'Reseller'),
+      customer_phone: String(o.customer_phone || ''),
+      total_amount: totalAmount,
+      paid_amount: paidAmount,
+      remaining_amount: remainingAmount,
+      payment_status: paymentStatus,
+      notes,
+      items,
+    };
+  });
 
   const variants = (varRes.data ?? []).map((v: Record<string, unknown>) => {
     const prod = v.products as { name?: string } | null;
@@ -83,6 +179,7 @@ export async function GET() {
     returns: role === 'admin_cs' ? [] : retRes.data ?? [],
     hosts: canSeeOpsAll ? hostRes.data ?? [] : [],
     cashflow: canSeeOpsAll ? cfRes.data ?? [] : [],
+    reseller_orders: resellerOrders,
   });
 }
 
@@ -102,9 +199,13 @@ export async function POST(req: NextRequest) {
   }
 
   const type = body.type as string;
-  if (role === 'admin_cs' && type !== 'reseller_order') {
+  if (
+    role === 'admin_cs' &&
+    type !== 'reseller_order' &&
+    type !== 'settle_reseller_payment'
+  ) {
     return NextResponse.json(
-      { ok: false, error: 'Forbidden: Admin CS hanya dapat input order reseller.' },
+      { ok: false, error: 'Forbidden: Admin CS hanya dapat input order & pelunasan reseller.' },
       { status: 403 }
     );
   }
@@ -355,6 +456,105 @@ export async function POST(req: NextRequest) {
         notes: String(body.notes || ''),
         items: invoiceItems,
       },
+    });
+  }
+
+  // 1b. Pelunasan / Cicilan Piutang Order Reseller (DP / Tempo)
+  if (type === 'settle_reseller_payment') {
+    const orderId = String(body.order_id || '').trim();
+    const payNow = Math.round(Number(body.amount || 0));
+    const payNote = String(body.notes || '').trim();
+    if (!orderId || payNow <= 0) {
+      return NextResponse.json(
+        { ok: false, error: 'order_id dan nominal pembayaran (> 0) wajib diisi.' },
+        { status: 400 }
+      );
+    }
+
+    const { data: ord, error: ordErr } = await supabase
+      .from('orders')
+      .select('id, order_no, customer_name, gross_amount, notes')
+      .eq('id', orderId)
+      .eq('channel', 'reseller')
+      .single();
+
+    if (ordErr || !ord) {
+      return NextResponse.json(
+        { ok: false, error: 'Order reseller tidak ditemukan.' },
+        { status: 404 }
+      );
+    }
+
+    const { data: prevCf } = await supabase
+      .from('cashflow')
+      .select('amount')
+      .eq('channel', 'reseller')
+      .eq('flow_type', 'in')
+      .eq('reference_id', ord.order_no);
+
+    const alreadyPaid = ((prevCf ?? []) as Array<{ amount?: number }>).reduce(
+      (s, r) => s + Number(r.amount || 0),
+      0
+    );
+    const totalGross = Number(ord.gross_amount || 0);
+    const currentRemaining = Math.max(0, totalGross - alreadyPaid);
+    if (currentRemaining <= 0) {
+      return NextResponse.json(
+        { ok: false, error: `Nota ${ord.order_no} sudah lunas.` },
+        { status: 400 }
+      );
+    }
+
+    const appliedPay = Math.min(payNow, currentRemaining);
+    const newPaid = alreadyPaid + appliedPay;
+    const newRemaining = Math.max(0, totalGross - newPaid);
+    const todayStr = getTodayDateWIB();
+
+    const { error: cfErr } = await supabase.from('cashflow').insert({
+      flow_date: todayStr,
+      flow_type: 'in',
+      category: 'Penjualan Reseller',
+      channel: 'reseller',
+      amount: appliedPay,
+      description: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} Order Reseller ${ord.order_no} (${ord.customer_name})${payNote ? ` — ${payNote}` : ''}`,
+      reference_id: ord.order_no,
+    });
+
+    if (cfErr) {
+      return NextResponse.json({ ok: false, error: cfErr.message }, { status: 500 });
+    }
+
+    const baseNote = String(ord.notes || '')
+      .replace(/\|\s*Pembayaran:.*$/i, '')
+      .replace(/^Pembayaran:.*$/i, '')
+      .trim();
+    const newStatusLabel =
+      newRemaining === 0
+        ? `LUNAS (${todayStr})`
+        : `DP Rp${newPaid.toLocaleString('id-ID')} (Sisa Rp${newRemaining.toLocaleString('id-ID')})`;
+    const updatedNotes = [baseNote, `Pembayaran: ${newStatusLabel}`]
+      .filter(Boolean)
+      .join(' | ');
+
+    await supabase
+      .from('orders')
+      .update({ notes: updatedNotes })
+      .eq('id', ord.id);
+
+    await logActivity(auth.user, {
+      module: 'keuangan',
+      action: 'settle_reseller_payment',
+      target_id: ord.order_no,
+      summary: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} Reseller ${ord.order_no} (${ord.customer_name}) Rp ${appliedPay.toLocaleString('id-ID')} — Sisa Rp ${newRemaining.toLocaleString('id-ID')}`,
+      metadata: { order_no: ord.order_no, paid_now: appliedPay, remaining: newRemaining },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      message:
+        newRemaining === 0
+          ? `Nota ${ord.order_no} (${ord.customer_name}) LUNAS! Kas masuk Rp ${appliedPay.toLocaleString('id-ID')}.`
+          : `Pembayaran Rp ${appliedPay.toLocaleString('id-ID')} dicatat. Sisa tagihan Rp ${newRemaining.toLocaleString('id-ID')}.`,
     });
   }
 

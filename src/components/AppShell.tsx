@@ -20,6 +20,7 @@ import {
   Scale,
   Factory,
   ShieldAlert,
+  Search,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
@@ -335,15 +336,26 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             </span>
           </div>
         </div>
-        {user && (
+        <div className="flex items-center gap-2">
           <button
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/10 text-neutral-200 hover:bg-white/15"
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
+            aria-label="Cari cepat"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/10 text-neutral-100 hover:bg-white/20"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            Keluar
+            <Search className="w-3.5 h-3.5" />
+            Cari
           </button>
-        )}
+          {user && (
+            <button
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/10 text-neutral-200 hover:bg-white/15"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Keluar
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Content Area + Sticky White Seller Center Topbar */}
@@ -362,7 +374,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-3">
-            <GlobalSearchModal />
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-xs text-slate-600 transition-colors"
+              title="Pencarian cepat lintas menu (Ctrl+K)"
+            >
+              <Search className="w-3.5 h-3.5 text-slate-500" />
+              <span>Cari resi, order, SKU, PO...</span>
+              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-white border border-slate-300 rounded text-slate-500">
+                Ctrl K
+              </kbd>
+            </button>
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/70 text-[11px] font-medium text-emerald-800">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               Toko Aktif
@@ -430,6 +453,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           );
         })}
       </nav>
+      {/* Modal Global Search (mounted sekali untuk Desktop Ctrl+K & Mobile Header) */}
+      <GlobalSearchModal hideTrigger />
       {/* Floating Agent Chatbox untuk Bantuan Pekerja */}
       <AssistantChatbox userName={user?.full_name} role={user?.role} />
     </div>

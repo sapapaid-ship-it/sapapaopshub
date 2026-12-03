@@ -1,90 +1,97 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
+import { logActivity } from '@/lib/activity-logger';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'stok');
+  const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const role = auth.user.role;
+  const isOwner = role === 'owner';
+  const canSeeHpp = isOwner || auth.permissions.includes('keuangan');
+  const canEditStock =
+    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
 
   const supabase = getSupabaseAdmin();
 
   if (!supabase) {
     const variants = DEMO_VARIANTS.map((v) =>
-      isOwner ? v : { ...v, hpp: 0, packing_cost: 0 }
+      canSeeHpp ? v : { ...v, hpp: 0, packing_cost: 0 }
     );
     return NextResponse.json({
       ok: true,
       is_demo: true,
-      role: auth.user.role,
+      role,
+      can_see_hpp: canSeeHpp,
+      can_edit_stock: canEditStock,
       variants,
-      movements: auth.user.role === 'admin_cs' ? [] : DEMO_MOVEMENTS,
+      movements: canEditStock ? DEMO_MOVEMENTS : [],
     });
   }
 
-  const allVariantsData: Record<string, unknown>[] = [];
-  for (let from = 0; ; from += 1000) {
-    const { data, error } = await supabase
-      .from('product_variants')
-      .select(
+  const [variantsRes, movRes] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select(
+          `
+          id,
+          product_id,
+          sku,
+          color,
+          size,
+          hpp,
+          harga_fix,
+          harga_reseller,
+          stock_qty,
+          min_stock_alert,
+          products!inner (
+            name,
+            category,
+            is_active
+          )
         `
-        id,
-        product_id,
-        sku,
-        color,
-        size,
-        hpp,
-        harga_fix,
-        harga_reseller,
-        stock_qty,
-        min_stock_alert,
-        products!inner (
-          name,
-          category,
-          is_active
         )
-      `
-      )
-      .order('sku', { ascending: true })
-      .range(from, from + 999);
+        .order('sku', { ascending: true })
+        .range(from, to)
+    ),
+    canEditStock
+      ? supabase
+          .from('inventory_movements')
+          .select(
+            `
+            id,
+            variant_id,
+            movement_type,
+            qty_change,
+            reference_type,
+            reference_id,
+            notes,
+            created_by,
+            created_at,
+            product_variants (
+              sku,
+              color,
+              size,
+              products ( name )
+            )
+          `
+          )
+          .order('created_at', { ascending: false })
+          .limit(40)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
 
-    if (error) {
-      return NextResponse.json(
-        { ok: false, error: error.message },
-        { status: 500 }
-      );
-    }
-    if (!data || data.length === 0) break;
-    allVariantsData.push(...(data as Record<string, unknown>[]));
-    if (data.length < 1000) break;
+  if (variantsRes.error) {
+    return NextResponse.json(
+      { ok: false, error: variantsRes.error.message },
+      { status: 500 }
+    );
   }
 
-  const movRes = await supabase
-    .from('inventory_movements')
-    .select(
-      `
-      id,
-      variant_id,
-      movement_type,
-      qty_change,
-      reference_type,
-      reference_id,
-      notes,
-      created_by,
-      created_at,
-      product_variants (
-        sku,
-        color,
-        size,
-        products ( name )
-      )
-    `
-    )
-    .order('created_at', { ascending: false })
-    .limit(40);
-
-  const variants = allVariantsData.map((v: Record<string, unknown>) => {
+  const variants = variantsRes.data.map((v: Record<string, unknown>) => {
     const prod = v.products as { name: string; category: string } | null;
     return {
       id: v.id,
@@ -92,7 +99,7 @@ export async function GET() {
       sku: v.sku,
       color: v.color,
       size: v.size,
-      hpp: isOwner ? Number(v.hpp) : 0,
+      hpp: canSeeHpp ? Number(v.hpp) : 0,
       harga_fix: Number(v.harga_fix),
       harga_reseller: Number(v.harga_reseller),
       stock_qty: Number(v.stock_qty),
@@ -129,16 +136,27 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     is_demo: false,
-    role: auth.user.role,
+    role,
+    can_see_hpp: canSeeHpp,
+    can_edit_stock: canEditStock,
     variants,
-    movements: auth.user.role === 'admin_cs' ? [] : movements,
+    movements: canEditStock ? movements : [],
   });
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'stok');
+  const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const role = auth.user.role;
+  const isOwner = role === 'owner';
+  const canEditStock =
+    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
+  if (!canEditStock) {
+    return NextResponse.json(
+      { ok: false, error: 'Role ini hanya memiliki izin baca stok (tidak bisa ubah/tambah stok).' },
+      { status: 403 }
+    );
+  }
   let body: {
     action?: 'create_product_variant' | 'stock_in';
     product_name?: string;
@@ -183,6 +201,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const actor = auth.user.full_name || auth.user.username;
     const { error } = await supabase.from('inventory_movements').insert({
       variant_id: body.variant_id,
       movement_type: 'in',
@@ -190,12 +209,20 @@ export async function POST(req: NextRequest) {
       reference_type: 'manual',
       reference_id: `IN-${Date.now()}`,
       notes: body.notes || 'Barang masuk manual dari dashboard',
-      created_by: 'dashboard',
+      created_by: actor,
     });
 
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
+
+    await logActivity(auth.user, {
+      module: 'stok',
+      action: 'stock_in',
+      target_id: body.variant_id,
+      summary: `Catat barang masuk +${qty} pcs (${body.notes || 'manual'})`,
+      metadata: { variant_id: body.variant_id, qty },
+    });
 
     return NextResponse.json({
       ok: true,
@@ -275,9 +302,17 @@ export async function POST(req: NextRequest) {
       reference_type: 'manual',
       reference_id: 'INITIAL-STOCK',
       notes: 'Stok awal saat tambah produk/varian',
-      created_by: 'dashboard',
+      created_by: auth.user.full_name || auth.user.username,
     });
   }
+
+  await logActivity(auth.user, {
+    module: 'stok',
+    action: 'create_product_variant',
+    target_id: sku,
+    summary: `Tambah produk/SKU ${sku} (${productName}) stok awal ${initialStock}`,
+    metadata: { sku, product_name: productName, initial_stock: initialStock },
+  });
 
   return NextResponse.json({
     ok: true,

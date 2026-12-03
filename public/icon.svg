@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#111214"/>
+  <rect x="36" y="36" width="440" height="440" rx="88" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="8"/>
+  <text x="256" y="292" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="220" font-weight="900" fill="#ffffff" letter-spacing="-8">S</text>
+  <text x="256" y="392" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="52" font-weight="700" fill="#a3a3a3" letter-spacing="14">SAPAPA</text>
+</svg>

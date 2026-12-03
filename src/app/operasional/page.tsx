@@ -43,6 +43,7 @@ interface ResellerCartItem {
 }
 
 interface ResellerInvoiceData {
+  id?: string;
   order_no: string;
   order_date: string;
   customer_name: string;
@@ -87,6 +88,11 @@ export default function OperasionalPage() {
   const [resPaidAmount, setResPaidAmount] = useState('');
   const [resNotes, setResNotes] = useState('');
   const [lastInvoice, setLastInvoice] = useState<ResellerInvoiceData | null>(null);
+  const [resellerOrders, setResellerOrders] = useState<ResellerInvoiceData[]>([]);
+  const [resHistoryFilter, setResHistoryFilter] = useState<'all' | 'unpaid' | 'lunas'>('all');
+  const [settlingOrder, setSettlingOrder] = useState<ResellerInvoiceData | null>(null);
+  const [settleAmount, setSettleAmount] = useState('');
+  const [settleNotes, setSettleNotes] = useState('');
 
   // Return state
   const [retOrderNo, setRetOrderNo] = useState('');
@@ -125,6 +131,7 @@ export default function OperasionalPage() {
         setReturns(json.returns ?? []);
         setHosts(json.hosts ?? []);
         setCashflow(json.cashflow ?? []);
+        setResellerOrders(json.reseller_orders ?? []);
         if (!resVariantId && json.variants?.length > 0) {
           setResVariantId(json.variants[0].id);
         }
@@ -612,6 +619,247 @@ export default function OperasionalPage() {
               </button>
             </div>
           </form>
+
+          {/* Riwayat Order Reseller & Pelunasan DP/Tempo */}
+          {(() => {
+            const unpaidOrders = resellerOrders.filter((o) => o.remaining_amount > 0);
+            const totalPiutang = unpaidOrders.reduce((s, o) => s + o.remaining_amount, 0);
+            const filteredResOrders = resellerOrders.filter((o) => {
+              if (resHistoryFilter === 'unpaid') return o.remaining_amount > 0;
+              if (resHistoryFilter === 'lunas') return o.remaining_amount <= 0;
+              return true;
+            });
+
+            return (
+              <div className="mt-6 pt-6 border-t border-slate-200 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Riwayat Order Reseller &amp; Piutang DP / Tempo
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Pantau nota belum lunas, catat pelunasan ke Kas Masuk, dan cetak ulang invoice kapan saja.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+                        totalPiutang > 0
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      Piutang Aktif: {formatRupiah(totalPiutang)} ({unpaidOrders.length} nota)
+                    </span>
+                    <div className="inline-flex rounded-xl bg-slate-100 p-0.5 text-xs font-semibold">
+                      {(
+                        [
+                          { id: 'all', label: `Semua (${resellerOrders.length})` },
+                          { id: 'unpaid', label: `Belum Lunas (${unpaidOrders.length})` },
+                          { id: 'lunas', label: 'Lunas' },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setResHistoryFilter(f.id)}
+                          className={`px-2.5 py-1 rounded-lg transition-colors ${
+                            resHistoryFilter === f.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-500 hover:text-slate-800'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Inline Modal Pelunasan DP / Tempo */}
+                {settlingOrder && (
+                  <div className="p-4 rounded-2xl bg-indigo-50 border border-indigo-200 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-bold text-indigo-900">
+                          Catat Pembayaran / Pelunasan — {settlingOrder.order_no} ({settlingOrder.customer_name})
+                        </p>
+                        <p className="text-[11px] text-indigo-700">
+                          Total {formatRupiah(settlingOrder.total_amount)} • Sudah bayar{' '}
+                          {formatRupiah(settlingOrder.paid_amount)} • Sisa{' '}
+                          <strong>{formatRupiah(settlingOrder.remaining_amount)}</strong>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSettlingOrder(null)}
+                        className="text-xs font-semibold text-indigo-700 hover:underline"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-indigo-900 mb-1">
+                          Nominal Dibayar Sekarang (Rp)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={settlingOrder.remaining_amount}
+                          value={settleAmount}
+                          onChange={(e) => setSettleAmount(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border border-indigo-300 bg-white text-sm font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-indigo-900 mb-1">
+                          Catatan Transfer (Opsional)
+                        </label>
+                        <input
+                          value={settleNotes}
+                          onChange={(e) => setSettleNotes(e.target.value)}
+                          placeholder="Contoh: Transfer BCA lunas"
+                          className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-white text-sm"
+                        />
+                      </div>
+                      <div className="flex items-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!settlingOrder.id) return;
+                            submitAction(
+                              {
+                                type: 'settle_reseller_payment',
+                                order_id: settlingOrder.id,
+                                amount: Number(settleAmount || 0),
+                                notes: settleNotes,
+                              },
+                              () => {
+                                setSettlingOrder(null);
+                                setSettleAmount('');
+                                setSettleNotes('');
+                              }
+                            );
+                          }}
+                          className="w-full px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs"
+                        >
+                          Simpan Pembayaran &amp; Masuk Kas
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {filteredResOrders.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-6 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                    Belum ada riwayat order reseller pada filter ini.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50 text-slate-500 uppercase text-[10px]">
+                        <tr>
+                          <th className="px-3 py-2.5">No. Nota &amp; Tgl</th>
+                          <th className="px-3 py-2.5">Reseller</th>
+                          <th className="px-3 py-2.5">Item</th>
+                          <th className="px-3 py-2.5 text-right">Total</th>
+                          <th className="px-3 py-2.5 text-right">Dibayar / Sisa</th>
+                          <th className="px-3 py-2.5 text-center">Status</th>
+                          <th className="px-3 py-2.5 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 bg-white">
+                        {filteredResOrders.map((ord) => {
+                          const totalPcs = ord.items.reduce((s, i) => s + i.qty, 0);
+                          return (
+                            <tr key={ord.order_no} className="hover:bg-slate-50/70">
+                              <td className="px-3 py-2.5">
+                                <span className="font-mono font-bold text-slate-900 block">
+                                  {ord.order_no}
+                                </span>
+                                <span className="text-[10px] text-slate-400">{ord.order_date}</span>
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span className="font-semibold text-slate-800 block">
+                                  {ord.customer_name}
+                                </span>
+                                {ord.customer_phone && (
+                                  <span className="text-[10px] text-slate-400">
+                                    {ord.customer_phone}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span className="font-semibold text-slate-700">
+                                  {ord.items.length} SKU ({totalPcs} pcs)
+                                </span>
+                                <span className="block text-[10px] text-slate-400 truncate max-w-[200px]">
+                                  {ord.items.map((i) => `${i.sku} x${i.qty}`).join(', ')}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-bold text-slate-900">
+                                {formatRupiah(ord.total_amount)}
+                              </td>
+                              <td className="px-3 py-2.5 text-right">
+                                <span className="text-emerald-700 font-semibold block">
+                                  {formatRupiah(ord.paid_amount)}
+                                </span>
+                                {ord.remaining_amount > 0 && (
+                                  <span className="text-[10px] font-bold text-rose-600">
+                                    Sisa {formatRupiah(ord.remaining_amount)}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3 py-2.5 text-center">
+                                <span
+                                  className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    ord.payment_status === 'lunas'
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : ord.payment_status === 'dp'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-rose-100 text-rose-700'
+                                  }`}
+                                >
+                                  {ord.payment_status}
+                                </span>
+                              </td>
+                              <td className="px-3 py-2.5 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  {ord.remaining_amount > 0 && ord.id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSettlingOrder(ord);
+                                        setSettleAmount(String(ord.remaining_amount));
+                                        setSettleNotes('');
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                                    >
+                                      Lunasi
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePrintResellerInvoice(ord)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold"
+                                    title="Cetak Ulang Invoice"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    Invoice
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 

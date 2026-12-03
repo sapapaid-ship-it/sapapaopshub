@@ -22,6 +22,8 @@ import {
   Download,
   Calendar,
   Store,
+  Target,
+  Pencil,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -37,6 +39,8 @@ interface DashboardResponse {
   ok: boolean;
   is_demo: boolean;
   role?: UserRole;
+  can_see_finance?: boolean;
+  can_upload?: boolean;
   date: string;
   start_date?: string;
   end_date?: string;
@@ -49,6 +53,7 @@ interface DashboardResponse {
   resi_summary?: ResiSummary;
   profit_today?: DailyProfitSummary;
   profit_month?: DailyProfitSummary;
+  monthly_target_omzet?: number;
 }
 
 function shiftDateWIB(baseDate: string, diffDays: number): string {
@@ -97,6 +102,9 @@ export default function DashboardPage() {
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [exportingSheets, setExportingSheets] = useState(false);
+  const [editingTarget, setEditingTarget] = useState(false);
+  const [targetInput, setTargetInput] = useState('');
+  const [savingTarget, setSavingTarget] = useState(false);
 
   async function handleDownloadAllSheets() {
     setExportingSheets(true);
@@ -181,8 +189,9 @@ export default function DashboardPage() {
 
   const channels = data?.channels ?? [];
   const lowStock = data?.low_stock ?? [];
-  const isOwner = data?.role === 'owner';
-  const isCs = data?.role === 'admin_cs';
+  const isOwner = data?.can_see_finance ?? data?.role === 'owner';
+  const isCs =
+    data?.can_upload !== undefined ? !data.can_upload : data?.role === 'admin_cs';
 
   const totals = channels.reduce(
     (acc, c) => {
@@ -502,6 +511,200 @@ export default function DashboardPage() {
             </div>
           ))}
         </div>
+
+        {/* Target Omzet Bulanan & Pace Harian */}
+        {(() => {
+          const monthKey = (data?.profit_month?.report_date || endDate.slice(0, 7)).slice(0, 7);
+          const actualMonthOmzet = Number(data?.profit_month?.omzet_kotor || 0);
+          const targetOmzet = Number(data?.monthly_target_omzet || 0);
+          const [yNum, mNum] = monthKey.split('-').map(Number);
+          const daysInMonth =
+            yNum && mNum ? new Date(Date.UTC(yNum, mNum, 0)).getUTCDate() : 30;
+          const todayYmd = getTodayDateWIB();
+          const isCurrentMonth = todayYmd.slice(0, 7) === monthKey;
+          const daysElapsed = isCurrentMonth
+            ? Math.max(1, Math.min(daysInMonth, Number(todayYmd.slice(8, 10))))
+            : todayYmd.slice(0, 7) > monthKey
+              ? daysInMonth
+              : 1;
+          const daysRemaining = Math.max(0, daysInMonth - daysElapsed);
+          const pct = targetOmzet > 0 ? Math.min(999, (actualMonthOmzet / targetOmzet) * 100) : 0;
+          const expectedPct = (daysElapsed / daysInMonth) * 100;
+          const remainingTarget = Math.max(0, targetOmzet - actualMonthOmzet);
+          const currentDailyAvg = actualMonthOmzet / Math.max(1, daysElapsed);
+          const neededDailyPace =
+            daysRemaining > 0 ? remainingTarget / daysRemaining : remainingTarget;
+          const isAhead = targetOmzet > 0 && pct >= expectedPct;
+
+          async function handleSaveMonthlyTarget(e: React.FormEvent) {
+            e.preventDefault();
+            setSavingTarget(true);
+            try {
+              const res = await fetch('/api/dashboard/target', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  month: monthKey,
+                  target_omzet: Number(targetInput || 0),
+                  set_as_default: true,
+                }),
+              });
+              const json = await res.json();
+              if (json.ok) {
+                setEditingTarget(false);
+                loadDashboard(startDate, endDate, selectedStore);
+              }
+            } finally {
+              setSavingTarget(false);
+            }
+          }
+
+          return (
+            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                    <Target className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Target Omzet Bulanan ({monthKey})
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Hari ke-{daysElapsed} dari {daysInMonth} • Sisa {daysRemaining} hari lagi
+                    </p>
+                  </div>
+                </div>
+
+                {!editingTarget ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTargetInput(String(targetOmzet || 150000000));
+                      setEditingTarget(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    {targetOmzet > 0 ? 'Ubah Target' : 'Pasang Target Bulan Ini'}
+                  </button>
+                ) : (
+                  <form
+                    onSubmit={handleSaveMonthlyTarget}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000000}
+                      value={targetInput}
+                      onChange={(e) => setTargetInput(e.target.value)}
+                      placeholder="Contoh: 150000000"
+                      className="w-44 px-3 py-1.5 rounded-xl border border-indigo-300 text-xs font-bold"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingTarget}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-60"
+                    >
+                      {savingTarget ? 'Menyimpan...' : 'Simpan'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTarget(false)}
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-100 text-slate-600 text-xs font-semibold"
+                    >
+                      Batal
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              {targetOmzet > 0 ? (
+                <>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-700">
+                        Tercapai:{' '}
+                        <strong className="text-slate-900">
+                          {formatRupiah(actualMonthOmzet)}
+                        </strong>{' '}
+                        / {formatRupiah(targetOmzet)}
+                      </span>
+                      <span
+                        className={`font-bold px-2 py-0.5 rounded-full text-[11px] ${
+                          pct >= 100
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : isAhead
+                              ? 'bg-indigo-100 text-indigo-700'
+                              : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {pct.toFixed(1)}% {pct >= 100 ? '• Target Tercapai!' : isAhead ? '• On Track' : '• Perlu Ngegas'}
+                      </span>
+                    </div>
+                    <div className="relative w-full h-3 rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          pct >= 100
+                            ? 'bg-emerald-500'
+                            : isAhead
+                              ? 'bg-indigo-600'
+                              : 'bg-amber-500'
+                        }`}
+                        style={{ width: `${Math.min(100, pct)}%` }}
+                      />
+                      {/* Garis penanda pace ideal hari berjalan */}
+                      <div
+                        title={`Pace ideal hari ke-${daysElapsed}: ${expectedPct.toFixed(0)}%`}
+                        className="absolute top-0 bottom-0 w-0.5 bg-slate-900/50"
+                        style={{ left: `${Math.min(100, expectedPct)}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 text-xs">
+                    <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2">
+                      <span className="text-slate-500 block">Rata-Rata Harian Saat Ini</span>
+                      <span className="font-bold text-slate-900 text-sm">
+                        {formatRupiah(Math.round(currentDailyAvg))}/hari
+                      </span>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 border border-slate-100 px-3 py-2">
+                      <span className="text-slate-500 block">
+                        {remainingTarget > 0 ? 'Sisa Menuju Target' : 'Surplus Di Atas Target'}
+                      </span>
+                      <span
+                        className={`font-bold text-sm ${
+                          remainingTarget > 0 ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {remainingTarget > 0
+                          ? formatRupiah(remainingTarget)
+                          : `+${formatRupiah(actualMonthOmzet - targetOmzet)}`}
+                      </span>
+                    </div>
+                    <div className="rounded-xl bg-indigo-50/70 border border-indigo-100 px-3 py-2">
+                      <span className="text-indigo-700 block">
+                        Kebutuhan Pace ({daysRemaining > 0 ? `Sisa ${daysRemaining} Hari` : 'Hari Terakhir'})
+                      </span>
+                      <span className="font-bold text-indigo-900 text-sm">
+                        {remainingTarget > 0
+                          ? `${formatRupiah(Math.ceil(neededDailyPace))}/hari`
+                          : 'Target Lunas!'}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <p className="text-xs text-slate-500">
+                  Belum ada target omzet untuk bulan <strong>{monthKey}</strong>. Klik{' '}
+                  <strong>&ldquo;Pasang Target Bulan Ini&rdquo;</strong> untuk memantau progress &amp; pace omzet harian otomatis.
+                </p>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Omzet Per Channel */}

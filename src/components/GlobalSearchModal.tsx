@@ -27,7 +27,11 @@ const QUICK_ROUTES = [
   { label: 'Kelola Tim, Role & Audit Log', href: '/users' },
 ];
 
-export default function GlobalSearchModal() {
+export default function GlobalSearchModal({
+  hideTrigger = false,
+}: {
+  hideTrigger?: boolean;
+} = {}) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
@@ -35,7 +39,7 @@ export default function GlobalSearchModal() {
   const [results, setResults] = useState<GlobalSearchItem[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Shortcut Ctrl+K / Cmd+K
+  // Shortcut Ctrl+K / Cmd+K + custom event trigger dari header desktop & mobile
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -45,8 +49,13 @@ export default function GlobalSearchModal() {
         setOpen(false);
       }
     };
+    const onOpenSearch = () => setOpen(true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('sapapa:open-search', onOpenSearch);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('sapapa:open-search', onOpenSearch);
+    };
   }, []);
 
   useEffect(() => {
@@ -108,18 +117,20 @@ export default function GlobalSearchModal() {
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-xs text-slate-600 transition-colors"
-        title="Pencarian cepat lintas menu (Ctrl+K)"
-      >
-        <Search className="w-3.5 h-3.5 text-slate-500" />
-        <span className="hidden sm:inline">Cari resi, order, SKU, PO...</span>
-        <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold bg-white border border-slate-300 rounded text-slate-500">
-          Ctrl K
-        </kbd>
-      </button>
+      {!hideTrigger && (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-xs text-slate-600 transition-colors"
+          title="Pencarian cepat lintas menu (Ctrl+K)"
+        >
+          <Search className="w-3.5 h-3.5 text-slate-500" />
+          <span className="hidden sm:inline">Cari resi, order, SKU, PO...</span>
+          <kbd className="hidden md:inline-block px-1.5 py-0.5 text-[10px] font-mono font-bold bg-white border border-slate-300 rounded text-slate-500">
+            Ctrl K
+          </kbd>
+        </button>
+      )}
 
       {open && (
         <div

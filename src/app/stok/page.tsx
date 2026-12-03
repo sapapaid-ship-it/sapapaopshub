@@ -41,6 +41,8 @@ export default function StokPage() {
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
   const [role, setRole] = useState<UserRole>('admin_cs');
+  const [canSeeHppFlag, setCanSeeHppFlag] = useState<boolean | null>(null);
+  const [canEditStockFlag, setCanEditStockFlag] = useState<boolean | null>(null);
   const [isDemo, setIsDemo] = useState(false);
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<StockSortKey>('sku');
@@ -74,12 +76,16 @@ export default function StokPage() {
       variants?: ProductVariantWithProduct[];
       movements?: InventoryMovementRow[];
       role?: UserRole;
+      can_see_hpp?: boolean;
+      can_edit_stock?: boolean;
       is_demo?: boolean;
     }>('stock:list', 90_000);
     if (cached) {
       setVariants(cached.variants ?? []);
       setMovements(cached.movements ?? []);
       setRole(cached.role ?? 'admin_cs');
+      if (typeof cached.can_see_hpp === 'boolean') setCanSeeHppFlag(cached.can_see_hpp);
+      if (typeof cached.can_edit_stock === 'boolean') setCanEditStockFlag(cached.can_edit_stock);
       setIsDemo(Boolean(cached.is_demo));
       if (!selectedVariantId && cached.variants && cached.variants.length > 0) {
         setSelectedVariantId(cached.variants[0].id);
@@ -93,6 +99,8 @@ export default function StokPage() {
         setVariants(json.variants ?? []);
         setMovements(json.movements ?? []);
         setRole(json.role ?? 'admin_cs');
+        if (typeof json.can_see_hpp === 'boolean') setCanSeeHppFlag(json.can_see_hpp);
+        if (typeof json.can_edit_stock === 'boolean') setCanEditStockFlag(json.can_edit_stock);
         setIsDemo(Boolean(json.is_demo));
         setClientCache('stock:list', json);
         if (!selectedVariantId && json.variants?.length > 0) {
@@ -226,8 +234,9 @@ export default function StokPage() {
       }
     });
 
-  const isOwner = role === 'owner';
-  const canEditStock = role === 'owner' || role === 'admin_gudang';
+  const isOwner = canSeeHppFlag ?? role === 'owner';
+  const canEditStock =
+    canEditStockFlag ?? (role === 'owner' || role === 'admin_gudang');
 
   function handlePrintSkuLabels(targetVariants: ProductVariantWithProduct[], copies = 1) {
     if (targetVariants.length === 0) return;

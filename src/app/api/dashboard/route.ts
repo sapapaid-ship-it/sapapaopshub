@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
 import {
   DEMO_CASHFLOW,
   DEMO_DAILY_REPORT,
@@ -54,10 +55,12 @@ async function getCachedStores(
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
+  const auth = await requirePermission('dashboard');
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
+  const canSeeFinance = isOwner || auth.permissions.includes('keuangan');
+  const canUpload = isOwner || auth.permissions.includes('upload');
 
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);
@@ -77,7 +80,7 @@ export async function GET(req: NextRequest) {
   const supabase = getSupabaseAdmin();
 
   if (!supabase) {
-    const lowStockSanitized = isOwner
+    const lowStockSanitized = canSeeFinance
       ? DEMO_LOW_STOCK
       : DEMO_LOW_STOCK.map(({ hpp: _hpp, ...rest }) => ({ ...rest, hpp: 0 }));
 
@@ -90,19 +93,22 @@ export async function GET(req: NextRequest) {
       ok: true,
       is_demo: true,
       role,
+      can_see_finance: canSeeFinance,
+      can_upload: canUpload,
       date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
       start_date: startDate,
       end_date: endDate,
       store: storeFilter,
       stores: DEFAULT_STORES,
       today_packages_count: totalPackages,
-      channels: isOwner ? DEMO_DAILY_REPORT : [],
+      channels: canSeeFinance ? DEMO_DAILY_REPORT : [],
       low_stock: lowStockSanitized,
       pending_returns_count: DEMO_RETURNS.filter((r) => r.status === 'pending').length,
-      recent_cashflow: isOwner ? DEMO_CASHFLOW : [],
+      recent_cashflow: canSeeFinance ? DEMO_CASHFLOW : [],
       resi_summary: DEMO_RESI_SUMMARY,
-      profit_today: isOwner ? DEMO_PROFIT_TODAY : undefined,
-      profit_month: isOwner ? DEMO_PROFIT_MONTH : undefined,
+      profit_today: canSeeFinance ? DEMO_PROFIT_TODAY : undefined,
+      profit_month: canSeeFinance ? DEMO_PROFIT_MONTH : undefined,
+      monthly_target_omzet: canSeeFinance ? 150_000_000 : undefined,
     });
   }
 
@@ -110,29 +116,35 @@ export async function GET(req: NextRequest) {
   const endIsoWib = `${endDate}T23:59:59.999+07:00`;
   const hasStoreFilter = storeFilter !== '' && storeFilter !== 'all';
 
-  // Query orders langsung agar bisa difilter per store_name dengan akurat
-  let ordersPeriodQuery = supabase
-    .from('orders')
-    .select(
-      'channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, order_items(qty)'
-    )
-    .neq('status', 'cancelled')
-    .gte('order_date', startDate)
-    .lte('order_date', endDate)
-    .limit(5000);
-  if (hasStoreFilter) {
-    ordersPeriodQuery = ordersPeriodQuery.eq('store_name', storeFilter);
-  }
+  // Query orders & shipments dengan paginasi penuh agar >1.000 transaksi tidak terpotong PostgREST
+  const ordersPeriodPromise = fetchAllRows<Record<string, unknown>>((from, to) => {
+    let q = supabase
+      .from('orders')
+      .select(
+        'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, order_items(qty)'
+      )
+      .neq('status', 'cancelled')
+      .gte('order_date', startDate)
+      .lte('order_date', endDate)
+      .order('id', { ascending: true })
+      .range(from, to);
+    if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+    return q;
+  });
 
-  let shipRangeQuery = supabase
-    .from('shipments')
-    .select('courier, store_name')
-    .gte('shipped_at', startIsoWib)
-    .lte('shipped_at', endIsoWib)
-    .limit(5000);
-  if (hasStoreFilter) {
-    shipRangeQuery = shipRangeQuery.eq('store_name', storeFilter);
-  }
+  const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
+    (from, to) => {
+      let q = supabase
+        .from('shipments')
+        .select('id, courier, store_name')
+        .gte('shipped_at', startIsoWib)
+        .lte('shipped_at', endIsoWib)
+        .order('id', { ascending: true })
+        .range(from, to);
+      if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+      return q;
+    }
+  );
 
   let adsPeriodQuery = supabase
     .from('ad_spends')
@@ -154,8 +166,9 @@ export async function GET(req: NextRequest) {
     hostsPeriodRes,
     profitMonthRes,
     baseStores,
+    targetSettingsRes,
   ] = await Promise.all([
-    ordersPeriodQuery,
+    ordersPeriodPromise,
     supabase.from('v_low_stock_alerts').select('*').limit(20),
     supabase
       .from('returns')
@@ -170,7 +183,7 @@ export async function GET(req: NextRequest) {
       .order('created_at', { ascending: false })
       .limit(5),
     supabase.from('v_resi_summary').select('*').maybeSingle(),
-    shipRangeQuery,
+    shipRangePromise,
     adsPeriodQuery,
     supabase
       .from('hosts_affiliates')
@@ -183,6 +196,12 @@ export async function GET(req: NextRequest) {
       .gte('report_date', `${monthPrefix}-01`)
       .lte('report_date', `${monthPrefix}-31`),
     getCachedStores(supabase),
+    canSeeFinance
+      ? supabase
+          .from('app_settings')
+          .select('key, value')
+          .in('key', [`MONTHLY_OMZET_TARGET_${monthPrefix}`, 'MONTHLY_OMZET_TARGET_DEFAULT'])
+      : Promise.resolve({ data: [], error: null }),
   ]);
 
   if (ordersPeriodRes.error) {
@@ -320,23 +339,39 @@ export async function GET(req: NextRequest) {
     0
   );
   const lowStockRows = ((lowStockRes.data ?? []) as LowStockAlertRow[]).map(
-    (item) => (isOwner ? item : { ...item, hpp: 0 })
+    (item) => (canSeeFinance ? item : { ...item, hpp: 0 })
   );
+
+  const targetMap = new Map<string, string>(
+    ((targetSettingsRes.error ? [] : targetSettingsRes.data ?? []) as Array<{
+      key: string;
+      value: string;
+    }>).map((r) => [r.key, r.value])
+  );
+  const rawMonthlyTarget = Number(
+    targetMap.get(`MONTHLY_OMZET_TARGET_${monthPrefix}`) ??
+      targetMap.get('MONTHLY_OMZET_TARGET_DEFAULT') ??
+      0
+  );
+  const monthlyTargetOmzet =
+    Number.isFinite(rawMonthlyTarget) && rawMonthlyTarget > 0 ? rawMonthlyTarget : 0;
 
   return NextResponse.json({
     ok: true,
     is_demo: false,
     role,
+    can_see_finance: canSeeFinance,
+    can_upload: canUpload,
     date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
     start_date: startDate,
     end_date: endDate,
     store: storeFilter,
     stores: storesList,
     today_packages_count: todayPackagesCount,
-    channels: isOwner ? aggregatedChannels : [],
+    channels: canSeeFinance ? aggregatedChannels : [],
     low_stock: lowStockRows,
     pending_returns_count: returnsRes.count ?? 0,
-    recent_cashflow: isOwner ? cashflowRes.data ?? [] : [],
+    recent_cashflow: canSeeFinance ? cashflowRes.data ?? [] : [],
     resi_summary: {
       total_resi_hari_ini: totalResiPeriod,
       resi_per_kurir: perKurir,
@@ -345,7 +380,8 @@ export async function GET(req: NextRequest) {
       retur_overdue_7d: baseResi.retur_overdue_7d ?? 0,
       retur_klaim: baseResi.retur_klaim ?? 0,
     },
-    profit_today: isOwner ? profitPeriod : undefined,
-    profit_month: isOwner ? profitMonth : undefined,
+    profit_today: canSeeFinance ? profitPeriod : undefined,
+    profit_month: canSeeFinance ? profitMonth : undefined,
+    monthly_target_omzet: canSeeFinance ? monthlyTargetOmzet : undefined,
   });
 }

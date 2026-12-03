@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 
 function isValidDateStr(v: string | null): v is string {
@@ -14,9 +15,9 @@ function shiftDateYmd(ymd: string, deltaDays: number): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
+  const auth = await requirePermission('dashboard');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.permissions.includes('keuangan');
 
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);
@@ -94,26 +95,34 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  let trendOrdersQuery = supabase
-    .from('orders')
-    .select('order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name')
-    .neq('status', 'cancelled')
-    .gte('order_date', trendStart)
-    .lte('order_date', endDate)
-    .limit(5000);
-  if (hasStoreFilter) {
-    trendOrdersQuery = trendOrdersQuery.eq('store_name', storeFilter);
-  }
+  const trendOrdersPromise = isOwner
+    ? fetchAllRows<Record<string, unknown>>((from, to) => {
+        let q = supabase
+          .from('orders')
+          .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name')
+          .neq('status', 'cancelled')
+          .gte('order_date', trendStart)
+          .lte('order_date', endDate)
+          .order('id', { ascending: true })
+          .range(from, to);
+        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+        return q;
+      })
+    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
-  let trendAdsQuery = supabase
-    .from('ad_spends')
-    .select('ad_date, spend_amount, store_name')
-    .gte('ad_date', trendStart)
-    .lte('ad_date', endDate)
-    .limit(2000);
-  if (hasStoreFilter) {
-    trendAdsQuery = trendAdsQuery.eq('store_name', storeFilter);
-  }
+  const trendAdsPromise = isOwner
+    ? fetchAllRows<Record<string, unknown>>((from, to) => {
+        let q = supabase
+          .from('ad_spends')
+          .select('id, ad_date, spend_amount, store_name')
+          .gte('ad_date', trendStart)
+          .lte('ad_date', endDate)
+          .order('id', { ascending: true })
+          .range(from, to);
+        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+        return q;
+      })
+    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
   const [
     unscannedReturnsRes,
@@ -148,15 +157,15 @@ export async function GET(req: NextRequest) {
       .order('due_date', { ascending: true })
       .limit(50),
     supabase.from('v_low_stock_alerts').select('*').limit(15),
-    isOwner ? trendOrdersQuery : Promise.resolve({ data: [], error: null }),
-    isOwner ? trendAdsQuery : Promise.resolve({ data: [], error: null }),
+    trendOrdersPromise,
+    trendAdsPromise,
     isOwner && !hasStoreFilter
       ? supabase
           .from('hosts_affiliates')
           .select('session_date, base_fee, commission_amount')
           .gte('session_date', trendStart)
           .lte('session_date', endDate)
-          .limit(500)
+          .limit(1000)
       : Promise.resolve({ data: [], error: null }),
   ]);
 

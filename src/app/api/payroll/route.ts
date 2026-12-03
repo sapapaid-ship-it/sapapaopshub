@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 
 export interface EmployeePayrollRow {
@@ -31,9 +32,9 @@ export interface HostPayoutSummaryRow {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'absensi');
+  const auth = await requirePermission('absensi');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.permissions.includes('keuangan');
 
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);
@@ -105,25 +106,35 @@ export async function GET(req: NextRequest) {
       .from('app_users')
       .select('username, full_name, role, is_active')
       .eq('is_active', true),
-    supabase
-      .from('attendance')
-      .select('employee_name, role, attendance_date, shift_status')
-      .gte('attendance_date', startDate)
-      .lte('attendance_date', endDate)
-      .limit(2000),
-    supabase
-      .from('shipments')
-      .select('scanned_by')
-      .gte('shipped_at', startIsoWib)
-      .lte('shipped_at', endIsoWib)
-      .limit(10000),
-    supabase
-      .from('returns')
-      .select('received_by')
-      .eq('arrival_status', 'sudah_datang')
-      .gte('arrived_at', startIsoWib)
-      .lte('arrived_at', endIsoWib)
-      .limit(5000),
+    fetchAllRows<{ employee_name?: string; role?: string; attendance_date?: string; shift_status?: string }>(
+      (from, to) =>
+        supabase
+          .from('attendances')
+          .select('id, employee_name, role, attendance_date, shift_status')
+          .gte('attendance_date', startDate)
+          .lte('attendance_date', endDate)
+          .order('id', { ascending: true })
+          .range(from, to)
+    ),
+    fetchAllRows<{ scanned_by?: string }>((from, to) =>
+      supabase
+        .from('shipments')
+        .select('id, scanned_by')
+        .gte('shipped_at', startIsoWib)
+        .lte('shipped_at', endIsoWib)
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
+    fetchAllRows<{ received_by?: string }>((from, to) =>
+      supabase
+        .from('returns')
+        .select('id, received_by')
+        .eq('arrival_status', 'sudah_datang')
+        .gte('arrived_at', startIsoWib)
+        .lte('arrived_at', endIsoWib)
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
     isOwner
       ? supabase
           .from('hosts_affiliates')

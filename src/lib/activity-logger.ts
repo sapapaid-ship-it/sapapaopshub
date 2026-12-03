@@ -11,6 +11,7 @@ export interface ActivityLogInput {
     | 'retur'
     | 'konveksi'
     | 'rekonsiliasi'
+    | 'upload'
     | 'users'
     | 'roles'
     | 'keuangan';

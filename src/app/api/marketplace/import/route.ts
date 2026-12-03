@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
 import { Channel } from '@/lib/types';
 
 export interface ImportedOrderRow {
@@ -433,6 +434,20 @@ export async function POST(req: NextRequest) {
       }
     }
   }
+
+  await logActivity(auth.user, {
+    module: 'upload',
+    action: 'import_orders',
+    target_id: defaultStoreName,
+    summary: `Impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati, ${stockDeductedItems} item potong stok)`,
+    metadata: {
+      total_rows: rows.length,
+      orders_inserted: ordersInserted,
+      orders_skipped_duplicate: ordersSkippedDuplicate,
+      stock_deducted_items: stockDeductedItems,
+      store_name: defaultStoreName,
+    },
+  });
 
   return NextResponse.json({
     ok: true,
