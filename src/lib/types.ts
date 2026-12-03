@@ -8,13 +8,15 @@ export type DeliveryStatus =
   | 'returned'
   | 'cancelled';
 export type AdPlatform = 'shopee_ads' | 'tiktok_ads' | 'meta_ads' | 'lainnya';
-export type UserRole = 'owner' | 'admin_gudang' | 'admin_cs';
+export type UserRole = string;
 
 export interface SessionUser {
   id: number;
   username: string;
   full_name: string;
   role: UserRole;
+  role_label?: string;
+  permissions?: string[];
   exp: number;
 }
 

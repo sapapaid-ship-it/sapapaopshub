@@ -103,7 +103,7 @@ async function fetchAllVariantsForMatching(
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang'], 'upload');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {

@@ -11,7 +11,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { ReturnStatus } from '@/lib/types';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'operasional');
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
@@ -85,7 +85,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'operasional');
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
 
@@ -288,7 +288,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang'], 'operasional');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { return_id?: string; status?: ReturnStatus; validated_by?: string };

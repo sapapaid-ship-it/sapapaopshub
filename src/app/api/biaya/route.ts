@@ -9,7 +9,7 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'biaya');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -85,7 +85,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'biaya');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -139,7 +139,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'biaya');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {

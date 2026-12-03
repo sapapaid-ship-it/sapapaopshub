@@ -3,7 +3,7 @@ import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const sp = req.nextUrl.searchParams;
@@ -234,7 +234,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

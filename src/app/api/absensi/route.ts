@@ -4,7 +4,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { getTodayDateWIB } from '@/lib/format';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -52,7 +52,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -112,7 +112,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { id?: number };

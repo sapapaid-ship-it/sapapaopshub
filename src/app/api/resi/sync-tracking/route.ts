@@ -20,7 +20,7 @@ async function resolveBinderbyteKey(
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let isAuto = false;

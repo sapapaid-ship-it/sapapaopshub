@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth';
+import { getRoleInfo } from '@/lib/permissions';
 import { isSupabaseConfigured } from '@/lib/supabase';
 
 export async function GET() {
@@ -10,9 +11,16 @@ export async function GET() {
       { status: 401 }
     );
   }
+
+  const roleInfo = await getRoleInfo(user.role);
+
   return NextResponse.json({
     ok: true,
     is_demo: !isSupabaseConfigured(),
-    user,
+    user: {
+      ...user,
+      role_label: roleInfo.label,
+      permissions: roleInfo.permissions,
+    },
   });
 }

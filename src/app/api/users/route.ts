@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { hashPassword, requireRole } from '@/lib/auth';
+import { hashPassword, requirePermission } from '@/lib/auth';
+import { getAllRoles } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { AppUserRow, UserRole } from '@/lib/types';
 
@@ -31,15 +32,17 @@ const DEMO_USER_LIST: AppUserRow[] = [
 ];
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('users');
   if (auth.errorResponse) return auth.errorResponse;
 
+  const roles = await getAllRoles();
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,
       is_demo: true,
       users: DEMO_USER_LIST,
+      roles,
     });
   }
 
@@ -56,11 +59,12 @@ export async function GET() {
     ok: true,
     is_demo: false,
     users: data ?? [],
+    roles,
   });
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('users');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -72,20 +76,32 @@ export async function POST(req: NextRequest) {
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+    return NextResponse.json(
+      { ok: false, error: 'Payload tidak valid.' },
+      { status: 400 }
+    );
   }
 
   const username = (body.username || '').trim().toLowerCase();
   const fullName = (body.full_name || '').trim();
   const password = body.password || '';
-  const role = body.role;
+  const role = String(body.role || '').trim().toLowerCase();
 
   if (!username || !fullName || password.length < 4 || !role) {
     return NextResponse.json(
       {
         ok: false,
-        error: 'Username, nama lengkap, role, dan password (min 4 karakter) wajib diisi.',
+        error:
+          'Username, nama lengkap, role, dan password (min 4 karakter) wajib diisi.',
       },
+      { status: 400 }
+    );
+  }
+
+  const roles = await getAllRoles();
+  if (!roles.some((r) => r.slug === role)) {
+    return NextResponse.json(
+      { ok: false, error: `Role "${role}" tidak ditemukan.` },
       { status: 400 }
     );
   }
@@ -118,11 +134,12 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('users');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
     id?: number;
+    full_name?: string;
     role?: UserRole;
     is_active?: boolean;
     new_password?: string;
@@ -130,11 +147,17 @@ export async function PATCH(req: NextRequest) {
   try {
     body = await req.json();
   } catch {
-    return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+    return NextResponse.json(
+      { ok: false, error: 'Payload tidak valid.' },
+      { status: 400 }
+    );
   }
 
   if (!body.id) {
-    return NextResponse.json({ ok: false, error: 'id user wajib diisi.' }, { status: 400 });
+    return NextResponse.json(
+      { ok: false, error: 'id user wajib diisi.' },
+      { status: 400 }
+    );
   }
 
   const supabase = getSupabaseAdmin();
@@ -147,7 +170,20 @@ export async function PATCH(req: NextRequest) {
   }
 
   const updates: Record<string, unknown> = {};
-  if (body.role) updates.role = body.role;
+  if (body.full_name && body.full_name.trim()) {
+    updates.full_name = body.full_name.trim();
+  }
+  if (body.role) {
+    const cleanRole = String(body.role).trim().toLowerCase();
+    const roles = await getAllRoles();
+    if (!roles.some((r) => r.slug === cleanRole)) {
+      return NextResponse.json(
+        { ok: false, error: `Role "${cleanRole}" tidak valid.` },
+        { status: 400 }
+      );
+    }
+    updates.role = cleanRole;
+  }
   if (body.is_active !== undefined) updates.is_active = body.is_active;
   if (body.new_password && body.new_password.length >= 4) {
     updates.password_hash = hashPassword(body.new_password);
@@ -165,5 +201,38 @@ export async function PATCH(req: NextRequest) {
   return NextResponse.json({
     ok: true,
     message: 'Akun user berhasil diperbarui.',
+  });
+}
+
+export async function DELETE(req: NextRequest) {
+  const auth = await requirePermission('users');
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const idParam = req.nextUrl.searchParams.get('id');
+  const id = Number(idParam);
+  if (!id) {
+    return NextResponse.json(
+      { ok: false, error: 'Parameter id user wajib diisi.' },
+      { status: 400 }
+    );
+  }
+  if (id === auth.user.id) {
+    return NextResponse.json(
+      { ok: false, error: 'Tidak dapat menghapus akun yang sedang login.' },
+      { status: 400 }
+    );
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return NextResponse.json({ ok: true, is_demo: true });
+
+  const { error } = await supabase.from('app_users').delete().eq('id', id);
+  if (error) {
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({
+    ok: true,
+    message: 'Akun tim berhasil dihapus.',
   });
 }

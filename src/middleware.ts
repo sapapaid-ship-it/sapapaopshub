@@ -30,33 +30,8 @@ export async function middleware(req: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
-  // Pembatasan akses halaman berdasarkan role
-  if (!pathname.startsWith('/api/')) {
-    if (user.role === 'admin_gudang') {
-      if (
-        pathname.startsWith('/biaya') ||
-        pathname.startsWith('/users') ||
-        pathname.startsWith('/produk') ||
-        pathname.startsWith('/operasional') ||
-        pathname.startsWith('/keuangan')
-      ) {
-        return NextResponse.redirect(new URL('/', req.url));
-      }
-    }
-
-    if (user.role === 'admin_cs') {
-      if (
-        pathname.startsWith('/biaya') ||
-        pathname.startsWith('/users') ||
-        pathname.startsWith('/upload') ||
-        pathname.startsWith('/produk') ||
-        pathname.startsWith('/keuangan')
-      ) {
-        return NextResponse.redirect(new URL('/', req.url));
-      }
-    }
-  }
-
+  // Pembatasan akses halaman & API sekarang dikontrol dinamis oleh app_roles (RBAC)
+  // melalui AppShell (UI guard) dan requirePermission/requireRole di masing-masing API route.
   return NextResponse.next();
 }
 

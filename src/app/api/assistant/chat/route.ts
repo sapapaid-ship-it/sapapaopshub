@@ -269,7 +269,7 @@ async function tryGeminiReply(
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { message?: string };

@@ -20,7 +20,7 @@ function isValidDateStr(v: string | null): v is string {
 const DEFAULT_STORES = ['SAPAPA', 'By.Fanna', 'your.outwear'];
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';

@@ -4,7 +4,7 @@ import { requireRole } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'stok');
   if (auth.errorResponse) return auth.errorResponse;
   const isOwner = auth.user.role === 'owner';
 
@@ -136,7 +136,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang'], 'stok');
   if (auth.errorResponse) return auth.errorResponse;
   const isOwner = auth.user.role === 'owner';
   let body: {

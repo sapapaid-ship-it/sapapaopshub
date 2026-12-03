@@ -72,7 +72,7 @@ async function checkBinderbyteLiveSingle(
 }
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -196,7 +196,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: Record<string, unknown>;
@@ -1064,7 +1064,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {

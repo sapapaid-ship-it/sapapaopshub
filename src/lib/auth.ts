@@ -2,6 +2,7 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { SESSION_COOKIE_NAME, verifySessionToken } from './session-edge';
+import { getRoleInfo, PermissionKey } from './permissions';
 import { SessionUser, UserRole } from './types';
 
 export function hashPassword(password: string): string {
@@ -26,8 +27,53 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   return verifySessionToken(token);
 }
 
+/**
+ * Dynamic RBAC check: verifies if the user is owner OR their role in `app_roles`
+ * grants the required permission key.
+ */
+export async function requirePermission(
+  permission: PermissionKey
+): Promise<
+  | { user: SessionUser; permissions: PermissionKey[]; errorResponse: null }
+  | { user: null; permissions: PermissionKey[]; errorResponse: NextResponse }
+> {
+  const user = await getSessionUser();
+  if (!user) {
+    return {
+      user: null,
+      permissions: [],
+      errorResponse: NextResponse.json(
+        { ok: false, error: 'Unauthorized: Silakan login terlebih dahulu.' },
+        { status: 401 }
+      ),
+    };
+  }
+
+  const roleInfo = await getRoleInfo(user.role);
+  if (user.role === 'owner' || roleInfo.permissions.includes(permission)) {
+    return { user, permissions: roleInfo.permissions, errorResponse: null };
+  }
+
+  return {
+    user: null,
+    permissions: roleInfo.permissions,
+    errorResponse: NextResponse.json(
+      {
+        ok: false,
+        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin akses "${permission}".`,
+      },
+      { status: 403 }
+    ),
+  };
+}
+
+/**
+ * Backward-compatible role check that ALSO honors dynamic permissions from `app_roles`
+ * whenever `permission` is provided.
+ */
 export async function requireRole(
-  allowedRoles: UserRole[]
+  allowedRoles: UserRole[],
+  permission?: PermissionKey
 ): Promise<
   { user: SessionUser; errorResponse: null } | { user: null; errorResponse: NextResponse }
 > {
@@ -41,6 +87,28 @@ export async function requireRole(
       ),
     };
   }
+
+  if (user.role === 'owner') {
+    return { user, errorResponse: null };
+  }
+
+  if (permission) {
+    const roleInfo = await getRoleInfo(user.role);
+    if (roleInfo.permissions.includes(permission)) {
+      return { user, errorResponse: null };
+    }
+    return {
+      user: null,
+      errorResponse: NextResponse.json(
+        {
+          ok: false,
+          error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin untuk fitur ini.`,
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
   if (!allowedRoles.includes(user.role)) {
     return {
       user: null,

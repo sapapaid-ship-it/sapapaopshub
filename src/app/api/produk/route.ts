@@ -4,7 +4,7 @@ import { requireRole } from '@/lib/auth';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -108,7 +108,7 @@ interface VariantInput {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -222,7 +222,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner'], 'produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: Partial<VariantInput> & { variant_id?: string };

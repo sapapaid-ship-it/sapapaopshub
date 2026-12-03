@@ -19,115 +19,117 @@ import {
   ChevronRight,
   Scale,
   Factory,
+  ShieldAlert,
 } from 'lucide-react';
-import { SessionUser, UserRole } from '@/lib/types';
+import { SessionUser } from '@/lib/types';
+import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
 import AssistantChatbox from './AssistantChatbox';
 
 interface NavItem {
+  permKey: PermissionKey;
   href: string;
   label: string;
   shortLabel: string;
   section: string;
   icon: React.ComponentType<{ className?: string }>;
-  roles: UserRole[];
 }
 
 const NAV_ITEMS: NavItem[] = [
   {
+    permKey: 'dashboard',
     href: '/',
     label: 'Beranda Seller',
     shortLabel: 'Beranda',
     section: 'Utama',
     icon: LayoutDashboard,
-    roles: ['owner', 'admin_gudang', 'admin_cs'],
   },
   {
+    permKey: 'resi',
     href: '/resi',
     label: 'Pesanan & Resi',
     shortLabel: 'Resi',
     section: 'Pesanan & Pengiriman',
     icon: ScanBarcode,
-    roles: ['owner', 'admin_gudang', 'admin_cs'],
   },
   {
+    permKey: 'upload',
     href: '/upload',
     label: 'Upload Data',
     shortLabel: 'Upload',
     section: 'Pesanan & Pengiriman',
     icon: FileSpreadsheet,
-    roles: ['owner', 'admin_gudang'],
   },
   {
+    permKey: 'produk',
     href: '/produk',
     label: 'Produk & Kalkulator',
     shortLabel: 'Produk',
     section: 'Katalog & Gudang',
     icon: Calculator,
-    roles: ['owner'],
   },
   {
+    permKey: 'stok',
     href: '/stok',
     label: 'Stok & Harga',
     shortLabel: 'Stok',
     section: 'Katalog & Gudang',
     icon: Boxes,
-    roles: ['owner', 'admin_gudang', 'admin_cs'],
   },
   {
+    permKey: 'konveksi',
     href: '/konveksi',
     label: 'Pembelian Konveksi',
     shortLabel: 'Konveksi',
     section: 'Katalog & Gudang',
     icon: Factory,
-    roles: ['owner', 'admin_gudang'],
   },
   {
+    permKey: 'operasional',
     href: '/operasional',
     label: 'Reseller, Host & Kas',
     shortLabel: 'Ops',
     section: 'Operasional & Tim',
     icon: ClipboardList,
-    roles: ['owner', 'admin_cs'],
   },
   {
+    permKey: 'absensi',
     href: '/absensi',
     label: 'Absensi Selfie',
     shortLabel: 'Absen',
     section: 'Operasional & Tim',
     icon: Camera,
-    roles: ['owner', 'admin_gudang', 'admin_cs'],
   },
   {
+    permKey: 'rekonsiliasi',
     href: '/rekonsiliasi',
     label: 'Rekonsiliasi Mingguan',
     shortLabel: 'Rekon',
     section: 'Keuangan & Admin',
     icon: Scale,
-    roles: ['owner', 'admin_gudang'],
   },
   {
+    permKey: 'biaya',
     href: '/biaya',
     label: 'Biaya & Iklan Ads',
     shortLabel: 'Ads/Fee',
     section: 'Keuangan & Admin',
     icon: Megaphone,
-    roles: ['owner'],
   },
   {
+    permKey: 'keuangan',
     href: '/keuangan',
     label: 'Laba Rugi & Neraca',
     shortLabel: 'Keuangan',
     section: 'Keuangan & Admin',
     icon: Landmark,
-    roles: ['owner'],
   },
   {
+    permKey: 'users',
     href: '/users',
-    label: 'Kelola Tim',
-    shortLabel: 'Tim',
+    label: 'Kelola Tim & Role',
+    shortLabel: 'Tim/Role',
     section: 'Keuangan & Admin',
     icon: Users,
-    roles: ['owner'],
   },
 ];
 
@@ -139,23 +141,34 @@ const SECTION_ORDER = [
   'Keuangan & Admin',
 ];
 
-const ROLE_BADGE: Record<UserRole, { label: string; darkCls: string; lightCls: string }> = {
-  owner: {
-    label: 'Owner',
-    darkCls: 'bg-white/15 text-white border border-white/15',
-    lightCls: 'bg-neutral-900 text-white',
-  },
-  admin_gudang: {
-    label: 'Admin Gudang',
-    darkCls: 'bg-amber-400/15 text-amber-200 border border-amber-400/20',
-    lightCls: 'bg-amber-50 text-amber-800 border border-amber-200',
-  },
-  admin_cs: {
-    label: 'Admin CS',
-    darkCls: 'bg-emerald-400/15 text-emerald-200 border border-emerald-400/20',
-    lightCls: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
-  },
-};
+function getRoleBadgeStyle(role: string, label?: string) {
+  if (role === 'owner') {
+    return {
+      label: label || 'Owner',
+      darkCls: 'bg-white/15 text-white border border-white/15',
+      lightCls: 'bg-neutral-900 text-white',
+    };
+  }
+  if (role === 'admin_gudang') {
+    return {
+      label: label || 'Admin Gudang',
+      darkCls: 'bg-amber-400/15 text-amber-200 border border-amber-400/20',
+      lightCls: 'bg-amber-50 text-amber-800 border border-amber-200',
+    };
+  }
+  if (role === 'admin_cs') {
+    return {
+      label: label || 'Admin CS',
+      darkCls: 'bg-emerald-400/15 text-emerald-200 border border-emerald-400/20',
+      lightCls: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+    };
+  }
+  return {
+    label: label || role.replace(/_/g, ' '),
+    darkCls: 'bg-indigo-400/20 text-indigo-200 border border-indigo-400/25',
+    lightCls: 'bg-indigo-50 text-indigo-800 border border-indigo-200',
+  };
+}
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -185,13 +198,24 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return <>{children}</>;
   }
 
+  const userPerms = user?.permissions ?? [];
   const visibleNav = user
-    ? NAV_ITEMS.filter((item) => item.roles.includes(user.role))
+    ? user.role === 'owner'
+      ? NAV_ITEMS
+      : NAV_ITEMS.filter((item) => userPerms.includes(item.permKey))
     : NAV_ITEMS;
+
+  const requiredPerm = getPermissionKeyForPath(pathname);
+  const isAccessDenied = Boolean(
+    user &&
+      user.role !== 'owner' &&
+      requiredPerm &&
+      !userPerms.includes(requiredPerm)
+  );
 
   const activeItem =
     visibleNav.find((item) => item.href === pathname) ?? visibleNav[0];
-  const badge = user ? ROLE_BADGE[user.role] : null;
+  const badge = user ? getRoleBadgeStyle(user.role, user.role_label) : null;
   const initials = (user?.full_name || 'SP')
     .split(' ')
     .map((w) => w[0])
@@ -353,7 +377,29 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
         <main className="flex-1 pb-20 md:pb-8 print:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-            {children}
+            {isAccessDenied ? (
+              <div className="max-w-md mx-auto mt-12 rounded-2xl border border-rose-200 bg-white p-6 text-center shadow-sm space-y-3">
+                <div className="mx-auto w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
+                  <ShieldAlert className="w-6 h-6" />
+                </div>
+                <h2 className="text-lg font-bold text-slate-900">
+                  Akses Halaman Dibatasi
+                </h2>
+                <p className="text-sm text-slate-500">
+                  Role <strong>{badge?.label || user?.role}</strong> tidak memiliki izin untuk membuka halaman ini. Hubungi Owner jika membutuhkan akses.
+                </p>
+                {visibleNav[0] && (
+                  <Link
+                    href={visibleNav[0].href}
+                    className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                  >
+                    Kembali ke {visibleNav[0].label}
+                  </Link>
+                )}
+              </div>
+            ) : (
+              children
+            )}
           </div>
         </main>
       </div>

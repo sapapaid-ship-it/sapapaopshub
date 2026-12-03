@@ -45,7 +45,7 @@ function mapCategoryToSettlementStatus(cat: SettlementCategory): string {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let formData: FormData;
