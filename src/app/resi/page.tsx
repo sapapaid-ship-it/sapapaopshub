@@ -21,6 +21,8 @@ import {
   MapPin,
   Pin,
   UploadCloud,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { formatTanggalID } from '@/lib/format';
 import {
@@ -84,25 +86,83 @@ interface ScanLogItem {
   time: string;
 }
 
-function playBeep(type: 'ok' | 'error') {
+function speakAlert(text: string) {
+  try {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'id-ID';
+    utter.rate = 1.15;
+    utter.pitch = 1.05;
+    utter.volume = 1;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // Abaikan jika browser tidak mendukung speechSynthesis
+  }
+}
+
+function playBeep(
+  type: 'ok' | 'duplicate' | 'error' | 'retur',
+  soundEnabled = true
+) {
+  if (!soundEnabled) return;
   try {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
         .webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type === 'error' ? 'sawtooth' : 'sine';
-    osc.frequency.value = type === 'error' ? 190 : 920;
-    gain.gain.value = 0.09;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (type === 'error' ? 0.28 : 0.09));
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      if (type === 'duplicate') {
+        // 3 bunyi buzzer keras cepat sebelum suara "Double! Double! Double!"
+        [0, 0.14, 0.28].forEach((offset) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.value = 260;
+          gain.gain.value = 0.16;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + 0.1);
+        });
+      } else if (type === 'retur') {
+        [
+          { offset: 0, freq: 780 },
+          { offset: 0.11, freq: 1080 },
+        ].forEach(({ offset, freq }) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = freq;
+          gain.gain.value = 0.1;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + 0.09);
+        });
+      } else {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type === 'error' ? 'sawtooth' : 'sine';
+        osc.frequency.value = type === 'error' ? 190 : 920;
+        gain.gain.value = 0.09;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + (type === 'error' ? 0.28 : 0.09));
+      }
+    }
   } catch {
     // Abaikan jika browser memblokir audio
+  }
+
+  if (type === 'duplicate') {
+    speakAlert('Double! Double! Double! Resi sudah pernah di-scan!');
+  } else if (type === 'retur') {
+    speakAlert('Paket retur datang');
   }
 }
 
@@ -139,6 +199,8 @@ export default function ResiPage() {
   const [scanLogs, setScanLogs] = useState<ScanLogItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [duplicateAlertResi, setDuplicateAlertResi] = useState<string | null>(null);
 
   // Edit Rincian Pesanan per Resi
   const [editingShipment, setEditingShipment] = useState<ShipmentRow | null>(null);
@@ -354,7 +416,17 @@ export default function ResiPage() {
       }
 
       setScanLogs((prev) => [...newLogs.reverse(), ...prev].slice(0, 30));
-      playBeep(hasErrorOrDup && addedShipments.length === 0 ? 'error' : 'ok');
+      const dupLog = newLogs.find((l) => l.status === 'duplicate');
+      if (dupLog) {
+        setDuplicateAlertResi(dupLog.tracking_no);
+        playBeep('duplicate', soundEnabled);
+      } else if (updatedReturnIds.size > 0) {
+        setDuplicateAlertResi(null);
+        playBeep('retur', soundEnabled);
+      } else {
+        setDuplicateAlertResi(null);
+        playBeep(hasErrorOrDup ? 'error' : 'ok', soundEnabled);
+      }
       if (hasErrorOrDup) {
         setFeedback({
           type: 'error',
@@ -389,7 +461,7 @@ export default function ResiPage() {
     });
     const json = await res.json();
     if (!json.ok) {
-      playBeep('error');
+      playBeep('error', soundEnabled);
       setFeedback({ type: 'error', text: json.error || 'Gagal memproses scan.' });
       return;
     }
@@ -415,8 +487,22 @@ export default function ResiPage() {
     setScanLogs((prev) => [...newLogs.reverse(), ...prev].slice(0, 30));
 
     const okCount = results.filter((r) => r.status === 'success').length;
+    const dupItems = results.filter((r) => r.status === 'duplicate');
     const dupCount = results.filter((r) => r.status !== 'success').length;
-    playBeep(dupCount > 0 && okCount === 0 ? 'error' : 'ok');
+    const hasRetur = results.some(
+      (r) => r.kind === 'retur_datang' && r.status === 'success'
+    );
+
+    if (dupItems.length > 0) {
+      setDuplicateAlertResi(dupItems.map((d) => d.tracking_no).slice(0, 3).join(', '));
+      playBeep('duplicate', soundEnabled);
+    } else if (hasRetur) {
+      setDuplicateAlertResi(null);
+      playBeep('retur', soundEnabled);
+    } else {
+      setDuplicateAlertResi(null);
+      playBeep(dupCount > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
+    }
 
     if (dupCount > 0) {
       setFeedback({
@@ -1096,7 +1182,32 @@ export default function ResiPage() {
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSoundEnabled(!soundEnabled)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border ${
+                        soundEnabled
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-100 text-slate-500 border-slate-200'
+                      }`}
+                      title="Aktifkan/Matikan Suara Alarm Anti-Double"
+                    >
+                      {soundEnabled ? (
+                        <Volume2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5" />
+                      )}
+                      {soundEnabled ? 'Suara ON' : 'Suara OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => playBeep('duplicate', true)}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100"
+                      title="Tes suara alarm anti-double"
+                    >
+                      Tes Suara Double
+                    </button>
                     <select
                       value={scanChannel}
                       onChange={(e) => setScanChannel(e.target.value as Channel)}
@@ -1121,6 +1232,24 @@ export default function ResiPage() {
                     </select>
                   </div>
                 </div>
+
+                {duplicateAlertResi && (
+                  <div className="p-3.5 rounded-xl bg-rose-600 text-white flex items-center justify-between gap-3 animate-pulse">
+                    <div className="flex items-center gap-2.5 text-sm font-bold">
+                      <AlertTriangle className="w-5 h-5 shrink-0" />
+                      <span>
+                        DOUBLE! DOUBLE! DOUBLE! Resi {duplicateAlertResi} sudah pernah di-scan — JANGAN KIRIM DOBEL!
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDuplicateAlertResi(null)}
+                      className="p-1 rounded-lg hover:bg-white/20"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
 
                 {scanMode === 'rapid' ? (
                   <form onSubmit={handleRapidSubmit} className="space-y-3">
