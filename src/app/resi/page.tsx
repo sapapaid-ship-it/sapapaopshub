@@ -18,6 +18,7 @@ import {
   Download,
   Pencil,
   X,
+  MapPin,
 } from 'lucide-react';
 import { formatTanggalID } from '@/lib/format';
 import {
@@ -192,6 +193,19 @@ export default function ResiPage() {
 
   useEffect(() => {
     loadResi();
+    // Auto-sync posisi paket secara senyap di background (cooldown 30 menit per resi)
+    fetch('/api/resi/sync-tracking', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto: true }),
+    })
+      .then((r) => r.json())
+      .then((json) => {
+        if (json?.ok && json?.updated_count > 0) {
+          loadResi();
+        }
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -1184,7 +1198,7 @@ export default function ResiPage() {
                             {s.courier}
                           </div>
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="px-4 py-3 max-w-xs">
                           <span
                             className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
                               DELIVERY_STATUS_META[s.delivery_status]?.badgeClass ||
@@ -1194,12 +1208,15 @@ export default function ResiPage() {
                             {DELIVERY_STATUS_META[s.delivery_status]?.label ||
                               s.delivery_status}
                           </span>
+                          {s.courier_last_location && (
+                            <div className="flex items-center gap-1 text-xs font-semibold text-slate-800 mt-1.5">
+                              <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                              <span>{s.courier_last_location}</span>
+                            </div>
+                          )}
                           {s.courier_last_status && (
-                            <div className="text-xs text-slate-600 mt-1">
+                            <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">
                               {s.courier_last_status}
-                              {s.courier_last_location
-                                ? ` (${s.courier_last_location})`
-                                : ''}
                             </div>
                           )}
                         </td>

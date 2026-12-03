@@ -1,24 +1,51 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { mapBinderbyteCourier } from '@/lib/courier-detector';
 
-export async function POST() {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+async function resolveBinderbyteKey(
+  supabase: ReturnType<typeof getSupabaseAdmin>
+): Promise<string> {
+  if (supabase) {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'BINDERBYTE_API_KEY')
+      .maybeSingle();
+    if (data?.value && String(data.value).trim()) {
+      return String(data.value).trim();
+    }
+  }
+  return (process.env.BINDERBYTE_API_KEY || '').trim();
+}
+
+export async function POST(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
   if (auth.errorResponse) return auth.errorResponse;
 
-  const apiKey = process.env.BINDERBYTE_API_KEY;
+  let isAuto = false;
+  let singleShipmentId: string | null = null;
+  try {
+    const body = await req.json();
+    isAuto = Boolean(body?.auto);
+    singleShipmentId = body?.shipment_id ? String(body.shipment_id) : null;
+  } catch {
+    // Body opsional
+  }
+
+  const supabase = getSupabaseAdmin();
+  const apiKey = await resolveBinderbyteKey(supabase);
+
   if (!apiKey) {
     return NextResponse.json({
       ok: true,
       configured: false,
       updated_count: 0,
       message:
-        'Mode lacak otomatis siap diaktifkan kapan saja — cukup isi BINDERBYTE_API_KEY di Environment Variables (.env / Vercel). Sementara itu, gunakan tombol "Lacak" di tiap baris untuk cek gratis ke web resmi kurir.',
+        'API Key BinderByte belum diisi. Owner bisa langsung input API Key di menu Biaya & Iklan Ads → Pengaturan Biaya & API.',
     });
   }
 
-  const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,
@@ -29,21 +56,36 @@ export async function POST() {
     });
   }
 
-  // Ambil maksimal 20 resi yang belum delivered
-  const { data: pendingShipments, error } = await supabase
+  // Ambil resi yang masih aktif (shipped) atau 1 resi tertentu
+  let query = supabase
     .from('shipments')
-    .select('id, tracking_no, courier, delivery_status')
-    .neq('delivery_status', 'delivered')
-    .order('shipped_at', { ascending: false })
-    .limit(20);
+    .select('id, tracking_no, order_no, courier, delivery_status, courier_last_checked_at')
+    .order('shipped_at', { ascending: false });
+
+  if (singleShipmentId) {
+    query = query.eq('id', singleShipmentId).limit(1);
+  } else {
+    query = query.eq('delivery_status', 'shipped').limit(isAuto ? 15 : 30);
+  }
+
+  const { data: pendingShipments, error } = await query;
 
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
 
+  const nowMs = Date.now();
+  const COOLDOWN_MS = 30 * 60 * 1000; // 30 menit cooldown untuk auto-sync agar hemat kuota API
   let updatedCount = 0;
 
   for (const s of pendingShipments ?? []) {
+    if (isAuto && !singleShipmentId && s.courier_last_checked_at) {
+      const lastMs = new Date(s.courier_last_checked_at).getTime();
+      if (!Number.isNaN(lastMs) && nowMs - lastMs < COOLDOWN_MS) {
+        continue;
+      }
+    }
+
     const code = mapBinderbyteCourier(s.courier);
     if (!code) continue;
 
@@ -62,10 +104,13 @@ export async function POST() {
         const lastLoc = String(lastHistory?.location || '');
 
         let nextDeliveryStatus = s.delivery_status;
-        if (summaryStatus.toUpperCase().includes('DELIVERED')) {
+        const upperStatus = summaryStatus.toUpperCase();
+        if (upperStatus.includes('DELIVERED')) {
           nextDeliveryStatus = 'delivered';
-        } else if (summaryStatus.toUpperCase().includes('RETURN')) {
+        } else if (upperStatus.includes('RETURN') || upperStatus.includes('RTS')) {
           nextDeliveryStatus = 'returned';
+        } else if (upperStatus.includes('CANCEL')) {
+          nextDeliveryStatus = 'cancelled';
         }
 
         await supabase
@@ -78,6 +123,19 @@ export async function POST() {
           })
           .eq('id', s.id);
 
+        if (s.order_no && nextDeliveryStatus !== s.delivery_status) {
+          const mappedOrderStatus =
+            nextDeliveryStatus === 'cancelled'
+              ? 'cancelled'
+              : nextDeliveryStatus === 'returned'
+                ? 'returned'
+                : 'completed';
+          await supabase
+            .from('orders')
+            .update({ status: mappedOrderStatus })
+            .eq('order_no', s.order_no);
+        }
+
         updatedCount += 1;
       }
     } catch {
@@ -89,6 +147,9 @@ export async function POST() {
     ok: true,
     configured: true,
     updated_count: updatedCount,
-    message: `Berhasil sinkronisasi status ${updatedCount} resi dari jasa kirim.`,
+    message:
+      updatedCount > 0
+        ? `Posisi ${updatedCount} paket berhasil diperbarui otomatis dari kurir!`
+        : 'Semua posisi paket aktif sudah up-to-date.',
   });
 }

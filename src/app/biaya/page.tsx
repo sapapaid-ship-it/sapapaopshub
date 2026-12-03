@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Save,
+  KeyRound,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -24,9 +25,20 @@ const PLATFORM_LABELS: Record<AdPlatform, string> = {
 };
 
 export default function BiayaPage() {
-  const [tab, setTab] = useState<'ads' | 'fees'>('ads');
+  const [tab, setTab] = useState<'ads' | 'fees' | 'api'>('ads');
   const [adSpends, setAdSpends] = useState<AdSpendRow[]>([]);
   const [feeSettings, setFeeSettings] = useState<MarketplaceFeeSetting[]>([]);
+
+  // Pengaturan API Key (BinderByte & Gemini)
+  const [binderbyteInput, setBinderbyteInput] = useState('');
+  const [geminiInput, setGeminiInput] = useState('');
+  const [apiStatus, setApiStatus] = useState({
+    binderbyte_configured: false,
+    binderbyte_masked: '',
+    gemini_configured: false,
+    gemini_masked: '',
+  });
+  const [savingApi, setSavingApi] = useState(false);
   const [monthSummary, setMonthSummary] = useState({
     total_ads: 0,
     omzet_kotor: 0,
@@ -64,9 +76,61 @@ export default function BiayaPage() {
     }
   }
 
+  async function loadApiSettings() {
+    try {
+      const res = await fetch('/api/settings', { cache: 'no-store' });
+      const json = await res.json();
+      if (json.ok) {
+        setApiStatus({
+          binderbyte_configured: Boolean(json.binderbyte_configured),
+          binderbyte_masked: json.binderbyte_masked || '',
+          gemini_configured: Boolean(json.gemini_configured),
+          gemini_masked: json.gemini_masked || '',
+        });
+      }
+    } catch {
+      // Abaikan jika gagal
+    }
+  }
+
   useEffect(() => {
     loadBiaya();
+    loadApiSettings();
   }, []);
+
+  async function handleSaveApiKeys(e: React.FormEvent) {
+    e.preventDefault();
+    setFeedback(null);
+    setSavingApi(true);
+    try {
+      const payload: Record<string, string> = {};
+      if (binderbyteInput.trim()) payload.binderbyte_api_key = binderbyteInput.trim();
+      if (geminiInput.trim()) payload.gemini_api_key = geminiInput.trim();
+      if (Object.keys(payload).length === 0) {
+        setFeedback({
+          type: 'error',
+          text: 'Masukkan minimal 1 API Key sebelum menyimpan.',
+        });
+        return;
+      }
+      const res = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setBinderbyteInput('');
+        setGeminiInput('');
+        loadApiSettings();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan API Key.' });
+      }
+    } finally {
+      setSavingApi(false);
+    }
+  }
 
   async function handleAddAdSpend(e: React.FormEvent) {
     e.preventDefault();
@@ -209,6 +273,20 @@ export default function BiayaPage() {
         >
           <Settings2 className="w-4 h-4" />
           Pengaturan Biaya Marketplace
+        </button>
+        <button
+          onClick={() => {
+            setTab('api');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            tab === 'api'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <KeyRound className="w-4 h-4" />
+          API Key (Lacak Kurir &amp; AI)
         </button>
       </div>
 
@@ -517,6 +595,96 @@ export default function BiayaPage() {
             ))}
           </div>
         </div>
+      )}
+
+      {/* TAB 3: PENGATURAN API KEY (BINDERBYTE & GEMINI AI) */}
+      {tab === 'api' && (
+        <form
+          onSubmit={handleSaveApiKeys}
+          className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs space-y-5 max-w-2xl"
+        >
+          <div>
+            <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <KeyRound className="w-4 h-4" />
+              Integrasi API Key (Lacak Resi Otomatis &amp; Asisten AI)
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Simpan API Key langsung di sini agar halaman <strong>Pesanan &amp; Resi</strong> otomatis menampilkan posisi paket terbaru tanpa perlu klik Lacak.
+            </p>
+          </div>
+
+          <div className="space-y-4">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-800">
+                  BinderByte API Key (Lacak Kurir Otomatis)
+                </label>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                    apiStatus.binderbyte_configured
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {apiStatus.binderbyte_configured
+                    ? `Aktif (${apiStatus.binderbyte_masked})`
+                    : 'Belum Diisi'}
+                </span>
+              </div>
+              <input
+                type="password"
+                value={binderbyteInput}
+                onChange={(e) => setBinderbyteInput(e.target.value)}
+                placeholder={
+                  apiStatus.binderbyte_configured
+                    ? 'Isi API Key baru jika ingin mengganti...'
+                    : 'Tempel API Key dari binderbyte.com di sini...'
+                }
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-mono"
+              />
+              <p className="text-[11px] text-slate-500">
+                Mendukung SPX Express, J&amp;T, JNE, SiCepat, AnterAja, Ninja, ID Express, POS, dll.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-800">
+                  Gemini API Key (Opsional — Upgrade Chatbox Asisten)
+                </label>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                    apiStatus.gemini_configured
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {apiStatus.gemini_configured
+                    ? `Aktif (${apiStatus.gemini_masked})`
+                    : 'Opsional (Mode SOP Aktif)'}
+                </span>
+              </div>
+              <input
+                type="password"
+                value={geminiInput}
+                onChange={(e) => setGeminiInput(e.target.value)}
+                placeholder="Opsional: Tempel Gemini API Key untuk jawaban AI bebas..."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingApi}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
+            >
+              <Save className="w-4 h-4" />
+              {savingApi ? 'Menyimpan...' : 'Simpan API Key'}
+            </button>
+          </div>
+        </form>
       )}
     </div>
   );

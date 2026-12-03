@@ -221,7 +221,18 @@ async function tryGeminiReply(
   role: UserRole,
   liveContext: string | null
 ): Promise<string | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const supabase = getSupabaseAdmin();
+  let apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (supabase) {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'GEMINI_API_KEY')
+      .maybeSingle();
+    if (data?.value && String(data.value).trim()) {
+      apiKey = String(data.value).trim();
+    }
+  }
   if (!apiKey) return null;
 
   try {
