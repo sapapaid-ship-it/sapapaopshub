@@ -1,6 +1,7 @@
 export const COURIER_LIST = [
   'SPX Express',
   'J&T Express',
+  'GTL (GoTo Logistics)',
   'JNE',
   'SiCepat',
   'Ninja Xpress',
@@ -21,12 +22,18 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'SPX Express';
   }
 
-  // J&T Express
+  // GTL (GoTo Logistics / Tokopedia-TikTok)
+  if (code.startsWith('GTL')) {
+    return 'GTL (GoTo Logistics)';
+  }
+
+  // J&T Express (JP, JX, JD, JT, JY)
   if (
     code.startsWith('JP') ||
     code.startsWith('JX') ||
     code.startsWith('JD') ||
-    code.startsWith('JT')
+    code.startsWith('JT') ||
+    code.startsWith('JY')
   ) {
     return 'J&T Express';
   }

@@ -66,6 +66,7 @@ export default function UploadExcelPage() {
   const [overrideChannel, setOverrideChannel] = useState<Channel | 'auto'>('auto');
   const [rows, setRows] = useState<ParsedMarketplaceRow[]>([]);
   const [isDragging, setIsDragging] = useState(false);
+  const [parsingPdf, setParsingPdf] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   // Photo State (untuk diolah Agent)
@@ -99,6 +100,56 @@ export default function UploadExcelPage() {
   async function handleFile(file: File) {
     setResultMsg(null);
     setFileName(file.name);
+
+    const isPdf =
+      file.type === 'application/pdf' ||
+      file.name.toLowerCase().endsWith('.pdf');
+
+    if (isPdf) {
+      setParsingPdf(true);
+      setRows([]);
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('channel', overrideChannel);
+        const res = await fetch('/api/uploads/pdf-label', {
+          method: 'POST',
+          body: fd,
+        });
+        const json = await res.json();
+        if (!json.ok) {
+          setResultMsg({
+            type: 'error',
+            text: json.error || 'Gagal membaca file PDF label.',
+          });
+        } else {
+          setDetectedChannel(json.detectedChannel || 'unknown');
+          setRows(json.rows ?? []);
+          if (!json.rows || json.rows.length === 0) {
+            setResultMsg({
+              type: 'error',
+              text: 'Tidak ditemukan nomor resi / pesanan di dalam PDF tersebut.',
+            });
+          } else {
+            setResultMsg({
+              type: 'success',
+              text: `Berhasil membaca ${json.rows.length} pesanan dari ${json.total_pages} halaman PDF!`,
+              detail:
+                'Silakan cek preview di bawah lalu klik "Simpan ke Supabase & Potong Stok".',
+            });
+          }
+        }
+      } catch {
+        setResultMsg({
+          type: 'error',
+          text: 'Terjadi kesalahan saat memproses PDF.',
+        });
+      } finally {
+        setParsingPdf(false);
+      }
+      return;
+    }
+
     const buffer = await file.arrayBuffer();
     const parsed = parseMarketplaceFile(
       buffer,
@@ -260,7 +311,7 @@ export default function UploadExcelPage() {
                 }`}
               >
                 <FileSpreadsheet className="w-4 h-4" />
-                Excel / CSV
+                Excel / CSV / PDF Resi
               </button>
               <button
                 type="button"
@@ -355,18 +406,24 @@ export default function UploadExcelPage() {
             >
               <UploadCloud className="w-10 h-10 text-indigo-500 mx-auto mb-3" />
               <p className="text-sm font-semibold text-slate-800">
-                Seret &amp; lepas file Excel (.xlsx / .csv) di sini
+                Seret &amp; lepas file Excel (.xlsx / .csv) atau PDF Label Resi (TikTok / Shopee) di sini
               </p>
               <p className="text-xs text-slate-500 mt-1">
                 Jenis data aktif: <strong>{DATA_TYPE_LABELS[dataType]}</strong>
               </p>
 
               <label className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer shadow-xs">
-                <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-                Pilih File dari Komputer / HP
+                {parsingPdf ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                ) : (
+                  <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                )}
+                {parsingPdf
+                  ? 'Membaca halaman PDF...'
+                  : 'Pilih File Excel / CSV / PDF Resi'}
                 <input
                   type="file"
-                  accept=".xlsx,.xls,.csv"
+                  accept=".xlsx,.xls,.csv,.pdf"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
