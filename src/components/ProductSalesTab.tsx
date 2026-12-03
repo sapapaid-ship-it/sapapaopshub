@@ -1,7 +1,7 @@
 'use client';
 
 import { Fragment, useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
 import {
   BarChart3,
   Search,
@@ -19,6 +19,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import TablePagination from '@/components/TablePagination';
 import type { ProductSalesRow } from '@/app/api/produk/penjualan/route';
 
 interface SalesSummary {
@@ -76,6 +77,8 @@ export default function ProductSalesTab() {
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<SalesSortKey>('total_qty');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [salesPage, setSalesPage] = useState(1);
+  const [salesPageSize, setSalesPageSize] = useState(50);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(new Set());
 
   async function loadSales(
@@ -85,17 +88,35 @@ export default function ProductSalesTab() {
     st = store,
     gb = groupBy
   ) {
-    setLoading(true);
+    const qs = new URLSearchParams({
+      start_date: sDate,
+      end_date: eDate,
+      channel: ch,
+      store: st,
+      group_by: gb,
+    }).toString();
+    const cacheKey = `produk_sales:${qs}`;
+    const cached = getClientCache<{
+      is_demo?: boolean;
+      rows?: ProductSalesRow[];
+      summary?: SalesSummary | null;
+      stores?: string[];
+    }>(cacheKey, 90_000);
+    if (cached) {
+      setIsDemo(Boolean(cached.is_demo));
+      setRows(cached.rows ?? []);
+      setSummary(cached.summary ?? null);
+      if (Array.isArray(cached.stores) && cached.stores.length > 0) {
+        setStores(cached.stores);
+      }
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     setError(null);
     try {
-      const qs = new URLSearchParams({
-        start_date: sDate,
-        end_date: eDate,
-        channel: ch,
-        store: st,
-        group_by: gb,
-      });
-      const res = await fetch(`/api/produk/penjualan?${qs.toString()}`, {
+      const res = await fetch(`/api/produk/penjualan?${qs}`, {
         cache: 'no-store',
       });
       const json = await res.json();
@@ -109,6 +130,7 @@ export default function ProductSalesTab() {
       if (Array.isArray(json.stores) && json.stores.length > 0) {
         setStores(json.stores);
       }
+      setClientCache(cacheKey, json);
     } catch {
       setError('Gagal menghubungi server penjualan produk.');
     } finally {
@@ -215,7 +237,8 @@ export default function ProductSalesTab() {
       }
     });
 
-  function handleExportExcel() {
+  async function handleExportExcel() {
+    const XLSX = await import('xlsx');
     const data = filtered.map((r, idx) => ({
       '#': idx + 1,
       'Nama Produk': r.product_name,
@@ -602,7 +625,31 @@ export default function ProductSalesTab() {
                   </td>
                 </tr>
               ) : (
-                filtered.map((r, idx) => {
+                (salesPageSize > 0
+                  ? filtered.slice(
+                      (Math.min(
+                        salesPage,
+                        Math.max(1, Math.ceil(filtered.length / salesPageSize))
+                      ) -
+                        1) *
+                        salesPageSize,
+                      Math.min(
+                        salesPage,
+                        Math.max(1, Math.ceil(filtered.length / salesPageSize))
+                      ) * salesPageSize
+                    )
+                  : filtered
+                ).map((r, localIdx) => {
+                  const idx =
+                    salesPageSize > 0
+                      ? (Math.min(
+                          salesPage,
+                          Math.max(1, Math.ceil(filtered.length / salesPageSize))
+                        ) -
+                          1) *
+                          salesPageSize +
+                        localIdx
+                      : localIdx;
                   const isExpanded = expandedKeys.has(r.key);
                   const canExpand =
                     groupBy === 'product' && r.variants_breakdown.length > 0;
@@ -817,6 +864,14 @@ export default function ProductSalesTab() {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalItems={filtered.length}
+          page={salesPage}
+          pageSize={salesPageSize}
+          onPageChange={setSalesPage}
+          onPageSizeChange={setSalesPageSize}
+          itemLabel={groupBy === 'sku' ? 'SKU' : 'produk'}
+        />
       </div>
     </div>
   );

@@ -1,7 +1,6 @@
 'use client';
 
 import { Fragment, useCallback, useEffect, useState, DragEvent } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -473,8 +472,9 @@ export default function KonveksiPage() {
     }
   }
 
-  function exportExcel() {
+  async function exportExcel() {
     if (purchases.length === 0) return;
+    const XLSX = await import('xlsx');
     const rows = purchases.map((p) => ({
       'No. Nota / PO': p.po_number,
       Tanggal: p.purchase_date,

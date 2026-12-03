@@ -16,7 +16,6 @@ import {
   Clock,
   Info,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { formatRupiah } from '@/lib/format';
 
 interface KpiData {
@@ -346,8 +345,9 @@ export default function RekonsiliasiPage() {
     }
   }
 
-  function exportNegativeAlertsExcel() {
+  async function exportNegativeAlertsExcel() {
     if (alerts.length === 0) return;
+    const XLSX = await import('xlsx');
     const rows = alerts.map((a) => ({
       'No. Pesanan': a.order_no || '-',
       Marketplace: a.channel.toUpperCase(),

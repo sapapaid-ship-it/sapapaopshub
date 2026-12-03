@@ -11,10 +11,7 @@ import {
   Image as ImageIcon,
   Bot,
 } from 'lucide-react';
-import {
-  ParsedMarketplaceRow,
-  parseMarketplaceFile,
-} from '@/lib/marketplace-parser';
+import type { ParsedMarketplaceRow } from '@/lib/marketplace-parser';
 import { Channel, DocumentUploadRow, UploadDataType } from '@/lib/types';
 import { formatRupiah } from '@/lib/format';
 
@@ -154,7 +151,10 @@ export default function UploadExcelPage() {
       return;
     }
 
-    const buffer = await file.arrayBuffer();
+    const [buffer, { parseMarketplaceFile }] = await Promise.all([
+      file.arrayBuffer(),
+      import('@/lib/marketplace-parser'),
+    ]);
     const parsed = parseMarketplaceFile(
       buffer,
       overrideChannel === 'auto' ? undefined : overrideChannel

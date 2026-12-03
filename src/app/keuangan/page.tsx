@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   FileText,
   Scale,
@@ -165,7 +164,8 @@ export default function KeuanganPage() {
   const selisihNeraca = totalAset - totalKewajibanEkuitas;
   const isBalanced = Math.abs(selisihNeraca) < 1;
 
-  function handleExportExcel() {
+  async function handleExportExcel() {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
     if (income) {

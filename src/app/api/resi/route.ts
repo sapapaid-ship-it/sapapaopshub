@@ -141,14 +141,20 @@ export async function GET() {
     }
   >();
 
+  const orderChunks: string[][] = [];
   for (let i = 0; i < orderNos.length; i += 200) {
-    const chunk = orderNos.slice(i, i + 200);
-    const { data: ordRows } = await supabase
-      .from('orders')
-      .select('order_no, customer_name, notes, order_items(sku, product_name, qty)')
-      .in('order_no', chunk);
-
-    for (const o of (ordRows ?? []) as Array<Record<string, unknown>>) {
+    orderChunks.push(orderNos.slice(i, i + 200));
+  }
+  const orderChunkResults = await Promise.all(
+    orderChunks.map((chunk) =>
+      supabase
+        .from('orders')
+        .select('order_no, customer_name, notes, order_items(sku, product_name, qty)')
+        .in('order_no', chunk)
+    )
+  );
+  for (const res of orderChunkResults) {
+    for (const o of (res.data ?? []) as Array<Record<string, unknown>>) {
       const key = String(o.order_no || '').trim();
       const rawItems = Array.isArray(o.order_items)
         ? (o.order_items as Array<Record<string, unknown>>).map((it) => ({

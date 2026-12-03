@@ -14,6 +14,8 @@ import {
   ArrowDown,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
+import TablePagination from '@/components/TablePagination';
 import {
   InventoryMovementRow,
   ProductVariantWithProduct,
@@ -37,6 +39,8 @@ export default function StokPage() {
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState<StockSortKey>('sku');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [stockPage, setStockPage] = useState(1);
+  const [stockPageSize, setStockPageSize] = useState(50);
   const [activeForm, setActiveForm] = useState<'none' | 'add_product' | 'stock_in'>('none');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -58,6 +62,22 @@ export default function StokPage() {
   const [inNotes, setInNotes] = useState('');
 
   async function loadStock() {
+    const cached = getClientCache<{
+      variants?: ProductVariantWithProduct[];
+      movements?: InventoryMovementRow[];
+      role?: UserRole;
+      is_demo?: boolean;
+    }>('stock:list', 90_000);
+    if (cached) {
+      setVariants(cached.variants ?? []);
+      setMovements(cached.movements ?? []);
+      setRole(cached.role ?? 'admin_cs');
+      setIsDemo(Boolean(cached.is_demo));
+      if (!selectedVariantId && cached.variants && cached.variants.length > 0) {
+        setSelectedVariantId(cached.variants[0].id);
+      }
+    }
+
     try {
       const res = await fetch('/api/stock', { cache: 'no-store' });
       const json = await res.json();
@@ -66,6 +86,7 @@ export default function StokPage() {
         setMovements(json.movements ?? []);
         setRole(json.role ?? 'admin_cs');
         setIsDemo(Boolean(json.is_demo));
+        setClientCache('stock:list', json);
         if (!selectedVariantId && json.variants?.length > 0) {
           setSelectedVariantId(json.variants[0].id);
         }
@@ -594,7 +615,15 @@ export default function StokPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.map((v) => {
+              {(stockPageSize > 0
+                ? filtered.slice(
+                    (Math.min(stockPage, Math.max(1, Math.ceil(filtered.length / stockPageSize))) - 1) *
+                      stockPageSize,
+                    Math.min(stockPage, Math.max(1, Math.ceil(filtered.length / stockPageSize))) *
+                      stockPageSize
+                  )
+                : filtered
+              ).map((v) => {
                 const isLow = v.stock_qty <= v.min_stock_alert;
                 return (
                   <tr key={v.id} className="hover:bg-slate-50">
@@ -635,6 +664,14 @@ export default function StokPage() {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalItems={filtered.length}
+          page={stockPage}
+          pageSize={stockPageSize}
+          onPageChange={setStockPage}
+          onPageSizeChange={setStockPageSize}
+          itemLabel="SKU"
+        />
       </div>
 
       {/* Riwayat Mutasi Stok */}

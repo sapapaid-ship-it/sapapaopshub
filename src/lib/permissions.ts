@@ -119,7 +119,7 @@ export async function getAllRoles(): Promise<RoleDefinition[]> {
       is_system: Boolean(r.is_system),
     }));
 
-    cachedRoles = { roles, expiresAt: Date.now() + 15_000 };
+    cachedRoles = { roles, expiresAt: Date.now() + 120_000 };
     return roles;
   } catch {
     return DEFAULT_ROLES;

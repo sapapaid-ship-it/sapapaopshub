@@ -309,56 +309,78 @@ export async function GET(req: NextRequest) {
     subtotal: number;
   }
 
+  // 3 & 4. Ambil order_items & returns secara paralel (gelombang 5 chunk sekaligus)
   const itemsByOrderId = new Map<string, RawOrderItem[]>();
+  const returnQtyBySku = new Map<string, number>();
+  const returnQtyByProduct = new Map<string, number>();
+
+  const orderIdChunks: string[][] = [];
   for (let i = 0; i < orderIds.length; i += 200) {
-    const chunk = orderIds.slice(i, i + 200);
-    const { data, error } = await supabase
-      .from('order_items')
-      .select('order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
-      .in('order_id', chunk);
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    }
-    for (const raw of (data ?? []) as Array<Record<string, unknown>>) {
-      const oid = String(raw.order_id);
-      const item: RawOrderItem = {
-        order_id: oid,
-        variant_id: raw.variant_id ? String(raw.variant_id) : null,
-        sku: String(raw.sku || 'UNKNOWN').trim().toUpperCase(),
-        product_name: String(raw.product_name || 'Produk Tanpa Nama').trim(),
-        qty: Math.max(1, Number(raw.qty || 1)),
-        unit_price: Number(raw.unit_price || 0),
-        unit_hpp: Number(raw.unit_hpp || 0),
-        subtotal: Number(raw.subtotal || 0),
-      };
-      const arr = itemsByOrderId.get(oid) ?? [];
-      arr.push(item);
-      itemsByOrderId.set(oid, arr);
+    orderIdChunks.push(orderIds.slice(i, i + 200));
+  }
+  const orderNoChunks: string[][] = [];
+  for (let i = 0; i < orderNos.length; i += 200) {
+    orderNoChunks.push(orderNos.slice(i, i + 200));
+  }
+
+  for (let i = 0; i < orderIdChunks.length; i += 5) {
+    const wave = orderIdChunks.slice(i, i + 5);
+    const results = await Promise.all(
+      wave.map((chunk) =>
+        supabase
+          .from('order_items')
+          .select('order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
+          .in('order_id', chunk)
+      )
+    );
+    for (const res of results) {
+      if (res.error) {
+        return NextResponse.json({ ok: false, error: res.error.message }, { status: 500 });
+      }
+      for (const raw of (res.data ?? []) as Array<Record<string, unknown>>) {
+        const oid = String(raw.order_id);
+        const item: RawOrderItem = {
+          order_id: oid,
+          variant_id: raw.variant_id ? String(raw.variant_id) : null,
+          sku: String(raw.sku || 'UNKNOWN').trim().toUpperCase(),
+          product_name: String(raw.product_name || 'Produk Tanpa Nama').trim(),
+          qty: Math.max(1, Number(raw.qty || 1)),
+          unit_price: Number(raw.unit_price || 0),
+          unit_hpp: Number(raw.unit_hpp || 0),
+          subtotal: Number(raw.subtotal || 0),
+        };
+        const arr = itemsByOrderId.get(oid) ?? [];
+        arr.push(item);
+        itemsByOrderId.set(oid, arr);
+      }
     }
   }
 
-  // 4. Ambil data returns untuk order_no dalam periode agar terlihat tingkat retur per produk/SKU
-  const returnQtyBySku = new Map<string, number>();
-  const returnQtyByProduct = new Map<string, number>();
-  for (let i = 0; i < orderNos.length; i += 200) {
-    const chunk = orderNos.slice(i, i + 200);
-    const { data: retRows } = await supabase
-      .from('returns')
-      .select('sku, variant_id, qty')
-      .in('order_no', chunk);
-    for (const r of (retRows ?? []) as Array<Record<string, unknown>>) {
-      const rSku = String(r.sku || '').trim().toUpperCase();
-      const rQty = Math.max(1, Number(r.qty || 1));
-      const matchedVar =
-        (r.variant_id ? variantById.get(String(r.variant_id)) : undefined) ||
-        (rSku ? variantBySku.get(rSku) : undefined);
-      const canonSku = matchedVar?.sku || rSku;
-      if (canonSku) {
-        returnQtyBySku.set(canonSku, (returnQtyBySku.get(canonSku) || 0) + rQty);
-      }
-      if (matchedVar?.product_name) {
-        const pk = matchedVar.product_name.toLowerCase();
-        returnQtyByProduct.set(pk, (returnQtyByProduct.get(pk) || 0) + rQty);
+  for (let i = 0; i < orderNoChunks.length; i += 5) {
+    const wave = orderNoChunks.slice(i, i + 5);
+    const results = await Promise.all(
+      wave.map((chunk) =>
+        supabase
+          .from('returns')
+          .select('sku, variant_id, qty')
+          .in('order_no', chunk)
+      )
+    );
+    for (const res of results) {
+      for (const r of (res.data ?? []) as Array<Record<string, unknown>>) {
+        const rSku = String(r.sku || '').trim().toUpperCase();
+        const rQty = Math.max(1, Number(r.qty || 1));
+        const matchedVar =
+          (r.variant_id ? variantById.get(String(r.variant_id)) : undefined) ||
+          (rSku ? variantBySku.get(rSku) : undefined);
+        const canonSku = matchedVar?.sku || rSku;
+        if (canonSku) {
+          returnQtyBySku.set(canonSku, (returnQtyBySku.get(canonSku) || 0) + rQty);
+        }
+        if (matchedVar?.product_name) {
+          const pk = matchedVar.product_name.toLowerCase();
+          returnQtyByProduct.set(pk, (returnQtyByProduct.get(pk) || 0) + rQty);
+        }
       }
     }
   }

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
+import { clearSessionCache, fetchSessionMe } from '@/lib/client-cache';
 import AssistantChatbox from './AssistantChatbox';
 
 interface NavItem {
@@ -177,18 +178,20 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (pathname === '/login') return;
-    fetch('/api/auth/me', { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((json) => {
-        if (json.ok && json.user) {
-          setUser(json.user);
-        }
-      })
-      .catch(() => {});
+    let active = true;
+    fetchSessionMe().then((u) => {
+      if (active && u) {
+        setUser(u);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [pathname]);
 
   async function handleLogout() {
     await fetch('/api/auth/logout', { method: 'POST' });
+    clearSessionCache();
     setUser(null);
     router.push('/login');
     router.refresh();

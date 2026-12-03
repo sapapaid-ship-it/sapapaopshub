@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import * as XLSX from 'xlsx';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
 import {
   AlertTriangle,
   ArrowRight,
@@ -100,7 +100,10 @@ export default function DashboardPage() {
   async function handleDownloadAllSheets() {
     setExportingSheets(true);
     try {
-      const res = await fetch('/api/bot/sheets-export', { cache: 'no-store' });
+      const [res, XLSX] = await Promise.all([
+        fetch('/api/bot/sheets-export', { cache: 'no-store' }),
+        import('xlsx'),
+      ]);
       const json = await res.json();
       if (json.ok && json.sheets) {
         const wb = XLSX.utils.book_new();
@@ -122,17 +125,26 @@ export default function DashboardPage() {
     eDate = endDate,
     store = selectedStore
   ) {
-    setLoading(true);
+    const qs = new URLSearchParams({
+      start_date: sDate,
+      end_date: eDate,
+      store,
+    }).toString();
+    const cacheKey = `dashboard:${qs}`;
+    const cached = getClientCache<DashboardResponse>(cacheKey, 90_000);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const qs = new URLSearchParams({
-        start_date: sDate,
-        end_date: eDate,
-        store,
-      }).toString();
       const res = await fetch(`/api/dashboard?${qs}`, { cache: 'no-store' });
       const json = await res.json();
       if (json.ok) {
         setData(json);
+        setClientCache(cacheKey, json);
       }
     } catch (err) {
       console.error(err);

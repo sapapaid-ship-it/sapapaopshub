@@ -18,12 +18,7 @@ export async function GET() {
     });
   }
 
-  const allVariantsData: Record<string, unknown>[] = [];
-  for (let from = 0; ; from += 1000) {
-    const { data, error } = await supabase
-      .from('product_variants')
-      .select(
-        `
+  const variantSelectCols = `
         id,
         product_id,
         sku,
@@ -43,23 +38,45 @@ export async function GET() {
           category,
           is_active
         )
-      `
-      )
-      .order('sku', { ascending: true })
-      .range(from, from + 999);
+      `;
 
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    }
-    if (!data || data.length === 0) break;
-    allVariantsData.push(...(data as Record<string, unknown>[]));
-    if (data.length < 1000) break;
+  // Jalankan halaman pertama product_variants & fee_settings secara paralel
+  const [firstPageRes, feeRes] = await Promise.all([
+    supabase
+      .from('product_variants')
+      .select(variantSelectCols)
+      .order('sku', { ascending: true })
+      .range(0, 999),
+    supabase
+      .from('marketplace_fee_settings')
+      .select('*')
+      .order('channel', { ascending: true }),
+  ]);
+
+  if (firstPageRes.error) {
+    return NextResponse.json({ ok: false, error: firstPageRes.error.message }, { status: 500 });
   }
 
-  const feeRes = await supabase
-    .from('marketplace_fee_settings')
-    .select('*')
-    .order('channel', { ascending: true });
+  const allVariantsData: Record<string, unknown>[] = [
+    ...((firstPageRes.data ?? []) as Record<string, unknown>[]),
+  ];
+
+  if (allVariantsData.length === 1000) {
+    for (let from = 1000; ; from += 1000) {
+      const { data, error } = await supabase
+        .from('product_variants')
+        .select(variantSelectCols)
+        .order('sku', { ascending: true })
+        .range(from, from + 999);
+
+      if (error) {
+        return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+      }
+      if (!data || data.length === 0) break;
+      allVariantsData.push(...(data as Record<string, unknown>[]));
+      if (data.length < 1000) break;
+    }
+  }
 
   const variants = allVariantsData.map((v: Record<string, unknown>) => {
     const prod = v.products as { name: string; category: string } | null;

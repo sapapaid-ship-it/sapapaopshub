@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
+import TablePagination from '@/components/TablePagination';
 import {
   Calculator,
   Plus,
@@ -96,6 +97,8 @@ export default function ProdukMarginPage() {
   const [filterProduct, setFilterProduct] = useState('all');
   const [sortBy, setSortBy] = useState<ProductSortKey>('product_name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [prodPage, setProdPage] = useState(1);
+  const [prodPageSize, setProdPageSize] = useState(50);
   const [showForm, setShowForm] = useState(false);
   const [showCalc, setShowCalc] = useState(false);
   const [calcHpp, setCalcHpp] = useState('65000');
@@ -136,6 +139,23 @@ export default function ProdukMarginPage() {
   ]);
 
   async function loadData() {
+    const cached = getClientCache<{
+      is_demo?: boolean;
+      variants?: ProductVariantWithProduct[];
+      fee_settings?: MarketplaceFeeSetting[];
+    }>('produk:list', 90_000);
+    if (cached) {
+      setIsDemo(Boolean(cached.is_demo));
+      setVariants(cached.variants ?? []);
+      if (Array.isArray(cached.fee_settings)) {
+        const map = { ...DEFAULT_MARKETPLACE_FEES };
+        for (const f of cached.fee_settings) {
+          map[f.channel] = f;
+        }
+        setFeeSettings(map);
+      }
+    }
+
     try {
       const res = await fetch('/api/produk', { cache: 'no-store' });
       const json = await res.json();
@@ -149,6 +169,7 @@ export default function ProdukMarginPage() {
           }
           setFeeSettings(map);
         }
+        setClientCache('produk:list', json);
       }
     } catch (err) {
       console.error(err);
@@ -686,7 +707,8 @@ export default function ProdukMarginPage() {
     }
   }
 
-  function handleExportCatalogExcel() {
+  async function handleExportCatalogExcel() {
+    const XLSX = await import('xlsx');
     const rows = filtered.map((v) => ({
       SKU: v.sku,
       'Nama Produk': v.product_name,
@@ -712,7 +734,7 @@ export default function ProdukMarginPage() {
     setFeedback(null);
     setSavingBulk(true);
     try {
-      const buf = await file.arrayBuffer();
+      const [buf, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
       const wb = XLSX.read(buf, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
       const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
@@ -1901,7 +1923,15 @@ export default function ProdukMarginPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filtered.map((v) => {
+              {(prodPageSize > 0
+                ? filtered.slice(
+                    (Math.min(prodPage, Math.max(1, Math.ceil(filtered.length / prodPageSize))) - 1) *
+                      prodPageSize,
+                    Math.min(prodPage, Math.max(1, Math.ceil(filtered.length / prodPageSize))) *
+                      prodPageSize
+                  )
+                : filtered
+              ).map((v) => {
                 const pack = v.packing_cost ?? 0;
                 const isSelected = selectedIds.has(v.id);
                 const draft = inlineDrafts[v.id];
@@ -2151,6 +2181,14 @@ export default function ProdukMarginPage() {
             </tbody>
           </table>
         </div>
+        <TablePagination
+          totalItems={filtered.length}
+          page={prodPage}
+          pageSize={prodPageSize}
+          onPageChange={setProdPage}
+          onPageSizeChange={setProdPageSize}
+          itemLabel="SKU"
+        />
       </div>
         </div>
       )}

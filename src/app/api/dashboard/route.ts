@@ -19,6 +19,40 @@ function isValidDateStr(v: string | null): v is string {
 
 const DEFAULT_STORES = ['SAPAPA', 'By.Fanna', 'your.outwear'];
 
+let cachedStoresList: { stores: string[]; expiresAt: number } | null = null;
+
+async function getCachedStores(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+): Promise<string[]> {
+  if (cachedStoresList && cachedStoresList.expiresAt > Date.now()) {
+    return cachedStoresList.stores;
+  }
+  const [ordSt, shpSt] = await Promise.all([
+    supabase
+      .from('orders')
+      .select('store_name')
+      .not('store_name', 'is', null)
+      .order('created_at', { ascending: false })
+      .limit(300),
+    supabase
+      .from('shipments')
+      .select('store_name')
+      .not('store_name', 'is', null)
+      .order('shipped_at', { ascending: false })
+      .limit(300),
+  ]);
+  const storeSet = new Set<string>(DEFAULT_STORES);
+  for (const r of (ordSt.data ?? []) as Array<{ store_name?: string }>) {
+    if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
+  }
+  for (const r of (shpSt.data ?? []) as Array<{ store_name?: string }>) {
+    if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
+  }
+  const stores = Array.from(storeSet).sort();
+  cachedStoresList = { stores, expiresAt: Date.now() + 5 * 60_000 };
+  return stores;
+}
+
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'dashboard');
   if (auth.errorResponse) return auth.errorResponse;
@@ -119,8 +153,7 @@ export async function GET(req: NextRequest) {
     adsPeriodRes,
     hostsPeriodRes,
     profitMonthRes,
-    orderStoresRes,
-    shipStoresRes,
+    baseStores,
   ] = await Promise.all([
     ordersPeriodQuery,
     supabase.from('v_low_stock_alerts').select('*').limit(20),
@@ -149,8 +182,7 @@ export async function GET(req: NextRequest) {
       .select('*')
       .gte('report_date', `${monthPrefix}-01`)
       .lte('report_date', `${monthPrefix}-31`),
-    supabase.from('orders').select('store_name').limit(2000),
-    supabase.from('shipments').select('store_name').limit(2000),
+    getCachedStores(supabase),
   ]);
 
   if (ordersPeriodRes.error) {
@@ -160,12 +192,12 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Kumpulkan daftar unik nama toko
-  const storeSet = new Set<string>(DEFAULT_STORES);
-  for (const r of (orderStoresRes.data ?? []) as Array<{ store_name?: string }>) {
+  // Gabungkan daftar toko cache + toko yang muncul pada periode aktif
+  const storeSet = new Set<string>(baseStores);
+  for (const r of (ordersPeriodRes.data ?? []) as Array<{ store_name?: string }>) {
     if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
   }
-  for (const r of (shipStoresRes.data ?? []) as Array<{ store_name?: string }>) {
+  for (const r of (shipRangeRes.data ?? []) as Array<{ store_name?: string }>) {
     if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
   }
   const storesList = Array.from(storeSet).sort();

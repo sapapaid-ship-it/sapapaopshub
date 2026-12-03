@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   ScanBarcode,
   PackageCheck,
@@ -30,11 +29,16 @@ import {
   detectCourier,
   getCourierTrackingUrl,
 } from '@/lib/courier-detector';
-import {
+import type {
   ParsedReturnRow,
   ParseReturnResult,
-  parseMarketplaceReturnsFile,
 } from '@/lib/marketplace-parser';
+import {
+  fetchSessionMe,
+  getClientCache,
+  setClientCache,
+} from '@/lib/client-cache';
+import TablePagination from '@/components/TablePagination';
 import {
   ArrivalStatus,
   Channel,
@@ -307,6 +311,10 @@ export default function ResiPage() {
   const [filterReturnChannel, setFilterReturnChannel] = useState<string>('all');
   const [onlyDiscrepancy, setOnlyDiscrepancy] = useState(false);
   const [searchReturn, setSearchReturn] = useState('');
+  const [shipPage, setShipPage] = useState(1);
+  const [shipPageSize, setShipPageSize] = useState(50);
+  const [retPage, setRetPage] = useState(1);
+  const [retPageSize, setRetPageSize] = useState(50);
   const [userPerms, setUserPerms] = useState<string[]>([]);
   const [bulkReport, setBulkReport] = useState<BulkValidationReport | null>(null);
 
@@ -318,24 +326,37 @@ export default function ResiPage() {
       : detectCourier(scanTracking);
 
   async function loadResi() {
+    const cached = getClientCache<{
+      is_demo?: boolean;
+      shipments?: ShipmentRow[];
+      returns?: ReturnRow[];
+      summary?: ResiSummary | null;
+    }>('resi:data', 90_000);
+    if (cached) {
+      setIsDemo(Boolean(cached.is_demo));
+      setShipments(cached.shipments ?? []);
+      setReturns(cached.returns ?? []);
+      setSummary(cached.summary ?? null);
+    }
+
     try {
-      const [res, meRes] = await Promise.all([
+      const [res, meUser] = await Promise.all([
         fetch('/api/resi', { cache: 'no-store' }),
-        fetch('/api/auth/me', { cache: 'no-store' }),
+        fetchSessionMe(),
       ]);
-      const json = await res.json();
-      const meJson = await meRes.json();
-      if (meJson.ok && meJson.user) {
-        setRole(meJson.user.role);
-        setUserPerms(Array.isArray(meJson.user.permissions) ? meJson.user.permissions : []);
-        setScannedBy(meJson.user.full_name || 'Admin Packing');
-        setReceivedBy(meJson.user.full_name || 'Admin Gudang');
+      if (meUser) {
+        setRole(meUser.role);
+        setUserPerms(Array.isArray(meUser.permissions) ? meUser.permissions : []);
+        setScannedBy(meUser.full_name || 'Admin Packing');
+        setReceivedBy(meUser.full_name || 'Admin Gudang');
       }
+      const json = await res.json();
       if (json.ok) {
         setIsDemo(Boolean(json.is_demo));
         setShipments(json.shipments ?? []);
         setReturns(json.returns ?? []);
         setSummary(json.summary ?? null);
+        setClientCache('resi:data', json);
       }
     } catch (err) {
       console.error(err);
@@ -344,23 +365,36 @@ export default function ResiPage() {
 
   useEffect(() => {
     loadResi();
-    // Auto-sync posisi paket & deteksi batal secara senyap di background (cooldown 30 menit per resi)
-    fetch('/api/resi/sync-tracking', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ auto: true }),
-    })
-      .then((r) => r.json())
-      .then((json) => {
-        if (json?.ok && Array.isArray(json.cancelled_trackings) && json.cancelled_trackings.length > 0) {
-          setCancelledAlertResi(json.cancelled_trackings.slice(0, 3).join(', '));
-          playBeep('cancelled', true);
-        }
-        if (json?.ok && json?.updated_count > 0) {
-          loadResi();
-        }
+    // Auto-sync posisi paket & deteksi batal di background setelah halaman tampil
+    // (dibatasi cooldown 5 menit per sesi agar tidak membebani navigasi antar halaman)
+    const SYNC_KEY = 'sapapa_last_auto_track_sync';
+    const lastSync = Number(sessionStorage.getItem(SYNC_KEY) || '0');
+    if (Date.now() - lastSync < 5 * 60_000) return;
+
+    const timer = window.setTimeout(() => {
+      sessionStorage.setItem(SYNC_KEY, String(Date.now()));
+      fetch('/api/resi/sync-tracking', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto: true }),
       })
-      .catch(() => {});
+        .then((r) => r.json())
+        .then((json) => {
+          if (
+            json?.ok &&
+            Array.isArray(json.cancelled_trackings) &&
+            json.cancelled_trackings.length > 0
+          ) {
+            setCancelledAlertResi(json.cancelled_trackings.slice(0, 3).join(', '));
+            playBeep('cancelled', true);
+          }
+          if (json?.ok && json?.updated_count > 0) {
+            loadResi();
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {
@@ -642,7 +676,7 @@ export default function ResiPage() {
         });
         return;
       }
-      const ab = await file.arrayBuffer();
+      const [ab, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
       const wb = XLSX.read(ab, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
@@ -895,7 +929,8 @@ export default function ResiPage() {
     }
   }
 
-  function handleExportShipmentsExcel() {
+  async function handleExportShipmentsExcel() {
+    const XLSX = await import('xlsx');
     const rows = filteredShipments.map((s) => ({
       'No. Resi': s.tracking_no,
       'ID Pesanan': s.order_no || '-',
@@ -1149,7 +1184,10 @@ export default function ResiPage() {
     setFeedback(null);
     setUploadRetFileName(file.name);
     try {
-      const buffer = await file.arrayBuffer();
+      const [buffer, { parseMarketplaceReturnsFile }] = await Promise.all([
+        file.arrayBuffer(),
+        import('@/lib/marketplace-parser'),
+      ]);
       const parsed = parseMarketplaceReturnsFile(buffer, uploadRetChannel);
       if (parsed.detectedChannel !== 'unknown') {
         setUploadRetChannel(parsed.detectedChannel);
@@ -1293,7 +1331,8 @@ export default function ResiPage() {
     }
   }
 
-  function handleExportReturnsExcel() {
+  async function handleExportReturnsExcel() {
+    const XLSX = await import('xlsx');
     const rows = filteredReturns.map((r) => ({
       'Jenis':
         r.return_kind === 'failed_delivery'
@@ -2253,7 +2292,21 @@ export default function ResiPage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredShipments.map((s) => (
+                    (shipPageSize > 0
+                      ? filteredShipments.slice(
+                          (Math.min(
+                            shipPage,
+                            Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
+                          ) -
+                            1) *
+                            shipPageSize,
+                          Math.min(
+                            shipPage,
+                            Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
+                          ) * shipPageSize
+                        )
+                      : filteredShipments
+                    ).map((s) => (
                       <tr
                         key={s.id}
                         className={`align-top transition-colors ${
@@ -2404,6 +2457,14 @@ export default function ResiPage() {
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              totalItems={filteredShipments.length}
+              page={shipPage}
+              pageSize={shipPageSize}
+              onPageChange={setShipPage}
+              onPageSizeChange={setShipPageSize}
+              itemLabel="resi"
+            />
           </div>
 
           {/* Modal Edit Rincian Pesanan per Resi */}
@@ -3137,7 +3198,21 @@ export default function ResiPage() {
                       </td>
                     </tr>
                   ) : (
-                    filteredReturns.map((r) => {
+                    (retPageSize > 0
+                      ? filteredReturns.slice(
+                          (Math.min(
+                            retPage,
+                            Math.max(1, Math.ceil(filteredReturns.length / retPageSize))
+                          ) -
+                            1) *
+                            retPageSize,
+                          Math.min(
+                            retPage,
+                            Math.max(1, Math.ceil(filteredReturns.length / retPageSize))
+                          ) * retPageSize
+                        )
+                      : filteredReturns
+                    ).map((r) => {
                       const overdue = isOverdue7Days(r.created_at, r.arrival_status);
                       const claimedDelivered = isMarketplaceClaimedDelivered(r);
                       const mpLost = isMarketplaceLostOrDamaged(r);
@@ -3397,6 +3472,14 @@ export default function ResiPage() {
                 </tbody>
               </table>
             </div>
+            <TablePagination
+              totalItems={filteredReturns.length}
+              page={retPage}
+              pageSize={retPageSize}
+              onPageChange={setRetPage}
+              onPageSizeChange={setRetPageSize}
+              itemLabel="paket retur"
+            />
           </div>
         </div>
       )}
