@@ -30,6 +30,7 @@ export async function GET() {
     supabase
       .from('shipments')
       .select('*')
+      .order('is_pinned', { ascending: false })
       .order('shipped_at', { ascending: false })
       .limit(500),
     supabase
@@ -638,6 +639,8 @@ export async function PATCH(req: NextRequest) {
     item_summary?: string;
     order_note?: string;
     delivery_status?: 'shipped' | 'delivered' | 'returned' | 'cancelled';
+    is_pinned?: boolean;
+    issue_tag?: string | null;
     return_id?: string;
     arrival_status?: ArrivalStatus;
     status?: ReturnStatus;
@@ -650,14 +653,14 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
   }
 
-  // Update rincian barang, status pesanan & catatan pesanan pada resi terkirim
+  // Update rincian barang, status pesanan, pin masalah & catatan pesanan pada resi terkirim
   if (body.shipment_id) {
     const supabase = getSupabaseAdmin();
     if (!supabase) {
       return NextResponse.json({
         ok: true,
         is_demo: true,
-        message: 'Mode Demo: Rincian & status pesanan pada resi diperbarui.',
+        message: 'Mode Demo: Rincian & tanda pin resi diperbarui.',
       });
     }
 
@@ -665,6 +668,10 @@ export async function PATCH(req: NextRequest) {
     if (body.order_no !== undefined) updateFields.order_no = body.order_no.trim() || null;
     if (body.item_summary !== undefined) updateFields.item_summary = body.item_summary.trim() || null;
     if (body.order_note !== undefined) updateFields.order_note = body.order_note.trim() || null;
+    if (body.is_pinned !== undefined) updateFields.is_pinned = Boolean(body.is_pinned);
+    if (body.issue_tag !== undefined) {
+      updateFields.issue_tag = body.issue_tag ? body.issue_tag.trim() || null : null;
+    }
     if (
       body.delivery_status &&
       ['shipped', 'delivered', 'returned', 'cancelled'].includes(body.delivery_status)

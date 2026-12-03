@@ -19,6 +19,7 @@ import {
   Pencil,
   X,
   MapPin,
+  Pin,
 } from 'lucide-react';
 import { formatTanggalID } from '@/lib/format';
 import {
@@ -58,6 +59,15 @@ const DELIVERY_STATUS_META: Record<
     badgeClass: 'bg-rose-100 text-rose-700',
   },
 };
+
+const ISSUE_TAG_OPTIONS = [
+  'Pengembalian Bermasalah',
+  'Paket Retur Belum Sampai',
+  'Barang Rusak / Kurang',
+  'Salah Kirim / Komplain',
+  'COD Ditolak / RTS',
+  'Klaim Ekspedisi',
+];
 
 interface ScanLogItem {
   id: string;
@@ -132,6 +142,8 @@ export default function ResiPage() {
   const [editOrderNote, setEditOrderNote] = useState('');
   const [editDeliveryStatus, setEditDeliveryStatus] =
     useState<DeliveryStatus>('shipped');
+  const [editIsPinned, setEditIsPinned] = useState(false);
+  const [editIssueTag, setEditIssueTag] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Filter Resi Terkirim
@@ -139,6 +151,7 @@ export default function ResiPage() {
   const [filterChannel, setFilterChannel] = useState<string>('all');
   const [filterCourier, setFilterCourier] = useState<string>('all');
   const [filterDeliveryStatus, setFilterDeliveryStatus] = useState<string>('all');
+  const [onlyPinned, setOnlyPinned] = useState(false);
   const [searchShipment, setSearchShipment] = useState('');
 
   // Scan Kedatangan Retur
@@ -496,6 +509,58 @@ export default function ResiPage() {
     setEditItemSummary(s.item_summary || '');
     setEditOrderNote(s.order_note || '');
     setEditDeliveryStatus(s.delivery_status || 'shipped');
+    setEditIsPinned(Boolean(s.is_pinned));
+    setEditIssueTag(s.issue_tag || '');
+  }
+
+  async function handleTogglePin(s: ShipmentRow) {
+    const nextPinned = !Boolean(s.is_pinned);
+    const nextTag = nextPinned
+      ? s.issue_tag || 'Pengembalian Bermasalah'
+      : null;
+
+    // Optimistic update agar responsif seketika
+    setShipments((prev) =>
+      prev
+        .map((row) =>
+          row.id === s.id
+            ? { ...row, is_pinned: nextPinned, issue_tag: nextTag }
+            : row
+        )
+        .sort((a, b) => Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned)))
+    );
+
+    if (isDemo) {
+      setFeedback({
+        type: 'success',
+        text: nextPinned
+          ? `Mode Demo: Resi ${s.tracking_no} di-pin sebagai pesanan bermasalah.`
+          : `Mode Demo: Pin pada resi ${s.tracking_no} dilepas.`,
+      });
+      return;
+    }
+
+    const res = await fetch('/api/resi', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shipment_id: s.id,
+        is_pinned: nextPinned,
+        issue_tag: nextTag,
+      }),
+    });
+    const json = await res.json();
+    if (!json.ok) {
+      setFeedback({ type: 'error', text: json.error || 'Gagal memperbarui pin.' });
+      loadResi();
+    } else {
+      setFeedback({
+        type: 'success',
+        text: nextPinned
+          ? `Resi ${s.tracking_no} ditandai & di-pin di atas tabel.`
+          : `Pin pada resi ${s.tracking_no} dilepas.`,
+      });
+    }
   }
 
   async function handleSaveShipmentEdit(e: React.FormEvent) {
@@ -506,17 +571,21 @@ export default function ResiPage() {
     try {
       if (isDemo) {
         setShipments((prev) =>
-          prev.map((s) =>
-            s.id === editingShipment.id
-              ? {
-                  ...s,
-                  order_no: editOrderNo.trim() || null,
-                  item_summary: editItemSummary.trim() || null,
-                  order_note: editOrderNote.trim() || null,
-                  delivery_status: editDeliveryStatus,
-                }
-              : s
-          )
+          prev
+            .map((s) =>
+              s.id === editingShipment.id
+                ? {
+                    ...s,
+                    order_no: editOrderNo.trim() || null,
+                    item_summary: editItemSummary.trim() || null,
+                    order_note: editOrderNote.trim() || null,
+                    delivery_status: editDeliveryStatus,
+                    is_pinned: editIsPinned,
+                    issue_tag: editIssueTag.trim() || null,
+                  }
+                : s
+            )
+            .sort((a, b) => Number(Boolean(b.is_pinned)) - Number(Boolean(a.is_pinned)))
         );
         setFeedback({
           type: 'success',
@@ -535,6 +604,8 @@ export default function ResiPage() {
           item_summary: editItemSummary,
           order_note: editOrderNote,
           delivery_status: editDeliveryStatus,
+          is_pinned: editIsPinned,
+          issue_tag: editIssueTag,
         }),
       });
       const json = await res.json();
@@ -554,12 +625,15 @@ export default function ResiPage() {
     const rows = filteredShipments.map((s) => ({
       'No. Resi': s.tracking_no,
       'ID Pesanan': s.order_no || '-',
+      'Pin Bermasalah': s.is_pinned ? 'DI-PIN' : '-',
+      'Kategori Masalah': s.issue_tag || '-',
       'Nama Barang': s.item_summary || '-',
       'Catatan Pesanan': s.order_note || '-',
       'Status Pesanan':
         DELIVERY_STATUS_META[s.delivery_status]?.label || s.delivery_status,
       Channel: s.channel.toUpperCase(),
       Ekspedisi: s.courier,
+      'Lokasi Terakhir': s.courier_last_location || '-',
       'Status Kurir Terakhir': s.courier_last_status || '-',
       'Admin Packing': s.scanned_by || '-',
       'Waktu Scan': formatTanggalID(s.shipped_at),
@@ -724,7 +798,10 @@ export default function ResiPage() {
     }
   }
 
+  const pinnedCount = shipments.filter((s) => s.is_pinned).length;
+
   const filteredShipments = shipments.filter((s) => {
+    if (onlyPinned && !s.is_pinned) return false;
     if (filterDate && !s.shipped_at.startsWith(filterDate)) return false;
     if (filterChannel !== 'all' && s.channel !== filterChannel) return false;
     if (filterCourier !== 'all' && s.courier !== filterCourier) return false;
@@ -737,7 +814,8 @@ export default function ResiPage() {
         s.tracking_no.toLowerCase().includes(q) ||
         (s.order_no ?? '').toLowerCase().includes(q) ||
         (s.item_summary ?? '').toLowerCase().includes(q) ||
-        (s.order_note ?? '').toLowerCase().includes(q)
+        (s.order_note ?? '').toLowerCase().includes(q) ||
+        (s.issue_tag ?? '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -1126,6 +1204,18 @@ export default function ResiPage() {
                 </select>
                 <button
                   type="button"
+                  onClick={() => setOnlyPinned(!onlyPinned)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    onlyPinned
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                  }`}
+                >
+                  <Pin className="w-3.5 h-3.5" />
+                  Di-Pin / Bermasalah ({pinnedCount})
+                </button>
+                <button
+                  type="button"
                   onClick={handleExportShipmentsExcel}
                   disabled={filteredShipments.length === 0}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
@@ -1161,14 +1251,35 @@ export default function ResiPage() {
                     </tr>
                   ) : (
                     filteredShipments.map((s) => (
-                      <tr key={s.id} className="hover:bg-slate-50 align-top">
+                      <tr
+                        key={s.id}
+                        className={`align-top transition-colors ${
+                          s.is_pinned
+                            ? 'bg-rose-50/60 hover:bg-rose-50'
+                            : 'hover:bg-slate-50'
+                        }`}
+                      >
                         <td className="px-4 py-3">
-                          <div className="font-mono text-xs font-bold text-slate-900">
-                            {s.tracking_no}
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {s.is_pinned && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                                <Pin className="w-2.5 h-2.5" />
+                                DI-PIN
+                              </span>
+                            )}
+                            <span className="font-mono text-xs font-bold text-slate-900">
+                              {s.tracking_no}
+                            </span>
                           </div>
                           <div className="text-xs text-indigo-700 font-medium mt-0.5">
                             ID: {s.order_no || '-'}
                           </div>
+                          {s.issue_tag && (
+                            <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-semibold">
+                              <AlertTriangle className="w-3 h-3" />
+                              {s.issue_tag}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3 max-w-xs">
                           {s.item_summary ? (
@@ -1225,6 +1336,23 @@ export default function ResiPage() {
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePin(s)}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                                s.is_pinned
+                                  ? 'bg-rose-600 text-white hover:bg-rose-700'
+                                  : 'bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-700'
+                              }`}
+                              title={
+                                s.is_pinned
+                                  ? 'Lepas Pin Pesanan Bermasalah'
+                                  : 'Pin / Tandai Pesanan Bermasalah'
+                              }
+                            >
+                              <Pin className="w-3 h-3" />
+                              {s.is_pinned ? 'Pinned' : 'Pin'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => openEditShipment(s)}
@@ -1332,6 +1460,43 @@ export default function ResiPage() {
                       placeholder="Contoh: Minta warna sesuai pesanan, jangan kirim random, tambah bubble wrap..."
                       className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                     />
+                  </div>
+                  <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2.5">
+                    <label className="flex items-center gap-2 text-xs font-bold text-rose-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editIsPinned}
+                        onChange={(e) => {
+                          setEditIsPinned(e.target.checked);
+                          if (e.target.checked && !editIssueTag) {
+                            setEditIssueTag('Pengembalian Bermasalah');
+                          }
+                        }}
+                        className="rounded border-rose-300"
+                      />
+                      <Pin className="w-3.5 h-3.5 text-rose-600" />
+                      Pin / Tandai Pesanan Bermasalah (selalu muncul di atas tabel)
+                    </label>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-rose-800 mb-1">
+                        Kategori Masalah / Pengembalian
+                      </label>
+                      <select
+                        value={editIssueTag}
+                        onChange={(e) => {
+                          setEditIssueTag(e.target.value);
+                          if (e.target.value) setEditIsPinned(true);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-xl border border-rose-200 text-xs bg-white"
+                      >
+                        <option value="">Normal (Tidak Bermasalah)</option>
+                        {ISSUE_TAG_OPTIONS.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 </div>
 
