@@ -299,7 +299,7 @@ function parseShopeeTransactionReport(
           fee_amount: amount,
           ads_fee_amount: 0,
           description: desc,
-          reason_detail: `Pesanan minus ${formatIdrShort(amount)} tanpa keterangan penyesuaian/retur yang jelas — wajib cek rincian di Seller Center!`,
+          reason_detail: `Minus ${formatIdrShort(amount)} tanpa rincian potongan di laporan saldo Shopee (Deskripsi hanya "${desc}"). Wajib cek menu Penghasilan Saya > Rincian Pesanan #${orderNo || '-'} di Shopee Seller Center (indikasi selisih ongkir / retur / potongan).`,
           needs_action: true,
         });
       }
@@ -416,14 +416,56 @@ function parseTikTokIncomeReport(
   const colPayDate = findCol([/waktu\s*pembayaran/]);
   const colSettle = findCol([/jumlah\s*penyelesaian\s*pembayaran/]);
   const colRevenue = findCol([/^total\s*pendapatan$/]);
+  const colSubAfter = findCol([/subtotal\s*setelah\s*diskon\s*penjual/]);
   const colRefund = findCol([/total\s*pengembalian\s*dana\s*setelah\s*diskon/]);
   const colTotalFee = findCol([/^total\s*biaya$/]);
   const colOngkir = findCol([/^ongkir$/]);
-  const colLogistikFee = findCol([/biaya\s*layanan\s*logistik/]);
   const colGmvMax = findCol([/biaya\s*iklan\s*gmv\s*max/]);
   const colAffAds = findCol([/komisi\s*iklan\s*toko\s*afiliasi/]);
   const colRelatedOrder = findCol([/id\s*pesanan\s*terkait/]);
   const colBuyerRefund = findCol([/pengembalian\s*dana\s*pembeli/]);
+  const colEstWeight = findCol([/perkiraan\s*berat\s*paket/]);
+  const colBillWeight = findCol([/berat\s*paket\s*yang\s*bisa\s*dikenai\s*biaya/]);
+
+  // Identify exact leaf fee columns (between Total Biaya+1 and Jumlah penyesuaian, excluding parent "Ongkir")
+  const rawHeaders = rows[0].map((c) => String(c ?? '').trim());
+  const colAdjAmount = findCol([/jumlah\s*penyesuaian/]);
+  const feeStartCol = colTotalFee >= 0 ? colTotalFee + 1 : 15;
+  const feeEndCol = colAdjAmount >= 0 ? colAdjAmount : Math.min(63, rawHeaders.length - 1);
+  const leafFeeCols: Array<{ idx: number; label: string }> = [];
+  for (let c = feeStartCol; c <= feeEndCol; c++) {
+    if (c === colOngkir) continue; // skip parent summary Ongkir to avoid double-counting
+    const label = rawHeaders[c];
+    if (!label) continue;
+    leafFeeCols.push({ idx: c, label });
+  }
+
+  const buildTikTokCauseBreakdown = (r: unknown[], settleAmt: number): string => {
+    const parts: string[] = [];
+    const subAfter = toNumber(colSubAfter >= 0 ? r[colSubAfter] : 0);
+    const refundVal = toNumber(colRefund >= 0 ? r[colRefund] : 0);
+    if (subAfter !== 0) parts.push(`Penjualan ${formatIdrShort(subAfter)}`);
+    if (refundVal !== 0) parts.push(`Refund ${formatIdrShort(refundVal)}`);
+
+    for (const fc of leafFeeCols) {
+      const val = toNumber(r[fc.idx]);
+      if (val !== 0) {
+        parts.push(`${fc.label} ${formatIdrShort(val)}`);
+      }
+    }
+
+    let weightNote = '';
+    const estW = toNumber(colEstWeight >= 0 ? r[colEstWeight] : 0);
+    const billW = toNumber(colBillWeight >= 0 ? r[colBillWeight] : 0);
+    if (estW > 0 && billW > estW) {
+      weightNote = ` | ⚠ Selisih berat: ${estW}g → ${billW}g (+${billW - estW}g)`;
+    }
+
+    if (parts.length === 0) {
+      return `Minus ${formatIdrShort(settleAmt)} tanpa komponen biaya yang tercatat${weightNote}`;
+    }
+    return `Rincian (${formatIdrShort(settleAmt)}): ${parts.join(' + ')}${weightNote}`;
+  };
 
   const items: ParsedSettlementItem[] = [];
   let ordersSettledCount = 0;
@@ -465,8 +507,6 @@ function parseTikTokIncomeReport(
     const refund = toNumber(colRefund >= 0 ? r[colRefund] : 0);
     const buyerRefund = toNumber(colBuyerRefund >= 0 ? r[colBuyerRefund] : 0);
     const fee = toNumber(colTotalFee >= 0 ? r[colTotalFee] : 0);
-    const ongkir = toNumber(colOngkir >= 0 ? r[colOngkir] : 0);
-    const logistikFee = toNumber(colLogistikFee >= 0 ? r[colLogistikFee] : 0);
     const gmvMax = Math.abs(toNumber(colGmvMax >= 0 ? r[colGmvMax] : 0));
     const affAds = Math.abs(toNumber(colAffAds >= 0 ? r[colAffAds] : 0));
 
@@ -538,11 +578,9 @@ function parseTikTokIncomeReport(
       } else {
         // settle < 0 -> Distinguish between clear Refund/Retur vs Unexplained Negative!
         const hasClearRefund = refund < 0 || buyerRefund < 0;
+        const breakdownText = buildTikTokCauseBreakdown(r, settle);
         if (hasClearRefund) {
           ordersNegativeRefundCount += 1;
-          const parts: string[] = [];
-          if (refund < 0) parts.push(`Refund ${formatIdrShort(refund)}`);
-          if (ongkir < 0) parts.push(`Ongkir ${formatIdrShort(ongkir)}`);
           items.push({
             order_no: orderNo,
             transaction_date: payDate,
@@ -554,19 +592,12 @@ function parseTikTokIncomeReport(
             fee_amount: fee,
             ads_fee_amount: orderAdsFee,
             description: `Pesanan Retur/Refund #${orderNo || rawId}`,
-            reason_detail: `Minus karena retur/refund pembeli (${parts.join(', ')})`,
+            reason_detail: `Retur/Refund pembeli — ${breakdownText}`,
             needs_action: false,
           });
         } else {
           // Minus WITHOUT refund/sales -> NEEDS TAKE ACTION!
           ordersNegativeAlertCount += 1;
-          const feeParts: string[] = [];
-          if (ongkir < 0) feeParts.push(`Ongkir ${formatIdrShort(ongkir)}`);
-          if (logistikFee < 0)
-            feeParts.push(`Biaya Logistik ${formatIdrShort(logistikFee)}`);
-          if (feeParts.length === 0 && fee < 0)
-            feeParts.push(`Total Biaya ${formatIdrShort(fee)}`);
-
           items.push({
             order_no: orderNo,
             transaction_date: payDate,
@@ -578,7 +609,7 @@ function parseTikTokIncomeReport(
             fee_amount: fee,
             ads_fee_amount: orderAdsFee,
             description: `Pesanan Minus #${orderNo || rawId}`,
-            reason_detail: `Minus ${formatIdrShort(settle)} tanpa penjualan/refund (${feeParts.join(', ') || 'penyebab tidak jelas'}) — wajib cek & ajukan banding jika paket gagal kirim/salah potong!`,
+            reason_detail: `${breakdownText} — Tanpa penjualan/refund (wajib cek gagal kirim / klaim ongkir!).`,
             needs_action: true,
           });
         }

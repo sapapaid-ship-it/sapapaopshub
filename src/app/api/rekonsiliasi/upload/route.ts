@@ -92,6 +92,11 @@ export async function POST(req: NextRequest) {
 
   // Mode preview (dry_run=1)
   if (dryRun) {
+    const alertItems = parsed.items.filter((it) => it.needs_action);
+    const totalNegativeAlertAmount = alertItems.reduce(
+      (s, it) => s + Number(it.settlement_amount || 0),
+      0
+    );
     return NextResponse.json({
       ok: true,
       dry_run: true,
@@ -113,11 +118,10 @@ export async function POST(req: NextRequest) {
         total_fee_amount: parsed.total_fee_amount,
         total_adjustment_amount: parsed.total_adjustment_amount,
         total_ads_amount: parsed.total_ads_amount,
+        total_negative_alert_amount: Math.round(totalNegativeAlertAmount),
         ads_breakdown: parsed.ads_breakdown,
       },
-      sample_alerts: parsed.items
-        .filter((it) => it.needs_action)
-        .slice(0, 20),
+      sample_alerts: alertItems.slice(0, 10),
     });
   }
 
