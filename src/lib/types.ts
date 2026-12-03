@@ -142,6 +142,7 @@ export interface ShipmentRow {
   item_summary?: string | null;
   order_note?: string | null;
   customer_name?: string | null;
+  store_name?: string | null;
   items?: ShipmentOrderItem[];
   is_pinned?: boolean;
   issue_tag?: string | null;

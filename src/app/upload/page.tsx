@@ -60,8 +60,9 @@ export default function UploadExcelPage() {
     'barang_keluar_marketplace'
   );
 
-  // Excel State
+  // Excel / PDF State
   const [fileName, setFileName] = useState<string>('');
+  const [storeName, setStoreName] = useState<string>('');
   const [detectedChannel, setDetectedChannel] = useState<Channel | 'unknown'>('unknown');
   const [overrideChannel, setOverrideChannel] = useState<Channel | 'auto'>('auto');
   const [rows, setRows] = useState<ParsedMarketplaceRow[]>([]);
@@ -125,6 +126,9 @@ export default function UploadExcelPage() {
         } else {
           setDetectedChannel(json.detectedChannel || 'unknown');
           setRows(json.rows ?? []);
+          if (!storeName && json.rows?.[0]?.store_name) {
+            setStoreName(json.rows[0].store_name);
+          }
           if (!json.rows || json.rows.length === 0) {
             setResultMsg({
               type: 'error',
@@ -188,7 +192,13 @@ export default function UploadExcelPage() {
       const res = await fetch('/api/marketplace/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows, data_type: dataType }),
+        body: JSON.stringify({
+          rows: storeName.trim()
+            ? rows.map((r) => ({ ...r, store_name: storeName.trim() }))
+            : rows,
+          data_type: dataType,
+          store_name: storeName.trim() || undefined,
+        }),
       });
       const json = await res.json();
       if (!json.ok) {
@@ -375,19 +385,33 @@ export default function UploadExcelPage() {
                 <label className="text-xs font-medium text-slate-500">
                   Paksa Channel:
                 </label>
-                <select
-                  value={overrideChannel}
-                  onChange={(e) =>
-                    applyChannelOverride(e.target.value as Channel | 'auto')
-                  }
-                  className="text-sm border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-700"
-                >
-                  <option value="auto">Deteksi Otomatis</option>
-                  <option value="shopee">Shopee</option>
-                  <option value="tiktok">TikTok Shop</option>
-                  <option value="lazada">Lazada</option>
-                  <option value="reseller">Reseller</option>
-                </select>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    list="sapapa-store-presets"
+                    value={storeName}
+                    onChange={(e) => setStoreName(e.target.value)}
+                    placeholder="Nama Toko (Auto / mis. SAPAPA, By.Fanna)"
+                    className="text-sm border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-700 w-56"
+                  />
+                  <datalist id="sapapa-store-presets">
+                    <option value="SAPAPA" />
+                    <option value="By.Fanna" />
+                    <option value="your.outwear" />
+                  </datalist>
+                  <select
+                    value={overrideChannel}
+                    onChange={(e) =>
+                      applyChannelOverride(e.target.value as Channel | 'auto')
+                    }
+                    className="text-sm border border-slate-200 rounded-xl px-3 py-1.5 bg-white text-slate-700"
+                  >
+                    <option value="auto">Deteksi Otomatis</option>
+                    <option value="shopee">Shopee</option>
+                    <option value="tiktok">TikTok Shop</option>
+                    <option value="lazada">Lazada</option>
+                    <option value="reseller">Reseller</option>
+                  </select>
+                </div>
               </div>
             </div>
 

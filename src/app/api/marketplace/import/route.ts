@@ -18,6 +18,7 @@ export interface ImportedOrderRow {
   tracking_no?: string;
   courier?: string;
   order_note?: string;
+  store_name?: string;
 }
 
 function normalizeToken(s: string): string {
@@ -108,6 +109,7 @@ export async function POST(req: NextRequest) {
   let body: {
     rows?: ImportedOrderRow[];
     data_type?: 'barang_keluar_marketplace' | 'barang_keluar_reseller' | 'barang_masuk';
+    store_name?: string;
   };
   try {
     body = await req.json();
@@ -119,6 +121,7 @@ export async function POST(req: NextRequest) {
   }
 
   const dataType = body.data_type || 'barang_keluar_marketplace';
+  const defaultStoreName = String(body.store_name || '').trim() || 'SAPAPA';
   const rows = Array.isArray(body.rows) ? body.rows : [];
   if (rows.length === 0) {
     return NextResponse.json(
@@ -361,11 +364,14 @@ export async function POST(req: NextRequest) {
       .map((p) => `${p.product_name} [${p.sku}] (x${p.qty})`)
       .join('; ');
 
+    const resolvedStoreName = String(first.store_name || defaultStoreName).trim() || 'SAPAPA';
+
     const { data: insertedOrder, error: orderErr } = await supabase
       .from('orders')
       .insert({
         order_no: orderNo,
         channel: first.channel,
+        store_name: resolvedStoreName,
         order_date: first.order_date,
         customer_name: first.customer_name || 'Customer Marketplace',
         status: first.status || 'completed',
@@ -415,6 +421,7 @@ export async function POST(req: NextRequest) {
               tracking_no: trackingNo,
               order_no: orderNo,
               channel: first.channel,
+              store_name: resolvedStoreName,
               courier: first.courier || 'Lainnya',
               scanned_by: isFromPdfLabel ? 'pdf-upload (menunggu scan)' : 'excel-import',
               delivery_status: shipmentStatus,

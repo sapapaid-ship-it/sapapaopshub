@@ -20,6 +20,7 @@ import {
   ExternalLink,
   Download,
   Calendar,
+  Store,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -38,6 +39,8 @@ interface DashboardResponse {
   date: string;
   start_date?: string;
   end_date?: string;
+  store?: string;
+  stores?: string[];
   today_packages_count?: number;
   channels: DailyReportRow[];
   low_stock: LowStockAlertRow[];
@@ -86,6 +89,7 @@ export default function DashboardPage() {
   const todayWib = getTodayDateWIB();
   const [startDate, setStartDate] = useState(todayWib);
   const [endDate, setEndDate] = useState(todayWib);
+  const [selectedStore, setSelectedStore] = useState('all');
   const [activePreset, setActivePreset] = useState<
     'today' | 'yesterday' | '7d' | 'month' | 'custom'
   >('today');
@@ -113,12 +117,17 @@ export default function DashboardPage() {
     }
   }
 
-  async function loadDashboard(sDate = startDate, eDate = endDate) {
+  async function loadDashboard(
+    sDate = startDate,
+    eDate = endDate,
+    store = selectedStore
+  ) {
     setLoading(true);
     try {
       const qs = new URLSearchParams({
         start_date: sDate,
         end_date: eDate,
+        store,
       }).toString();
       const res = await fetch(`/api/dashboard?${qs}`, { cache: 'no-store' });
       const json = await res.json();
@@ -149,11 +158,11 @@ export default function DashboardPage() {
     setActivePreset(preset);
     setStartDate(s);
     setEndDate(e);
-    loadDashboard(s, e);
+    loadDashboard(s, e, selectedStore);
   }
 
   useEffect(() => {
-    loadDashboard(todayWib, todayWib);
+    loadDashboard(todayWib, todayWib, 'all');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -195,7 +204,7 @@ export default function DashboardPage() {
             </span>
           )}
           <button
-            onClick={() => loadDashboard(startDate, endDate)}
+            onClick={() => loadDashboard(startDate, endDate, selectedStore)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -265,6 +274,27 @@ export default function DashboardPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 bg-slate-50">
+            <Store className="w-3.5 h-3.5 text-slate-500" />
+            <select
+              value={selectedStore}
+              onChange={(e) => {
+                const st = e.target.value;
+                setSelectedStore(st);
+                loadDashboard(startDate, endDate, st);
+              }}
+              className="text-xs font-semibold bg-transparent text-slate-800 focus:outline-none"
+            >
+              <option value="all">Semua Toko</option>
+              {(data?.stores ?? ['SAPAPA', 'By.Fanna', 'your.outwear']).map(
+                (st) => (
+                  <option key={st} value={st}>
+                    Toko: {st}
+                  </option>
+                )
+              )}
+            </select>
+          </div>
           <input
             type="date"
             value={startDate}
@@ -274,7 +304,7 @@ export default function DashboardPage() {
               setStartDate(val);
               const nextEnd = val > endDate ? val : endDate;
               setEndDate(nextEnd);
-              if (val) loadDashboard(val, nextEnd);
+              if (val) loadDashboard(val, nextEnd, selectedStore);
             }}
             className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
           />
@@ -288,7 +318,7 @@ export default function DashboardPage() {
               setEndDate(val);
               const nextStart = val < startDate ? val : startDate;
               setStartDate(nextStart);
-              if (val) loadDashboard(nextStart, val);
+              if (val) loadDashboard(nextStart, val, selectedStore);
             }}
             className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
           />

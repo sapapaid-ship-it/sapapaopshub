@@ -1685,8 +1685,13 @@ export default function ResiPage() {
                         <td className="px-4 py-3">
                           <div className="uppercase text-[11px] font-bold text-indigo-600">
                             {s.channel}
+                            {s.store_name && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700 normal-case font-semibold text-[10px]">
+                                {s.store_name}
+                              </span>
+                            )}
                           </div>
-                          <div className="text-xs font-medium text-slate-700">
+                          <div className="text-xs font-medium text-slate-700 mt-0.5">
                             {s.courier}
                           </div>
                         </td>

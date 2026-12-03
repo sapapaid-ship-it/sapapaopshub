@@ -17,6 +17,7 @@ export interface ParsedMarketplaceRow {
   tracking_no?: string;
   courier?: string;
   order_note?: string;
+  store_name?: string;
 }
 
 function normalizeCourier(raw: unknown): string {

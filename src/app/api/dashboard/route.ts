@@ -17,6 +17,8 @@ function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
 }
 
+const DEFAULT_STORES = ['SAPAPA', 'By.Fanna', 'your.outwear'];
+
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
   if (auth.errorResponse) return auth.errorResponse;
@@ -27,6 +29,7 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const startParam = searchParams.get('start_date') || searchParams.get('date');
   const endParam = searchParams.get('end_date') || startParam;
+  const storeFilter = (searchParams.get('store') || 'all').trim();
 
   let startDate = isValidDateStr(startParam) ? startParam : today;
   let endDate = isValidDateStr(endParam) ? endParam : startDate;
@@ -56,6 +59,8 @@ export async function GET(req: NextRequest) {
       date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
       start_date: startDate,
       end_date: endDate,
+      store: storeFilter,
+      stores: DEFAULT_STORES,
       today_packages_count: totalPackages,
       channels: isOwner ? DEMO_DAILY_REPORT : [],
       low_stock: lowStockSanitized,
@@ -67,25 +72,57 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // Konversi rentang tanggal WIB ke rentang TIMESTAMPTZ untuk tabel shipments
   const startIsoWib = `${startDate}T00:00:00+07:00`;
   const endIsoWib = `${endDate}T23:59:59.999+07:00`;
+  const hasStoreFilter = storeFilter !== '' && storeFilter !== 'all';
+
+  // Query orders langsung agar bisa difilter per store_name dengan akurat
+  let ordersPeriodQuery = supabase
+    .from('orders')
+    .select(
+      'channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, order_items(qty)'
+    )
+    .neq('status', 'cancelled')
+    .gte('order_date', startDate)
+    .lte('order_date', endDate)
+    .limit(5000);
+  if (hasStoreFilter) {
+    ordersPeriodQuery = ordersPeriodQuery.eq('store_name', storeFilter);
+  }
+
+  let shipRangeQuery = supabase
+    .from('shipments')
+    .select('courier, store_name')
+    .gte('shipped_at', startIsoWib)
+    .lte('shipped_at', endIsoWib)
+    .limit(5000);
+  if (hasStoreFilter) {
+    shipRangeQuery = shipRangeQuery.eq('store_name', storeFilter);
+  }
+
+  let adsPeriodQuery = supabase
+    .from('ad_spends')
+    .select('spend_amount, store_name')
+    .gte('ad_date', startDate)
+    .lte('ad_date', endDate);
+  if (hasStoreFilter) {
+    adsPeriodQuery = adsPeriodQuery.eq('store_name', storeFilter);
+  }
 
   const [
-    reportRes,
+    ordersPeriodRes,
     lowStockRes,
     returnsRes,
     cashflowRes,
     resiBaseRes,
     shipRangeRes,
-    profitPeriodRes,
+    adsPeriodRes,
+    hostsPeriodRes,
     profitMonthRes,
+    orderStoresRes,
+    shipStoresRes,
   ] = await Promise.all([
-    supabase
-      .from('v_daily_wa_report')
-      .select('*')
-      .gte('report_date', startDate)
-      .lte('report_date', endDate),
+    ordersPeriodQuery,
     supabase.from('v_low_stock_alerts').select('*').limit(20),
     supabase
       .from('returns')
@@ -100,35 +137,47 @@ export async function GET(req: NextRequest) {
       .order('created_at', { ascending: false })
       .limit(5),
     supabase.from('v_resi_summary').select('*').maybeSingle(),
+    shipRangeQuery,
+    adsPeriodQuery,
     supabase
-      .from('shipments')
-      .select('courier')
-      .gte('shipped_at', startIsoWib)
-      .lte('shipped_at', endIsoWib)
-      .limit(2000),
-    supabase
-      .from('v_daily_profit_summary')
-      .select('*')
-      .gte('report_date', startDate)
-      .lte('report_date', endDate),
+      .from('hosts_affiliates')
+      .select('base_fee, commission_amount')
+      .gte('session_date', startDate)
+      .lte('session_date', endDate),
     supabase
       .from('v_daily_profit_summary')
       .select('*')
       .gte('report_date', `${monthPrefix}-01`)
       .lte('report_date', `${monthPrefix}-31`),
+    supabase.from('orders').select('store_name').limit(2000),
+    supabase.from('shipments').select('store_name').limit(2000),
   ]);
 
-  if (reportRes.error) {
+  if (ordersPeriodRes.error) {
     return NextResponse.json(
-      { ok: false, error: reportRes.error.message },
+      { ok: false, error: ordersPeriodRes.error.message },
       { status: 500 }
     );
   }
 
-  // Agregasi per channel untuk rentang tanggal terpilih
+  // Kumpulkan daftar unik nama toko
+  const storeSet = new Set<string>(DEFAULT_STORES);
+  for (const r of (orderStoresRes.data ?? []) as Array<{ store_name?: string }>) {
+    if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
+  }
+  for (const r of (shipStoresRes.data ?? []) as Array<{ store_name?: string }>) {
+    if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
+  }
+  const storesList = Array.from(storeSet).sort();
+
+  // Agregasi per channel untuk rentang tanggal & toko terpilih
   const channelMap = new Map<Channel, DailyReportRow>();
-  for (const row of (reportRes.data ?? []) as DailyReportRow[]) {
-    const ch = row.channel;
+  let periodOmzetKotor = 0;
+  let periodAdminFee = 0;
+  let periodTotalHpp = 0;
+
+  for (const ord of (ordersPeriodRes.data ?? []) as Array<Record<string, unknown>>) {
+    const ch = String(ord.channel || 'shopee') as Channel;
     const prev = channelMap.get(ch) ?? {
       report_date: startDate === endDate ? startDate : `${startDate}..${endDate}`,
       channel: ch,
@@ -140,59 +189,86 @@ export async function GET(req: NextRequest) {
       total_hpp: 0,
       estimasi_profit: 0,
     };
-    prev.total_order += Number(row.total_order || 0);
-    prev.total_pcs += Number(row.total_pcs || 0);
-    prev.omzet_kotor += Number(row.omzet_kotor || 0);
-    prev.potongan_admin += Number(row.potongan_admin || 0);
-    prev.dana_bersih += Number(row.dana_bersih || 0);
-    prev.total_hpp += Number(row.total_hpp || 0);
-    prev.estimasi_profit += Number(row.estimasi_profit || 0);
+
+    const items = Array.isArray(ord.order_items)
+      ? (ord.order_items as Array<{ qty?: number }>)
+      : [];
+    const orderPcs = items.reduce((s, it) => s + Number(it.qty || 0), 0);
+
+    const gross = Number(ord.gross_amount || 0);
+    const admin = Number(ord.admin_fee || 0);
+    const net = Number(ord.net_amount || 0);
+    const hpp = Number(ord.total_hpp || 0);
+    const estProfit = Number(ord.estimated_profit ?? net - hpp);
+
+    prev.total_order += 1;
+    prev.total_pcs += orderPcs;
+    prev.omzet_kotor += gross;
+    prev.potongan_admin += admin;
+    prev.dana_bersih += net;
+    prev.total_hpp += hpp;
+    prev.estimasi_profit += estProfit;
     channelMap.set(ch, prev);
+
+    periodOmzetKotor += gross;
+    periodAdminFee += admin;
+    periodTotalHpp += hpp;
   }
+
   const aggregatedChannels = Array.from(channelMap.values());
 
-  const reduceProfit = (
-    rows: DailyProfitSummary[],
-    label: string
-  ): DailyProfitSummary => {
-    const sum = rows.reduce(
-      (acc, r) => {
-        acc.omzet_kotor += Number(r.omzet_kotor || 0);
-        acc.biaya_marketplace += Number(r.biaya_marketplace || 0);
-        acc.total_hpp += Number(r.total_hpp || 0);
-        acc.total_ads += Number(r.total_ads || 0);
-        acc.biaya_host += Number(r.biaya_host || 0);
-        acc.profit_bersih_real += Number(r.profit_bersih_real || 0);
-        return acc;
-      },
-      {
-        report_date: label,
-        omzet_kotor: 0,
-        biaya_marketplace: 0,
-        total_hpp: 0,
-        total_ads: 0,
-        biaya_host: 0,
-        profit_bersih_real: 0,
-        roas: 0,
-      } as DailyProfitSummary
-    );
-    sum.roas =
-      sum.total_ads > 0
-        ? Number((sum.omzet_kotor / sum.total_ads).toFixed(2))
-        : 0;
-    return sum;
+  const totalAdsPeriod = ((adsPeriodRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+    (s, a) => s + Number(a.spend_amount || 0),
+    0
+  );
+  const totalHostPeriod = hasStoreFilter
+    ? 0
+    : ((hostsPeriodRes.data ?? []) as Array<{ base_fee?: number; commission_amount?: number }>).reduce(
+        (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
+        0
+      );
+
+  const profitPeriod: DailyProfitSummary = {
+    report_date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
+    omzet_kotor: periodOmzetKotor,
+    biaya_marketplace: periodAdminFee,
+    total_hpp: periodTotalHpp,
+    total_ads: totalAdsPeriod,
+    biaya_host: totalHostPeriod,
+    profit_bersih_real:
+      periodOmzetKotor - periodAdminFee - periodTotalHpp - totalAdsPeriod - totalHostPeriod,
+    roas:
+      totalAdsPeriod > 0
+        ? Number((periodOmzetKotor / totalAdsPeriod).toFixed(2))
+        : 0,
   };
 
-  const profitPeriod = reduceProfit(
-    (profitPeriodRes.data ?? []) as DailyProfitSummary[],
-    startDate === endDate ? startDate : `${startDate} s/d ${endDate}`
+  const profitMonth = ((profitMonthRes.data ?? []) as DailyProfitSummary[]).reduce(
+    (acc, r) => {
+      acc.omzet_kotor += Number(r.omzet_kotor || 0);
+      acc.biaya_marketplace += Number(r.biaya_marketplace || 0);
+      acc.total_hpp += Number(r.total_hpp || 0);
+      acc.total_ads += Number(r.total_ads || 0);
+      acc.biaya_host += Number(r.biaya_host || 0);
+      acc.profit_bersih_real += Number(r.profit_bersih_real || 0);
+      return acc;
+    },
+    {
+      report_date: monthPrefix,
+      omzet_kotor: 0,
+      biaya_marketplace: 0,
+      total_hpp: 0,
+      total_ads: 0,
+      biaya_host: 0,
+      profit_bersih_real: 0,
+      roas: 0,
+    } as DailyProfitSummary
   );
-  const profitMonth = reduceProfit(
-    (profitMonthRes.data ?? []) as DailyProfitSummary[],
-    monthPrefix
-  );
+  profitMonth.roas =
+    profitMonth.total_ads > 0
+      ? Number((profitMonth.omzet_kotor / profitMonth.total_ads).toFixed(2))
+      : 0;
 
-  // Hitung resi terkirim pada rentang tanggal terpilih
   const perKurir: Record<string, number> = {};
   for (const s of (shipRangeRes.data ?? []) as Array<{ courier?: string }>) {
     const c = s.courier || 'Lainnya';
@@ -222,6 +298,8 @@ export async function GET(req: NextRequest) {
     date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
     start_date: startDate,
     end_date: endDate,
+    store: storeFilter,
+    stores: storesList,
     today_packages_count: todayPackagesCount,
     channels: isOwner ? aggregatedChannels : [],
     low_stock: lowStockRows,

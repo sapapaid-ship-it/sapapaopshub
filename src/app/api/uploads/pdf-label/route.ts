@@ -60,8 +60,30 @@ function buildCatalogSku(sellerSku: string, variation: string): string {
   return cleanSeller || cleanVar || 'UNKNOWN';
 }
 
+function extractStoreName(pageText: string, fallback = 'SAPAPA'): string {
+  const flat = pageText.replace(/\r/g, '\n');
+  // Shopee Picking List: "Username: your.outwear"
+  const userMatch = flat.match(/Username\s*[:：]\s*([A-Za-z0-9._\-\s]{2,35})/i);
+  if (userMatch) return userMatch[1].trim();
+
+  // Label TikTok / Shopee: "Pengirim : SAPAPA" atau "Pengirim: By.Fanna" atau "Sender SAPAPA"
+  const senderMatch =
+    flat.match(/(?:Pengirim|Sender)\s*[:：]?\s*([A-Za-z0-9._\-][A-Za-z0-9._\-\s]{1,30})/i);
+  if (senderMatch) {
+    const cleaned = senderMatch[1]
+      .replace(/\(\+62\).*$/i, '')
+      .replace(/\b(?:JAWA|DKI|BANTEN|KAB\.|KOTA)\b.*$/i, '')
+      .trim();
+    if (cleaned && cleaned.length >= 2 && !/^62\d+/.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return fallback;
+}
+
 function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
   const flat = pageText.replace(/\r/g, '\n');
+  const storeName = extractStoreName(flat, 'SAPAPA');
 
   // Tracking number (JY..., GTL..., 0069..., SPXID..., JP..., JX..., NLID...)
   const trackMatch =
@@ -154,12 +176,14 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
     net_amount: 0,
     tracking_no: trackingNo || undefined,
     courier,
+    store_name: storeName,
     order_note: isCod ? 'COD (Label PDF TikTok Shop)' : 'Non-COD (Label PDF TikTok Shop)',
   }));
 }
 
 function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
   const flat = pageText.replace(/\r/g, '\n');
+  const storeName = extractStoreName(flat, 'By.Fanna');
   const batasMatch = flat.match(/Batas\s*Kirim\s*[:：]?\s*(\d{2})[-/](\d{2})[-/](\d{4})/i);
   const orderDate = batasMatch
     ? `${batasMatch[3]}-${batasMatch[2]}-${batasMatch[1]}`
@@ -218,6 +242,7 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
       net_amount: 0,
       tracking_no: trackingNo || undefined,
       courier,
+      store_name: storeName,
       order_note: buyerNote ? `${buyerNote} | ${defaultNote}` : defaultNote,
     });
   }
