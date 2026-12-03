@@ -116,6 +116,12 @@ export interface InventoryMovementRow {
   created_at: string;
 }
 
+export interface ShipmentOrderItem {
+  sku: string;
+  product_name: string;
+  qty: number;
+}
+
 export interface ShipmentRow {
   id: string;
   tracking_no: string;
@@ -128,6 +134,10 @@ export interface ShipmentRow {
   courier_last_status?: string | null;
   courier_last_location?: string | null;
   courier_last_checked_at?: string | null;
+  item_summary?: string | null;
+  order_note?: string | null;
+  customer_name?: string | null;
+  items?: ShipmentOrderItem[];
   notes: string | null;
   created_at: string;
 }

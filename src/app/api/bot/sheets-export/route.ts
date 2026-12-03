@@ -55,7 +55,7 @@ export async function GET(req: NextRequest) {
     supabase
       .from('shipments')
       .select(
-        'shipped_at, tracking_no, order_no, channel, courier, delivery_status, courier_last_status, courier_last_location, scanned_by'
+        'shipped_at, tracking_no, order_no, channel, courier, item_summary, order_note, delivery_status, courier_last_status, courier_last_location, scanned_by'
       )
       .order('shipped_at', { ascending: false })
       .limit(2000),
@@ -203,9 +203,11 @@ export async function GET(req: NextRequest) {
         [
           'Waktu Scan',
           'No. Resi',
-          'No. Order',
+          'ID Pesanan',
           'Channel',
           'Ekspedisi',
+          'Nama Barang',
+          'Catatan Pesanan',
           'Status Kirim',
           'Status Kurir Terakhir',
           'Lokasi Terakhir',
@@ -217,6 +219,8 @@ export async function GET(req: NextRequest) {
           s.order_no ?? '-',
           s.channel,
           s.courier,
+          s.item_summary ?? '',
+          s.order_note ?? '',
           s.delivery_status,
           s.courier_last_status ?? '',
           s.courier_last_location ?? '',

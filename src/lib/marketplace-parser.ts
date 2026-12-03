@@ -16,6 +16,7 @@ export interface ParsedMarketplaceRow {
   net_amount: number;
   tracking_no?: string;
   courier?: string;
+  order_note?: string;
 }
 
 function normalizeCourier(raw: unknown): string {
@@ -349,6 +350,18 @@ export function parseMarketplaceFile(
       'Kurir',
       'Ekspedisi',
     ]);
+    const noteRaw = pickCol(raw, [
+      'Catatan dari Pembeli',
+      'Catatan Pembeli',
+      'Pesan dari Pembeli',
+      'Buyer Message',
+      'Buyer Note',
+      'Seller Note',
+      'Order Note',
+      'Catatan Pesanan',
+      'Catatan',
+      'Note',
+    ]);
 
     const statusStr = String(statusRaw ?? 'completed').toLowerCase();
     if (statusStr.includes('batal') || statusStr.includes('cancel')) {
@@ -377,6 +390,7 @@ export function parseMarketplaceFile(
       net_amount: netAmount,
       tracking_no: String(trackingRaw ?? '').trim() || undefined,
       courier: trackingRaw ? normalizeCourier(courierRaw) : undefined,
+      order_note: String(noteRaw ?? '').trim() || undefined,
     });
   }
 

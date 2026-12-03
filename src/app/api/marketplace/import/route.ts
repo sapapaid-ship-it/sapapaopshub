@@ -17,6 +17,7 @@ export interface ImportedOrderRow {
   net_amount: number;
   tracking_no?: string;
   courier?: string;
+  order_note?: string;
 }
 
 function normalizeToken(s: string): string {
@@ -336,6 +337,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const combinedOrderNote = Array.from(
+      new Set(
+        items
+          .map((i) => String(i.order_note || '').trim())
+          .filter(Boolean)
+      )
+    ).join(' | ');
+
+    const itemSummaryText = itemPayloads
+      .map((p) => `${p.product_name} [${p.sku}] (x${p.qty})`)
+      .join('; ');
+
     const { data: insertedOrder, error: orderErr } = await supabase
       .from('orders')
       .insert({
@@ -348,7 +361,7 @@ export async function POST(req: NextRequest) {
         admin_fee: adminFee,
         net_amount: netAmount,
         total_hpp: totalHpp,
-        notes: `Imported from ${first.channel.toUpperCase()} Excel`,
+        notes: combinedOrderNote || `Imported from ${first.channel.toUpperCase()} Excel`,
       })
       .select('id')
       .single();
@@ -371,7 +384,7 @@ export async function POST(req: NextRequest) {
       stockDeductedItems += movementPayloads.length;
     }
 
-    // Otomatis simpan nomor resi terkirim jika ada di file Excel
+    // Otomatis simpan nomor resi terkirim + rincian barang & catatan pesanan jika ada di file Excel
     if (first.tracking_no) {
       const trackingNo = String(first.tracking_no).trim().toUpperCase();
       if (trackingNo) {
@@ -385,8 +398,10 @@ export async function POST(req: NextRequest) {
               courier: first.courier || 'Lainnya',
               scanned_by: 'excel-import',
               delivery_status: 'shipped',
+              item_summary: itemSummaryText || null,
+              order_note: combinedOrderNote || null,
             },
-            { onConflict: 'tracking_no', ignoreDuplicates: true }
+            { onConflict: 'tracking_no' }
           );
       }
     }

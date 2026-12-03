@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import {
   ScanBarcode,
   PackageCheck,
@@ -14,6 +15,9 @@ import {
   RefreshCw,
   Layers,
   Zap,
+  Download,
+  Pencil,
+  X,
 } from 'lucide-react';
 import { formatTanggalID } from '@/lib/format';
 import {
@@ -86,6 +90,9 @@ export default function ResiPage() {
   const scanInputRef = useRef<HTMLInputElement>(null);
   const [scanMode, setScanMode] = useState<'rapid' | 'bulk'>('rapid');
   const [scanTracking, setScanTracking] = useState('');
+  const [scanOrderNo, setScanOrderNo] = useState('');
+  const [scanItemSummary, setScanItemSummary] = useState('');
+  const [scanOrderNote, setScanOrderNote] = useState('');
   const [bulkText, setBulkText] = useState('');
   const [scanChannel, setScanChannel] = useState<Channel>('shopee');
   const [overrideCourier, setOverrideCourier] = useState<string>('auto');
@@ -93,6 +100,13 @@ export default function ResiPage() {
   const [scanLogs, setScanLogs] = useState<ScanLogItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
+
+  // Edit Rincian Pesanan per Resi
+  const [editingShipment, setEditingShipment] = useState<ShipmentRow | null>(null);
+  const [editOrderNo, setEditOrderNo] = useState('');
+  const [editItemSummary, setEditItemSummary] = useState('');
+  const [editOrderNote, setEditOrderNote] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // Filter Resi Terkirim
   const [filterDate, setFilterDate] = useState('');
@@ -160,7 +174,15 @@ export default function ResiPage() {
     }
   }, [tab, scanMode, canWriteResi]);
 
-  async function processRapidBatch(trackingNos: string[]) {
+  async function processRapidBatch(
+    trackingNos: string[],
+    structuredEntries?: Array<{
+      tracking_no: string;
+      order_no?: string;
+      item_summary?: string;
+      order_note?: string;
+    }>
+  ) {
     if (trackingNos.length === 0) return;
     setFeedback(null);
 
@@ -295,6 +317,7 @@ export default function ResiPage() {
       body: JSON.stringify({
         action: 'rapid_scan',
         tracking_nos: trackingNos,
+        entries: structuredEntries,
         channel: scanChannel,
         courier: overrideCourier,
         scanned_by: scannedBy,
@@ -355,36 +378,155 @@ export default function ResiPage() {
     e.preventDefault();
     const tn = scanTracking.trim();
     if (!tn) return;
+    const entry = {
+      tracking_no: tn.toUpperCase(),
+      order_no: scanOrderNo.trim() || undefined,
+      item_summary: scanItemSummary.trim() || undefined,
+      order_note: scanOrderNote.trim() || undefined,
+    };
     setScanTracking('');
-    await processRapidBatch([tn]);
+    setScanOrderNo('');
+    setScanItemSummary('');
+    setScanOrderNote('');
+    await processRapidBatch([entry.tracking_no], [entry]);
     scanInputRef.current?.focus();
   }
 
   async function handleBulkSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const lines = Array.from(
-      new Set(
-        bulkText
-          .split(/[\r\n,;]+/)
-          .map((l) => l.trim().toUpperCase())
-          .filter(Boolean)
-      )
-    );
-    if (lines.length === 0) return;
-    if (lines.length > 1000) {
+    const rawLines = bulkText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const structured: Array<{
+      tracking_no: string;
+      order_no?: string;
+      item_summary?: string;
+      order_note?: string;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const line of rawLines) {
+      // Dukung format tabel (Tab / Pipe): RESI | ID PESANAN | NAMA BARANG | CATATAN
+      if (line.includes('\t') || line.includes('|')) {
+        const cols = line.split(/\t|\|/).map((c) => c.trim());
+        const tn = (cols[0] || '').toUpperCase();
+        if (!tn || seen.has(tn)) continue;
+        seen.add(tn);
+        structured.push({
+          tracking_no: tn,
+          order_no: cols[1] || undefined,
+          item_summary: cols[2] || undefined,
+          order_note: cols[3] || undefined,
+        });
+      } else {
+        for (const part of line.split(/[,;]+/)) {
+          const tn = part.trim().toUpperCase();
+          if (!tn || seen.has(tn)) continue;
+          seen.add(tn);
+          structured.push({ tracking_no: tn });
+        }
+      }
+    }
+
+    if (structured.length === 0) return;
+    if (structured.length > 1000) {
       setFeedback({
         type: 'error',
-        text: `Maksimal 1.000 resi per sekali simpan (saat ini ${lines.length} resi unik).`,
+        text: `Maksimal 1.000 resi per sekali simpan (saat ini ${structured.length} resi unik).`,
       });
       return;
     }
     setBulkSubmitting(true);
     try {
-      await processRapidBatch(lines);
+      await processRapidBatch(
+        structured.map((s) => s.tracking_no),
+        structured
+      );
       setBulkText('');
     } finally {
       setBulkSubmitting(false);
     }
+  }
+
+  function openEditShipment(s: ShipmentRow) {
+    setEditingShipment(s);
+    setEditOrderNo(s.order_no || '');
+    setEditItemSummary(s.item_summary || '');
+    setEditOrderNote(s.order_note || '');
+  }
+
+  async function handleSaveShipmentEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingShipment) return;
+    setSavingEdit(true);
+    setFeedback(null);
+    try {
+      if (isDemo) {
+        setShipments((prev) =>
+          prev.map((s) =>
+            s.id === editingShipment.id
+              ? {
+                  ...s,
+                  order_no: editOrderNo.trim() || null,
+                  item_summary: editItemSummary.trim() || null,
+                  order_note: editOrderNote.trim() || null,
+                }
+              : s
+          )
+        );
+        setFeedback({
+          type: 'success',
+          text: `Mode Demo: Rincian resi ${editingShipment.tracking_no} diperbarui.`,
+        });
+        setEditingShipment(null);
+        return;
+      }
+
+      const res = await fetch('/api/resi', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shipment_id: editingShipment.id,
+          order_no: editOrderNo,
+          item_summary: editItemSummary,
+          order_note: editOrderNote,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setEditingShipment(null);
+        loadResi();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan rincian resi.' });
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  function handleExportShipmentsExcel() {
+    const rows = filteredShipments.map((s) => ({
+      'No. Resi': s.tracking_no,
+      'ID Pesanan': s.order_no || '-',
+      'Nama Barang': s.item_summary || '-',
+      'Catatan Pesanan': s.order_note || '-',
+      Channel: s.channel.toUpperCase(),
+      Ekspedisi: s.courier,
+      'Status Kirim': s.delivery_status,
+      'Status Kurir Terakhir': s.courier_last_status || '-',
+      'Admin Packing': s.scanned_by || '-',
+      'Waktu Scan': formatTanggalID(s.shipped_at),
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Rincian Pesanan per Resi');
+    XLSX.writeFile(
+      wb,
+      `SAPAPA-Rincian-Pesanan-Resi-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
   }
 
   async function handleSyncTracking() {
@@ -546,7 +688,9 @@ export default function ResiPage() {
       const q = searchShipment.toLowerCase();
       return (
         s.tracking_no.toLowerCase().includes(q) ||
-        (s.order_no ?? '').toLowerCase().includes(q)
+        (s.order_no ?? '').toLowerCase().includes(q) ||
+        (s.item_summary ?? '').toLowerCase().includes(q) ||
+        (s.order_note ?? '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -746,6 +890,26 @@ export default function ResiPage() {
                         Scan / Simpan
                       </button>
                     </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        value={scanOrderNo}
+                        onChange={(e) => setScanOrderNo(e.target.value)}
+                        placeholder="ID Pesanan (opsional)"
+                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                      />
+                      <input
+                        value={scanItemSummary}
+                        onChange={(e) => setScanItemSummary(e.target.value)}
+                        placeholder="Nama Barang / SKU & Qty (opsional)"
+                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                      />
+                      <input
+                        value={scanOrderNote}
+                        onChange={(e) => setScanOrderNote(e.target.value)}
+                        placeholder="Catatan Pesanan / Pembeli (opsional)"
+                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                      />
+                    </div>
                     <div className="flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
                       <div>
                         Deteksi Kurir:{' '}
@@ -766,9 +930,9 @@ export default function ResiPage() {
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={
-                        'Tempel hingga 1.000 nomor resi (1 resi per baris), contoh:\nSPXID069812345009\nJP9988776655\nNLID0011223344'
+                        'Tempel hingga 1.000 resi (1 per baris), atau paste langsung dari Excel:\nNO_RESI [Tab/|] ID_PESANAN [Tab/|] NAMA_BARANG [Tab/|] CATATAN\nContoh:\nSPXID069812345009 | 261203ABCD01 | Barton Cream L/XL (x1) | Packing bubble wrap'
                       }
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <div className="flex items-center justify-between">
                       <span className="text-xs text-slate-500">
@@ -852,20 +1016,25 @@ export default function ResiPage() {
             </div>
           )}
 
-          {/* Filter & Tabel Resi Terkirim */}
+          {/* Filter & Tabel Resi Terkirim + Rincian Catatan Pesanan */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <h3 className="text-base font-bold text-slate-900">
-                Daftar Resi Terkirim ({filteredShipments.length})
-              </h3>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Rincian Catatan Pesanan per Resi ({filteredShipments.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Menampilkan No. Resi, ID Pesanan, Nama Barang, dan Catatan Pesanan (otomatis dari Upload Excel maupun input manual).
+                </p>
+              </div>
               <div className="flex flex-wrap gap-2">
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     value={searchShipment}
                     onChange={(e) => setSearchShipment(e.target.value)}
-                    placeholder="Cari no. resi / order..."
-                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-48"
+                    placeholder="Cari resi / ID pesanan / barang / catatan..."
+                    className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-60"
                   />
                 </div>
                 <input
@@ -897,6 +1066,15 @@ export default function ResiPage() {
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={handleExportShipmentsExcel}
+                  disabled={filteredShipments.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Excel
+                </button>
               </div>
             </div>
 
@@ -904,19 +1082,20 @@ export default function ResiPage() {
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
                   <tr>
-                    <th className="px-4 py-3">No. Resi &amp; Order</th>
-                    <th className="px-4 py-3">Channel</th>
-                    <th className="px-4 py-3">Ekspedisi</th>
-                    <th className="px-4 py-3">Status Terakhir Kurir</th>
+                    <th className="px-4 py-3">No. Resi &amp; ID Pesanan</th>
+                    <th className="px-4 py-3">Nama Barang</th>
+                    <th className="px-4 py-3">Catatan Pesanan</th>
+                    <th className="px-4 py-3">Channel &amp; Ekspedisi</th>
+                    <th className="px-4 py-3">Status Kurir</th>
                     <th className="px-4 py-3">Waktu Scan</th>
-                    <th className="px-4 py-3 text-right">Lacak</th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredShipments.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={6}
+                        colSpan={7}
                         className="px-4 py-8 text-center text-slate-500"
                       >
                         Belum ada data resi sesuai filter.
@@ -924,19 +1103,43 @@ export default function ResiPage() {
                     </tr>
                   ) : (
                     filteredShipments.map((s) => (
-                      <tr key={s.id} className="hover:bg-slate-50">
+                      <tr key={s.id} className="hover:bg-slate-50 align-top">
                         <td className="px-4 py-3">
                           <div className="font-mono text-xs font-bold text-slate-900">
                             {s.tracking_no}
                           </div>
-                          <div className="text-xs text-slate-500">
-                            {s.order_no || '-'}
+                          <div className="text-xs text-indigo-700 font-medium mt-0.5">
+                            ID: {s.order_no || '-'}
                           </div>
                         </td>
-                        <td className="px-4 py-3 uppercase text-xs font-semibold text-indigo-600">
-                          {s.channel}
+                        <td className="px-4 py-3 max-w-xs">
+                          {s.item_summary ? (
+                            <div className="text-xs text-slate-800 font-medium leading-relaxed">
+                              {s.item_summary}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400 italic">
+                              Belum ada rincian barang
+                            </span>
+                          )}
                         </td>
-                        <td className="px-4 py-3 font-medium">{s.courier}</td>
+                        <td className="px-4 py-3 max-w-xs">
+                          {s.order_note ? (
+                            <div className="inline-block px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+                              {s.order_note}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">-</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="uppercase text-[11px] font-bold text-indigo-600">
+                            {s.channel}
+                          </div>
+                          <div className="text-xs font-medium text-slate-700">
+                            {s.courier}
+                          </div>
+                        </td>
                         <td className="px-4 py-3">
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-100 text-sky-700">
                             {s.delivery_status}
@@ -950,19 +1153,30 @@ export default function ResiPage() {
                             </div>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-xs text-slate-500">
+                        <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
                           {formatTanggalID(s.shipped_at)}
                         </td>
-                        <td className="px-4 py-3 text-right">
-                          <a
-                            href={getCourierTrackingUrl(s.courier, s.tracking_no)}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
-                          >
-                            Lacak
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditShipment(s)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
+                              title="Edit ID Pesanan, Nama Barang & Catatan"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Catatan
+                            </button>
+                            <a
+                              href={getCourierTrackingUrl(s.courier, s.tracking_no)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                            >
+                              Lacak
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -971,6 +1185,89 @@ export default function ResiPage() {
               </table>
             </div>
           </div>
+
+          {/* Modal Edit Rincian Pesanan per Resi */}
+          {editingShipment && (
+            <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+              <form
+                onSubmit={handleSaveShipmentEdit}
+                className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-lg p-5 space-y-4"
+              >
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      Edit Rincian Pesanan per Resi
+                    </h3>
+                    <p className="text-xs font-mono text-indigo-600">
+                      {editingShipment.tracking_no} ({editingShipment.courier})
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditingShipment(null)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      ID Pesanan / No. Order
+                    </label>
+                    <input
+                      value={editOrderNo}
+                      onChange={(e) => setEditOrderNo(e.target.value)}
+                      placeholder="Contoh: 261203ABCD9011"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Nama Barang / Rincian SKU &amp; Qty
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editItemSummary}
+                      onChange={(e) => setEditItemSummary(e.target.value)}
+                      placeholder="Contoh: Barton- L/XL -Cream (x1); Pixel- L -Hitam (x2)"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Catatan Pesanan / Pembeli
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={editOrderNote}
+                      onChange={(e) => setEditOrderNote(e.target.value)}
+                      placeholder="Contoh: Minta warna sesuai pesanan, jangan kirim random, tambah bubble wrap..."
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingShipment(null)}
+                    className="px-4 py-2 rounded-xl text-sm font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingEdit}
+                    className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
+                  >
+                    {savingEdit ? 'Menyimpan...' : 'Simpan Rincian'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
         </div>
       )}
 

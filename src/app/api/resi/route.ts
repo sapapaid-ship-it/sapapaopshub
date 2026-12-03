@@ -31,7 +31,7 @@ export async function GET() {
       .from('shipments')
       .select('*')
       .order('shipped_at', { ascending: false })
-      .limit(100),
+      .limit(500),
     supabase
       .from('returns')
       .select('*')
@@ -47,10 +47,80 @@ export async function GET() {
     );
   }
 
+  const rawShipments = (shipRes.data ?? []) as Array<Record<string, unknown>>;
+
+  // Enrich shipments dengan data orders + order_items berdasarkan order_no
+  const orderNos = Array.from(
+    new Set(
+      rawShipments
+        .map((s) => String(s.order_no || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const orderInfoMap = new Map<
+    string,
+    {
+      customer_name: string | null;
+      notes: string | null;
+      items: Array<{ sku: string; product_name: string; qty: number }>;
+    }
+  >();
+
+  for (let i = 0; i < orderNos.length; i += 200) {
+    const chunk = orderNos.slice(i, i + 200);
+    const { data: ordRows } = await supabase
+      .from('orders')
+      .select('order_no, customer_name, notes, order_items(sku, product_name, qty)')
+      .in('order_no', chunk);
+
+    for (const o of (ordRows ?? []) as Array<Record<string, unknown>>) {
+      const key = String(o.order_no || '').trim();
+      const rawItems = Array.isArray(o.order_items)
+        ? (o.order_items as Array<Record<string, unknown>>).map((it) => ({
+            sku: String(it.sku || '-'),
+            product_name: String(it.product_name || '-'),
+            qty: Number(it.qty || 1),
+          }))
+        : [];
+      orderInfoMap.set(key, {
+        customer_name: o.customer_name ? String(o.customer_name) : null,
+        notes: o.notes ? String(o.notes) : null,
+        items: rawItems,
+      });
+    }
+  }
+
+  const enrichedShipments = rawShipments.map((s) => {
+    const ordKey = String(s.order_no || '').trim();
+    const ord = ordKey ? orderInfoMap.get(ordKey) : undefined;
+    const joinedItems = ord?.items ?? [];
+    const fallbackSummary =
+      joinedItems.length > 0
+        ? joinedItems
+            .map((it) => `${it.product_name} [${it.sku}] (x${it.qty})`)
+            .join('; ')
+        : null;
+    const ordNoteClean =
+      ord?.notes && !ord.notes.startsWith('Imported from ') ? ord.notes : null;
+
+    return {
+      ...s,
+      customer_name: ord?.customer_name ?? null,
+      items: joinedItems,
+      item_summary: (s.item_summary as string | null) || fallbackSummary,
+      order_note:
+        (s.order_note as string | null) ||
+        ordNoteClean ||
+        (s.notes as string | null) ||
+        null,
+    };
+  });
+
   return NextResponse.json({
     ok: true,
     is_demo: false,
-    shipments: shipRes.data ?? [],
+    shipments: enrichedShipments,
     returns: retRes.data ?? [],
     summary: sumRes.data ?? {
       total_resi_hari_ini: 0,
@@ -195,18 +265,47 @@ export async function POST(req: NextRequest) {
 
   // 0. Rapid Scan & Bulk Paste (Batch hingga 1000 resi, Auto-deteksi ekspedisi & jenis resi)
   if (action === 'rapid_scan') {
-    const rawList = Array.isArray(body.tracking_nos)
-      ? body.tracking_nos
-      : body.tracking_no
-        ? [body.tracking_no]
-        : [];
-    const list = Array.from(
-      new Set(
-        rawList
-          .map((x) => String(x || '').trim().toUpperCase())
-          .filter(Boolean)
-      )
-    );
+    const rawEntries = Array.isArray(body.entries)
+      ? (body.entries as Array<{
+          tracking_no?: string;
+          order_no?: string;
+          item_summary?: string;
+          order_note?: string;
+        }>)
+      : [];
+
+    const entryMap = new Map<
+      string,
+      { order_no: string | null; item_summary: string | null; order_note: string | null }
+    >();
+    const rawList: string[] = [];
+
+    if (rawEntries.length > 0) {
+      for (const e of rawEntries) {
+        const tn = String(e?.tracking_no || '').trim().toUpperCase();
+        if (!tn) continue;
+        rawList.push(tn);
+        if (!entryMap.has(tn)) {
+          entryMap.set(tn, {
+            order_no: e.order_no ? String(e.order_no).trim() : null,
+            item_summary: e.item_summary ? String(e.item_summary).trim() : null,
+            order_note: e.order_note ? String(e.order_note).trim() : null,
+          });
+        }
+      }
+    } else {
+      const arr = Array.isArray(body.tracking_nos)
+        ? body.tracking_nos
+        : body.tracking_no
+          ? [body.tracking_no]
+          : [];
+      for (const x of arr) {
+        const tn = String(x || '').trim().toUpperCase();
+        if (tn) rawList.push(tn);
+      }
+    }
+
+    const list = Array.from(new Set(rawList));
     if (list.length === 0) {
       return NextResponse.json(
         { ok: false, error: 'Minimal 1 nomor resi wajib diisi.' },
@@ -227,6 +326,8 @@ export async function POST(req: NextRequest) {
     const scannedBy = String(body.scanned_by || auth.user.full_name);
     const channel = String(body.channel || 'shopee');
     const linkedOrderNo = body.order_no ? String(body.order_no).trim() : null;
+    const defaultItemSummary = body.item_summary ? String(body.item_summary).trim() : null;
+    const defaultOrderNote = body.order_note ? String(body.order_note).trim() : null;
 
     const CHUNK_SIZE = 200;
     const chunkArray = <T,>(arr: T[], size: number): T[][] => {
@@ -298,6 +399,8 @@ export async function POST(req: NextRequest) {
       courier: string;
       scanned_by: string;
       delivery_status: 'shipped';
+      item_summary: string | null;
+      order_note: string | null;
     }> = [];
 
     const results: Array<{
@@ -337,13 +440,16 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
+      const meta = entryMap.get(trackingNo);
       toInsert.push({
         tracking_no: trackingNo,
-        order_no: linkedOrderNo,
+        order_no: meta?.order_no ?? linkedOrderNo,
         channel,
         courier: detected,
         scanned_by: scannedBy,
         delivery_status: 'shipped',
+        item_summary: meta?.item_summary ?? defaultItemSummary,
+        order_note: meta?.order_note ?? defaultOrderNote,
       });
       results.push({
         tracking_no: trackingNo,
@@ -523,10 +629,14 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang']);
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
+    shipment_id?: string;
+    order_no?: string;
+    item_summary?: string;
+    order_note?: string;
     return_id?: string;
     arrival_status?: ArrivalStatus;
     status?: ReturnStatus;
@@ -537,6 +647,45 @@ export async function PATCH(req: NextRequest) {
     body = await req.json();
   } catch {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+  }
+
+  // Update rincian barang & catatan pesanan pada resi terkirim
+  if (body.shipment_id) {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        message: 'Mode Demo: Rincian catatan pesanan pada resi diperbarui.',
+      });
+    }
+
+    const { error } = await supabase
+      .from('shipments')
+      .update({
+        order_no: body.order_no !== undefined ? body.order_no.trim() || null : undefined,
+        item_summary:
+          body.item_summary !== undefined ? body.item_summary.trim() || null : undefined,
+        order_note:
+          body.order_note !== undefined ? body.order_note.trim() || null : undefined,
+      })
+      .eq('id', body.shipment_id);
+
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: 'Rincian barang & catatan pesanan pada resi berhasil disimpan.',
+    });
+  }
+
+  if (auth.user.role === 'admin_cs') {
+    return NextResponse.json(
+      { ok: false, error: 'Admin CS tidak memiliki izin mengubah status retur.' },
+      { status: 403 }
+    );
   }
 
   if (!body.return_id) {
