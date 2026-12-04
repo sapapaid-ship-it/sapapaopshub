@@ -100,6 +100,7 @@ interface BulkValidationReport {
   total: number;
   valid_saved: number;
   synced_from_pending: number;
+  unmatched_no_order: number;
   retur_datang: number;
   problem_count: number;
   duplicate_count: number;
@@ -242,9 +243,6 @@ export default function ResiPage() {
   const [scanMode, setScanMode] = useState<'rapid' | 'bulk'>('rapid');
   const [scanIntent, setScanIntent] = useState<'ship' | 'cancel'>('ship');
   const [scanTracking, setScanTracking] = useState('');
-  const [scanOrderNo, setScanOrderNo] = useState('');
-  const [scanItemSummary, setScanItemSummary] = useState('');
-  const [scanOrderNote, setScanOrderNote] = useState('');
   const [bulkText, setBulkText] = useState('');
   const [scanChannel, setScanChannel] = useState<Channel>('shopee');
   const [overrideCourier, setOverrideCourier] = useState<string>('auto');
@@ -275,6 +273,7 @@ export default function ResiPage() {
   const [filterDeliveryStatus, setFilterDeliveryStatus] = useState<string>('all');
   const [filterColor, setFilterColor] = useState<string>('');
   const [onlyPinned, setOnlyPinned] = useState(false);
+  const [onlyUnmatchedOrder, setOnlyUnmatchedOrder] = useState(false);
   const [searchShipment, setSearchShipment] = useState('');
 
   // Scan Kedatangan Retur & Upload Retur Marketplace (Mingguan vs Scan Harian Kantor)
@@ -611,6 +610,7 @@ export default function ResiPage() {
         total: vs?.total ?? results.length,
         valid_saved: vs?.valid_saved ?? okCount,
         synced_from_pending: vs?.synced_from_pending ?? 0,
+        unmatched_no_order: vs?.unmatched_no_order ?? 0,
         retur_datang: vs?.retur_datang ?? 0,
         problem_count: vs?.problem_count ?? problemItems.length,
         duplicate_count: vs?.duplicate_count ?? dupItems.length,
@@ -644,13 +644,16 @@ export default function ResiPage() {
       playBeep(problemItems.length > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
     }
 
+    const syncedCount = json.validation_summary?.synced_from_pending ?? 0;
+    const unmatchedCount = json.validation_summary?.unmatched_no_order ?? 0;
+
     if (problemItems.length > 0 || dupItems.length > 0) {
       setFeedback({
         type: okCount > 0 ? 'info' : 'error',
         text:
           results.length === 1
             ? results[0].message
-            : `Validasi selesai: ${okCount} resi valid tersimpan, ${problemItems.length} bermasalah (ditandai pin), ${dupItems.length} duplikat dilewati.`,
+            : `Validasi selesai: ${syncedCount} cocok Data Pesanan${unmatchedCount > 0 ? `, ${unmatchedCount} tersimpan (tunggu upload pesanan)` : ''}, ${problemItems.length} bermasalah/batal (pin), ${dupItems.length} duplikat.`,
       });
     } else {
       setFeedback({
@@ -658,7 +661,7 @@ export default function ResiPage() {
         text:
           results.length === 1
             ? results[0].message
-            : `Semua ${okCount} resi lolos validasi & tersimpan!`,
+            : `Semua ${okCount} resi selesai divalidasi (${syncedCount} cocok Data Pesanan${unmatchedCount > 0 ? `, ${unmatchedCount} tunggu upload pesanan` : ''})!`,
       });
     }
     loadResi();
@@ -669,28 +672,39 @@ export default function ResiPage() {
     try {
       if (file.name.toLowerCase().endsWith('.txt') || file.name.toLowerCase().endsWith('.csv')) {
         const text = await file.text();
-        setBulkText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+        const cleanedLines = text
+          .split(/\r?\n/)
+          .map((l) => l.split(/[,;\t|]/)[0].replace(/^["']|["']$/g, '').trim())
+          .filter((v, idx) => {
+            if (!v) return false;
+            if (idx === 0 && /^(no\.?\s*resi|resi|tracking|awb|waybill)$/i.test(v)) return false;
+            return true;
+          });
+        setBulkText((prev) =>
+          prev.trim()
+            ? `${prev.trim()}\n${cleanedLines.join('\n')}`
+            : cleanedLines.join('\n')
+        );
         setFeedback({
           type: 'info',
-          text: `File "${file.name}" dimuat ke kotak Bulk Upload. Klik "Upload & Validasi Per Resi" untuk memproses.`,
+          text: `Berhasil memuat ${cleanedLines.length} nomor resi dari "${file.name}". Klik "Validasi & Simpan Resi" untuk mencocokkan dengan Data Pesanan.`,
         });
         return;
       }
       const [ab, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
       const wb = XLSX.read(ab, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+        header: 1,
+        defval: '',
+        raw: false,
+      });
       if (rows.length === 0) return;
 
       const headerRow = rows[0].map((c) => String(c ?? '').trim().toLowerCase());
       const resiCol = headerRow.findIndex((h) =>
         /resi|tracking|awb|waybill|no\.?\s*pengiriman/.test(h)
       );
-      const orderCol = headerRow.findIndex((h) =>
-        /pesanan|order\s*id|order\s*no/.test(h)
-      );
-      const itemCol = headerRow.findIndex((h) => /barang|produk|sku|item/.test(h));
-      const noteCol = headerRow.findIndex((h) => /catatan|note/.test(h));
 
       const startIdx = resiCol >= 0 ? 1 : 0;
       const targetCol = resiCol >= 0 ? resiCol : 0;
@@ -698,16 +712,9 @@ export default function ResiPage() {
 
       for (let i = startIdx; i < rows.length; i++) {
         const r = rows[i];
-        const tn = String(r[targetCol] ?? '').trim();
+        const tn = String(r[targetCol] ?? '').trim().toUpperCase();
         if (!tn) continue;
-        const parts = [
-          tn,
-          orderCol >= 0 ? String(r[orderCol] ?? '').trim() : '',
-          itemCol >= 0 ? String(r[itemCol] ?? '').trim() : '',
-          noteCol >= 0 ? String(r[noteCol] ?? '').trim() : '',
-        ];
-        while (parts.length > 1 && !parts[parts.length - 1]) parts.pop();
-        extractedLines.push(parts.join(' | '));
+        extractedLines.push(tn);
       }
 
       if (extractedLines.length === 0) {
@@ -725,7 +732,7 @@ export default function ResiPage() {
       );
       setFeedback({
         type: 'info',
-        text: `Berhasil memuat ${extractedLines.length} baris resi dari "${file.name}". Klik "Upload & Validasi Per Resi" untuk memvalidasi satu per satu.`,
+        text: `Berhasil memuat ${extractedLines.length} nomor resi dari "${file.name}". Klik "Validasi & Simpan Resi" untuk mencocokkan dengan Data Pesanan.`,
       });
     } catch {
       setFeedback({
@@ -737,19 +744,10 @@ export default function ResiPage() {
 
   async function handleRapidSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const tn = scanTracking.trim();
+    const tn = scanTracking.trim().toUpperCase();
     if (!tn) return;
-    const entry = {
-      tracking_no: tn.toUpperCase(),
-      order_no: scanOrderNo.trim() || undefined,
-      item_summary: scanItemSummary.trim() || undefined,
-      order_note: scanOrderNote.trim() || undefined,
-    };
     setScanTracking('');
-    setScanOrderNo('');
-    setScanItemSummary('');
-    setScanOrderNote('');
-    await processRapidBatch([entry.tracking_no], [entry]);
+    await processRapidBatch([tn], [{ tracking_no: tn }]);
     scanInputRef.current?.focus();
   }
 
@@ -760,50 +758,35 @@ export default function ResiPage() {
       .map((l) => l.trim())
       .filter(Boolean);
 
-    const structured: Array<{
-      tracking_no: string;
-      order_no?: string;
-      item_summary?: string;
-      order_note?: string;
-    }> = [];
+    const trackingList: string[] = [];
     const seen = new Set<string>();
 
     for (const line of rawLines) {
-      // Dukung format tabel (Tab / Pipe): RESI | ID PESANAN | NAMA BARANG | CATATAN
-      if (line.includes('\t') || line.includes('|')) {
-        const cols = line.split(/\t|\|/).map((c) => c.trim());
-        const tn = (cols[0] || '').toUpperCase();
+      // Ambil nomor resi saja (tanpa nama barang / ID pesanan — divalidasi otomatis dari Data Pesanan)
+      const tokens = line.includes('\t') || line.includes('|')
+        ? [line.split(/\t|\|/)[0]]
+        : line.split(/[,;\s]+/);
+      for (const part of tokens) {
+        const tn = part.replace(/^["']|["']$/g, '').trim().toUpperCase();
         if (!tn || seen.has(tn)) continue;
         seen.add(tn);
-        structured.push({
-          tracking_no: tn,
-          order_no: cols[1] || undefined,
-          item_summary: cols[2] || undefined,
-          order_note: cols[3] || undefined,
-        });
-      } else {
-        for (const part of line.split(/[,;]+/)) {
-          const tn = part.trim().toUpperCase();
-          if (!tn || seen.has(tn)) continue;
-          seen.add(tn);
-          structured.push({ tracking_no: tn });
-        }
+        trackingList.push(tn);
       }
     }
 
-    if (structured.length === 0) return;
-    if (structured.length > 1000) {
+    if (trackingList.length === 0) return;
+    if (trackingList.length > 1000) {
       setFeedback({
         type: 'error',
-        text: `Maksimal 1.000 resi per sekali simpan (saat ini ${structured.length} resi unik).`,
+        text: `Maksimal 1.000 resi per sekali simpan (saat ini ${trackingList.length} resi unik).`,
       });
       return;
     }
     setBulkSubmitting(true);
     try {
       await processRapidBatch(
-        structured.map((s) => s.tracking_no),
-        structured
+        trackingList,
+        trackingList.map((tracking_no) => ({ tracking_no }))
       );
       setBulkText('');
     } finally {
@@ -1502,6 +1485,9 @@ export default function ResiPage() {
   const pendingScanCount = shipments.filter(
     (s) => s.delivery_status === 'pending_scan'
   ).length;
+  const unmatchedOrderCount = shipments.filter(
+    (s) => s.delivery_status !== 'pending_scan' && !(s.order_no || '').trim()
+  ).length;
   const availableStores = Array.from(
     new Set([
       'SAPAPA',
@@ -1521,11 +1507,18 @@ export default function ResiPage() {
       filterCourier !== 'all' ||
       filterDeliveryStatus !== 'all' ||
       filterColor ||
-      onlyPinned
+      onlyPinned ||
+      onlyUnmatchedOrder
   );
 
   const filteredShipments = shipments.filter((s) => {
     if (onlyPinned && !s.is_pinned) return false;
+    if (
+      onlyUnmatchedOrder &&
+      (s.delivery_status === 'pending_scan' || Boolean((s.order_no || '').trim()))
+    ) {
+      return false;
+    }
     if (filterDate && !s.shipped_at.startsWith(filterDate)) return false;
     if (filterStore !== 'all' && (s.store_name || 'SAPAPA') !== filterStore) {
       return false;
@@ -1854,7 +1847,7 @@ export default function ResiPage() {
                             : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                         }`}
                       >
-                        Scan Kirim (Sync PDF → Terkirim)
+                        Scan Kirim (Validasi vs Data Pesanan)
                       </button>
                       <button
                         type="button"
@@ -1879,8 +1872,8 @@ export default function ResiPage() {
                         onChange={(e) => setScanTracking(e.target.value)}
                         placeholder={
                           scanIntent === 'cancel'
-                            ? 'MODE VALIDASI BATAL: Scan resi paket yang dibatalkan lalu Enter...'
-                            : 'Arahkan scanner barcode atau ketik resi lalu tekan Enter...'
+                            ? 'MODE VALIDASI BATAL: Scan nomor resi paket yang dibatalkan lalu Enter...'
+                            : 'Scan barcode nomor resi saja lalu Enter (ID Pesanan & Nama Barang otomatis dari Data Pesanan)...'
                         }
                         className={`flex-1 px-4 py-3 rounded-xl border-2 text-sm font-mono uppercase focus:outline-none focus:ring-2 ${
                           scanIntent === 'cancel'
@@ -1896,28 +1889,11 @@ export default function ResiPage() {
                             : 'bg-indigo-600 hover:bg-indigo-700'
                         }`}
                       >
-                        {scanIntent === 'cancel' ? 'Validasi Batal' : 'Scan / Simpan'}
+                        {scanIntent === 'cancel' ? 'Validasi Batal' : 'Scan / Validasi'}
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <input
-                        value={scanOrderNo}
-                        onChange={(e) => setScanOrderNo(e.target.value)}
-                        placeholder="ID Pesanan (opsional)"
-                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
-                      />
-                      <input
-                        value={scanItemSummary}
-                        onChange={(e) => setScanItemSummary(e.target.value)}
-                        placeholder="Nama Barang / SKU & Qty (opsional)"
-                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
-                      />
-                      <input
-                        value={scanOrderNote}
-                        onChange={(e) => setScanOrderNote(e.target.value)}
-                        placeholder="Catatan Pesanan / Pembeli (opsional)"
-                        className="px-3 py-2 rounded-xl border border-slate-200 text-xs"
-                      />
+                    <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-3 py-2 text-[11px] text-slate-600">
+                      Cukup <strong>scan / ketik nomor resi saja</strong> — ID Pesanan, Nama Barang, Toko &amp; Status Batal akan otomatis dicocokkan dengan <strong>Data Pesanan yang di-upload</strong> (baik di-upload sebelum maupun sesudah scan gudang).
                     </div>
                     <div className="flex flex-wrap items-center justify-between text-xs text-slate-500 gap-2">
                       <div>
@@ -1926,7 +1902,7 @@ export default function ResiPage() {
                           {liveDetectedCourier}
                         </span>
                         <span className="ml-2 text-slate-400">
-                          (Otomatis cek apakah resi Retur Datang atau Terkirim)
+                          (Otomatis cek Retur Datang, Batal, Double, atau Cocok Pesanan)
                         </span>
                       </div>
                       <span>Admin: {scannedBy}</span>
@@ -1934,13 +1910,40 @@ export default function ResiPage() {
                   </form>
                 ) : (
                   <form onSubmit={handleBulkSubmit} className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-500">
+                        Tujuan Bulk:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setScanIntent('ship')}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          scanIntent === 'ship'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        Validasi Kirim (Cocokkan Data Pesanan)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScanIntent('cancel')}
+                        className={`px-3 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          scanIntent === 'cancel'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                        }`}
+                      >
+                        Validasi Batal Massal (+Stok Kembali)
+                      </button>
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-100 bg-indigo-50/50 px-3 py-2 text-xs">
                       <span className="text-indigo-900">
-                        <strong>Validasi Otomatis Per-Resi:</strong> Resi valid langsung tersimpan; jika ada resi batal/format salah/kurir tak dikenal, <strong>hanya resi bermasalah yang ditandai Pin</strong>.
+                        <strong>Khusus Nomor Resi Saja:</strong> Tempel hasil scan barcode (1 resi per baris) atau import Excel/TXT resi — sistem otomatis memvalidasi &amp; mencocokkan ID Pesanan + Nama Barang dari <strong>Data Pesanan yang di-upload</strong>.
                       </span>
                       <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 shrink-0">
                         <UploadCloud className="w-3.5 h-3.5" />
-                        Import Excel / CSV Resi
+                        Import File Daftar Resi
                         <input
                           type="file"
                           accept=".xlsx,.xls,.csv,.txt"
@@ -1958,29 +1961,35 @@ export default function ResiPage() {
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={
-                        'Tempel hingga 1.000 resi (1 per baris), atau klik "Import Excel / CSV Resi" di atas:\nNO_RESI [Tab/|] ID_PESANAN [Tab/|] NAMA_BARANG [Tab/|] CATATAN\nContoh:\nSPXID069812345009 | 261203ABCD01 | Barton Cream L/XL (x1) | Packing bubble wrap'
+                        'Cukup scan / tempel nomor resi saja (1 baris = 1 nomor resi, hingga 1.000 resi):\nSPXID069812345009\nJX6591827364\nID260412345678A'
                       }
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <div className="flex items-center justify-between">
                       <span className="text-xs text-slate-500">
                         Terdeteksi{' '}
                         {
                           bulkText
-                            .split(/[\r\n,;]+/)
+                            .split(/[\r\n,;\s]+/)
                             .map((l) => l.trim())
                             .filter(Boolean).length
                         }{' '}
-                        baris resi (maks. 1.000/batch)
+                        nomor resi (maks. 1.000/batch)
                       </span>
                       <button
                         type="submit"
                         disabled={bulkSubmitting}
-                        className="px-5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60"
+                        className={`px-5 py-2 rounded-xl text-sm font-semibold text-white disabled:opacity-60 ${
+                          scanIntent === 'cancel'
+                            ? 'bg-rose-600 hover:bg-rose-700'
+                            : 'bg-indigo-600 hover:bg-indigo-700'
+                        }`}
                       >
                         {bulkSubmitting
                           ? 'Memvalidasi Per Resi...'
-                          : 'Upload & Validasi Per Resi'}
+                          : scanIntent === 'cancel'
+                            ? 'Validasi Batal Massal'
+                            : 'Validasi & Simpan Resi'}
                       </button>
                     </div>
 
@@ -1989,8 +1998,18 @@ export default function ResiPage() {
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 font-semibold">
                             <span className="rounded-full bg-emerald-100 text-emerald-800 px-2.5 py-0.5">
-                              ✓ Valid Tersimpan: {bulkReport.valid_saved}
+                              ✓ Cocok Data Pesanan: {bulkReport.synced_from_pending}
                             </span>
+                            {bulkReport.unmatched_no_order > 0 && (
+                              <span className="rounded-full bg-sky-100 text-sky-800 px-2.5 py-0.5">
+                                ⏳ Tersimpan (Tunggu Upload Pesanan): {bulkReport.unmatched_no_order}
+                              </span>
+                            )}
+                            {bulkReport.retur_datang > 0 && (
+                              <span className="rounded-full bg-indigo-100 text-indigo-800 px-2.5 py-0.5">
+                                Retur Datang: {bulkReport.retur_datang}
+                              </span>
+                            )}
                             <span
                               className={`rounded-full px-2.5 py-0.5 ${
                                 bulkReport.problem_count > 0
@@ -1998,7 +2017,7 @@ export default function ResiPage() {
                                   : 'bg-slate-200 text-slate-600'
                               }`}
                             >
-                              ⚠ Bermasalah (Pin): {bulkReport.problem_count}
+                              ⚠ Bermasalah / Batal (Pin): {bulkReport.problem_count}
                             </span>
                             {bulkReport.duplicate_count > 0 && (
                               <span className="rounded-full bg-amber-100 text-amber-800 px-2.5 py-0.5">
@@ -2006,15 +2025,26 @@ export default function ResiPage() {
                               </span>
                             )}
                           </div>
-                          {bulkReport.problem_count > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setOnlyPinned(true)}
-                              className="text-xs font-semibold text-rose-700 hover:underline"
-                            >
-                              Filter Hanya Resi Bermasalah →
-                            </button>
-                          )}
+                          <div className="flex items-center gap-3">
+                            {bulkReport.unmatched_no_order > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setOnlyUnmatchedOrder(true)}
+                                className="text-xs font-semibold text-sky-700 hover:underline"
+                              >
+                                Lihat Belum Ada Pesanan →
+                              </button>
+                            )}
+                            {bulkReport.problem_count > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setOnlyPinned(true)}
+                                className="text-xs font-semibold text-rose-700 hover:underline"
+                              >
+                                Filter Bermasalah →
+                              </button>
+                            )}
+                          </div>
                         </div>
                         {bulkReport.problems.length > 0 && (
                           <div className="max-h-36 overflow-y-auto rounded-lg border border-rose-200 bg-white divide-y divide-rose-100">
@@ -2227,6 +2257,17 @@ export default function ResiPage() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setOnlyUnmatchedOrder(!onlyUnmatchedOrder)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                    onlyUnmatchedOrder
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                  }`}
+                >
+                  Belum Ada Data Pesanan ({unmatchedOrderCount})
+                </button>
+                <button
+                  type="button"
                   onClick={() => setOnlyPinned(!onlyPinned)}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
                     onlyPinned
@@ -2249,6 +2290,7 @@ export default function ResiPage() {
                       setFilterDeliveryStatus('all');
                       setFilterColor('');
                       setOnlyPinned(false);
+                      setOnlyUnmatchedOrder(false);
                     }}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200"
                   >

@@ -480,6 +480,9 @@ export async function POST(req: NextRequest) {
         id: string;
         tracking_no: string;
         order_no: string | null;
+        item_summary: string | null;
+        store_name: string | null;
+        channel: string | null;
         delivery_status: string;
         courier_last_status: string | null;
       }
@@ -487,13 +490,18 @@ export async function POST(req: NextRequest) {
     for (const chunk of chunkArray(nonReturnList, CHUNK_SIZE)) {
       const { data: existingRows } = await supabase
         .from('shipments')
-        .select('id, tracking_no, order_no, delivery_status, courier_last_status')
+        .select(
+          'id, tracking_no, order_no, item_summary, store_name, channel, delivery_status, courier_last_status'
+        )
         .in('tracking_no', chunk);
       for (const row of existingRows ?? []) {
         existingShipmentMap.set(String(row.tracking_no).toUpperCase(), {
           id: String(row.id),
           tracking_no: String(row.tracking_no).toUpperCase(),
           order_no: row.order_no ? String(row.order_no) : null,
+          item_summary: row.item_summary ? String(row.item_summary) : null,
+          store_name: row.store_name ? String(row.store_name) : null,
+          channel: row.channel ? String(row.channel) : null,
           delivery_status: String(row.delivery_status || 'shipped'),
           courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
         });
@@ -625,6 +633,9 @@ export async function POST(req: NextRequest) {
       status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
       message: string;
       issue_tag?: string | null;
+      order_no?: string | null;
+      item_summary?: string | null;
+      matched_order?: boolean;
     }> = [];
 
     // Laporkan resi dengan format tidak valid (tanpa menghentikan resi valid lainnya)
@@ -640,6 +651,7 @@ export async function POST(req: NextRequest) {
     }
 
     let syncedFromPendingCount = 0;
+    let unmatchedNoOrderCount = 0;
 
     for (const trackingNo of validFormatList) {
       const detected =
@@ -786,12 +798,18 @@ export async function POST(req: NextRequest) {
             });
           } else {
             syncedFromPendingCount += 1;
+            const orderInfoPart = existingShp.order_no
+              ? `Order ${existingShp.order_no}${existingShp.item_summary ? ` • ${existingShp.item_summary.slice(0, 60)}` : ''}`
+              : `${detected}`;
             results.push({
               tracking_no: trackingNo,
               courier: detected,
               kind: 'terkirim',
               status: 'success',
-              message: `Validasi OK! Resi ${trackingNo} (${detected}) disinkronkan TERKIRIM.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
+              order_no: existingShp.order_no,
+              item_summary: existingShp.item_summary,
+              matched_order: true,
+              message: `Cocok Data Pesanan! ${orderInfoPart} → TERKIRIM.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
             });
           }
         } else {
@@ -886,14 +904,21 @@ export async function POST(req: NextRequest) {
           message: `PERLU CEK! Resi ${trackingNo} tersimpan namun ditandai bermasalah (${issueTag}).`,
         });
       } else {
+        if (!effectiveOrderNo) {
+          unmatchedNoOrderCount += 1;
+        }
         results.push({
           tracking_no: trackingNo,
           courier: detected,
           kind: 'terkirim',
           status: 'success',
+          order_no: effectiveOrderNo,
+          matched_order: Boolean(effectiveOrderNo),
           message: lastLoc
-            ? `Validasi OK (${detected}) tersimpan • Posisi: ${lastLoc}`
-            : `Validasi OK (${detected}) tersimpan.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
+            ? `Tersimpan (${detected}) • Posisi: ${lastLoc}${!effectiveOrderNo ? ' • Menunggu upload data pesanan' : ''}`
+            : !effectiveOrderNo
+              ? `Tersimpan (${detected}) — Belum ada di Data Pesanan (otomatis terisi saat upload pesanan).${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`
+              : `Validasi OK (${detected}) tersimpan.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
         });
       }
     }
@@ -934,6 +959,7 @@ export async function POST(req: NextRequest) {
       total: results.length,
       valid_saved: results.filter((r) => r.status === 'success').length,
       synced_from_pending: syncedFromPendingCount,
+      unmatched_no_order: unmatchedNoOrderCount,
       retur_datang: results.filter((r) => r.kind === 'retur_datang').length,
       problem_count: results.filter(
         (r) => r.status === 'cancelled' || r.status === 'warning' || r.status === 'error'

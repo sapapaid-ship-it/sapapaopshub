@@ -222,14 +222,58 @@ export async function POST(req: NextRequest) {
   }
 
   const orderNos = Array.from(grouped.keys());
-  const { data: existingOrders } = await supabase
-    .from('orders')
-    .select('order_no')
-    .in('order_no', orderNos);
+  const existingSet = new Set<string>();
+  for (let i = 0; i < orderNos.length; i += 200) {
+    const chunk = orderNos.slice(i, i + 200);
+    const { data: existingOrders } = await supabase
+      .from('orders')
+      .select('order_no')
+      .in('order_no', chunk);
+    for (const o of (existingOrders ?? []) as Array<{ order_no: string }>) {
+      existingSet.add(o.order_no);
+    }
+  }
 
-  const existingSet = new Set(
-    (existingOrders ?? []).map((o: { order_no: string }) => o.order_no)
+  // Ambil shipments yang sudah ada berdasarkan tracking_no (untuk validasi 2 arah dengan scan gudang)
+  const allTrackingNos = Array.from(
+    new Set(
+      normalizedRows
+        .map((r) => String(r.tracking_no || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
   );
+  const existingShipmentByTracking = new Map<
+    string,
+    {
+      id: string;
+      tracking_no: string;
+      order_no: string | null;
+      delivery_status: string;
+      scanned_by: string | null;
+      item_summary: string | null;
+      order_note: string | null;
+    }
+  >();
+  for (let i = 0; i < allTrackingNos.length; i += 200) {
+    const chunk = allTrackingNos.slice(i, i + 200);
+    const { data: shpRows } = await supabase
+      .from('shipments')
+      .select('id, tracking_no, order_no, delivery_status, scanned_by, item_summary, order_note')
+      .in('tracking_no', chunk);
+    for (const s of (shpRows ?? []) as Array<Record<string, unknown>>) {
+      const tn = String(s.tracking_no || '').trim().toUpperCase();
+      if (!tn) continue;
+      existingShipmentByTracking.set(tn, {
+        id: String(s.id),
+        tracking_no: tn,
+        order_no: s.order_no ? String(s.order_no) : null,
+        delivery_status: String(s.delivery_status || 'shipped'),
+        scanned_by: s.scanned_by ? String(s.scanned_by) : null,
+        item_summary: s.item_summary ? String(s.item_summary) : null,
+        order_note: s.order_note ? String(s.order_note) : null,
+      });
+    }
+  }
 
   // Ambil seluruh SKU product_variants (paginated + smart matcher) + pengaturan biaya marketplace
   const [{ findMatch }, { data: feeRows }] = await Promise.all([
@@ -258,18 +302,141 @@ export async function POST(req: NextRequest) {
   let ordersInserted = 0;
   let ordersSkippedDuplicate = 0;
   let stockDeductedItems = 0;
+  let shipmentsAutoMatched = 0;
+  let shipmentsPendingScan = 0;
   const unmatchedSkus = new Set<string>();
 
-  for (const [orderNo, items] of grouped.entries()) {
-    if (existingSet.has(orderNo)) {
-      ordersSkippedDuplicate += 1;
-      continue;
+  // Helper sinkronisasi resi 2 arah:
+  // - Jika resi SUDAH discan gudang (shipped/delivered), isi ID Pesanan & Nama Barang TANPA menimpa bukti scan gudang!
+  // - Jika resi BELUM discan gudang, simpan dengan status 'pending_scan' (menunggu validasi scan gudang) — BUKAN 'delivered'!
+  const syncShipmentFromOrder = async (params: {
+    trackingNo: string;
+    orderNo: string;
+    channel: Channel;
+    storeName: string;
+    courier: string;
+    isCancelled: boolean;
+    isReturned: boolean;
+    isFromPdfLabel: boolean;
+    itemSummary: string | null;
+    orderNote: string | null;
+  }) => {
+    const existingShp = existingShipmentByTracking.get(params.trackingNo);
+    const alreadyScannedByWarehouse =
+      existingShp &&
+      (existingShp.delivery_status === 'shipped' ||
+        existingShp.delivery_status === 'delivered');
+
+    if (alreadyScannedByWarehouse) {
+      const updatePayload: Record<string, unknown> = {
+        order_no: params.orderNo,
+        channel: params.channel,
+        store_name: params.storeName,
+        item_summary: params.itemSummary || existingShp.item_summary,
+        order_note: params.orderNote || existingShp.order_note,
+      };
+      if (params.courier && params.courier !== 'Lainnya') {
+        updatePayload.courier = params.courier;
+      }
+      if (params.isCancelled) {
+        updatePayload.delivery_status = 'cancelled';
+        updatePayload.is_pinned = true;
+        updatePayload.issue_tag = 'Pesanan Dibatalkan (Upload Pesanan)';
+      } else if (params.isReturned) {
+        updatePayload.delivery_status = 'returned';
+      }
+
+      await supabase
+        .from('shipments')
+        .update(updatePayload)
+        .eq('id', existingShp.id);
+      shipmentsAutoMatched += 1;
+      existingShipmentByTracking.set(params.trackingNo, {
+        ...existingShp,
+        order_no: params.orderNo,
+        item_summary: (updatePayload.item_summary as string | null) ?? existingShp.item_summary,
+        order_note: (updatePayload.order_note as string | null) ?? existingShp.order_note,
+      });
+      return;
     }
 
+    const shipmentStatus = params.isCancelled
+      ? 'cancelled'
+      : params.isReturned
+        ? 'returned'
+        : 'pending_scan';
+
+    await supabase.from('shipments').upsert(
+      {
+        tracking_no: params.trackingNo,
+        order_no: params.orderNo,
+        channel: params.channel,
+        store_name: params.storeName,
+        courier: params.courier || 'Lainnya',
+        scanned_by: params.isFromPdfLabel
+          ? 'pdf-upload (menunggu scan)'
+          : 'pesanan-upload (menunggu scan)',
+        delivery_status: shipmentStatus,
+        item_summary: params.itemSummary || null,
+        order_note: params.orderNote || null,
+        ...(params.isCancelled
+          ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan (Upload Pesanan)' }
+          : {}),
+      },
+      { onConflict: 'tracking_no' }
+    );
+    if (shipmentStatus === 'pending_scan') {
+      shipmentsPendingScan += 1;
+    }
+  };
+
+  for (const [orderNo, items] of grouped.entries()) {
     const first = items[0];
     const orderStatus = first.status || 'completed';
     const isCancelled = orderStatus === 'cancelled';
     const isReturned = orderStatus === 'returned';
+    const combinedOrderNote = Array.from(
+      new Set(
+        items
+          .map((i) => String(i.order_note || '').trim())
+          .filter(Boolean)
+      )
+    ).join(' | ');
+    const resolvedStoreName = String(first.store_name || defaultStoreName).trim() || 'SAPAPA';
+    const trackingNo = first.tracking_no
+      ? String(first.tracking_no).trim().toUpperCase()
+      : '';
+    const isFromPdfLabel = combinedOrderNote.includes('Label PDF');
+
+    if (existingSet.has(orderNo)) {
+      ordersSkippedDuplicate += 1;
+      // Meski order sudah ada di DB, tetap cocokkan resi jika resi baru di-scan gudang atau belum terisi ID Pesanan/Nama Barang
+      if (trackingNo) {
+        const fallbackSummary = items
+          .map((i) => {
+            const skuUpper = String(i.sku || '').trim().toUpperCase();
+            const qty = Math.max(1, Math.round(Number(i.qty || 1)));
+            return `${i.product_name || skuUpper || 'Produk Marketplace'} [${skuUpper || 'UNKNOWN'}] (x${qty})`;
+          })
+          .join('; ');
+        const ex = existingShipmentByTracking.get(trackingNo);
+        if (!ex || !ex.order_no || !ex.item_summary) {
+          await syncShipmentFromOrder({
+            trackingNo,
+            orderNo,
+            channel: first.channel,
+            storeName: resolvedStoreName,
+            courier: first.courier || 'Lainnya',
+            isCancelled,
+            isReturned,
+            isFromPdfLabel,
+            itemSummary: fallbackSummary || null,
+            orderNote: combinedOrderNote || null,
+          });
+        }
+      }
+      continue;
+    }
 
     const grossAmount = isCancelled
       ? 0
@@ -353,19 +520,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const combinedOrderNote = Array.from(
-      new Set(
-        items
-          .map((i) => String(i.order_note || '').trim())
-          .filter(Boolean)
-      )
-    ).join(' | ');
-
     const itemSummaryText = itemPayloads
       .map((p) => `${p.product_name} [${p.sku}] (x${p.qty})`)
       .join('; ');
-
-    const resolvedStoreName = String(first.store_name || defaultStoreName).trim() || 'SAPAPA';
 
     const { data: insertedOrder, error: orderErr } = await supabase
       .from('orders')
@@ -403,35 +560,20 @@ export async function POST(req: NextRequest) {
       stockDeductedItems += movementPayloads.length;
     }
 
-    // Otomatis simpan nomor resi + rincian barang, status & catatan pesanan jika ada di file Excel/PDF
-    if (first.tracking_no) {
-      const trackingNo = String(first.tracking_no).trim().toUpperCase();
-      const isFromPdfLabel = combinedOrderNote.includes('Label PDF');
-      const shipmentStatus = isCancelled
-        ? 'cancelled'
-        : isReturned
-          ? 'returned'
-          : isFromPdfLabel
-            ? 'pending_scan'
-            : 'delivered';
-      if (trackingNo) {
-        await supabase
-          .from('shipments')
-          .upsert(
-            {
-              tracking_no: trackingNo,
-              order_no: orderNo,
-              channel: first.channel,
-              store_name: resolvedStoreName,
-              courier: first.courier || 'Lainnya',
-              scanned_by: isFromPdfLabel ? 'pdf-upload (menunggu scan)' : 'excel-import',
-              delivery_status: shipmentStatus,
-              item_summary: itemSummaryText || null,
-              order_note: combinedOrderNote || null,
-            },
-            { onConflict: 'tracking_no' }
-          );
-      }
+    // Sinkronkan nomor resi 2 arah dengan scan gudang (tidak pernah menimpa bukti scan gudang!)
+    if (trackingNo) {
+      await syncShipmentFromOrder({
+        trackingNo,
+        orderNo,
+        channel: first.channel,
+        storeName: resolvedStoreName,
+        courier: first.courier || 'Lainnya',
+        isCancelled,
+        isReturned,
+        isFromPdfLabel,
+        itemSummary: itemSummaryText || null,
+        orderNote: combinedOrderNote || null,
+      });
     }
   }
 
@@ -439,12 +581,14 @@ export async function POST(req: NextRequest) {
     module: 'upload',
     action: 'import_orders',
     target_id: defaultStoreName,
-    summary: `Impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati, ${stockDeductedItems} item potong stok)`,
+    summary: `Impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat, ${shipmentsAutoMatched} resi scan gudang otomatis tervalidasi, ${shipmentsPendingScan} menunggu scan)`,
     metadata: {
       total_rows: rows.length,
       orders_inserted: ordersInserted,
       orders_skipped_duplicate: ordersSkippedDuplicate,
       stock_deducted_items: stockDeductedItems,
+      shipments_auto_matched: shipmentsAutoMatched,
+      shipments_pending_scan: shipmentsPendingScan,
       store_name: defaultStoreName,
     },
   });
@@ -457,8 +601,10 @@ export async function POST(req: NextRequest) {
       orders_inserted: ordersInserted,
       orders_skipped_duplicate: ordersSkippedDuplicate,
       stock_deducted_items: stockDeductedItems,
+      shipments_auto_matched: shipmentsAutoMatched,
+      shipments_pending_scan: shipmentsPendingScan,
       unmatched_skus: Array.from(unmatchedSkus),
     },
-    message: `Berhasil impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati).`,
+    message: `Berhasil impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati)${shipmentsAutoMatched > 0 ? ` • ${shipmentsAutoMatched} resi scan gudang langsung cocok & tervalidasi` : ''}${shipmentsPendingScan > 0 ? ` • ${shipmentsPendingScan} resi menunggu scan gudang` : ''}.`,
   });
 }
