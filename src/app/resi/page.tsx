@@ -22,6 +22,8 @@ import {
   UploadCloud,
   Volume2,
   VolumeX,
+  Trash2,
+  ShieldCheck,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import {
@@ -317,6 +319,21 @@ export default function ResiPage() {
   const [userPerms, setUserPerms] = useState<string[]>([]);
   const [bulkReport, setBulkReport] = useState<BulkValidationReport | null>(null);
 
+  // Fitur Koreksi & Hapus Resi / Pesanan (Khusus Owner)
+  const [selectedShipIds, setSelectedShipIds] = useState<Set<string>>(new Set());
+  const [correctChannel, setCorrectChannel] = useState<'' | Channel>('');
+  const [correctStore, setCorrectStore] = useState<string>('');
+  const [correctingBulk, setCorrectingBulk] = useState(false);
+  const [deleteModal, setDeleteModal] = useState<{
+    ids: string[];
+    label: string;
+    hasOrdersCount: number;
+  } | null>(null);
+  const [deleteAlsoOrder, setDeleteAlsoOrder] = useState(false);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deletingResi, setDeletingResi] = useState(false);
+
+  const isOwner = role === 'owner';
   const canWriteResi =
     role === 'owner' || role === 'admin_gudang' || userPerms.includes('resi');
   const liveDetectedCourier =
@@ -1481,6 +1498,97 @@ export default function ResiPage() {
     }
   }
 
+  async function handleOwnerBulkCorrect() {
+    if (!isOwner || selectedShipIds.size === 0) return;
+    if (!correctChannel && !correctStore.trim()) {
+      setFeedback({
+        type: 'error',
+        text: 'Pilih Channel baru atau isi Nama Toko baru sebelum klik Terapkan Koreksi.',
+      });
+      return;
+    }
+    setCorrectingBulk(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/resi', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'bulk_correct',
+          shipment_ids: Array.from(selectedShipIds),
+          channel: correctChannel || undefined,
+          store_name: correctStore.trim() || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setSelectedShipIds(new Set());
+        setCorrectChannel('');
+        setCorrectStore('');
+        loadResi();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal mengoreksi data resi.' });
+      }
+    } finally {
+      setCorrectingBulk(false);
+    }
+  }
+
+  async function handleOwnerConfirmDelete(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isOwner || !deleteModal || deleteModal.ids.length === 0 || deletingResi) return;
+    setDeletingResi(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/resi', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shipment_ids: deleteModal.ids,
+          delete_order: deleteAlsoOrder,
+          reason: deleteReason.trim() || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setDeleteModal(null);
+        setDeleteReason('');
+        setDeleteAlsoOrder(false);
+        setSelectedShipIds((prev) => {
+          const next = new Set(prev);
+          for (const id of deleteModal.ids) next.delete(id);
+          return next;
+        });
+        loadResi();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menghapus resi/pesanan.' });
+      }
+    } finally {
+      setDeletingResi(false);
+    }
+  }
+
+  async function handleOwnerDeleteReturn(r: ReturnRow) {
+    if (!isOwner) return;
+    if (!confirm(`Koreksi Owner: Hapus data retur ${r.return_tracking_no || r.return_no}?`)) {
+      return;
+    }
+    const res = await fetch('/api/resi', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ return_id: r.id }),
+    });
+    const json = await res.json();
+    if (json.ok) {
+      setFeedback({ type: 'success', text: json.message });
+      loadResi();
+    } else {
+      setFeedback({ type: 'error', text: json.error || 'Gagal menghapus retur.' });
+    }
+  }
+
   const pinnedCount = shipments.filter((s) => s.is_pinned).length;
   const pendingScanCount = shipments.filter(
     (s) => s.delivery_status === 'pending_scan'
@@ -2310,10 +2418,134 @@ export default function ResiPage() {
               </div>
             </div>
 
+            {/* BAR KOREKSI & HAPUS KHUSUS OWNER */}
+            {isOwner && selectedShipIds.size > 0 && (
+              <div className="px-4 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Koreksi Owner: {selectedShipIds.size} resi dipilih
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedShipIds(new Set(filteredShipments.map((s) => s.id)))
+                    }
+                    className="text-amber-900 font-semibold hover:underline"
+                  >
+                    Pilih Semua Hasil Filter ({filteredShipments.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedShipIds(new Set())}
+                    className="text-slate-600 hover:underline"
+                  >
+                    Batal Pilih
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={correctChannel}
+                    onChange={(e) => setCorrectChannel(e.target.value as '' | Channel)}
+                    className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-semibold"
+                  >
+                    <option value="">Ubah Channel...</option>
+                    <option value="shopee">→ Shopee</option>
+                    <option value="tiktok">→ TikTok Shop</option>
+                    <option value="lazada">→ Lazada</option>
+                    <option value="reseller">→ Reseller</option>
+                  </select>
+                  <input
+                    list="sapapa-owner-store-fix"
+                    value={correctStore}
+                    onChange={(e) => setCorrectStore(e.target.value)}
+                    placeholder="Ubah Toko (mis. SAPAPA)..."
+                    className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-xs w-44"
+                  />
+                  <datalist id="sapapa-owner-store-fix">
+                    <option value="SAPAPA" />
+                    <option value="By.Fanna" />
+                    <option value="your.outwear" />
+                  </datalist>
+                  <button
+                    type="button"
+                    disabled={correctingBulk || (!correctChannel && !correctStore.trim())}
+                    onClick={handleOwnerBulkCorrect}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    {correctingBulk ? 'Menyimpan...' : 'Terapkan Koreksi'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ids = Array.from(selectedShipIds);
+                      const hasOrdersCount = shipments.filter(
+                        (s) => selectedShipIds.has(s.id) && Boolean(s.order_no)
+                      ).length;
+                      setDeleteAlsoOrder(false);
+                      setDeleteReason('');
+                      setDeleteModal({
+                        ids,
+                        label: `${ids.length} resi terpilih`,
+                        hasOrdersCount,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Hapus Resi / Pesanan
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(() => {
+              const pagedShipments =
+                shipPageSize > 0
+                  ? filteredShipments.slice(
+                      (Math.min(
+                        shipPage,
+                        Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
+                      ) -
+                        1) *
+                        shipPageSize,
+                      Math.min(
+                        shipPage,
+                        Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
+                      ) * shipPageSize
+                    )
+                  : filteredShipments;
+              const allPageSelected =
+                pagedShipments.length > 0 &&
+                pagedShipments.every((s) => selectedShipIds.has(s.id));
+
+              return (
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
                   <tr>
+                    {isOwner && (
+                      <th className="px-3 py-3 w-10">
+                        <input
+                          type="checkbox"
+                          checked={allPageSelected}
+                          onChange={(e) => {
+                            setSelectedShipIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) {
+                                for (const s of pagedShipments) next.add(s.id);
+                              } else {
+                                for (const s of pagedShipments) next.delete(s.id);
+                              }
+                              return next;
+                            });
+                          }}
+                          title="Pilih semua resi di halaman ini (Koreksi Owner)"
+                          className="rounded border-slate-300 text-indigo-600"
+                        />
+                      </th>
+                    )}
                     <th className="px-4 py-3">No. Resi &amp; ID Pesanan</th>
                     <th className="px-4 py-3">Nama Barang</th>
                     <th className="px-4 py-3">Catatan Pesanan</th>
@@ -2327,36 +2559,41 @@ export default function ResiPage() {
                   {filteredShipments.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={7}
+                        colSpan={isOwner ? 8 : 7}
                         className="px-4 py-8 text-center text-slate-500"
                       >
                         Belum ada data resi sesuai filter.
                       </td>
                     </tr>
                   ) : (
-                    (shipPageSize > 0
-                      ? filteredShipments.slice(
-                          (Math.min(
-                            shipPage,
-                            Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
-                          ) -
-                            1) *
-                            shipPageSize,
-                          Math.min(
-                            shipPage,
-                            Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
-                          ) * shipPageSize
-                        )
-                      : filteredShipments
-                    ).map((s) => (
+                    pagedShipments.map((s) => (
                       <tr
                         key={s.id}
                         className={`align-top transition-colors ${
-                          s.is_pinned
-                            ? 'bg-rose-50/60 hover:bg-rose-50'
-                            : 'hover:bg-slate-50'
+                          selectedShipIds.has(s.id)
+                            ? 'bg-amber-50/70'
+                            : s.is_pinned
+                              ? 'bg-rose-50/60 hover:bg-rose-50'
+                              : 'hover:bg-slate-50'
                         }`}
                       >
+                        {isOwner && (
+                          <td className="px-3 py-3">
+                            <input
+                              type="checkbox"
+                              checked={selectedShipIds.has(s.id)}
+                              onChange={(e) => {
+                                setSelectedShipIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (e.target.checked) next.add(s.id);
+                                  else next.delete(s.id);
+                                  return next;
+                                });
+                              }}
+                              className="rounded border-slate-300 text-indigo-600 mt-0.5"
+                            />
+                          </td>
+                        )}
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {s.is_pinned && (
@@ -2491,6 +2728,24 @@ export default function ResiPage() {
                               Lacak
                               <ExternalLink className="w-3 h-3" />
                             </a>
+                            {isOwner && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteAlsoOrder(false);
+                                  setDeleteReason('');
+                                  setDeleteModal({
+                                    ids: [s.id],
+                                    label: `${s.tracking_no}${s.order_no ? ` (Order ${s.order_no})` : ''}`,
+                                    hasOrdersCount: s.order_no ? 1 : 0,
+                                  });
+                                }}
+                                className="inline-flex items-center justify-center p-1.5 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-600 hover:text-white transition-colors"
+                                title="Koreksi Owner: Hapus Resi / Pesanan"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -2499,6 +2754,8 @@ export default function ResiPage() {
                 </tbody>
               </table>
             </div>
+              );
+            })()}
             <TablePagination
               totalItems={filteredShipments.length}
               page={shipPage}
@@ -3505,6 +3762,16 @@ export default function ResiPage() {
                                   </button>
                                 </>
                               )}
+                              {isOwner && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOwnerDeleteReturn(r)}
+                                  className="p-1.5 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-600 hover:text-white transition-colors"
+                                  title="Koreksi Owner: Hapus baris retur"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -3523,6 +3790,117 @@ export default function ResiPage() {
               itemLabel="paket retur"
             />
           </div>
+        </div>
+      )}
+
+      {/* MODAL KONFIRMASI KOREKSI & HAPUS RESI / PESANAN (KHUSUS OWNER) */}
+      {isOwner && deleteModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => !deletingResi && setDeleteModal(null)}
+        >
+          <form
+            onSubmit={handleOwnerConfirmDelete}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white rounded-2xl border border-rose-200 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-100 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-900 font-bold text-sm">
+                <ShieldCheck className="w-5 h-5 text-rose-600" />
+                Koreksi Owner — Hapus Resi / Pesanan
+              </div>
+              <button
+                type="button"
+                disabled={deletingResi}
+                onClick={() => setDeleteModal(null)}
+                className="p-1 rounded-lg text-rose-400 hover:bg-rose-100 hover:text-rose-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-sm">
+              <p className="text-slate-700">
+                Anda akan menghapus <strong>{deleteModal.label}</strong>. Aktivitas ini otomatis tercatat di <strong>Audit Log</strong>.
+              </p>
+
+              <div className="space-y-2">
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 cursor-pointer hover:bg-slate-50">
+                  <input
+                    type="radio"
+                    name="deleteMode"
+                    checked={!deleteAlsoOrder}
+                    onChange={() => setDeleteAlsoOrder(false)}
+                    className="mt-0.5 text-rose-600"
+                  />
+                  <div className="text-xs">
+                    <span className="font-bold text-slate-900 block">
+                      Hapus Nomor Resi Saja
+                    </span>
+                    <span className="text-slate-500">
+                      Cocok untuk menghapus resi salah scan / duplikat / tanpa pesanan. Data pesanan &amp; stok tidak berubah.
+                    </span>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                    deleteModal.hasOrdersCount > 0
+                      ? 'border-rose-200 bg-rose-50/40 hover:bg-rose-50'
+                      : 'border-slate-200 opacity-50 cursor-not-allowed'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="deleteMode"
+                    disabled={deleteModal.hasOrdersCount === 0}
+                    checked={deleteAlsoOrder}
+                    onChange={() => setDeleteAlsoOrder(true)}
+                    className="mt-0.5 text-rose-600"
+                  />
+                  <div className="text-xs">
+                    <span className="font-bold text-rose-900 block">
+                      Hapus Resi + {deleteModal.hasOrdersCount} Data Pesanan Terkait &amp; Pulihkan Stok
+                    </span>
+                    <span className="text-rose-700/80">
+                      Menghapus pesanan dari laporan omzet &amp; otomatis mengembalikan stok SKU yang sempat terpotong.
+                    </span>
+                  </div>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Alasan Koreksi (opsional — dicatat di Audit Log)
+                </label>
+                <input
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="Contoh: Salah upload file / resi duplikat tanpa angka 00"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={deletingResi}
+                  onClick={() => setDeleteModal(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={deletingResi}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-60"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deletingResi ? 'Menghapus...' : 'Konfirmasi Hapus Permanen'}
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -62,22 +62,52 @@ function buildCatalogSku(sellerSku: string, variation: string): string {
 
 function extractStoreName(pageText: string, fallback = 'SAPAPA'): string {
   const flat = pageText.replace(/\r/g, '\n');
-  // Shopee Picking List: "Username: your.outwear"
-  const userMatch = flat.match(/Username\s*[:：]\s*([A-Za-z0-9._\-\s]{2,35})/i);
-  if (userMatch) return userMatch[1].trim();
 
-  // Label TikTok / Shopee: "Pengirim : SAPAPA" atau "Pengirim: By.Fanna" atau "Sender SAPAPA"
-  const senderMatch =
-    flat.match(/(?:Pengirim|Sender)\s*[:：]?\s*([A-Za-z0-9._\-][A-Za-z0-9._\-\s]{1,30})/i);
-  if (senderMatch) {
-    const cleaned = senderMatch[1]
+  const cleanCandidate = (raw: string): string => {
+    const firstLine = raw.split('\n')[0] || '';
+    const cleaned = firstLine
       .replace(/\(\+62\).*$/i, '')
-      .replace(/\b(?:JAWA|DKI|BANTEN|KAB\.|KOTA)\b.*$/i, '')
+      .replace(/\b(?:Penerima|Receiver|Pengirim|Sender|Alamat|Telp|HP)\b.*$/i, '')
+      .replace(/\b(?:JAWA|DKI|BANTEN|KAB\.|KOTA|BANDUNG|JAKARTA)\b.*$/i, '')
+      .replace(/\s+/g, ' ')
       .trim();
-    if (cleaned && cleaned.length >= 2 && !/^62\d+/.test(cleaned)) {
-      return cleaned;
+    if (
+      !cleaned ||
+      cleaned.length < 2 ||
+      /^62\d+/.test(cleaned) ||
+      /^\d+$/.test(cleaned) ||
+      /^(an\s+kilat|kilat|reguler|hemat|kargo|cargo|sameday|instant)/i.test(cleaned)
+    ) {
+      return '';
     }
+    return cleaned.slice(0, 35);
+  };
+
+  // Shopee Picking List: "Username: your.outwear"
+  const userMatch = flat.match(/\bUsername\s*[:：][ \t]*([^\n]{2,40})/i);
+  if (userMatch) {
+    const c = cleanCandidate(userMatch[1]);
+    if (c) return c;
   }
+
+  // Label TikTok / Shopee: "Pengirim: SAPAPA" atau "Pengirim :\nSAPAPA" (word boundary wajib agar tidak cocok "Pengiriman Kilat"!)
+  const senderSameLine = flat.match(/\b(?:Pengirim|Sender)\b[ \t]*[:：][ \t]*([^\n]{2,45})/i);
+  if (senderSameLine) {
+    const c = cleanCandidate(senderSameLine[1]);
+    if (c) return c;
+  }
+
+  const senderNextLine = flat.match(/\b(?:Pengirim|Sender)\b[ \t]*[:：]?[ \t]*\n[ \t]*([^\n]{2,45})/i);
+  if (senderNextLine) {
+    const c = cleanCandidate(senderNextLine[1]);
+    if (c) return c;
+  }
+
+  // Fallback deteksi nama toko SAPAPA yang dikenal
+  if (/\byour\.outwear\b/i.test(flat)) return 'your.outwear';
+  if (/\bBy\.Fanna\b/i.test(flat)) return 'By.Fanna';
+  if (/\bSAPAPA\b/i.test(flat)) return 'SAPAPA';
+
   return fallback;
 }
 
@@ -209,11 +239,15 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
     : parseShipDate(flat);
   const rows: ParsedMarketplaceRow[] = [];
 
-  // Tracking number Shopee (SPXID..., JP/JX/JY..., 00..., NLID..., CM...)
+  // Tracking number Shopee (SPXID..., ID26...A, SHPE..., CM..., JP/JX/JY/JT/JD..., 00..., NLID...)
   const trackMatch =
-    flat.match(/Resi\s*[:：]?\s*([A-Z0-9]{8,24})/i) ||
+    flat.match(/(?:No\.?\s*Resi|Resi)\s*[:：]\s*([A-Z0-9]{8,24})/i) ||
     flat.match(/\b(SPXID[A-Z0-9]{8,20})\b/) ||
+    flat.match(/\b(ID2\d{10,16}[A-Z]?)\b/) ||
+    flat.match(/\b(SHPE[A-Z0-9]{8,20})\b/) ||
     flat.match(/\b((?:JY|JP|JX|JT|JD)\d{8,14})\b/) ||
+    flat.match(/\b(CM\d{8,14})\b/) ||
+    flat.match(/\b(NLID[A-Z0-9]{8,16})\b/) ||
     flat.match(/\b(00\d{10})\b/);
   const trackingNo = trackMatch ? trackMatch[1].trim().toUpperCase() : '';
   const courier = trackingNo ? detectCourier(trackingNo) : undefined;
@@ -308,32 +342,66 @@ export async function POST(req: NextRequest) {
   let detectedChannel: Channel | 'unknown' = 'unknown';
 
   for (const pageText of pageList) {
-    const isShopeePicking =
+    // Sinyal kuat Shopee (mencakup Resi Thermal Shopee yg logonya gambar + Picking List + No. Pesanan 14 char + SPX/ID26/SHPE)
+    const hasShopeeOrderNo = /\b2[4-9]\d{4}[A-Z0-9]{8}\b/.test(pageText);
+    const hasSpxOrShopeeTrack = /\b(SPXID[A-Z0-9]{8,20}|ID2\d{10,16}[A-Z]?|SHPE[A-Z0-9]{8,20})\b/.test(
+      pageText
+    );
+    const isShopee =
       /Daftar\s+Pesanan\s+Per\s+Produk/i.test(pageText) ||
       /DAFTAR\s+PRODUK/i.test(pageText) ||
-      /Shopee/i.test(pageText);
+      /Shopee/i.test(pageText) ||
+      /\bSPX\b/i.test(pageText) ||
+      /No\.?\s*Pesanan\s*[:：]/i.test(pageText) ||
+      /Batas\s*Kirim/i.test(pageText) ||
+      /Komentar\s*Pembeli/i.test(pageText) ||
+      /\bCashless\b/i.test(pageText) ||
+      hasShopeeOrderNo ||
+      hasSpxOrShopeeTrack;
 
+    // Sinyal khusus TikTok Shop / Tokopedia (JY/00 dipakai kedua platform jadi TIDAK boleh jadi penentu TikTok!)
+    const hasTikTokOrderNo = /\b5[789]\d{15,17}\b/.test(pageText);
     const isTikTok =
       /tokopedia/i.test(pageText) ||
       /TikTok/i.test(pageText) ||
       /TT\s*Order\s*ID/i.test(pageText) ||
-      /\b(JY\d{8,14}|GTL\d{8,14})\b/.test(pageText);
+      /Qty\s*Total/i.test(pageText) ||
+      /\bGTL\d{8,14}\b/.test(pageText) ||
+      hasTikTokOrderNo;
 
-    const extracted = isShopeePicking && !isTikTok
-      ? parseShopeePickingPage(pageText)
-      : parseTikTokLabelPage(pageText);
+    let extracted: ParsedMarketplaceRow[];
+    if (overrideChannel === 'shopee') {
+      extracted = parseShopeePickingPage(pageText);
+    } else if (overrideChannel === 'tiktok') {
+      extracted = parseTikTokLabelPage(pageText);
+    } else if (isShopee && !isTikTok) {
+      extracted = parseShopeePickingPage(pageText);
+    } else if (isTikTok && !isShopee) {
+      extracted = parseTikTokLabelPage(pageText);
+    } else if (hasSpxOrShopeeTrack || hasShopeeOrderNo) {
+      extracted = parseShopeePickingPage(pageText);
+    } else {
+      extracted = parseTikTokLabelPage(pageText);
+    }
 
     if (detectedChannel === 'unknown' && extracted.length > 0) {
       detectedChannel = extracted[0].channel;
     }
 
     for (const row of extracted) {
+      const finalChannel = overrideChannel ?? row.channel;
       const key = `${row.order_no}|${row.sku}|${row.tracking_no || ''}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       parsed.push({
         ...row,
-        channel: overrideChannel ?? row.channel,
+        channel: finalChannel,
+        order_note:
+          overrideChannel === 'shopee' && row.order_note?.includes('TikTok Shop')
+            ? row.order_note.replace(/TikTok Shop/g, 'Shopee')
+            : overrideChannel === 'tiktok' && row.order_note?.includes('Shopee')
+              ? row.order_note.replace(/Shopee/g, 'TikTok Shop')
+              : row.order_note,
       });
     }
   }

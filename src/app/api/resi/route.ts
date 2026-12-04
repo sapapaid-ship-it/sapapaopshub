@@ -473,7 +473,15 @@ export async function POST(req: NextRequest) {
     }
 
     // 2) Batch-query tabel shipments untuk cek duplikat, pending_scan, & status batal
+    // Termasuk variasi zero-padded 12 digit untuk resi SiCepat yang kehilangan '00' di depan saat di-copy dari Excel (mis. 6928833621 -> 006928833621)
     const nonReturnList = validFormatList.filter((tn) => !matchedReturnMap.has(tn));
+    const expandedShipLookup = Array.from(
+      new Set(
+        nonReturnList.flatMap((tn) =>
+          /^\d{10,11}$/.test(tn) ? [tn, tn.padStart(12, '0')] : [tn]
+        )
+      )
+    );
     const existingShipmentMap = new Map<
       string,
       {
@@ -487,7 +495,7 @@ export async function POST(req: NextRequest) {
         courier_last_status: string | null;
       }
     >();
-    for (const chunk of chunkArray(nonReturnList, CHUNK_SIZE)) {
+    for (const chunk of chunkArray(expandedShipLookup, CHUNK_SIZE)) {
       const { data: existingRows } = await supabase
         .from('shipments')
         .select(
@@ -495,16 +503,25 @@ export async function POST(req: NextRequest) {
         )
         .in('tracking_no', chunk);
       for (const row of existingRows ?? []) {
-        existingShipmentMap.set(String(row.tracking_no).toUpperCase(), {
+        const canonicalTn = String(row.tracking_no).toUpperCase();
+        const entry = {
           id: String(row.id),
-          tracking_no: String(row.tracking_no).toUpperCase(),
+          tracking_no: canonicalTn,
           order_no: row.order_no ? String(row.order_no) : null,
           item_summary: row.item_summary ? String(row.item_summary) : null,
           store_name: row.store_name ? String(row.store_name) : null,
           channel: row.channel ? String(row.channel) : null,
           delivery_status: String(row.delivery_status || 'shipped'),
           courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
-        });
+        };
+        existingShipmentMap.set(canonicalTn, entry);
+        // Daftarkan juga versi tanpa leading '00' agar input dari Excel langsung cocok!
+        if (/^00\d{10}$/.test(canonicalTn)) {
+          const stripped = canonicalTn.replace(/^0+/, '');
+          if (stripped.length >= 10 && !existingShipmentMap.has(stripped)) {
+            existingShipmentMap.set(stripped, entry);
+          }
+        }
       }
     }
 
@@ -798,12 +815,14 @@ export async function POST(req: NextRequest) {
             });
           } else {
             syncedFromPendingCount += 1;
+            const matchedCourier =
+              detected !== 'Lainnya' ? detected : detectCourier(existingShp.tracking_no);
             const orderInfoPart = existingShp.order_no
               ? `Order ${existingShp.order_no}${existingShp.item_summary ? ` • ${existingShp.item_summary.slice(0, 60)}` : ''}`
-              : `${detected}`;
+              : `${matchedCourier}`;
             results.push({
-              tracking_no: trackingNo,
-              courier: detected,
+              tracking_no: existingShp.tracking_no,
+              courier: matchedCourier,
               kind: 'terkirim',
               status: 'success',
               order_no: existingShp.order_no,
@@ -869,10 +888,17 @@ export async function POST(req: NextRequest) {
         issueTag = 'Kurir Tidak Terdeteksi (Cek Resi)';
       }
 
+      // Auto-koreksi channel untuk resi eksklusif Shopee (SPXID / ID26...A / SHPE) atau TikTok (GTL)
+      const resolvedChannel = /^(SPXID|ID2\d{10,}|SHPE)/.test(trackingNo)
+        ? 'shopee'
+        : /^GTL\d/.test(trackingNo)
+          ? 'tiktok'
+          : channel;
+
       toInsert.push({
         tracking_no: trackingNo,
         order_no: effectiveOrderNo,
-        channel,
+        channel: resolvedChannel,
         courier: detected,
         scanned_by: scannedBy,
         delivery_status: liveStatus,
@@ -1705,11 +1731,16 @@ export async function PATCH(req: NextRequest) {
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
+    action?: 'bulk_correct';
+    shipment_ids?: string[];
+    channel?: string;
+    store_name?: string;
+    reason?: string;
     shipment_id?: string;
     order_no?: string;
     item_summary?: string;
     order_note?: string;
-    delivery_status?: 'shipped' | 'delivered' | 'returned' | 'cancelled';
+    delivery_status?: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled';
     is_pinned?: boolean;
     issue_tag?: string | null;
     return_id?: string;
@@ -1722,6 +1753,93 @@ export async function PATCH(req: NextRequest) {
     body = await req.json();
   } catch {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
+  }
+
+  // KOREKSI MASSAL KHUSUS OWNER: Ubah Channel (Shopee/TikTok/Lazada/Reseller) & Nama Toko secara bulk (+ sinkron ke orders)
+  if (body.action === 'bulk_correct') {
+    if (auth.user.role !== 'owner') {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Forbidden: Fitur koreksi massal channel/toko resi hanya diizinkan untuk Owner.',
+        },
+        { status: 403 }
+      );
+    }
+    const ids = Array.isArray(body.shipment_ids)
+      ? Array.from(new Set(body.shipment_ids.filter(Boolean)))
+      : [];
+    if (ids.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pilih minimal 1 resi untuk dikoreksi.' },
+        { status: 400 }
+      );
+    }
+
+    const patchPayload: Record<string, unknown> = {};
+    if (body.channel && ['shopee', 'tiktok', 'lazada', 'reseller'].includes(body.channel)) {
+      patchPayload.channel = body.channel;
+    }
+    if (body.store_name && body.store_name.trim()) {
+      patchPayload.store_name = body.store_name.trim();
+    }
+    if (Object.keys(patchPayload).length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pilih channel baru atau nama toko baru untuk dikoreksi.' },
+        { status: 400 }
+      );
+    }
+
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        message: `Mode Demo: ${ids.length} resi dikoreksi.`,
+      });
+    }
+
+    const linkedOrderNos = new Set<string>();
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      const { data: rows } = await supabase
+        .from('shipments')
+        .select('order_no')
+        .in('id', chunk);
+      for (const r of rows ?? []) {
+        if (r.order_no) linkedOrderNos.add(String(r.order_no));
+      }
+      const { error } = await supabase
+        .from('shipments')
+        .update(patchPayload)
+        .in('id', chunk);
+      if (error) {
+        return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+      }
+    }
+
+    const orderNoList = Array.from(linkedOrderNos);
+    for (let i = 0; i < orderNoList.length; i += 200) {
+      const chunk = orderNoList.slice(i, i + 200);
+      await supabase.from('orders').update(patchPayload).in('order_no', chunk);
+    }
+
+    await logActivity(auth.user, {
+      module: 'resi',
+      action: 'owner_bulk_correct',
+      target_id: `${ids.length} resi`,
+      summary: `Koreksi Owner pada ${ids.length} resi (${orderNoList.length} pesanan terkait): ${Object.entries(patchPayload)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(', ')}${body.reason ? ` — ${body.reason}` : ''}`,
+      metadata: { count: ids.length, orders_updated: orderNoList.length, patch: patchPayload },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      updated_shipments: ids.length,
+      updated_orders: orderNoList.length,
+      message: `Koreksi berhasil! ${ids.length} resi${orderNoList.length > 0 ? ` & ${orderNoList.length} data pesanan terkait` : ''} diperbarui.`,
+    });
   }
 
   // Update rincian barang, status pesanan, pin masalah & catatan pesanan pada resi terkirim
@@ -1891,5 +2009,220 @@ export async function PATCH(req: NextRequest) {
       body.status === 'valid_restock'
         ? 'Retur valid & stok otomatis dikembalikan ke gudang!'
         : 'Status retur berhasil diperbarui.',
+  });
+}
+
+// ============================================================================
+// FITUR KOREKSI KHUSUS OWNER: Hapus Resi / Hapus Pesanan Terkait (+ Pulihkan Stok)
+// ============================================================================
+export async function DELETE(req: NextRequest) {
+  // STRICT OWNER-ONLY: Tanpa parameter permission ke-2 sehingga HANYA role 'owner' yang diizinkan
+  const auth = await requireRole(['owner']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  let body: {
+    shipment_id?: string;
+    shipment_ids?: string[];
+    order_no?: string;
+    delete_order?: boolean;
+    return_id?: string;
+    reason?: string;
+  } = {};
+
+  try {
+    const text = await req.text();
+    if (text.trim()) {
+      body = JSON.parse(text);
+    }
+  } catch {
+    return NextResponse.json({ ok: false, error: 'Payload JSON tidak valid.' }, { status: 400 });
+  }
+
+  const sp = req.nextUrl.searchParams;
+  const shipmentIds = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(body.shipment_ids) ? body.shipment_ids : []),
+        body.shipment_id,
+        sp.get('shipment_id') || undefined,
+      ].filter((x): x is string => Boolean(x && String(x).trim()))
+    )
+  );
+  const returnId = body.return_id || sp.get('return_id') || '';
+  const directOrderNo = (body.order_no || sp.get('order_no') || '').trim();
+  const deleteOrder =
+    body.delete_order === true || sp.get('delete_order') === 'true' || Boolean(directOrderNo);
+  const reason = String(body.reason || '').trim();
+
+  if (shipmentIds.length === 0 && !returnId && !directOrderNo) {
+    return NextResponse.json(
+      { ok: false, error: 'Pilih minimal 1 resi, pesanan, atau retur untuk dihapus.' },
+      { status: 400 }
+    );
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      message: 'Mode Demo: Koreksi penghapusan berhasil disimulasikan.',
+    });
+  }
+
+  // Opsi A: Hapus 1 baris retur (koreksi Owner)
+  if (returnId) {
+    const { data: retRow } = await supabase
+      .from('returns')
+      .select('id, return_no, return_tracking_no, order_no')
+      .eq('id', returnId)
+      .maybeSingle();
+
+    const { error } = await supabase.from('returns').delete().eq('id', returnId);
+    if (error) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    }
+
+    await logActivity(auth.user, {
+      module: 'retur',
+      action: 'owner_delete_return',
+      target_id: retRow?.return_tracking_no || retRow?.return_no || returnId,
+      summary: `Koreksi Owner: Hapus data retur ${retRow?.return_no || returnId}${reason ? ` — Alasan: ${reason}` : ''}`,
+      metadata: { return_id: returnId, reason: reason || null },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      message: `Data retur ${retRow?.return_no || ''} berhasil dihapus (Koreksi Owner).`,
+    });
+  }
+
+  // Opsi B: Hapus Resi (1 atau massal) + opsional Hapus Data Pesanan terkait & Pulihkan Stok
+  const orderNosToDelete = new Set<string>();
+  const deletedTrackings: string[] = [];
+
+  if (directOrderNo) {
+    orderNosToDelete.add(directOrderNo);
+  }
+
+  if (shipmentIds.length > 0) {
+    for (let i = 0; i < shipmentIds.length; i += 200) {
+      const chunk = shipmentIds.slice(i, i + 200);
+      const { data: rows } = await supabase
+        .from('shipments')
+        .select('id, tracking_no, order_no')
+        .in('id', chunk);
+      for (const r of (rows ?? []) as Array<{ tracking_no?: string; order_no?: string | null }>) {
+        if (r.tracking_no) deletedTrackings.push(String(r.tracking_no));
+        if (deleteOrder && r.order_no) {
+          orderNosToDelete.add(String(r.order_no));
+        }
+      }
+      const { error: delShpErr } = await supabase
+        .from('shipments')
+        .delete()
+        .in('id', chunk);
+      if (delShpErr) {
+        return NextResponse.json({ ok: false, error: delShpErr.message }, { status: 500 });
+      }
+    }
+  } else if (directOrderNo) {
+    // Jika menghapus langsung berdasarkan order_no, hapus juga shipments yang terhubung
+    const { data: shpByOrd } = await supabase
+      .from('shipments')
+      .select('id, tracking_no')
+      .eq('order_no', directOrderNo);
+    for (const s of (shpByOrd ?? []) as Array<{ tracking_no?: string }>) {
+      if (s.tracking_no) deletedTrackings.push(String(s.tracking_no));
+    }
+    await supabase.from('shipments').delete().eq('order_no', directOrderNo);
+  }
+
+  let deletedOrdersCount = 0;
+  let restoredStockPcs = 0;
+
+  if (deleteOrder && orderNosToDelete.size > 0) {
+    const orderNoList = Array.from(orderNosToDelete);
+
+    // 1. Pulihkan stok dari inventory_movements keluar yang tercatat untuk order-order ini
+    for (let i = 0; i < orderNoList.length; i += 100) {
+      const chunk = orderNoList.slice(i, i + 100);
+      const { data: mvs } = await supabase
+        .from('inventory_movements')
+        .select('id, variant_id, qty_change')
+        .in('reference_id', chunk)
+        .lt('qty_change', 0);
+
+      const restoreByVariant = new Map<string, number>();
+      const mvIdsToDelete: string[] = [];
+      for (const m of (mvs ?? []) as Array<{ id: string; variant_id: string; qty_change: number }>) {
+        const add = Math.abs(Number(m.qty_change || 0));
+        if (add > 0 && m.variant_id) {
+          restoreByVariant.set(m.variant_id, (restoreByVariant.get(m.variant_id) || 0) + add);
+          restoredStockPcs += add;
+        }
+        mvIdsToDelete.push(m.id);
+      }
+
+      if (restoreByVariant.size > 0) {
+        const vids = Array.from(restoreByVariant.keys());
+        const { data: vRows } = await supabase
+          .from('product_variants')
+          .select('id, stock_qty')
+          .in('id', vids);
+        for (const v of (vRows ?? []) as Array<{ id: string; stock_qty: number }>) {
+          const add = restoreByVariant.get(v.id) || 0;
+          if (add > 0) {
+            await supabase
+              .from('product_variants')
+              .update({
+                stock_qty: Number(v.stock_qty || 0) + add,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', v.id);
+          }
+        }
+      }
+
+      if (mvIdsToDelete.length > 0) {
+        await supabase.from('inventory_movements').delete().in('id', mvIdsToDelete);
+      }
+
+      // 2. Hapus orders (order_items ikut terhapus via ON DELETE CASCADE)
+      const { data: deletedOrds, error: delOrdErr } = await supabase
+        .from('orders')
+        .delete()
+        .in('order_no', chunk)
+        .select('id');
+      if (delOrdErr) {
+        return NextResponse.json({ ok: false, error: delOrdErr.message }, { status: 500 });
+      }
+      deletedOrdersCount += (deletedOrds ?? []).length;
+    }
+  }
+
+  await logActivity(auth.user, {
+    module: 'resi',
+    action: deleteOrder ? 'owner_delete_resi_and_order' : 'owner_delete_resi',
+    target_id:
+      deletedTrackings.length === 1
+        ? deletedTrackings[0]
+        : `${deletedTrackings.length} resi`,
+    summary: `Koreksi Owner: Hapus ${deletedTrackings.length} resi${deletedOrdersCount > 0 ? ` & ${deletedOrdersCount} pesanan (+${restoredStockPcs} pcs stok dipulihkan)` : ''}${reason ? ` — Alasan: ${reason}` : ''}`,
+    metadata: {
+      deleted_trackings_count: deletedTrackings.length,
+      sample_trackings: deletedTrackings.slice(0, 10),
+      deleted_orders_count: deletedOrdersCount,
+      restored_stock_pcs: restoredStockPcs,
+      reason: reason || null,
+    },
+  });
+
+  return NextResponse.json({
+    ok: true,
+    deleted_shipments: deletedTrackings.length,
+    deleted_orders: deletedOrdersCount,
+    restored_stock_pcs: restoredStockPcs,
+    message: `Koreksi Owner berhasil: ${deletedTrackings.length} resi dihapus${deletedOrdersCount > 0 ? `, ${deletedOrdersCount} pesanan terkait dihapus` : ''}${restoredStockPcs > 0 ? ` (+${restoredStockPcs} pcs stok dipulihkan)` : ''}.`,
   });
 }
