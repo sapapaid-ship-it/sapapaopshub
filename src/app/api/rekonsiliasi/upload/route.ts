@@ -193,6 +193,31 @@ export async function POST(req: NextRequest) {
 
     const batchId = String(batchRow.id);
 
+    // Simpan status tindak lanjut (action_status / action_note) yang sudah dikerjakan tim agar TIDAK hilang saat re-upload batch minggu yang sama!
+    const preservedActions = new Map<
+      string,
+      { action_status: string; action_note: string | null }
+    >();
+    const { data: oldItems } = await supabase
+      .from('settlement_items')
+      .select('order_no, category, action_status, action_note')
+      .eq('batch_id', batchId)
+      .neq('action_status', 'none')
+      .neq('action_status', 'open');
+    for (const oi of (oldItems ?? []) as Array<{
+      order_no: string | null;
+      category: string | null;
+      action_status: string | null;
+      action_note: string | null;
+    }>) {
+      if (oi.order_no && oi.action_status) {
+        preservedActions.set(`${oi.order_no}|${oi.category || ''}`, {
+          action_status: oi.action_status,
+          action_note: oi.action_note ?? null,
+        });
+      }
+    }
+
     // Hapus item lama jika re-upload batch minggu yang sama
     await supabase.from('settlement_items').delete().eq('batch_id', batchId);
 
@@ -221,29 +246,39 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 3. Simpan semua settlement_items secara batch (chunk 400)
-    const itemPayloads = parsed.items.map((it: ParsedSettlementItem) => ({
-      batch_id: batchId,
-      channel: parsed.channel,
-      store_name: parsed.store_name,
-      order_no: it.order_no,
-      transaction_date: it.transaction_date,
-      transaction_type: it.transaction_type,
-      category: it.category,
-      settlement_amount: it.settlement_amount,
-      revenue_amount: it.revenue_amount,
-      refund_amount: it.refund_amount,
-      fee_amount: it.fee_amount,
-      ads_fee_amount: it.ads_fee_amount,
-      description: it.description,
-      reason_detail: it.reason_detail,
-      needs_action: it.needs_action,
-      action_status: it.needs_action ? 'open' : 'none',
-      is_matched_order: Boolean(it.order_no && existingOrderSet.has(it.order_no)),
-      is_matched_shipment: Boolean(
-        it.order_no && existingShipmentSet.has(it.order_no)
-      ),
-    }));
+    // 3. Simpan semua settlement_items secara batch (chunk 400) sambil memulihkan action_status/action_note sebelumnya
+    const itemPayloads = parsed.items.map((it: ParsedSettlementItem) => {
+      const prevAct = it.order_no
+        ? preservedActions.get(`${it.order_no}|${it.category}`)
+        : undefined;
+      return {
+        batch_id: batchId,
+        channel: parsed.channel,
+        store_name: parsed.store_name,
+        order_no: it.order_no,
+        transaction_date: it.transaction_date,
+        transaction_type: it.transaction_type,
+        category: it.category,
+        settlement_amount: it.settlement_amount,
+        revenue_amount: it.revenue_amount,
+        refund_amount: it.refund_amount,
+        fee_amount: it.fee_amount,
+        ads_fee_amount: it.ads_fee_amount,
+        description: it.description,
+        reason_detail: it.reason_detail,
+        needs_action: it.needs_action,
+        action_status: prevAct
+          ? prevAct.action_status
+          : it.needs_action
+            ? 'open'
+            : 'none',
+        ...(prevAct?.action_note ? { action_note: prevAct.action_note } : {}),
+        is_matched_order: Boolean(it.order_no && existingOrderSet.has(it.order_no)),
+        is_matched_shipment: Boolean(
+          it.order_no && existingShipmentSet.has(it.order_no)
+        ),
+      };
+    });
 
     for (const chunk of chunkArray(itemPayloads, 400)) {
       const { error: insErr } = await supabase

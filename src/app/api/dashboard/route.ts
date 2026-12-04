@@ -190,11 +190,17 @@ export async function GET(req: NextRequest) {
       .select('base_fee, commission_amount')
       .gte('session_date', startDate)
       .lte('session_date', endDate),
-    supabase
-      .from('v_daily_profit_summary')
-      .select('*')
-      .gte('report_date', `${monthPrefix}-01`)
-      .lte('report_date', `${monthPrefix}-31`),
+    (() => {
+      const [mY, mM] = monthPrefix.split('-').map(Number);
+      const lastDay =
+        mY && mM ? new Date(Date.UTC(mY, mM, 0)).getUTCDate() : 31;
+      const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
+      return supabase
+        .from('v_daily_profit_summary')
+        .select('*')
+        .gte('report_date', `${monthPrefix}-01`)
+        .lte('report_date', monthEndDate);
+    })(),
     getCachedStores(supabase),
     canSeeFinance
       ? supabase

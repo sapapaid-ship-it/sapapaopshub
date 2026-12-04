@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requireRole } from '@/lib/auth';
 import { loadCatalogMatcher } from '@/lib/sku-matcher';
 
@@ -10,6 +11,60 @@ interface CheckSkuInputRow {
   size?: string;
   variant_id?: string;
   qty?: number;
+}
+
+async function loadPriceMap(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+) {
+  const { data: priceRows } = await fetchAllRows<Record<string, unknown>>((from, to) =>
+    supabase
+      .from('product_variants')
+      .select('id, harga_jual_shopee, harga_jual_tiktok, harga_fix')
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
+  const map = new Map<string, { shopee: number; tiktok: number; fix: number }>();
+  for (const p of priceRows) {
+    map.set(String(p.id), {
+      shopee: Number(p.harga_jual_shopee || 0),
+      tiktok: Number(p.harga_jual_tiktok || 0),
+      fix: Number(p.harga_fix || 0),
+    });
+  }
+  return map;
+}
+
+export async function GET() {
+  const auth = await requireRole(['owner', 'admin_gudang'], 'upload');
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: true, is_demo: true, catalog_options: [] });
+  }
+
+  const [{ variants }, priceMap] = await Promise.all([
+    loadCatalogMatcher(supabase),
+    loadPriceMap(supabase),
+  ]);
+
+  const catalogOptions = variants.map((v) => {
+    const p = priceMap.get(v.id);
+    return {
+      id: v.id,
+      sku: v.sku,
+      label: `${v.sku} — ${v.product_name} (${v.color} / ${v.size}) [Stok: ${v.stock_qty}]`,
+      product_name: v.product_name,
+      color: v.color,
+      size: v.size,
+      stock_qty: v.stock_qty,
+      shopee_price: p?.shopee || p?.fix || 0,
+      tiktok_price: p?.tiktok || p?.fix || 0,
+      fix_price: p?.fix || 0,
+    };
+  });
+
+  return NextResponse.json({ ok: true, catalog_options: catalogOptions });
 }
 
 export async function POST(req: NextRequest) {
@@ -34,6 +89,7 @@ export async function POST(req: NextRequest) {
       unmatched_count: 0,
       results: [],
       unmatched_details: [],
+      catalog_options: [],
     });
   }
 
@@ -51,12 +107,17 @@ export async function POST(req: NextRequest) {
         matched_sku: null,
         matched_product_name: null,
         confidence: 'exact',
+        candidates: [],
       })),
       unmatched_details: [],
+      catalog_options: [],
     });
   }
 
-  const { variants, matchItem } = await loadCatalogMatcher(supabase);
+  const [{ variants, matchItem }, priceMap] = await Promise.all([
+    loadCatalogMatcher(supabase),
+    loadPriceMap(supabase),
+  ]);
   const byId = new Map(variants.map((v) => [v.id, v]));
 
   let matchedCount = 0;
@@ -71,6 +132,7 @@ export async function POST(req: NextRequest) {
     const byExplicit = row.variant_id ? byId.get(String(row.variant_id)) : undefined;
     if (byExplicit) {
       matchedCount += 1;
+      const p = priceMap.get(byExplicit.id);
       return {
         index,
         matched: true,
@@ -78,6 +140,9 @@ export async function POST(req: NextRequest) {
         matched_sku: byExplicit.sku,
         matched_product_name: byExplicit.product_name,
         confidence: 'exact' as const,
+        shopee_price: p?.shopee || p?.fix || 0,
+        tiktok_price: p?.tiktok || p?.fix || 0,
+        candidates: [],
       };
     }
 
@@ -90,6 +155,7 @@ export async function POST(req: NextRequest) {
 
     if (res.matched) {
       matchedCount += 1;
+      const p = priceMap.get(res.matched.id);
       return {
         index,
         matched: true,
@@ -97,6 +163,9 @@ export async function POST(req: NextRequest) {
         matched_sku: res.matched.sku,
         matched_product_name: res.matched.product_name,
         confidence: res.confidence,
+        shopee_price: p?.shopee || p?.fix || 0,
+        tiktok_price: p?.tiktok || p?.fix || 0,
+        candidates: res.candidates.slice(0, 5),
       };
     }
 
@@ -124,6 +193,9 @@ export async function POST(req: NextRequest) {
       matched_sku: null,
       matched_product_name: null,
       confidence: 'unmatched' as const,
+      shopee_price: 0,
+      tiktok_price: 0,
+      candidates: res.candidates.slice(0, 5),
     };
   });
 
@@ -131,11 +203,32 @@ export async function POST(req: NextRequest) {
     (a, b) => b.total_qty - a.total_qty
   );
 
+  // Kirim catalog_options saat ada baris unmatched (atau agar operator bisa koreksi inline langsung)
+  const catalogOptions =
+    unmatchedCount > 0
+      ? variants.map((v) => {
+          const p = priceMap.get(v.id);
+          return {
+            id: v.id,
+            sku: v.sku,
+            label: `${v.sku} — ${v.product_name} (${v.color} / ${v.size}) [Stok: ${v.stock_qty}]`,
+            product_name: v.product_name,
+            color: v.color,
+            size: v.size,
+            stock_qty: v.stock_qty,
+            shopee_price: p?.shopee || p?.fix || 0,
+            tiktok_price: p?.tiktok || p?.fix || 0,
+            fix_price: p?.fix || 0,
+          };
+        })
+      : [];
+
   return NextResponse.json({
     ok: true,
     matched_count: matchedCount,
     unmatched_count: unmatchedCount,
     results,
     unmatched_details: unmatchedDetails,
+    catalog_options: catalogOptions,
   });
 }

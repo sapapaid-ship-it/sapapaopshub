@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyBotApiKey } from '@/lib/bot-auth';
 import { getSessionUser } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 
 export async function GET(req: NextRequest) {
   // Izinkan akses via Owner session (dari Dashboard) ATAU x-api-key (dari Google Apps Script / Bot)
@@ -45,21 +46,31 @@ export async function GET(req: NextRequest) {
     lrRes,
     invRes,
   ] = await Promise.all([
-    supabase
-      .from('orders')
-      .select(
-        'order_date, order_no, channel, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes'
-      )
-      .order('order_date', { ascending: false })
-      .limit(2000),
-    supabase
-      .from('shipments')
-      .select(
-        'shipped_at, tracking_no, order_no, channel, courier, item_summary, order_note, is_pinned, issue_tag, delivery_status, courier_last_status, courier_last_location, scanned_by'
-      )
-      .order('is_pinned', { ascending: false })
-      .order('shipped_at', { ascending: false })
-      .limit(2000),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('orders')
+          .select(
+            'id, order_date, order_no, channel, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes'
+          )
+          .order('order_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select(
+            'id, shipped_at, tracking_no, order_no, channel, courier, item_summary, order_note, is_pinned, issue_tag, delivery_status, courier_last_status, courier_last_location, scanned_by'
+          )
+          .order('is_pinned', { ascending: false })
+          .order('shipped_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
     supabase
       .from('returns')
       .select(

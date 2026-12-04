@@ -57,12 +57,9 @@ interface DashboardResponse {
 }
 
 function shiftDateWIB(baseDate: string, diffDays: number): string {
-  const dt = new Date(`${baseDate}T00:00:00+07:00`);
-  dt.setDate(dt.getDate() + diffDays);
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, '0');
-  const d = String(dt.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  const dt = new Date(`${baseDate}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + diffDays);
+  return dt.toISOString().slice(0, 10);
 }
 
 const CHANNEL_META: Record<

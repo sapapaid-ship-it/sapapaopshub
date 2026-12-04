@@ -106,6 +106,13 @@ export async function GET(req: NextRequest) {
   let incomeStatement: IncomeStatementData;
 
   if (startParam && endParam) {
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!dateRe.test(startParam) || !dateRe.test(endParam)) {
+      return NextResponse.json(
+        { ok: false, error: 'Format tanggal start/end harus YYYY-MM-DD.' },
+        { status: 400 }
+      );
+    }
     // Hitung Laba Rugi berdasarkan rentang tanggal spesifik (PAGINASI DETERMINISTIK PENUH agar >1.000 transaksi tidak terpotong!)
     const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
       fetchAllRows<{
@@ -162,6 +169,14 @@ export async function GET(req: NextRequest) {
           .range(from, to)
       ),
     ]);
+    const dbErr =
+      ordersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error;
+    if (dbErr) {
+      return NextResponse.json(
+        { ok: false, error: `Gagal memuat data keuangan: ${dbErr.message}` },
+        { status: 500 }
+      );
+    }
     const orders = ordersRes.data;
     const sumCh = (ch: string) =>
       orders

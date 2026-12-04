@@ -5,6 +5,10 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
 import {
+  canonicalizeTrackingForCourier,
+  expandSicepatTrackingVariants,
+} from '@/lib/tracking-utils';
+import {
   DEMO_RESI_SUMMARY,
   DEMO_RETURNS,
   DEMO_SHIPMENTS,
@@ -102,12 +106,17 @@ export async function GET() {
   }
 
   const [shipRes, retRes, sumRes] = await Promise.all([
-    supabase
-      .from('shipments')
-      .select('*')
-      .order('is_pinned', { ascending: false })
-      .order('shipped_at', { ascending: false })
-      .limit(500),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select('*')
+          .order('is_pinned', { ascending: false })
+          .order('shipped_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000 }
+    ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
         supabase
@@ -435,58 +444,113 @@ export async function POST(req: NextRequest) {
       return out;
     };
 
-    // 1) Batch-query tabel returns (return_tracking_no & original_tracking_no)
+    // 1) Batch-query tabel returns (HANYA jika scanIntent !== 'cancel' agar scan batal tidak menandai retur sudah datang!)
     const matchedReturnMap = new Map<
       string,
-      { id: string; return_no: string; courier: string | null }
+      {
+        id: string;
+        return_no: string;
+        order_no: string | null;
+        courier: string | null;
+        arrival_status: string | null;
+        office_scanned: boolean | null;
+        return_tracking_no?: string | null;
+        original_tracking_no?: string | null;
+      }
     >();
-    for (const chunk of chunkArray(validFormatList, CHUNK_SIZE)) {
-      const [r1, r2] = await Promise.all([
-        supabase
-          .from('returns')
-          .select('id, return_no, courier, return_tracking_no')
-          .in('return_tracking_no', chunk),
-        supabase
-          .from('returns')
-          .select('id, return_no, courier, original_tracking_no')
-          .in('original_tracking_no', chunk),
-      ]);
-      for (const row of r1.data ?? []) {
-        const key = String(row.return_tracking_no || '').toUpperCase();
-        if (key) matchedReturnMap.set(key, row);
+    if (scanIntent !== 'cancel') {
+      const expandedRetLookup = Array.from(
+        new Set(validFormatList.flatMap((tn) => expandSicepatTrackingVariants(tn)))
+      );
+      for (const chunk of chunkArray(expandedRetLookup, CHUNK_SIZE)) {
+        const [r1, r2] = await Promise.all([
+          supabase
+            .from('returns')
+            .select(
+              'id, return_no, order_no, courier, arrival_status, office_scanned, return_tracking_no, original_tracking_no'
+            )
+            .in('return_tracking_no', chunk),
+          supabase
+            .from('returns')
+            .select(
+              'id, return_no, order_no, courier, arrival_status, office_scanned, return_tracking_no, original_tracking_no'
+            )
+            .in('original_tracking_no', chunk),
+        ]);
+        for (const row of r1.data ?? []) {
+          const key = String(row.return_tracking_no || '').toUpperCase();
+          for (const vk of expandSicepatTrackingVariants(key)) {
+            if (!matchedReturnMap.has(vk)) matchedReturnMap.set(vk, row);
+          }
+        }
+        for (const row of r2.data ?? []) {
+          const key = String(row.original_tracking_no || '').toUpperCase();
+          for (const vk of expandSicepatTrackingVariants(key)) {
+            if (!matchedReturnMap.has(vk)) matchedReturnMap.set(vk, row);
+          }
+        }
       }
-      for (const row of r2.data ?? []) {
-        const key = String(row.original_tracking_no || '').toUpperCase();
-        if (key && !matchedReturnMap.has(key)) matchedReturnMap.set(key, row);
+
+      const newlyArrivedReturns = Array.from(
+        new Map(
+          Array.from(matchedReturnMap.values())
+            .filter(
+              (r) => !(r.arrival_status === 'sudah_datang' && r.office_scanned !== false)
+            )
+            .map((r) => [r.id, r])
+        ).values()
+      );
+      const returnIdsToUpdate = newlyArrivedReturns.map((r) => r.id);
+      const scanNowIso = new Date().toISOString();
+      for (const idChunk of chunkArray(returnIdsToUpdate, CHUNK_SIZE)) {
+        await supabase
+          .from('returns')
+          .update({
+            arrival_status: 'sudah_datang',
+            arrived_at: scanNowIso,
+            received_by: scannedBy,
+            office_scanned: true,
+            office_scanned_at: scanNowIso,
+          })
+          .in('id', idChunk);
+      }
+
+      // Ikut tandai shipments terkait sebagai 'returned' saat paket retur discan datang
+      const retShipTracks = Array.from(
+        new Set(
+          newlyArrivedReturns.flatMap((r) =>
+            [
+              ...expandSicepatTrackingVariants(String(r.return_tracking_no || '')),
+              ...expandSicepatTrackingVariants(String(r.original_tracking_no || '')),
+            ].filter(Boolean)
+          )
+        )
+      );
+      const retOrderNos = Array.from(
+        new Set(
+          newlyArrivedReturns
+            .map((r) => String(r.order_no || '').trim())
+            .filter(Boolean)
+        )
+      );
+      for (const tChunk of chunkArray(retShipTracks, CHUNK_SIZE)) {
+        await supabase
+          .from('shipments')
+          .update({ delivery_status: 'returned' })
+          .in('tracking_no', tChunk);
+      }
+      for (const oChunk of chunkArray(retOrderNos, CHUNK_SIZE)) {
+        await supabase
+          .from('shipments')
+          .update({ delivery_status: 'returned' })
+          .in('order_no', oChunk);
       }
     }
 
-    const returnIdsToUpdate = Array.from(
-      new Set(Array.from(matchedReturnMap.values()).map((r) => r.id))
-    );
-    const scanNowIso = new Date().toISOString();
-    for (const idChunk of chunkArray(returnIdsToUpdate, CHUNK_SIZE)) {
-      await supabase
-        .from('returns')
-        .update({
-          arrival_status: 'sudah_datang',
-          arrived_at: scanNowIso,
-          received_by: scannedBy,
-          office_scanned: true,
-          office_scanned_at: scanNowIso,
-        })
-        .in('id', idChunk);
-    }
-
-    // 2) Batch-query tabel shipments untuk cek duplikat, pending_scan, & status batal
-    // Termasuk variasi zero-padded 12 digit untuk resi SiCepat yang kehilangan '00' di depan saat di-copy dari Excel (mis. 6928833621 -> 006928833621)
+    // 2) Batch-query tabel shipments secara dua arah (pad 00 & strip 00 untuk resi SiCepat)
     const nonReturnList = validFormatList.filter((tn) => !matchedReturnMap.has(tn));
     const expandedShipLookup = Array.from(
-      new Set(
-        nonReturnList.flatMap((tn) =>
-          /^\d{10,11}$/.test(tn) ? [tn, tn.padStart(12, '0')] : [tn]
-        )
-      )
+      new Set(nonReturnList.flatMap((tn) => expandSicepatTrackingVariants(tn)))
     );
     const existingShipmentMap = new Map<
       string,
@@ -520,13 +584,8 @@ export async function POST(req: NextRequest) {
           delivery_status: String(row.delivery_status || 'shipped'),
           courier_last_status: row.courier_last_status ? String(row.courier_last_status) : null,
         };
-        existingShipmentMap.set(canonicalTn, entry);
-        // Daftarkan juga versi tanpa leading '00' agar input dari Excel langsung cocok!
-        if (/^00\d{10}$/.test(canonicalTn)) {
-          const stripped = canonicalTn.replace(/^0+/, '');
-          if (stripped.length >= 10 && !existingShipmentMap.has(stripped)) {
-            existingShipmentMap.set(stripped, entry);
-          }
+        for (const vk of expandSicepatTrackingVariants(canonicalTn)) {
+          if (!existingShipmentMap.has(vk)) existingShipmentMap.set(vk, entry);
         }
       }
     }
@@ -581,11 +640,12 @@ export async function POST(req: NextRequest) {
       for (const liveChunk of chunkArray(toLiveCheck, 6)) {
         await Promise.all(
           liveChunk.map(async (tn) => {
+            const canonical = canonicalizeTrackingForCourier(tn);
             const det =
               overrideCourier && overrideCourier !== 'auto'
                 ? overrideCourier
-                : detectCourier(tn);
-            const live = await checkBinderbyteLiveWithKey(binderApiKey, tn, det);
+                : detectCourier(canonical);
+            const live = await checkBinderbyteLiveWithKey(binderApiKey, canonical, det);
             if (live) liveCheckMap.set(tn, live);
           })
         );
@@ -680,7 +740,7 @@ export async function POST(req: NextRequest) {
       const detected =
         overrideCourier && overrideCourier !== 'auto'
           ? overrideCourier
-          : detectCourier(trackingNo);
+          : detectCourier(canonicalizeTrackingForCourier(trackingNo));
       const dupInSameBatch = (batchDuplicateCount.get(trackingNo) || 1) > 1;
 
       // MODE VALIDASI BATAL / CANCEL
@@ -727,12 +787,17 @@ export async function POST(req: NextRequest) {
 
       const retMatch = matchedReturnMap.get(trackingNo);
       if (retMatch) {
+        const alreadyScannedRet =
+          retMatch.arrival_status === 'sudah_datang' && retMatch.office_scanned !== false;
         results.push({
           tracking_no: trackingNo,
           courier: retMatch.courier || detected,
           kind: 'retur_datang',
-          status: 'success',
-          message: `Retur ${retMatch.return_no} otomatis ditandai SUDAH DATANG.`,
+          status: alreadyScannedRet ? 'duplicate' : 'success',
+          order_no: retMatch.order_no,
+          message: alreadyScannedRet
+            ? `DUPLIKAT RETUR! Retur ${retMatch.return_no} sudah pernah di-scan datang di kantor.`
+            : `Retur ${retMatch.return_no} otomatis ditandai SUDAH DATANG.`,
         });
         continue;
       }
@@ -1088,36 +1153,49 @@ export async function POST(req: NextRequest) {
     const nowIso = new Date().toISOString();
     const todayCompact = getTodayDateWIB().replace(/-/g, '');
 
-    // Cari seluruh data returns yang cocok (by return_tracking_no atau original_tracking_no)
+    // Cari seluruh data returns yang cocok (termasuk variasi 00-prefix SiCepat dua arah)
     const matchedByTrack = new Map<string, Record<string, unknown>>();
-    for (let i = 0; i < trackingList.length; i += 200) {
-      const chunk = trackingList.slice(i, i + 200);
+    const expandedRetScanList = Array.from(
+      new Set(trackingList.flatMap((tn) => expandSicepatTrackingVariants(tn)))
+    );
+    for (let i = 0; i < expandedRetScanList.length; i += 200) {
+      const chunk = expandedRetScanList.slice(i, i + 200);
       const [r1, r2] = await Promise.all([
         supabase.from('returns').select('*').in('return_tracking_no', chunk),
         supabase.from('returns').select('*').in('original_tracking_no', chunk),
       ]);
       for (const row of (r1.data ?? []) as Array<Record<string, unknown>>) {
         const key = String(row.return_tracking_no || '').toUpperCase();
-        if (key) matchedByTrack.set(key, row);
+        for (const vk of expandSicepatTrackingVariants(key)) {
+          if (!matchedByTrack.has(vk)) matchedByTrack.set(vk, row);
+        }
       }
       for (const row of (r2.data ?? []) as Array<Record<string, unknown>>) {
         const key = String(row.original_tracking_no || '').toUpperCase();
-        if (key && !matchedByTrack.has(key)) matchedByTrack.set(key, row);
+        for (const vk of expandSicepatTrackingVariants(key)) {
+          if (!matchedByTrack.has(vk)) matchedByTrack.set(vk, row);
+        }
       }
     }
 
     // Untuk resi yang belum ada di tabel returns (karena upload marketplace baru 1x seminggu),
-    // cek tabel shipments agar otomatis dapat order_no, channel, kurir & rincian barang!
+    // cek tabel shipments (termasuk variasi 00-prefix SiCepat) agar otomatis dapat order_no, channel, kurir & rincian barang!
     const unmatchedTracks = trackingList.filter((tn) => !matchedByTrack.has(tn));
+    const expandedUnmatchedShipTracks = Array.from(
+      new Set(unmatchedTracks.flatMap((tn) => expandSicepatTrackingVariants(tn)))
+    );
     const shipmentByTrack = new Map<string, Record<string, unknown>>();
-    for (let i = 0; i < unmatchedTracks.length; i += 200) {
-      const chunk = unmatchedTracks.slice(i, i + 200);
+    for (let i = 0; i < expandedUnmatchedShipTracks.length; i += 200) {
+      const chunk = expandedUnmatchedShipTracks.slice(i, i + 200);
       const { data: shpRows } = await supabase
         .from('shipments')
         .select('id, tracking_no, order_no, channel, courier, item_summary')
         .in('tracking_no', chunk);
       for (const s of (shpRows ?? []) as Array<Record<string, unknown>>) {
-        shipmentByTrack.set(String(s.tracking_no || '').toUpperCase(), s);
+        const key = String(s.tracking_no || '').toUpperCase();
+        for (const vk of expandSicepatTrackingVariants(key)) {
+          if (!shipmentByTrack.has(vk)) shipmentByTrack.set(vk, s);
+        }
       }
     }
 
@@ -1457,10 +1535,14 @@ export async function POST(req: NextRequest) {
     const indexExisting = (rows: ExistingRetMeta[]) => {
       for (const row of rows) {
         if (row.return_tracking_no) {
-          existingByRetTrack.set(String(row.return_tracking_no).toUpperCase(), row);
+          for (const vk of expandSicepatTrackingVariants(String(row.return_tracking_no))) {
+            if (!existingByRetTrack.has(vk)) existingByRetTrack.set(vk, row);
+          }
         }
         if (row.original_tracking_no) {
-          existingByOrigTrack.set(String(row.original_tracking_no).toUpperCase(), row);
+          for (const vk of expandSicepatTrackingVariants(String(row.original_tracking_no))) {
+            if (!existingByOrigTrack.has(vk)) existingByOrigTrack.set(vk, row);
+          }
         }
         if (row.marketplace_return_no) {
           existingByMpRetNo.set(String(row.marketplace_return_no), row);
@@ -1468,8 +1550,11 @@ export async function POST(req: NextRequest) {
       }
     };
 
-    for (let i = 0; i < allRetTrackings.length; i += 200) {
-      const chunk = allRetTrackings.slice(i, i + 200);
+    const expandedBulkRetTrackings = Array.from(
+      new Set(allRetTrackings.flatMap((tn) => expandSicepatTrackingVariants(tn)))
+    );
+    for (let i = 0; i < expandedBulkRetTrackings.length; i += 200) {
+      const chunk = expandedBulkRetTrackings.slice(i, i + 200);
       const [r1, r2] = await Promise.all([
         supabase
           .from('returns')
@@ -1976,13 +2061,25 @@ export async function PATCH(req: NextRequest) {
     updates.validated_at = new Date().toISOString();
   }
 
-  const { error: updErr } = await supabase
+  // Atomic guard pada valid_restock agar klik ganda tidak pernah menggandakan restock stok gudang!
+  let updQuery = supabase
     .from('returns')
     .update(updates)
     .eq('id', body.return_id);
+  if (body.status === 'valid_restock') {
+    updQuery = updQuery.neq('status', 'valid_restock');
+  }
+
+  const { data: updatedRetRows, error: updErr } = await updQuery.select('id');
 
   if (updErr) {
     return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
+  }
+  if (body.status === 'valid_restock' && (!updatedRetRows || updatedRetRows.length === 0)) {
+    return NextResponse.json(
+      { ok: false, error: 'Retur ini sudah pernah di-restock ke gudang.' },
+      { status: 409 }
+    );
   }
 
   if (
@@ -1990,15 +2087,21 @@ export async function PATCH(req: NextRequest) {
     body.status === 'valid_restock' &&
     existing.variant_id
   ) {
-    await supabase.from('inventory_movements').insert({
+    const { error: mvErr } = await supabase.from('inventory_movements').insert({
       variant_id: existing.variant_id,
       movement_type: 'return_restock',
       qty_change: Number(existing.qty),
       reference_type: 'return',
       reference_id: existing.return_no,
       notes: `Restock otomatis retur valid ${existing.return_no}`,
-      created_by: body.received_by || 'Admin Gudang',
+      created_by: body.received_by || auth.user.full_name || 'Admin Gudang',
     });
+    if (mvErr) {
+      return NextResponse.json(
+        { ok: false, error: `Status diperbarui tapi gagal tambah stok: ${mvErr.message}` },
+        { status: 500 }
+      );
+    }
   }
 
   await logActivity(auth.user, {
@@ -2150,20 +2253,49 @@ export async function DELETE(req: NextRequest) {
   if (deleteOrder && orderNosToDelete.size > 0) {
     const orderNoList = Array.from(orderNosToDelete);
 
-    // 1. Pulihkan stok dari inventory_movements keluar yang tercatat untuk order-order ini
+    // 1. Cek status order & retur yang SUDAH pernah mengembalikan stok agar hapus order batal/retur TIDAK double-restore stok!
     for (let i = 0; i < orderNoList.length; i += 100) {
       const chunk = orderNoList.slice(i, i + 100);
+      const [ordMetaRes, restockedRetRes] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('order_no, status')
+          .in('order_no', chunk),
+        supabase
+          .from('returns')
+          .select('order_no')
+          .in('order_no', chunk)
+          .eq('status', 'valid_restock'),
+      ]);
+
+      const skipRestoreOrders = new Set<string>();
+      for (const o of (ordMetaRes.data ?? []) as Array<{ order_no: string; status: string }>) {
+        if (o.status === 'cancelled') skipRestoreOrders.add(o.order_no);
+      }
+      for (const r of (restockedRetRes.data ?? []) as Array<{ order_no: string }>) {
+        if (r.order_no) skipRestoreOrders.add(r.order_no);
+      }
+
       const { data: mvs } = await supabase
         .from('inventory_movements')
-        .select('id, variant_id, qty_change')
+        .select('id, variant_id, qty_change, reference_id')
         .in('reference_id', chunk)
         .lt('qty_change', 0);
 
       const restoreByVariant = new Map<string, number>();
       const mvIdsToDelete: string[] = [];
-      for (const m of (mvs ?? []) as Array<{ id: string; variant_id: string; qty_change: number }>) {
+      for (const m of (mvs ?? []) as Array<{
+        id: string;
+        variant_id: string;
+        qty_change: number;
+        reference_id: string;
+      }>) {
         const add = Math.abs(Number(m.qty_change || 0));
-        if (add > 0 && m.variant_id) {
+        if (
+          add > 0 &&
+          m.variant_id &&
+          !skipRestoreOrders.has(String(m.reference_id || ''))
+        ) {
           restoreByVariant.set(m.variant_id, (restoreByVariant.get(m.variant_id) || 0) + add);
           restoredStockPcs += add;
         }

@@ -17,6 +17,7 @@ import {
   Printer,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { escapeHtml } from '@/lib/number-parser';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import TablePagination from '@/components/TablePagination';
 import SmartRestockTab from '@/components/SmartRestockTab';
@@ -71,24 +72,26 @@ export default function StokPage() {
   const [inQty, setInQty] = useState('10');
   const [inNotes, setInNotes] = useState('');
 
-  async function loadStock() {
-    const cached = getClientCache<{
-      variants?: ProductVariantWithProduct[];
-      movements?: InventoryMovementRow[];
-      role?: UserRole;
-      can_see_hpp?: boolean;
-      can_edit_stock?: boolean;
-      is_demo?: boolean;
-    }>('stock:list', 90_000);
-    if (cached) {
-      setVariants(cached.variants ?? []);
-      setMovements(cached.movements ?? []);
-      setRole(cached.role ?? 'admin_cs');
-      if (typeof cached.can_see_hpp === 'boolean') setCanSeeHppFlag(cached.can_see_hpp);
-      if (typeof cached.can_edit_stock === 'boolean') setCanEditStockFlag(cached.can_edit_stock);
-      setIsDemo(Boolean(cached.is_demo));
-      if (!selectedVariantId && cached.variants && cached.variants.length > 0) {
-        setSelectedVariantId(cached.variants[0].id);
+  async function loadStock(useCache = false) {
+    if (useCache) {
+      const cached = getClientCache<{
+        variants?: ProductVariantWithProduct[];
+        movements?: InventoryMovementRow[];
+        role?: UserRole;
+        can_see_hpp?: boolean;
+        can_edit_stock?: boolean;
+        is_demo?: boolean;
+      }>('stock:list', 90_000);
+      if (cached) {
+        setVariants(cached.variants ?? []);
+        setMovements(cached.movements ?? []);
+        setRole(cached.role ?? 'admin_cs');
+        if (typeof cached.can_see_hpp === 'boolean') setCanSeeHppFlag(cached.can_see_hpp);
+        if (typeof cached.can_edit_stock === 'boolean') setCanEditStockFlag(cached.can_edit_stock);
+        setIsDemo(Boolean(cached.is_demo));
+        if (!selectedVariantId && cached.variants && cached.variants.length > 0) {
+          setSelectedVariantId(cached.variants[0].id);
+        }
       }
     }
 
@@ -113,64 +116,82 @@ export default function StokPage() {
   }
 
   useEffect(() => {
-    loadStock();
+    loadStock(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const [submittingStock, setSubmittingStock] = useState(false);
+
   async function handleCreateProduct(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingStock) return;
+    setSubmittingStock(true);
     setFeedback(null);
-    const res = await fetch('/api/stock', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'create_product_variant',
-        product_name: prodName,
-        category,
-        sku,
-        color,
-        size,
-        hpp: Number(hpp),
-        harga_fix: Number(hargaFix),
-        harga_reseller: Number(hargaReseller),
-        initial_stock: Number(initialStock),
-        min_stock_alert: Number(minAlert),
-      }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: json.message });
-      setProdName('');
-      setSku('');
-      setColor('');
-      setActiveForm('none');
-      loadStock();
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan produk.' });
+    try {
+      const res = await fetch('/api/stock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create_product_variant',
+          product_name: prodName,
+          category,
+          sku,
+          color,
+          size,
+          hpp: isOwner ? Number(hpp) : 0,
+          harga_fix: Number(hargaFix),
+          harga_reseller: Number(hargaReseller),
+          initial_stock: Number(initialStock),
+          min_stock_alert: Number(minAlert),
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setProdName('');
+        setSku('');
+        setColor('');
+        setActiveForm('none');
+        loadStock();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan produk.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat menyimpan produk.' });
+    } finally {
+      setSubmittingStock(false);
     }
   }
 
   async function handleStockIn(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingStock) return;
+    setSubmittingStock(true);
     setFeedback(null);
-    const res = await fetch('/api/stock', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'stock_in',
-        variant_id: selectedVariantId,
-        qty: Number(inQty),
-        notes: inNotes,
-      }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: json.message });
-      setInNotes('');
-      setActiveForm('none');
-      loadStock();
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal mencatat barang masuk.' });
+    try {
+      const res = await fetch('/api/stock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'stock_in',
+          variant_id: selectedVariantId,
+          qty: Number(inQty),
+          notes: inNotes,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setInNotes('');
+        setActiveForm('none');
+        loadStock();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal mencatat barang masuk.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat mencatat barang masuk.' });
+    } finally {
+      setSubmittingStock(false);
     }
   }
 
@@ -249,11 +270,11 @@ export default function StokPage() {
         cards.push(`
           <div class="label">
             <div class="brand">SAPAPA • LABEL SKU GUDANG</div>
-            <div class="sku">${v.sku}</div>
-            <div class="prod">${v.product_name}</div>
+            <div class="sku">${escapeHtml(v.sku)}</div>
+            <div class="prod">${escapeHtml(v.product_name)}</div>
             <div class="meta">
-              <span class="chip">${v.color || '-'}</span>
-              <span class="chip sz">${v.size || 'All Size'}</span>
+              <span class="chip">${escapeHtml(v.color || '-')}</span>
+              <span class="chip sz">${escapeHtml(v.size || 'All Size')}</span>
             </div>
             <div class="bars">||||| || ||| | |||| ||| || | ||||| ||| ||||</div>
           </div>`);

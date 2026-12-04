@@ -1,4 +1,6 @@
 import * as XLSX from 'xlsx';
+import { getTodayDateWIB } from './format';
+import { parseIdNumber } from './number-parser';
 import { Channel } from './types';
 
 export type SettlementCategory =
@@ -69,25 +71,29 @@ function repairWorksheetRef(ws: XLSX.WorkSheet): void {
 }
 
 function toNumber(val: unknown): number {
-  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  if (typeof val === 'string') {
-    const cleaned = val.trim().replace(/[^0-9.-]/g, '');
-    const n = Number(cleaned);
-    return Number.isFinite(n) ? n : 0;
-  }
-  return 0;
+  return parseIdNumber(val);
 }
 
 function normalizeDateStr(val: unknown): string | null {
   if (val == null || val === '') return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const wib = new Date(val.getTime() + 7 * 60 * 60 * 1000);
+    return wib.toISOString().slice(0, 10);
+  }
   if (typeof val === 'number' && val > 30000 && val < 70000) {
     // Excel serial date
     const d = new Date(Math.round((val - 25569) * 86400 * 1000));
     if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
   }
   const s = String(val).trim();
-  const m = s.match(/(\d{4})[/-](\d{2})[/-](\d{2})/);
-  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  const iso = s.match(/(\d{4})[/-](\d{1,2})[/-](\d{1,2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  const dmy = s.match(/(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
   return null;
 }
 
@@ -328,7 +334,7 @@ function parseShopeeTransactionReport(
 
   const finalStore =
     (overrideStoreName || '').trim() || detectedStore || 'SAPAPA';
-  const finalStart = periodStart || minDate || new Date().toISOString().slice(0, 10);
+  const finalStart = periodStart || minDate || getTodayDateWIB();
   const finalEnd = periodEnd || maxDate || finalStart;
 
   return {
@@ -638,7 +644,7 @@ function parseTikTokIncomeReport(
 
   const totalAds = tiktokGmvAdsPayment + tiktokGmvMaxFee + tiktokAffiliateAdsFee;
   const finalStore = (overrideStoreName || '').trim() || 'SAPAPA';
-  const finalStart = periodStart || minDate || new Date().toISOString().slice(0, 10);
+  const finalStart = periodStart || minDate || getTodayDateWIB();
   const finalEnd = periodEnd || maxDate || finalStart;
 
   return {

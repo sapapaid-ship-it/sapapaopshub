@@ -117,12 +117,17 @@ async function tryLiveLookup(
   const canSeeFinance = isOwner || permissions.includes('keuangan');
   const canSeeKonveksi = isOwner || permissions.includes('konveksi');
   const canSeeRekonsiliasi = isOwner || permissions.includes('rekonsiliasi');
+  const canSeeStok = isOwner || permissions.includes('stok') || permissions.includes('produk');
+  const canSeeResi = isOwner || permissions.includes('resi');
 
   // 1. Cek stok menipis
   if (
     (lower.includes('menipis') || lower.includes('low stock') || lower.includes('hampir habis')) &&
     lower.includes('stok')
   ) {
+    if (!canSeeStok) {
+      return 'Data stok gudang dibatasi khusus role yang memiliki izin **Stok / Produk**.';
+    }
     const { data } = await supabase
       .from('v_low_stock_alerts')
       .select('sku, product_name, color, size, stock_qty, min_stock_alert')
@@ -144,6 +149,9 @@ async function tryLiveLookup(
     /(?:cek|cari|lacak|status|info)\s+(?:resi|pesanan|order)\s+([A-Za-z0-9\-_]{5,})/i
   );
   if (resiMatch) {
+    if (!canSeeResi) {
+      return 'Data pelacakan resi & pesanan dibatasi khusus role yang memiliki izin **Resi**.';
+    }
     const code = resiMatch[1].trim().toUpperCase().replace(/[,()\\]/g, '');
     const { data: shpRows } = await supabase
       .from('shipments')
@@ -179,6 +187,9 @@ async function tryLiveLookup(
       stockMatch[1].toLowerCase().includes(w)
     )
   ) {
+    if (!canSeeStok) {
+      return 'Data stok & katalog produk dibatasi khusus role yang memiliki izin **Stok / Produk**.';
+    }
     const term = stockMatch[1].trim();
     const { data: vars } = await supabase
       .from('product_variants')
@@ -230,6 +241,9 @@ async function tryLiveLookup(
     (lower.includes('selisih') || lower.includes('klaim') || lower.includes('belum datang')) &&
     (lower.includes('retur') || lower.includes('failed') || lower.includes('pengembalian'))
   ) {
+    if (!canSeeResi) {
+      return 'Data selisih klaim retur dibatasi khusus role yang memiliki izin **Resi & Retur**.';
+    }
     const { data: rRows } = await supabase
       .from('returns')
       .select('return_tracking_no, order_no, channel, marketplace_status, refund_amount')
@@ -467,7 +481,7 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Log ke chat_logs (best-effort)
+  // Log ke chat_logs (best-effort — sesuai kolom schema.sql: message & response)
   const supabase = getSupabaseAdmin();
   if (supabase) {
     await supabase
@@ -475,9 +489,9 @@ export async function POST(req: NextRequest) {
       .insert({
         phone_number: auth.user.username,
         direction: 'in',
-        message_text: `[CHATBOX] ${message}`,
+        message: `[CHATBOX] ${message}`,
         command: 'assistant_chat',
-        response_text: reply.slice(0, 1000),
+        response: reply.slice(0, 1000),
       })
       .then(() => {});
   }

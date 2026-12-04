@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'rekonsiliasi');
@@ -48,16 +49,23 @@ export async function GET(req: NextRequest) {
     if (channel !== 'all') batchQuery = batchQuery.eq('channel', channel);
     if (store !== 'all') batchQuery = batchQuery.eq('store_name', store);
 
-    // 2. Negative Alerts (Perlu Take Action)
-    let alertQuery = supabase
-      .from('settlement_items')
-      .select('*')
-      .eq('needs_action', true)
-      .order('action_status', { ascending: true })
-      .order('settlement_amount', { ascending: true })
-      .limit(300);
-    if (channel !== 'all') alertQuery = alertQuery.eq('channel', channel);
-    if (store !== 'all') alertQuery = alertQuery.eq('store_name', store);
+    // 2. Negative Alerts (Perlu Take Action — paginasi penuh agar KPI tidak terpotong!)
+    const alertPromise = fetchAllRows<Record<string, unknown>>(
+      (from, to) => {
+        let q = supabase
+          .from('settlement_items')
+          .select('*')
+          .eq('needs_action', true)
+          .order('action_status', { ascending: true })
+          .order('settlement_amount', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+        if (channel !== 'all') q = q.eq('channel', channel);
+        if (store !== 'all') q = q.eq('store_name', store);
+        return q;
+      },
+      { pageSize: 1000, maxRows: 5000 }
+    );
 
     // 3. Penyesuaian & Retur Refund (Ada Alasan)
     let adjQuery = supabase
@@ -69,26 +77,33 @@ export async function GET(req: NextRequest) {
     if (channel !== 'all') adjQuery = adjQuery.eq('channel', channel);
     if (store !== 'all') adjQuery = adjQuery.eq('store_name', store);
 
-    // 4. Shipments (Terkirim vs Dibayarkan)
-    let shpQuery = supabase
-      .from('shipments')
-      .select(
-        'id, tracking_no, order_no, channel, store_name, courier, shipped_at, delivery_status, settlement_status, settled_amount, settled_at, settlement_note'
-      )
-      .order('shipped_at', { ascending: false })
-      .limit(500);
-    if (channel !== 'all') shpQuery = shpQuery.eq('channel', channel);
-    if (store !== 'all') shpQuery = shpQuery.eq('store_name', store);
+    // 4. Shipments (Terkirim vs Dibayarkan — paginasi penuh hingga 5000 baris!)
+    const shpPromise = fetchAllRows<Record<string, unknown>>(
+      (from, to) => {
+        let q = supabase
+          .from('shipments')
+          .select(
+            'id, tracking_no, order_no, channel, store_name, courier, shipped_at, delivery_status, settlement_status, settled_amount, settled_at, settlement_note'
+          )
+          .order('shipped_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to);
+        if (channel !== 'all') q = q.eq('channel', channel);
+        if (store !== 'all') q = q.eq('store_name', store);
+        return q;
+      },
+      { pageSize: 1000, maxRows: 5000 }
+    );
 
     // 5. Distinct stores across batches & shipments
     const [batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp] =
       await Promise.all([
         batchQuery,
-        alertQuery,
+        alertPromise,
         adjQuery,
-        shpQuery,
+        shpPromise,
         supabase.from('settlement_batches').select('store_name'),
-        supabase.from('shipments').select('store_name').limit(500),
+        supabase.from('shipments').select('store_name').limit(1000),
       ]);
 
     if (batchRes.error) {

@@ -24,7 +24,10 @@ export async function GET(req: NextRequest) {
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);
   const storeFilter = (searchParams.get('store') || 'all').trim();
-  const trendDays = Math.min(30, Math.max(7, Number(searchParams.get('days') || 14)));
+  const rawDays = Number(searchParams.get('days') || 14);
+  const trendDays = Number.isFinite(rawDays)
+    ? Math.min(30, Math.max(7, Math.round(rawDays)))
+    : 14;
   const startParam = searchParams.get('start_date');
   const endParam = searchParams.get('end_date');
 

@@ -10,6 +10,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { escapeHtml } from '@/lib/number-parser';
 import type {
   EmployeePayrollRow,
   HostPayoutSummaryRow,
@@ -154,7 +155,7 @@ export default function PayrollKpiTab() {
     const pay = calcTakeHome(e);
     const w = window.open('', '_blank', 'width=520,height=640');
     if (!w) return;
-    w.document.write(`<!doctype html><html><head><title>Slip Gaji ${e.employee_name}</title>
+    w.document.write(`<!doctype html><html><head><title>Slip Gaji ${escapeHtml(e.employee_name)}</title>
       <style>body{font-family:system-ui,sans-serif;padding:24px;color:#0f172a}
       h1{font-size:18px;margin:0 0 4px} .sub{font-size:12px;color:#64748b;margin-bottom:18px}
       table{width:100%;border-collapse:collapse;font-size:13px}
@@ -162,7 +163,7 @@ export default function PayrollKpiTab() {
       .tot td{border-top:2px solid #0f172a;border-bottom:none;font-size:15px;font-weight:800;padding-top:12px}
       </style></head><body>
       <h1>SLIP GAJI &amp; KPI — SAPAPA OPS HUB</h1>
-      <div class="sub">Periode: ${month} • Nama: <strong>${e.employee_name}</strong> (${e.role})</div>
+      <div class="sub">Periode: ${escapeHtml(month)} • Nama: <strong>${escapeHtml(e.employee_name)}</strong> (${escapeHtml(e.role)})</div>
       <table>
         <tr><td>Kehadiran (${e.total_attendance_days} hari × ${formatRupiah(dailyRate)})</td><td>${formatRupiah(pay.base)}</td></tr>
         <tr><td>Bonus Produktivitas Scan (${e.scanned_shipments_count} resi × ${formatRupiah(bonusPerResi)})</td><td>+${formatRupiah(pay.bonus)}</td></tr>

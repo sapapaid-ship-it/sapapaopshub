@@ -334,25 +334,30 @@ export default function ResiPage() {
   const [deletingResi, setDeletingResi] = useState(false);
 
   const isOwner = role === 'owner';
+  // Selaraskan dengan RBAC server: admin_cs & admin_keuangan hanya read-only di /resi
   const canWriteResi =
-    role === 'owner' || role === 'admin_gudang' || userPerms.includes('resi');
+    role === 'owner' ||
+    role === 'admin_gudang' ||
+    (role !== 'admin_cs' && role !== 'admin_keuangan' && userPerms.includes('resi'));
   const liveDetectedCourier =
     overrideCourier !== 'auto'
       ? overrideCourier
       : detectCourier(scanTracking);
 
-  async function loadResi() {
-    const cached = getClientCache<{
-      is_demo?: boolean;
-      shipments?: ShipmentRow[];
-      returns?: ReturnRow[];
-      summary?: ResiSummary | null;
-    }>('resi:data', 90_000);
-    if (cached) {
-      setIsDemo(Boolean(cached.is_demo));
-      setShipments(cached.shipments ?? []);
-      setReturns(cached.returns ?? []);
-      setSummary(cached.summary ?? null);
+  async function loadResi(useCache = false) {
+    if (useCache) {
+      const cached = getClientCache<{
+        is_demo?: boolean;
+        shipments?: ShipmentRow[];
+        returns?: ReturnRow[];
+        summary?: ResiSummary | null;
+      }>('resi:data', 90_000);
+      if (cached) {
+        setIsDemo(Boolean(cached.is_demo));
+        setShipments(cached.shipments ?? []);
+        setReturns(cached.returns ?? []);
+        setSummary(cached.summary ?? null);
+      }
     }
 
     try {
@@ -380,7 +385,7 @@ export default function ResiPage() {
   }
 
   useEffect(() => {
-    loadResi();
+    loadResi(true);
     // Auto-sync posisi paket & deteksi batal di background setelah halaman tampil
     // (dibatasi cooldown 5 menit per sesi agar tidak membebani navigasi antar halaman)
     const SYNC_KEY = 'sapapa_last_auto_track_sync';
@@ -563,27 +568,40 @@ export default function ResiPage() {
               : `${addedShipments.length + updatedReturnIds.size} resi berhasil diproses!`,
         });
       }
-      return;
+      return true;
     }
 
-    const res = await fetch('/api/resi', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'rapid_scan',
-        tracking_nos: trackingNos,
-        entries: structuredEntries,
-        scan_intent: scanIntent,
-        channel: scanChannel,
-        courier: overrideCourier,
-        scanned_by: scannedBy,
-      }),
-    });
-    const json = await res.json();
-    if (!json.ok) {
+    let json: Record<string, unknown>;
+    try {
+      const res = await fetch('/api/resi', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'rapid_scan',
+          tracking_nos: trackingNos,
+          entries: structuredEntries,
+          scan_intent: scanIntent,
+          channel: scanChannel,
+          courier: overrideCourier,
+          scanned_by: scannedBy,
+        }),
+      });
+      json = await res.json();
+      if (!res.ok || !json.ok) {
+        playBeep('error', soundEnabled);
+        setFeedback({
+          type: 'error',
+          text: String(json.error || `Gagal memproses scan (HTTP ${res.status}).`),
+        });
+        return false;
+      }
+    } catch {
       playBeep('error', soundEnabled);
-      setFeedback({ type: 'error', text: json.error || 'Gagal memproses scan.' });
-      return;
+      setFeedback({
+        type: 'error',
+        text: 'Gagal menghubungi server scan resi. Daftar resi Anda tidak dihapus — silakan coba lagi.',
+      });
+      return false;
     }
 
     const results = (json.results ?? []) as Array<{
@@ -622,7 +640,17 @@ export default function ResiPage() {
     );
 
     if (results.length > 1 || scanMode === 'bulk') {
-      const vs = json.validation_summary;
+      const vs = json.validation_summary as
+        | {
+            total?: number;
+            valid_saved?: number;
+            synced_from_pending?: number;
+            unmatched_no_order?: number;
+            retur_datang?: number;
+            problem_count?: number;
+            duplicate_count?: number;
+          }
+        | undefined;
       setBulkReport({
         total: vs?.total ?? results.length,
         valid_saved: vs?.valid_saved ?? okCount,
@@ -661,8 +689,11 @@ export default function ResiPage() {
       playBeep(problemItems.length > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
     }
 
-    const syncedCount = json.validation_summary?.synced_from_pending ?? 0;
-    const unmatchedCount = json.validation_summary?.unmatched_no_order ?? 0;
+    const valSum = json.validation_summary as
+      | { synced_from_pending?: number; unmatched_no_order?: number }
+      | undefined;
+    const syncedCount = valSum?.synced_from_pending ?? 0;
+    const unmatchedCount = valSum?.unmatched_no_order ?? 0;
 
     if (problemItems.length > 0 || dupItems.length > 0) {
       setFeedback({
@@ -682,6 +713,7 @@ export default function ResiPage() {
       });
     }
     loadResi();
+    return true;
   }
 
   async function handleBulkFileImport(file: File) {
@@ -801,11 +833,13 @@ export default function ResiPage() {
     }
     setBulkSubmitting(true);
     try {
-      await processRapidBatch(
+      const ok = await processRapidBatch(
         trackingList,
         trackingList.map((tracking_no) => ({ tracking_no }))
       );
-      setBulkText('');
+      if (ok) {
+        setBulkText('');
+      }
     } finally {
       setBulkSubmitting(false);
     }
@@ -1115,7 +1149,7 @@ export default function ResiPage() {
           type: 'error',
           text: json.error || 'Gagal memproses scan kedatangan retur.',
         });
-        return;
+        return false;
       }
 
       const apiResults = Array.isArray(json.results)
@@ -1152,9 +1186,11 @@ export default function ResiPage() {
         text: json.message || 'Scan kedatangan retur berhasil diproses.',
       });
       loadResi();
+      return true;
     } catch {
       playBeep('error', soundEnabled);
       setFeedback({ type: 'error', text: 'Gagal menghubungi server scan retur.' });
+      return false;
     } finally {
       setScanningReturn(false);
     }
@@ -1176,8 +1212,10 @@ export default function ResiPage() {
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean);
     if (list.length === 0) return;
-    await processOfficeReturnScan(list);
-    setReturnBulkScanText('');
+    const ok = await processOfficeReturnScan(list);
+    if (ok) {
+      setReturnBulkScanText('');
+    }
   }
 
   async function handleReturnFileSelect(file: File) {
@@ -1627,7 +1665,14 @@ export default function ResiPage() {
     ) {
       return false;
     }
-    if (filterDate && !s.shipped_at.startsWith(filterDate)) return false;
+    if (filterDate) {
+      // Konversi timestamp UTC shipped_at ke tanggal WIB (+7 jam) agar scan jam 00:00–06:59 WIB tetap masuk tanggal WIB hari itu!
+      const dt = new Date(s.shipped_at);
+      const shippedDateWib = Number.isNaN(dt.getTime())
+        ? String(s.shipped_at || '').slice(0, 10)
+        : new Date(dt.getTime() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      if (shippedDateWib !== filterDate) return false;
+    }
     if (filterStore !== 'all' && (s.store_name || 'SAPAPA') !== filterStore) {
       return false;
     }
@@ -2241,7 +2286,11 @@ export default function ResiPage() {
                               ? 'Sukses'
                               : log.status === 'cancelled'
                                 ? 'BATAL!'
-                                : 'Duplikat'}
+                                : log.status === 'warning'
+                                  ? 'Peringatan'
+                                  : log.status === 'error'
+                                    ? 'Format Salah'
+                                    : 'Duplikat'}
                           </span>
                         </div>
                       </div>

@@ -42,9 +42,13 @@ export async function GET(req: NextRequest) {
     auth.user.role === 'owner' || auth.permissions.includes('keuangan');
 
   const { searchParams } = new URL(req.url);
-  const windowDays = Math.min(90, Math.max(7, Number(searchParams.get('window_days') || 14)));
-  const targetCoverDays = Math.min(90, Math.max(7, Number(searchParams.get('cover_days') || 21)));
-  const leadTimeDays = Math.min(30, Math.max(1, Number(searchParams.get('lead_days') || 7)));
+  const parseClampedInt = (val: string | null, def: number, min: number, max: number) => {
+    const n = Number(val ?? def);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
+  };
+  const windowDays = parseClampedInt(searchParams.get('window_days'), 14, 7, 90);
+  const targetCoverDays = parseClampedInt(searchParams.get('cover_days'), 21, 7, 90);
+  const leadTimeDays = parseClampedInt(searchParams.get('lead_days'), 7, 1, 30);
 
   const today = getTodayDateWIB();
   const startDate = shiftDateYmd(today, -(windowDays - 1));

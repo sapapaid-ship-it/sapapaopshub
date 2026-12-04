@@ -425,33 +425,47 @@ export default function KonveksiPage() {
     }
   }
 
+  const [syncingPurchaseId, setSyncingPurchaseId] = useState<string | null>(null);
+
   async function handleSyncStock(purchaseId: string) {
+    if (syncingPurchaseId === purchaseId) return;
+    setSyncingPurchaseId(purchaseId);
     setFeedback(null);
-    const res = await fetch('/api/konveksi', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'sync_stock', purchase_id: purchaseId }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: json.message });
-      await fetchData();
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal sinkron stok.' });
+    try {
+      const res = await fetch('/api/konveksi', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_stock', purchase_id: purchaseId }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        await fetchData();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal sinkron stok.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat sinkron stok.' });
+    } finally {
+      setSyncingPurchaseId(null);
     }
   }
 
   async function handleDelete(id: string, po: string) {
     if (!confirm(`Hapus nota pembelian konveksi ${po}?`)) return;
-    const res = await fetch(`/api/konveksi?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: `Nota ${po} berhasil dihapus.` });
-      await fetchData();
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal menghapus nota.' });
+    try {
+      const res = await fetch(`/api/konveksi?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: `Nota ${po} berhasil dihapus.` });
+        await fetchData();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menghapus nota.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat menghapus nota.' });
     }
   }
 

@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import { Channel, ReturnKind, ReturnSourceFormat } from './types';
 import { getTodayDateWIB } from './format';
 import { detectCourier } from './courier-detector';
+import { parseIdCurrency, parseIdIntQty } from './number-parser';
 
 export interface ParsedMarketplaceRow {
   order_no: string;
@@ -42,49 +43,68 @@ export interface ParseResult {
   rows: ParsedMarketplaceRow[];
 }
 
+function repairWorksheetRef(ws: XLSX.WorkSheet): void {
+  let maxR = 0;
+  let maxC = 0;
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith('!')) continue;
+    const cell = XLSX.utils.decode_cell(key);
+    if (cell.r > maxR) maxR = cell.r;
+    if (cell.c > maxC) maxC = cell.c;
+  }
+  if (maxR > 0 || maxC > 0) {
+    ws['!ref'] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: maxR, c: maxC },
+    });
+  }
+}
+
 function parseCurrency(val: unknown): number {
-  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  if (!val) return 0;
-  const str = String(val)
-    .replace(/Rp/gi, '')
-    .replace(/\s+/g, '')
-    .replace(/\.(?=\d{3}(\D|$))/g, '') // hapus pemisah ribuan titik (format ID)
-    .replace(/,/g, '.');
-  const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
-  return Number.isFinite(num) ? Math.abs(num) : 0;
+  return parseIdCurrency(val);
 }
 
 function parseDate(val: unknown): string {
   if (!val) return getTodayDateWIB();
   if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    return val.toISOString().slice(0, 10);
+    // Tambahkan +12 jam atau konversi WIB (+7h) agar Date midnight dari SheetJS tidak mundur 1 hari
+    const wib = new Date(val.getTime() + 7 * 60 * 60 * 1000);
+    return wib.toISOString().slice(0, 10);
+  }
+  if (typeof val === 'number' && val > 30000 && val < 70000) {
+    const d = new Date(Math.round((val - 25569) * 86400 * 1000));
+    if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
   }
   const str = String(val).trim();
-  // Coba ambil YYYY-MM-DD
-  const isoMatch = str.match(/(\d{4})[-/](\d{2})[-/](\d{2})/);
+  // Coba ambil YYYY-MM-DD atau YYYY/M/D
+  const isoMatch = str.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
   if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
   }
-  // Coba format DD-MM-YYYY atau DD/MM/YYYY
-  const idMatch = str.match(/(\d{2})[-/](\d{2})[-/](\d{4})/);
+  // Coba format DD-MM-YYYY atau D/M/YYYY
+  const idMatch = str.match(/(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
   if (idMatch) {
-    return `${idMatch[3]}-${idMatch[2]}-${idMatch[1]}`;
+    return `${idMatch[3]}-${idMatch[2].padStart(2, '0')}-${idMatch[1].padStart(2, '0')}`;
   }
   return getTodayDateWIB();
+}
+
+function cleanHeaderKey(k: string): string {
+  return k.replace(/\uFEFF/g, '').trim().toLowerCase();
 }
 
 function pickCol(row: Record<string, unknown>, candidates: string[]): unknown {
   const keys = Object.keys(row);
   for (const cand of candidates) {
-    const exact = keys.find((k) => k.trim().toLowerCase() === cand.toLowerCase());
+    const target = cand.toLowerCase();
+    const exact = keys.find((k) => cleanHeaderKey(k) === target);
     if (exact && row[exact] !== undefined && row[exact] !== '') {
       return row[exact];
     }
   }
   for (const cand of candidates) {
-    const partial = keys.find((k) =>
-      k.trim().toLowerCase().includes(cand.toLowerCase())
-    );
+    const target = cand.toLowerCase();
+    const partial = keys.find((k) => cleanHeaderKey(k).includes(target));
     if (partial && row[partial] !== undefined && row[partial] !== '') {
       return row[partial];
     }
@@ -176,18 +196,23 @@ export function parseMarketplaceFile(
   buffer: ArrayBuffer,
   overrideChannel?: Channel
 ): ParseResult {
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-    defval: '',
-  });
+  if (sheet) repairWorksheetRef(sheet);
+  // Gunakan raw: false agar ID pesanan/resi 18 digit TikTok tidak rusak presisinya jadi float
+  const rawRows = sheet
+    ? XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+        defval: '',
+        raw: false,
+      })
+    : [];
 
   if (rawRows.length === 0) {
     return { detectedChannel: 'unknown', headers: [], rows: [] };
   }
 
-  const headers = Object.keys(rawRows[0]);
+  const headers = Object.keys(rawRows[0]).map((h) => h.replace(/\uFEFF/g, '').trim());
   const detected = detectMarketplaceChannel(headers);
   const channel: Channel =
     overrideChannel ?? (detected === 'unknown' ? 'shopee' : detected);
@@ -203,7 +228,7 @@ export function parseMarketplaceFile(
     const validRows: Record<string, unknown>[] = [];
 
     for (const raw of rawRows) {
-      const kodeProduk = String(raw['Kode Produk'] ?? '').trim();
+      const kodeProduk = String(pickCol(raw, ['Kode Produk']) ?? '').trim();
       // Hentikan jika bertemu section header kedua (CSV gabungan multi-tab)
       if (!kodeProduk || kodeProduk === 'Kode Produk') {
         if (validRows.length > 0 && kodeProduk === 'Kode Produk') break;
@@ -211,9 +236,9 @@ export function parseMarketplaceFile(
       }
       validRows.push(raw);
 
-      const namaVar = String(raw['Nama Variasi'] ?? '').trim();
-      const qtyReady = parseCurrency(raw['Produk (Pesanan Siap Dikirim)']);
-      const qtyCreated = parseCurrency(raw['Produk (Pesanan Dibuat)']);
+      const namaVar = String(pickCol(raw, ['Nama Variasi']) ?? '').trim();
+      const qtyReady = parseCurrency(pickCol(raw, ['Produk (Pesanan Siap Dikirim)']));
+      const qtyCreated = parseCurrency(pickCol(raw, ['Produk (Pesanan Dibuat)']));
       const qty = qtyReady > 0 ? qtyReady : qtyCreated;
       if (namaVar && namaVar !== '-' && qty > 0) {
         productsWithVariationSales.add(kodeProduk);
@@ -221,9 +246,9 @@ export function parseMarketplaceFile(
     }
 
     for (const raw of validRows) {
-      const kodeProduk = String(raw['Kode Produk'] ?? '').trim();
-      const produkName = String(raw['Produk'] ?? 'Produk Marketplace').trim();
-      const namaVar = String(raw['Nama Variasi'] ?? '').trim();
+      const kodeProduk = String(pickCol(raw, ['Kode Produk']) ?? '').trim();
+      const produkName = String(pickCol(raw, ['Produk']) ?? 'Produk Marketplace').trim();
+      const namaVar = String(pickCol(raw, ['Nama Variasi']) ?? '').trim();
       const isParentRow = !namaVar || namaVar === '-';
 
       // Jika produk ini sudah ada rincian variasi yang terjual, lewati baris induknya
@@ -231,20 +256,20 @@ export function parseMarketplaceFile(
         continue;
       }
 
-      const qtyReady = Math.round(parseCurrency(raw['Produk (Pesanan Siap Dikirim)']));
-      const qtyCreated = Math.round(parseCurrency(raw['Produk (Pesanan Dibuat)']));
+      const qtyReady = Math.round(parseCurrency(pickCol(raw, ['Produk (Pesanan Siap Dikirim)'])));
+      const qtyCreated = Math.round(parseCurrency(pickCol(raw, ['Produk (Pesanan Dibuat)'])));
       const qty = qtyReady > 0 ? qtyReady : qtyCreated;
 
-      const salesReady = parseCurrency(raw['Penjualan (Pesanan Siap Dikirim) (IDR)']);
-      const salesCreated = parseCurrency(raw['Total Penjualan (Pesanan Dibuat) (IDR)']);
+      const salesReady = parseCurrency(pickCol(raw, ['Penjualan (Pesanan Siap Dikirim) (IDR)']));
+      const salesCreated = parseCurrency(pickCol(raw, ['Total Penjualan (Pesanan Dibuat) (IDR)']));
       const grossAmount = salesReady > 0 ? salesReady : salesCreated;
 
       if (qty <= 0 && grossAmount <= 0) continue;
 
-      const skuInduk = String(raw['SKU Induk'] ?? '').trim();
+      const skuInduk = String(pickCol(raw, ['SKU Induk']) ?? '').trim();
       // XLSX menamai kolom duplikat "Kode Variasi" kedua sebagai "Kode Variasi_1"
-      const kodeVarId = String(raw['Kode Variasi'] ?? '').trim();
-      const kodeVarSku = String(raw['Kode Variasi_1'] ?? '').trim();
+      const kodeVarId = String(pickCol(raw, ['Kode Variasi']) ?? '').trim();
+      const kodeVarSku = String(pickCol(raw, ['Kode Variasi_1']) ?? '').trim();
       const sku = buildSkuFromVariation(skuInduk, kodeVarSku, namaVar);
       const uniqueVarKey = kodeVarId && kodeVarId !== '-' ? kodeVarId : kodeProduk;
 
@@ -271,6 +296,7 @@ export function parseMarketplaceFile(
   }
 
   const parsedRows: ParsedMarketplaceRow[] = [];
+  const seenOrderLevelTotals = new Set<string>();
 
   for (const raw of rawRows) {
     const orderNoRaw = pickCol(raw, [
@@ -280,8 +306,14 @@ export function parseMarketplaceFile(
       'Order Number',
       'No Order',
     ]);
-    const orderNo = String(orderNoRaw ?? '').trim();
+    const orderNo = String(orderNoRaw ?? '').replace(/\uFEFF/g, '').trim();
     if (!orderNo) continue;
+    // Lewati baris sub-header deskripsi bawaan export TikTok ("Platform unique order ID.")
+    if (
+      /platform\s+unique\s+order|order\s+id|no\.\s*pesanan/i.test(orderNo)
+    ) {
+      continue;
+    }
 
     const skuRaw = pickCol(raw, [
       'Nomor Referensi SKU',
@@ -296,6 +328,12 @@ export function parseMarketplaceFile(
       'itemName',
       'Produk',
     ]);
+    const variationRaw = pickCol(raw, [
+      'Nama Variasi',
+      'Variation',
+      'Variasi',
+      'SKU Name',
+    ]);
     const qtyRaw = pickCol(raw, ['Jumlah', 'Quantity', 'Qty', 'quantity']);
     const dateRaw = pickCol(raw, [
       'Waktu Pesanan Dibuat',
@@ -307,16 +345,23 @@ export function parseMarketplaceFile(
     const customerRaw = pickCol(raw, [
       'Nama Penerima',
       'Username (Pembeli)',
+      'Buyer Username',
       'Recipient',
       'customerName',
       'Customer',
     ]);
-    const grossRaw = pickCol(raw, [
-      'Total Pembayaran',
+    // PRIORITASKAN kolom nominal PER ITEM (agar pesanan multi-item tidak dobel/N× lipat omzet!)
+    const lineGrossRaw = pickCol(raw, [
       'Total Harga Produk',
-      'Order Amount',
       'SKU Subtotal After Discount',
+      'SKU Subtotal Before Discount',
+      'Subtotal Produk',
       'paidPrice',
+      'Harga Setelah Diskon',
+    ]);
+    const orderGrossRaw = pickCol(raw, [
+      'Total Pembayaran',
+      'Order Amount',
       'Omzet',
     ]);
     const adminRaw = pickCol(raw, [
@@ -382,15 +427,40 @@ export function parseMarketplaceFile(
       normalizedStatus = 'returned';
     }
 
-    const qty = Math.max(1, Math.round(parseCurrency(qtyRaw) || 1));
-    const grossAmount = normalizedStatus === 'cancelled' ? 0 : parseCurrency(grossRaw);
-    const adminFee = normalizedStatus === 'cancelled' ? 0 : parseCurrency(adminRaw);
+    const qty = Math.max(1, parseIdIntQty(qtyRaw) || 1);
+    const isDuplicateOrderRow = seenOrderLevelTotals.has(orderNo);
+    seenOrderLevelTotals.add(orderNo);
+
+    // Jika hanya ada kolom level-order (Total Pembayaran / Order Amount), jangan ulangi pada item ke-2 dst di order yang sama
+    const grossAmount =
+      normalizedStatus === 'cancelled'
+        ? 0
+        : lineGrossRaw !== undefined && lineGrossRaw !== ''
+          ? parseCurrency(lineGrossRaw)
+          : isDuplicateOrderRow
+            ? 0
+            : parseCurrency(orderGrossRaw);
+    const adminFee =
+      normalizedStatus === 'cancelled' || isDuplicateOrderRow
+        ? 0
+        : parseCurrency(adminRaw);
     const netAmount =
       normalizedStatus === 'cancelled'
         ? 0
         : netRaw !== undefined && netRaw !== ''
-          ? parseCurrency(netRaw)
+          ? isDuplicateOrderRow
+            ? 0
+            : parseCurrency(netRaw)
           : Math.max(0, grossAmount - adminFee);
+
+    const rawSkuText = String(skuRaw ?? '').trim();
+    const rawVarText = String(variationRaw ?? '').trim();
+    const resolvedSku =
+      rawSkuText && rawSkuText !== '-'
+        ? rawSkuText.includes('-') || !rawVarText
+          ? rawSkuText
+          : buildSkuFromVariation(rawSkuText, '', rawVarText)
+        : rawVarText || 'UNKNOWN';
 
     parsedRows.push({
       order_no: orderNo,
@@ -398,7 +468,7 @@ export function parseMarketplaceFile(
       order_date: parseDate(dateRaw),
       customer_name: String(customerRaw ?? 'Customer Marketplace').trim(),
       status: normalizedStatus,
-      sku: String(skuRaw ?? 'UNKNOWN').trim().toUpperCase(),
+      sku: resolvedSku.toUpperCase(),
       product_name: String(productRaw ?? 'Produk Fashion').trim(),
       qty,
       gross_amount: grossAmount,
@@ -431,16 +501,7 @@ function cleanTrackingOrId(val: unknown): string {
 }
 
 function parseReturnCurrency(val: unknown): number {
-  if (typeof val === 'number') return Number.isFinite(val) ? Math.abs(val) : 0;
-  const cleaned = cleanCellString(val);
-  if (!cleaned) return 0;
-  const str = cleaned
-    .replace(/Rp|IDR/gi, '')
-    .replace(/\s+/g, '')
-    .replace(/\.(?=\d{3}(\D|$))/g, '')
-    .replace(/,/g, '.');
-  const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
-  return Number.isFinite(num) ? Math.abs(num) : 0;
+  return parseIdCurrency(val);
 }
 
 function normalizeReturnCourier(raw: unknown, trackingNo: string): string {
@@ -654,29 +715,29 @@ export function parseMarketplaceReturnsFile(
 
   for (const raw of rawRows) {
     if (formatInfo.format === 'shopee_failed') {
-      const retTrack = cleanTrackingOrId(raw['No. Resi']).toUpperCase();
-      const orderNo = cleanTrackingOrId(raw['No. Pesanan']);
+      const retTrack = cleanTrackingOrId(pickCol(raw, ['No. Resi'])).toUpperCase();
+      const orderNo = cleanTrackingOrId(pickCol(raw, ['No. Pesanan']));
       if (!orderNo && !retTrack) continue;
       if (!retTrack) {
         skippedNoTracking += 1;
         continue;
       }
 
-      const failStatus = cleanCellString(raw['Status pengiriman gagal']);
-      const orderStatus = cleanCellString(raw['Status Pesanan']);
-      const skuInduk = cleanCellString(raw['SKU Induk']);
-      const refSku = cleanCellString(raw['Nomor Referensi SKU']);
-      const variasi = cleanCellString(raw['Nama Variasi']);
-      const prodName = cleanCellString(raw['Nama Produk']);
+      const failStatus = cleanCellString(pickCol(raw, ['Status pengiriman gagal']));
+      const orderStatus = cleanCellString(pickCol(raw, ['Status Pesanan']));
+      const skuInduk = cleanCellString(pickCol(raw, ['SKU Induk']));
+      const refSku = cleanCellString(pickCol(raw, ['Nomor Referensi SKU']));
+      const variasi = cleanCellString(pickCol(raw, ['Nama Variasi']));
+      const prodName = cleanCellString(pickCol(raw, ['Nama Produk']));
       const sku = buildSkuFromVariation(skuInduk || prodName, refSku, variasi).toUpperCase();
-      const qty = Math.max(1, Math.round(parseReturnCurrency(raw['Jumlah']) || 1));
+      const qty = Math.max(1, parseIdIntQty(pickCol(raw, ['Jumlah'])) || 1);
       const itemPart = `${skuInduk || refSku || prodName}${variasi ? ` (${variasi})` : ''} x${qty}`;
       const refundAmount =
-        parseReturnCurrency(raw['Subtotal Pesanan']) ||
-        parseReturnCurrency(raw['Total Pembayaran']) ||
-        parseReturnCurrency(raw['Harga Setelah Diskon']) * qty;
-      const buyer = cleanCellString(raw['Username (Pembeli)']);
-      const courier = normalizeReturnCourier(raw['Opsi Pengiriman'], retTrack);
+        parseReturnCurrency(pickCol(raw, ['Subtotal Pesanan'])) ||
+        parseReturnCurrency(pickCol(raw, ['Total Pembayaran'])) ||
+        parseReturnCurrency(pickCol(raw, ['Harga Setelah Diskon'])) * qty;
+      const buyer = cleanCellString(pickCol(raw, ['Username (Pembeli)']));
+      const courier = normalizeReturnCourier(pickCol(raw, ['Opsi Pengiriman']), retTrack);
 
       upsertParcel(
         retTrack,
@@ -705,15 +766,15 @@ export function parseMarketplaceReturnsFile(
     }
 
     if (formatInfo.format === 'shopee_return') {
-      const orderNo = cleanTrackingOrId(raw['No. Pesanan']);
-      const retNo = cleanTrackingOrId(raw['No. Pengembalian']);
+      const orderNo = cleanTrackingOrId(pickCol(raw, ['No. Pesanan']));
+      const retNo = cleanTrackingOrId(pickCol(raw, ['No. Pengembalian']));
       if (!orderNo && !retNo) continue;
 
-      const solusi = cleanCellString(raw['Solusi Pengembalian Barang/Dana']);
-      const statusPembatalan = cleanCellString(raw['Status Pembatalan/ Pengembalian']);
-      const statusPengembalian = cleanCellString(raw['Status Pengembalian Barang']);
-      const retTrack = cleanTrackingOrId(raw['No. Resi Pengembalian Barang']).toUpperCase();
-      const origTrack = cleanTrackingOrId(raw['No. Resi Pengiriman Terusan']).toUpperCase();
+      const solusi = cleanCellString(pickCol(raw, ['Solusi Pengembalian Barang/Dana']));
+      const statusPembatalan = cleanCellString(pickCol(raw, ['Status Pembatalan/ Pengembalian']));
+      const statusPengembalian = cleanCellString(pickCol(raw, ['Status Pengembalian Barang']));
+      const retTrack = cleanTrackingOrId(pickCol(raw, ['No. Resi Pengembalian Barang'])).toUpperCase();
+      const origTrack = cleanTrackingOrId(pickCol(raw, ['No. Resi Pengiriman Terusan'])).toUpperCase();
 
       // Lewati Pengembalian Dana Saja (tanpa pengiriman fisik) atau permintaan yang dibatalkan tanpa resi retur
       const isRefundOnly = solusi.toLowerCase().includes('dana saja');
@@ -727,26 +788,26 @@ export function parseMarketplaceReturnsFile(
         continue;
       }
 
-      const skuInduk = cleanCellString(raw['SKU Induk']);
-      const kodeVar = cleanCellString(raw['Kode Variasi']);
-      const variasi = cleanCellString(raw['Variasi']);
-      const prodName = cleanCellString(raw['Nama Produk']);
+      const skuInduk = cleanCellString(pickCol(raw, ['SKU Induk']));
+      const kodeVar = cleanCellString(pickCol(raw, ['Kode Variasi']));
+      const variasi = cleanCellString(pickCol(raw, ['Variasi']));
+      const prodName = cleanCellString(pickCol(raw, ['Nama Produk']));
       const sku = buildSkuFromVariation(skuInduk || prodName, kodeVar, variasi).toUpperCase();
       const qty = Math.max(
         1,
-        Math.round(parseReturnCurrency(raw['Jumlah Produk Dikembalikan']) || 1)
+        parseIdIntQty(pickCol(raw, ['Jumlah Produk Dikembalikan'])) || 1
       );
       const itemPart = `${skuInduk || kodeVar || prodName}${variasi ? ` (${variasi})` : ''} x${qty}`;
       const refundAmount =
-        parseReturnCurrency(raw['Total Pengembalian Dana']) ||
-        parseReturnCurrency(raw['Harga Satuan']) * qty;
-      const compAmount = parseReturnCurrency(raw['Jumlah Kompensasi']);
-      const alasan = cleanCellString(raw['Alasan Pengembalian']);
-      const catatan = cleanCellString(raw['Catatan Pengembalian Barang']);
+        parseReturnCurrency(pickCol(raw, ['Total Pengembalian Dana'])) ||
+        parseReturnCurrency(pickCol(raw, ['Harga Satuan'])) * qty;
+      const compAmount = parseReturnCurrency(pickCol(raw, ['Jumlah Kompensasi']));
+      const alasan = cleanCellString(pickCol(raw, ['Alasan Pengembalian']));
+      const catatan = cleanCellString(pickCol(raw, ['Catatan Pengembalian Barang']));
       const reason = [alasan, catatan].filter(Boolean).join(' — ') || 'Pengembalian Pembeli Shopee';
-      const buyer = cleanCellString(raw['Username (Pembeli)']);
+      const buyer = cleanCellString(pickCol(raw, ['Username (Pembeli)']));
       const courier = normalizeReturnCourier(
-        raw['Pilihan Jasa Kirim Pengembalian Barang'],
+        pickCol(raw, ['Pilihan Jasa Kirim Pengembalian Barang']),
         retTrack
       );
 
@@ -777,14 +838,14 @@ export function parseMarketplaceReturnsFile(
     }
 
     if (formatInfo.format === 'tiktok_return') {
-      const retOrderId = cleanTrackingOrId(raw['Return Order ID']);
-      const orderNo = cleanTrackingOrId(raw['Order ID']);
+      const retOrderId = cleanTrackingOrId(pickCol(raw, ['Return Order ID']));
+      const orderNo = cleanTrackingOrId(pickCol(raw, ['Order ID']));
       if (!retOrderId && !orderNo) continue;
 
-      const returnType = cleanCellString(raw['Return Type']);
-      const returnStatus = cleanCellString(raw['Return Status']);
-      const returnSubStatus = cleanCellString(raw['Return Sub Status']);
-      const retTrack = cleanTrackingOrId(raw['Return Logistics Tracking ID']).toUpperCase();
+      const returnType = cleanCellString(pickCol(raw, ['Return Type']));
+      const returnStatus = cleanCellString(pickCol(raw, ['Return Status']));
+      const returnSubStatus = cleanCellString(pickCol(raw, ['Return Sub Status']));
+      const retTrack = cleanTrackingOrId(pickCol(raw, ['Return Logistics Tracking ID'])).toUpperCase();
 
       const isRefundOnly = returnType.toLowerCase().includes('refund only');
       const isCanceled = returnSubStatus.toLowerCase().includes('canceled') ||
@@ -798,30 +859,30 @@ export function parseMarketplaceReturnsFile(
         continue;
       }
 
-      const sellerSku = cleanCellString(raw['Seller SKU']);
-      const skuName = cleanCellString(raw['SKU Name']);
-      const prodName = cleanCellString(raw['Product Name']);
+      const sellerSku = cleanCellString(pickCol(raw, ['Seller SKU']));
+      const skuName = cleanCellString(pickCol(raw, ['SKU Name']));
+      const prodName = cleanCellString(pickCol(raw, ['Product Name']));
       const sku = buildSkuFromVariation(sellerSku || prodName, '', skuName).toUpperCase();
       const qty = Math.max(
         1,
-        Math.round(parseReturnCurrency(raw['Return Quantity']) || 1)
+        parseIdIntQty(pickCol(raw, ['Return Quantity'])) || 1
       );
       const itemPart = `${sellerSku || prodName}${skuName ? ` (${skuName})` : ''} x${qty}`;
-      const unitPrice = parseReturnCurrency(raw['Return unit price']);
+      const unitPrice = parseReturnCurrency(pickCol(raw, ['Return unit price']));
       const refundAmount =
         unitPrice > 0
           ? unitPrice * qty
-          : parseReturnCurrency(raw['Order Amount']);
-      const compAmount = parseReturnCurrency(raw['Compensation Amount']);
-      const appealStatus = cleanCellString(raw['Appeal Status']);
-      const compStatus = cleanCellString(raw['Compensation Status']);
-      const disputeStatus = cleanCellString(raw['Dispute Status']);
+          : parseReturnCurrency(pickCol(raw, ['Order Amount']));
+      const compAmount = parseReturnCurrency(pickCol(raw, ['Compensation Amount']));
+      const appealStatus = cleanCellString(pickCol(raw, ['Appeal Status']));
+      const compStatus = cleanCellString(pickCol(raw, ['Compensation Status']));
+      const disputeStatus = cleanCellString(pickCol(raw, ['Dispute Status']));
       const subParts = [returnSubStatus, disputeStatus, appealStatus, compStatus].filter(Boolean);
       const reason =
-        [cleanCellString(raw['Return Reason']), cleanCellString(raw['Buyer Note'])]
+        [cleanCellString(pickCol(raw, ['Return Reason'])), cleanCellString(pickCol(raw, ['Buyer Note']))]
           .filter(Boolean)
           .join(' — ') || 'Pengembalian Pembeli TikTok';
-      const buyer = cleanCellString(raw['Buyer Username']);
+      const buyer = cleanCellString(pickCol(raw, ['Buyer Username']));
       const courier = detectCourier(retTrack);
 
       upsertParcel(
@@ -850,14 +911,14 @@ export function parseMarketplaceReturnsFile(
     }
 
     if (formatInfo.format === 'tiktok_failed') {
-      const orderNo = cleanTrackingOrId(raw['Order ID']);
-      const trackId = cleanTrackingOrId(raw['Tracking ID']).toUpperCase();
+      const orderNo = cleanTrackingOrId(pickCol(raw, ['Order ID']));
+      const trackId = cleanTrackingOrId(pickCol(raw, ['Tracking ID'])).toUpperCase();
       if (!orderNo && !trackId) continue;
 
-      const cancelReason = cleanCellString(raw['Cancel Reason']);
-      const shippedTime = cleanCellString(raw['Shipped Time']);
-      const orderStatus = cleanCellString(raw['Order Status']);
-      const cancelBy = cleanCellString(raw['Cancel By']);
+      const cancelReason = cleanCellString(pickCol(raw, ['Cancel Reason']));
+      const shippedTime = cleanCellString(pickCol(raw, ['Shipped Time']));
+      const orderStatus = cleanCellString(pickCol(raw, ['Order Status']));
+      const cancelBy = cleanCellString(pickCol(raw, ['Cancel By']));
 
       const isFailedOrShipped =
         Boolean(shippedTime) ||
@@ -871,24 +932,22 @@ export function parseMarketplaceReturnsFile(
         continue;
       }
 
-      const sellerSku = cleanCellString(raw['Seller SKU']);
-      const variation = cleanCellString(raw['Variation']);
-      const prodName = cleanCellString(raw['Product Name']);
+      const sellerSku = cleanCellString(pickCol(raw, ['Seller SKU']));
+      const variation = cleanCellString(pickCol(raw, ['Variation']));
+      const prodName = cleanCellString(pickCol(raw, ['Product Name']));
       const sku = buildSkuFromVariation(sellerSku || prodName, '', variation).toUpperCase();
       const qty = Math.max(
         1,
-        Math.round(
-          parseReturnCurrency(raw['Sku Quantity of return']) ||
-            parseReturnCurrency(raw['Quantity']) ||
-            1
-        )
+        parseIdIntQty(pickCol(raw, ['Sku Quantity of return'])) ||
+          parseIdIntQty(pickCol(raw, ['Quantity'])) ||
+          1
       );
       const itemPart = `${sellerSku || prodName}${variation ? ` (${variation})` : ''} x${qty}`;
       const refundAmount =
-        parseReturnCurrency(raw['Order Refund Amount']) ||
-        parseReturnCurrency(raw['SKU Subtotal After Discount']);
-      const buyer = cleanCellString(raw['Buyer Username']);
-      const courier = normalizeReturnCourier(raw['Shipping Provider Name'], trackId);
+        parseReturnCurrency(pickCol(raw, ['Order Refund Amount'])) ||
+        parseReturnCurrency(pickCol(raw, ['SKU Subtotal After Discount']));
+      const buyer = cleanCellString(pickCol(raw, ['Buyer Username']));
+      const courier = normalizeReturnCourier(pickCol(raw, ['Shipping Provider Name']), trackId);
 
       upsertParcel(
         trackId,
@@ -1076,19 +1135,7 @@ export interface StockInParseResult {
 }
 
 function evalStockQty(raw: unknown): number {
-  if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
-  }
-  const s = String(raw ?? '').trim();
-  if (!s) return 0;
-  const cleaned = s.replace(/pcs|buah|potong/gi, '').trim();
-  if (/^\d+(?:\s*\+\s*\d+)+$/.test(cleaned)) {
-    return cleaned
-      .split('+')
-      .reduce((sum, p) => sum + Math.max(0, parseInt(p.trim(), 10) || 0), 0);
-  }
-  const num = parseFloat(cleaned.replace(/[^0-9.]/g, ''));
-  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+  return parseIdIntQty(raw);
 }
 
 const SIZE_COL_REGEX =
@@ -1099,13 +1146,15 @@ export function parseStockInFile(buffer: ArrayBuffer): StockInParseResult {
   const todayStr = getTodayDateWIB();
   const dateCompact = todayStr.replace(/-/g, '');
 
-  // Pilih sheet terbaik yang berisi data terbanyak
+  // Pilih sheet terbaik yang berisi baris non-kosong terbanyak (bukan total baris kosong berformat)
   let bestSheetName = workbook.SheetNames[0] || 'Sheet1';
   let bestGrid: unknown[][] = [];
+  let bestNonEmptyCount = 0;
 
   for (const name of workbook.SheetNames) {
     const ws = workbook.Sheets[name];
     if (!ws) continue;
+    repairWorksheetRef(ws);
     const grid = XLSX.utils.sheet_to_json<unknown[]>(ws, {
       header: 1,
       defval: '',
@@ -1113,9 +1162,10 @@ export function parseStockInFile(buffer: ArrayBuffer): StockInParseResult {
     const nonEmptyCount = grid.filter((r) =>
       Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== '')
     ).length;
-    if (nonEmptyCount > bestGrid.length) {
+    if (nonEmptyCount > bestNonEmptyCount) {
       bestSheetName = name;
       bestGrid = grid;
+      bestNonEmptyCount = nonEmptyCount;
     }
   }
 
@@ -1264,9 +1314,9 @@ export function parseStockInFile(buffer: ArrayBuffer): StockInParseResult {
           const q = evalStockQty(row[sc.idx]);
           if (q <= 0) continue;
           seq += 1;
-          const composedSku =
-            rawSku ||
-            [rawProd, sc.sizeLabel, rawColor].filter(Boolean).join('- ').trim();
+          // Di mode matrix, SELALU sertakan ukuran kolom & warna agar tidak runtuh ke SKU Induk yang sama
+          const baseModel = rawSku || rawProd;
+          const composedSku = `${baseModel}- ${sc.sizeLabel}${rawColor ? ` -${rawColor}` : ''}`.trim();
           parsedRows.push({
             order_no: lastRefNo || `IN-${dateCompact}-${String(seq).padStart(3, '0')}`,
             channel: 'reseller',

@@ -67,9 +67,19 @@ export async function requirePermission(
   };
 }
 
+const BUILTIN_NON_OWNER_ROLES = new Set<string>([
+  'admin_gudang',
+  'admin_cs',
+  'admin_keuangan',
+]);
+
 /**
- * Backward-compatible role check that ALSO honors dynamic permissions from `app_roles`
- * whenever `permission` is provided.
+ * Role + dynamic permission guard.
+ * - `owner` selalu diizinkan.
+ * - Endpoint khusus owner (`allowedRoles = ['owner']`) TIDAK PERNAH bisa dibypass lewat `permission`.
+ * - Role bawaan (`admin_gudang`, `admin_cs`, `admin_keuangan`) wajib masuk `allowedRoles`
+ *   DAN (jika `permission` diisi) tetap memiliki permission tersebut di `app_roles`.
+ * - Role custom buatan Owner diizinkan bila memiliki `permission` terkait.
  */
 export async function requireRole(
   allowedRoles: UserRole[],
@@ -90,6 +100,36 @@ export async function requireRole(
 
   if (user.role === 'owner') {
     return { user, errorResponse: null };
+  }
+
+  // Endpoint khusus Owner saja tidak boleh dibypass oleh role/permission mana pun
+  const isOwnerOnly =
+    allowedRoles.length > 0 && allowedRoles.every((r) => r === 'owner');
+  if (isOwnerOnly) {
+    return {
+      user: null,
+      errorResponse: NextResponse.json(
+        {
+          ok: false,
+          error: 'Forbidden: Aksi ini khusus untuk Owner.',
+        },
+        { status: 403 }
+      ),
+    };
+  }
+
+  // Untuk role bawaan, enforce allowedRoles secara ketat (mencegah admin_cs melakukan write gudang!)
+  if (BUILTIN_NON_OWNER_ROLES.has(user.role) && !allowedRoles.includes(user.role)) {
+    return {
+      user: null,
+      errorResponse: NextResponse.json(
+        {
+          ok: false,
+          error: `Forbidden: Role "${user.role}" tidak memiliki izin untuk aksi ini.`,
+        },
+        { status: 403 }
+      ),
+    };
   }
 
   if (permission) {

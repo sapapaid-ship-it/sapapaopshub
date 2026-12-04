@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { loadCatalogMatcher } from '@/lib/sku-matcher';
+import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
 import { Channel } from '@/lib/types';
 
 export interface ImportedOrderRow {
@@ -27,19 +28,7 @@ export interface ImportedOrderRow {
 }
 
 function getTrackingVariants(code: string): string[] {
-  const clean = String(code || '').trim().toUpperCase();
-  if (!clean) return [];
-  const set = new Set<string>([clean]);
-  if (/^\d{10,12}$/.test(clean)) {
-    const stripped = clean.replace(/^0+/, '');
-    if (stripped) set.add(stripped);
-    if (clean.length === 10 && !clean.startsWith('0')) {
-      set.add(`00${clean}`);
-    } else if (clean.length === 11 && clean.startsWith('0') && !clean.startsWith('00')) {
-      set.add(`0${clean}`);
-    }
-  }
-  return Array.from(set);
+  return expandSicepatTrackingVariants(code);
 }
 
 export async function POST(req: NextRequest) {
@@ -159,11 +148,27 @@ export async function POST(req: NextRequest) {
       (a, b) => b.total_qty - a.total_qty
     );
 
+    // TOLAK KETAT jika ada SATU PUN baris barang masuk yang tidak cocok di Master Produk agar stok tidak meleset!
+    if (unmatchedDetailsIn.length > 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          requires_correction: true,
+          unmatched_count: unmatchedDetailsIn.reduce((s, u) => s + u.order_count, 0),
+          error: `DATA DITOLAK: Ditemukan ${unmatchedDetailsIn.length} produk/SKU Barang Masuk belum ada di Master Produk (${Array.from(unmatched).slice(0, 5).join(', ')}). Mohon lakukan pembetulan SKU atau hapus baris tersebut sebelum menyimpan!`,
+          unmatched_skus: Array.from(unmatched),
+          unmatched_details: unmatchedDetailsIn,
+        },
+        { status: 400 }
+      );
+    }
+
     if (movements.length === 0) {
       return NextResponse.json(
         {
           ok: false,
-          error: `0 dari ${rows.length} baris cocok dengan katalog SKU SAPAPA. Contoh tidak cocok: ${Array.from(unmatched).slice(0, 6).join(', ')}. Pastikan nama produk/SKU/warna sesuai katalog atau tambahkan dulu di Master Produk (/produk).`,
+          requires_correction: true,
+          error: `0 dari ${rows.length} baris valid untuk Barang Masuk.`,
           unmatched_skus: Array.from(unmatched),
           unmatched_details: unmatchedDetailsIn,
         },
@@ -316,6 +321,64 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // VALIDASI KETAT PRE-INSERT: Tolak seluruh batch jika ada SATU PUN item pesanan yang tidak ada di Master Produk!
+  // Ini mencegah salah potong stok / HPP nol masuk ke database sebelum operator melakukan pembetulan SKU.
+  const preCheckUnmatchedMap = new Map<
+    string,
+    { sku: string; product_name: string; order_count: number; total_qty: number }
+  >();
+  let preCheckUnmatchedRows = 0;
+
+  for (const [orderNo, items] of grouped.entries()) {
+    // Jika order sudah ada di DB (duplikat), tidak perlu ditolak karena akan dilewati
+    if (existingSet.has(orderNo)) continue;
+    for (const item of items) {
+      const matched =
+        (item.variant_id ? catalogById.get(String(item.variant_id)) : undefined) ??
+        matchCatalogItem({
+          sku: item.sku,
+          product_name: item.product_name,
+          color: item.color,
+          size: item.size,
+        }).matched;
+      if (!matched) {
+        preCheckUnmatchedRows += 1;
+        const skuUpper = String(item.sku || '').trim().toUpperCase();
+        const keyLabel =
+          skuUpper && skuUpper !== 'UNKNOWN'
+            ? skuUpper
+            : String(item.product_name || 'UNKNOWN').trim().toUpperCase();
+        const qty = Math.max(1, Math.round(Number(item.qty || 1)));
+        const cur = preCheckUnmatchedMap.get(keyLabel) ?? {
+          sku: skuUpper || 'UNKNOWN',
+          product_name: item.product_name || skuUpper || 'Produk Belum Terdaftar',
+          order_count: 0,
+          total_qty: 0,
+        };
+        cur.order_count += 1;
+        cur.total_qty += qty;
+        preCheckUnmatchedMap.set(keyLabel, cur);
+      }
+    }
+  }
+
+  if (preCheckUnmatchedRows > 0) {
+    const preUnmatchedDetails = Array.from(preCheckUnmatchedMap.values()).sort(
+      (a, b) => b.total_qty - a.total_qty
+    );
+    return NextResponse.json(
+      {
+        ok: false,
+        requires_correction: true,
+        unmatched_count: preCheckUnmatchedRows,
+        unmatched_skus: preUnmatchedDetails.map((u) => u.sku),
+        unmatched_details: preUnmatchedDetails,
+        error: `DATA DITOLAK! ${preCheckUnmatchedRows} baris pesanan (${preUnmatchedDetails.length} produk/SKU) tidak ditemukan di Master Produk. Mohon lakukan pembetulan SKU terlebih dahulu agar tidak salah potong stok!`,
+      },
+      { status: 400 }
+    );
+  }
+
   let ordersInserted = 0;
   let ordersSkippedDuplicate = 0;
   let stockDeductedItems = 0;
@@ -343,12 +406,14 @@ export async function POST(req: NextRequest) {
     orderNote: string | null;
   }) => {
     const existingShp = existingShipmentByTracking.get(params.trackingNo);
-    const alreadyScannedByWarehouse =
+    const alreadyScannedOrTerminal =
       existingShp &&
       (existingShp.delivery_status === 'shipped' ||
-        existingShp.delivery_status === 'delivered');
+        existingShp.delivery_status === 'delivered' ||
+        existingShp.delivery_status === 'cancelled' ||
+        existingShp.delivery_status === 'returned');
 
-    if (alreadyScannedByWarehouse) {
+    if (alreadyScannedOrTerminal) {
       const updatePayload: Record<string, unknown> = {
         order_no: params.orderNo,
         channel: params.channel,
@@ -359,11 +424,15 @@ export async function POST(req: NextRequest) {
       if (params.courier && params.courier !== 'Lainnya') {
         updatePayload.courier = params.courier;
       }
-      if (params.isCancelled) {
+      if (params.isCancelled && existingShp.delivery_status !== 'cancelled') {
         updatePayload.delivery_status = 'cancelled';
         updatePayload.is_pinned = true;
         updatePayload.issue_tag = 'Pesanan Dibatalkan (Upload Pesanan)';
-      } else if (params.isReturned) {
+      } else if (
+        params.isReturned &&
+        existingShp.delivery_status !== 'returned' &&
+        existingShp.delivery_status !== 'cancelled'
+      ) {
         updatePayload.delivery_status = 'returned';
       }
 
@@ -371,13 +440,23 @@ export async function POST(req: NextRequest) {
         .from('shipments')
         .update(updatePayload)
         .eq('id', existingShp.id);
-      shipmentsAutoMatched += 1;
-      existingShipmentByTracking.set(params.trackingNo, {
+      if (
+        existingShp.delivery_status === 'shipped' ||
+        existingShp.delivery_status === 'delivered'
+      ) {
+        shipmentsAutoMatched += 1;
+      }
+      const nextEntry = {
         ...existingShp,
         order_no: params.orderNo,
-        item_summary: (updatePayload.item_summary as string | null) ?? existingShp.item_summary,
-        order_note: (updatePayload.order_note as string | null) ?? existingShp.order_note,
-      });
+        item_summary:
+          (updatePayload.item_summary as string | null) ?? existingShp.item_summary,
+        order_note:
+          (updatePayload.order_note as string | null) ?? existingShp.order_note,
+      };
+      for (const vk of getTrackingVariants(existingShp.tracking_no)) {
+        existingShipmentByTracking.set(vk, nextEntry);
+      }
       return;
     }
 
@@ -386,6 +465,26 @@ export async function POST(req: NextRequest) {
       : params.isReturned
         ? 'returned'
         : 'pending_scan';
+
+    // Jika sudah ada baris pending_scan (termasuk beda awalan "00" SiCepat), update by ID agar tidak bikin baris duplikat!
+    if (existingShp) {
+      await supabase
+        .from('shipments')
+        .update({
+          order_no: params.orderNo,
+          channel: params.channel,
+          store_name: params.storeName,
+          courier: params.courier || 'Lainnya',
+          delivery_status: shipmentStatus,
+          item_summary: params.itemSummary || existingShp.item_summary,
+          order_note: params.orderNote || existingShp.order_note,
+          ...(params.isCancelled
+            ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan (Upload Pesanan)' }
+            : {}),
+        })
+        .eq('id', existingShp.id);
+      return;
+    }
 
     await supabase.from('shipments').upsert(
       {

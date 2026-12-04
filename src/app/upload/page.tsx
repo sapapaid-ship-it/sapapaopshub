@@ -18,11 +18,20 @@ import {
   KeyRound,
   FileText,
   Plus,
+  Volume2,
+  VolumeX,
+  RefreshCw,
+  ShieldAlert,
 } from 'lucide-react';
 import type { ParsedMarketplaceRow } from '@/lib/marketplace-parser';
 import type { ExtractedPhotoStockItem } from '@/app/api/uploads/photo/process/route';
 import { Channel, DocumentUploadRow, UploadDataType } from '@/lib/types';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import {
+  playRejectionVoiceAlert,
+  playSuccessChime,
+  stopVoiceAlert,
+} from '@/lib/audio-alert';
 
 const DATA_TYPE_LABELS: Record<UploadDataType, string> = {
   barang_keluar_marketplace: 'Barang Keluar — Marketplace (Shopee / TikTok / Lazada)',
@@ -35,9 +44,23 @@ interface CatalogOption {
   sku: string;
   label: string;
   stock_qty: number;
+  shopee_price?: number;
+  tiktok_price?: number;
+  fix_price?: number;
+}
+
+interface RowCandidate {
+  variant_id: string;
+  sku: string;
+  product_name: string;
+  color: string;
+  size: string;
+  stock_qty: number;
+  score: number;
 }
 
 interface UnmatchedProductNotice {
+  key: string;
   sku: string;
   product_name: string;
   count: number;
@@ -47,7 +70,23 @@ interface UnmatchedProductNotice {
 type PreviewUploadRow = ParsedMarketplaceRow & {
   _match_status?: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
   _matched_sku?: string | null;
+  _candidates?: RowCandidate[];
+  _unmatched_key?: string;
 };
+
+function computeUnmatchedKey(r: {
+  sku?: string;
+  product_name?: string;
+  color?: string;
+  size?: string;
+}): string {
+  const skuLabel = String(r.sku || '').trim() || 'UNKNOWN';
+  const prodLabel =
+    String(r.product_name || '').trim() ||
+    [r.color, r.size].filter(Boolean).join(' / ') ||
+    skuLabel;
+  return (skuLabel !== 'UNKNOWN' ? skuLabel : prodLabel).toUpperCase();
+}
 
 function compressPhoto(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -111,7 +150,11 @@ export default function UploadExcelPage() {
   const [checkingCatalog, setCheckingCatalog] = useState(false);
   const [showOnlyUnmatched, setShowOnlyUnmatched] = useState(false);
   const [savedUnmatched, setSavedUnmatched] = useState<UnmatchedProductNotice[]>([]);
+  const [uploadCatalogOptions, setUploadCatalogOptions] = useState<CatalogOption[]>([]);
+  const [batchFixDraft, setBatchFixDraft] = useState<Record<string, string>>({});
+  const [soundMuted, setSoundMuted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const prevUnmatchedCountRef = useRef<number>(0);
 
   // Photo & AI Agent State
   const [agentSubMode, setAgentSubMode] = useState<'photo' | 'text'>('photo');
@@ -157,10 +200,88 @@ export default function UploadExcelPage() {
 
   useEffect(() => {
     loadPhotoHistory();
+    return () => {
+      stopVoiceAlert();
+    };
   }, []);
 
-  async function verifyRowsAgainstCatalog(parsedRows: ParsedMarketplaceRow[]) {
+  function triggerRejectionSound(unmatchedRowCount: number, uniqueSkuCount: number) {
+    const msg = `Perhatian! Data ditolak. Ditemukan ${unmatchedRowCount} baris data atau ${uniqueSkuCount} produk yang belum ada di Master Produk. Mohon lakukan pembetulan S K U terlebih dahulu sebelum menyimpan agar stok tidak salah.`;
+    playRejectionVoiceAlert(msg, { muted: soundMuted });
+  }
+
+  function applyCatalogOptionToRow(
+    row: PreviewUploadRow,
+    found: CatalogOption
+  ): PreviewUploadRow {
+    const unitPrice =
+      row.channel === 'tiktok'
+        ? found.tiktok_price || found.fix_price || 0
+        : found.shopee_price || found.fix_price || 0;
+    const recalcAmount =
+      dataType !== 'barang_masuk' && row.gross_amount === 0 && unitPrice > 0
+        ? unitPrice * row.qty
+        : null;
+    return {
+      ...row,
+      variant_id: found.id,
+      sku: found.sku,
+      _match_status: 'exact',
+      _matched_sku: found.sku,
+      ...(recalcAmount !== null
+        ? { gross_amount: recalcAmount, net_amount: recalcAmount }
+        : {}),
+    };
+  }
+
+  function handleCorrectUploadRowSku(rowIdx: number, skuOrId: string) {
+    const clean = skuOrId.trim();
+    const found =
+      uploadCatalogOptions.find((c) => c.id === clean) ||
+      uploadCatalogOptions.find((c) => c.sku.toLowerCase() === clean.toLowerCase());
+    setRows((prev) =>
+      prev.map((row, i) => {
+        if (i !== rowIdx) return row;
+        if (found) return applyCatalogOptionToRow(row, found);
+        return {
+          ...row,
+          variant_id: undefined,
+          sku: skuOrId,
+          _match_status: 'unmatched',
+          _matched_sku: null,
+          _unmatched_key: computeUnmatchedKey({ ...row, sku: skuOrId }),
+        };
+      })
+    );
+  }
+
+  function handleBatchCorrectUnmatchedGroup(groupKey: string, skuOrId: string) {
+    const clean = skuOrId.trim();
+    const found =
+      uploadCatalogOptions.find((c) => c.id === clean) ||
+      uploadCatalogOptions.find((c) => c.sku.toLowerCase() === clean.toLowerCase());
+    if (!found) return;
+    setRows((prev) =>
+      prev.map((row) => {
+        if (row._match_status !== 'unmatched') return row;
+        const k = row._unmatched_key || computeUnmatchedKey(row);
+        if (k !== groupKey) return row;
+        return applyCatalogOptionToRow(row, found);
+      })
+    );
+    setBatchFixDraft((prev) => {
+      const next = { ...prev };
+      delete next[groupKey];
+      return next;
+    });
+  }
+
+  async function verifyRowsAgainstCatalog(
+    parsedRows: PreviewUploadRow[],
+    opts?: { silentIfClean?: boolean; dataTypeOverride?: UploadDataType }
+  ) {
     if (parsedRows.length === 0) return;
+    const effectiveDataType = opts?.dataTypeOverride ?? dataType;
     setCheckingCatalog(true);
     try {
       const res = await fetch('/api/marketplace/check-skus', {
@@ -186,26 +307,70 @@ export default function UploadExcelPage() {
             variant_id: string | null;
             matched_sku: string | null;
             confidence: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
+            shopee_price?: number;
+            tiktok_price?: number;
+            candidates?: RowCandidate[];
           }
         >();
         for (const item of json.results) {
           resultMap.set(Number(item.index), item);
         }
-        setRows(
-          parsedRows.map((r, idx) => {
-            const m = resultMap.get(idx);
-            if (!m) return r;
-            return {
-              ...r,
-              variant_id: m.variant_id || r.variant_id,
-              _match_status: m.confidence,
-              _matched_sku: m.matched_sku,
-            };
-          })
-        );
+        if (Array.isArray(json.catalog_options) && json.catalog_options.length > 0) {
+          setUploadCatalogOptions(json.catalog_options);
+        }
+        const nextRows: PreviewUploadRow[] = parsedRows.map((r, idx) => {
+          const m = resultMap.get(idx);
+          if (!m) return r;
+          const nextRow: PreviewUploadRow = {
+            ...r,
+            variant_id: m.variant_id || r.variant_id,
+            _match_status: m.confidence,
+            _matched_sku: m.matched_sku,
+            _candidates: m.candidates ?? [],
+            _unmatched_key:
+              m.confidence === 'unmatched' ? computeUnmatchedKey(r) : undefined,
+          };
+          if (
+            m.matched &&
+            effectiveDataType !== 'barang_masuk' &&
+            nextRow.gross_amount === 0
+          ) {
+            const unitP =
+              nextRow.channel === 'tiktok'
+                ? Number(m.tiktok_price || 0)
+                : Number(m.shopee_price || 0);
+            if (unitP > 0) {
+              nextRow.gross_amount = unitP * nextRow.qty;
+              nextRow.net_amount = nextRow.gross_amount;
+            }
+          }
+          return nextRow;
+        });
+        setRows(nextRows);
+
+        const unmCount = Number(json.unmatched_count || 0);
+        const unmUnique = Array.isArray(json.unmatched_details)
+          ? json.unmatched_details.length
+          : 0;
+        if (unmCount > 0) {
+          setShowOnlyUnmatched(nextRows.length > 10);
+          setResultMsg({
+            type: 'error',
+            text: `DATA DITOLAK! ${unmCount} baris (${unmUnique} produk/SKU) tidak ada di Master Produk.`,
+            detail:
+              'Mohon lakukan pembetulan SKU langsung pada panel merah / tabel di bawah (atau tambahkan produk di Master Produk lalu klik "Cek Ulang Katalog") sebelum menyimpan.',
+          });
+          triggerRejectionSound(unmCount, unmUnique);
+        } else {
+          setSavedUnmatched([]);
+          setShowOnlyUnmatched(false);
+          if (!opts?.silentIfClean && !soundMuted) {
+            playSuccessChime();
+          }
+        }
       }
     } catch {
-      // Abaikan error jaringan pengecekan preview — validasi tetap jalan saat simpan
+      // Abaikan error jaringan pengecekan preview — validasi ketat tetap jalan saat simpan
     } finally {
       setCheckingCatalog(false);
     }
@@ -261,11 +426,19 @@ export default function UploadExcelPage() {
         } else {
           setDetectedChannel(json.detectedChannel || 'unknown');
           setDetectedFormatLabel(`Label PDF (${json.total_pages || 1} halaman)`);
+          const rowCands: RowCandidate[][] = Array.isArray(json.row_candidates)
+            ? json.row_candidates
+            : [];
+          if (Array.isArray(json.catalog_options) && json.catalog_options.length > 0) {
+            setUploadCatalogOptions(json.catalog_options);
+          }
           const pdfRows: PreviewUploadRow[] = (json.rows ?? []).map(
-            (r: ParsedMarketplaceRow) => ({
+            (r: ParsedMarketplaceRow, i: number) => ({
               ...r,
               _match_status: r.variant_id ? 'exact' : 'unmatched',
               _matched_sku: r.variant_id ? r.sku : null,
+              _candidates: rowCands[i] ?? [],
+              _unmatched_key: r.variant_id ? undefined : computeUnmatchedKey(r),
             })
           );
           setRows(pdfRows);
@@ -279,14 +452,27 @@ export default function UploadExcelPage() {
             });
           } else {
             const unmCount = Number(json.unmatched_count || 0);
-            setResultMsg({
-              type: unmCount > 0 ? 'info' : 'success',
-              text: `Berhasil membaca ${pdfRows.length} pesanan dari ${json.total_pages} halaman PDF!${unmCount > 0 ? ` (${unmCount} baris produk belum terdaftar di Master Produk)` : ''}`,
-              detail:
-                unmCount > 0
-                  ? 'Periksa peringatan kuning/merah di bawah untuk produk yang belum ada di daftar Master Produk sebelum menyimpan.'
-                  : 'Semua produk cocok dengan Master Produk! Silakan klik "Simpan ke Supabase & Potong Stok".',
-            });
+            const unmUnique = Array.isArray(json.unmatched_details)
+              ? json.unmatched_details.length
+              : unmCount;
+            if (unmCount > 0) {
+              setShowOnlyUnmatched(pdfRows.length > 10);
+              setResultMsg({
+                type: 'error',
+                text: `DATA DITOLAK! ${unmCount} dari ${pdfRows.length} baris PDF (${unmUnique} SKU/produk) tidak ada di Master Produk.`,
+                detail:
+                  'Mohon betulkan SKU langsung pada kotak koreksi merah di bawah (atau hapus baris tidak valid) sebelum menyimpan ke Supabase.',
+              });
+              triggerRejectionSound(unmCount, unmUnique);
+            } else {
+              if (!soundMuted) playSuccessChime();
+              setResultMsg({
+                type: 'success',
+                text: `Berhasil membaca ${pdfRows.length} pesanan dari ${json.total_pages} halaman PDF — semua SKU valid!`,
+                detail:
+                  'Semua produk cocok dengan Master Produk! Silakan klik "Simpan ke Supabase & Potong Stok".',
+              });
+            }
           }
         }
         return;
@@ -328,7 +514,9 @@ export default function UploadExcelPage() {
             detail:
               'Sedang mencocokkan SKU ke Master Produk... Cek preview di bawah lalu klik "Simpan Barang Masuk (+Stok)".',
           });
-          await verifyRowsAgainstCatalog(parsedStock.rows);
+          await verifyRowsAgainstCatalog(parsedStock.rows, {
+            dataTypeOverride: targetDataType,
+          });
         }
         return;
       }
@@ -362,7 +550,9 @@ export default function UploadExcelPage() {
           detail:
             'Otomatis mencocokkan SKU lintas toko ke Master Produk... Cek preview & notice di bawah sebelum menyimpan.',
         });
-        await verifyRowsAgainstCatalog(parsed.rows);
+        await verifyRowsAgainstCatalog(parsed.rows, {
+          dataTypeOverride: targetDataType,
+        });
       }
     } catch (err) {
       setResultMsg({
@@ -437,15 +627,37 @@ export default function UploadExcelPage() {
   }
 
   async function handleImportSubmit() {
-    if (rows.length === 0 || submitting) return;
+    if (rows.length === 0 || submitting || checkingCatalog) return;
+
+    // TOLAK KETAT DI CLIENT: blokir simpan & bunyikan peringatan suara bila masih ada baris SKU belum terdaftar!
+    if (previewUnmatchedRowCount > 0) {
+      setShowOnlyUnmatched(true);
+      setResultMsg({
+        type: 'error',
+        text: `PENYIMPANAN DITOLAK! Masih ada ${previewUnmatchedRowCount} baris (${previewUnmatchedList.length} produk/SKU) yang belum cocok dengan Master Produk.`,
+        detail:
+          'Silakan lakukan pembetulan SKU pada kotak merah / tabel preview (atau hapus baris tidak valid) terlebih dahulu sebelum menyimpan.',
+      });
+      triggerRejectionSound(previewUnmatchedRowCount, previewUnmatchedList.length);
+      return;
+    }
+
     setSubmitting(true);
     setResultMsg(null);
     setSavedUnmatched([]);
     try {
       const cleanRows = rows.map((r) => {
-        const { _match_status, _matched_sku, ...rest } = r;
+        const {
+          _match_status,
+          _matched_sku,
+          _candidates,
+          _unmatched_key,
+          ...rest
+        } = r;
         void _match_status;
         void _matched_sku;
+        void _candidates;
+        void _unmatched_key;
         return storeName.trim() ? { ...rest, store_name: storeName.trim() } : rest;
       });
       const res = await fetch('/api/marketplace/import', {
@@ -460,15 +672,25 @@ export default function UploadExcelPage() {
       const json = await res.json();
       if (!res.ok || !json.ok) {
         if (Array.isArray(json.unmatched_details) && json.unmatched_details.length > 0) {
-          setSavedUnmatched(
-            json.unmatched_details.map(
-              (u: { sku: string; product_name: string; order_count?: number; count?: number; total_qty: number }) => ({
-                sku: u.sku,
-                product_name: u.product_name,
-                count: Number(u.order_count ?? u.count ?? 1),
-                total_qty: Number(u.total_qty ?? 1),
-              })
-            )
+          const list: UnmatchedProductNotice[] = json.unmatched_details.map(
+            (u: {
+              sku: string;
+              product_name: string;
+              order_count?: number;
+              count?: number;
+              total_qty: number;
+            }) => ({
+              key: computeUnmatchedKey({ sku: u.sku, product_name: u.product_name }),
+              sku: u.sku,
+              product_name: u.product_name,
+              count: Number(u.order_count ?? u.count ?? 1),
+              total_qty: Number(u.total_qty ?? 1),
+            })
+          );
+          setSavedUnmatched(list);
+          triggerRejectionSound(
+            Number(json.unmatched_count || list.length),
+            list.length
           );
         }
         setResultMsg({
@@ -477,35 +699,21 @@ export default function UploadExcelPage() {
         });
       } else {
         const s = json.summary;
-        const details: UnmatchedProductNotice[] = Array.isArray(s.unmatched_details)
-          ? s.unmatched_details.map(
-              (u: { sku: string; product_name: string; order_count?: number; count?: number; total_qty: number }) => ({
-                sku: u.sku,
-                product_name: u.product_name,
-                count: Number(u.order_count ?? u.count ?? 1),
-                total_qty: Number(u.total_qty ?? 1),
-              })
-            )
-          : [];
-        setSavedUnmatched(details);
-
-        const unmatchedNote =
-          s.unmatched_skus?.length > 0
-            ? `⚠️ ${s.unmatched_skus.length} produk/SKU BELUM ADA di Master Produk (${s.unmatched_skus.slice(0, 8).join(', ')})`
-            : 'Semua SKU cocok & stok terupdate otomatis.';
+        stopVoiceAlert();
+        if (!soundMuted) playSuccessChime();
         setResultMsg({
           type: 'success',
           text: json.message,
           detail:
             dataType === 'barang_masuk'
-              ? `SKU Ditambah: ${s.orders_inserted} | Total +${s.stock_deducted_items} pcs | ${unmatchedNote}`
-              : `Order Masuk: ${s.orders_inserted} | Duplikat dilewati: ${s.orders_skipped_duplicate} | ${unmatchedNote}`,
+              ? `SKU Ditambah: ${s.orders_inserted} | Total +${s.stock_deducted_items} pcs | Semua SKU valid & stok terupdate otomatis.`
+              : `Order Masuk: ${s.orders_inserted} | Duplikat dilewati: ${s.orders_skipped_duplicate} | Semua SKU valid & stok terpotong otomatis.`,
         });
-        if (dataType === 'barang_masuk') {
-          setRows([]);
-          setFileName('');
-          lastRawFileRef.current = null;
-        }
+        setRows([]);
+        setFileName('');
+        setDetectedFormatLabel('');
+        setShowOnlyUnmatched(false);
+        lastRawFileRef.current = null;
       }
     } catch (err) {
       setResultMsg({
@@ -560,16 +768,28 @@ export default function UploadExcelPage() {
         return false;
       }
 
+      const extractedItems: ExtractedPhotoStockItem[] = json.items ?? [];
       setActiveDocId(json.document_id ?? null);
       setActiveDocType((json.upload_type as UploadDataType) || payload.upload_type);
       setActiveDocDate(json.document_date || getTodayDateWIB());
       setActiveDocNote(json.summary_note || payload.notes || '');
-      setAgentItems(json.items ?? []);
+      setAgentItems(extractedItems);
       setCatalogOptions(json.catalog_options ?? []);
-      setResultMsg({
-        type: 'success',
-        text: json.message,
-      });
+
+      const unmAgent = extractedItems.filter((it) => !it.variant_id).length;
+      if (unmAgent > 0) {
+        setResultMsg({
+          type: 'error',
+          text: `PERHATIAN: ${unmAgent} dari ${extractedItems.length} baris hasil baca Agent belum cocok dengan Master Produk — mohon betulkan SKU dulu sebelum menerapkan!`,
+        });
+        triggerRejectionSound(unmAgent, unmAgent);
+      } else {
+        if (!soundMuted) playSuccessChime();
+        setResultMsg({
+          type: 'success',
+          text: json.message,
+        });
+      }
       return true;
     } catch (err) {
       setResultMsg({
@@ -671,6 +891,14 @@ export default function UploadExcelPage() {
   }
 
   async function handleApplyAgentItems() {
+    if (unmatchedAgentItems.length > 0) {
+      setResultMsg({
+        type: 'error',
+        text: `DATA DITOLAK! Masih ada ${unmatchedAgentItems.length} baris AI Agent yang belum memilih SKU Master Produk. Mohon pilih SKU atau hapus baris tersebut dulu.`,
+      });
+      triggerRejectionSound(unmatchedAgentItems.length, unmatchedAgentItems.length);
+      return;
+    }
     const ready = agentItems.filter((it) => it.variant_id && it.qty > 0);
     if (ready.length === 0 || applyingAgent) return;
     setApplyingAgent(true);
@@ -763,8 +991,9 @@ export default function UploadExcelPage() {
         String(r.product_name || '').trim() ||
         [r.color, r.size].filter(Boolean).join(' / ') ||
         skuLabel;
-      const key = (skuLabel !== 'UNKNOWN' ? skuLabel : prodLabel).toUpperCase();
+      const key = r._unmatched_key || computeUnmatchedKey(r);
       const cur = map.get(key) ?? {
+        key,
         sku: skuLabel,
         product_name: prodLabel,
         count: 0,
@@ -781,22 +1010,62 @@ export default function UploadExcelPage() {
     (r) => r._match_status && r._match_status !== 'unmatched'
   ).length;
   const activeUnmatchedNotice =
-    savedUnmatched.length > 0 ? savedUnmatched : previewUnmatchedList;
+    previewUnmatchedList.length > 0 ? previewUnmatchedList : savedUnmatched;
   const displayedRowsWithIdx = rows
     .map((r, idx) => ({ r, idx }))
     .filter(({ r }) => (!showOnlyUnmatched ? true : r._match_status === 'unmatched'));
 
+  // Jika semua baris bermasalah baru saja selesai dibetulkan (transisi >0 -> 0), hentikan suara peringatan & beri nada sukses!
+  useEffect(() => {
+    const prev = prevUnmatchedCountRef.current;
+    prevUnmatchedCountRef.current = previewUnmatchedRowCount;
+    if (prev > 0 && previewUnmatchedRowCount === 0 && rows.length > 0) {
+      stopVoiceAlert();
+      setSavedUnmatched([]);
+      setShowOnlyUnmatched(false);
+      if (!soundMuted) playSuccessChime();
+      setResultMsg({
+        type: 'success',
+        text: `Pembetulan selesai! Seluruh ${rows.length} baris kini sudah cocok dengan Master Produk dan siap disimpan.`,
+      });
+    }
+  }, [previewUnmatchedRowCount, rows.length, soundMuted]);
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-slate-900">
-          Upload Data (Excel / Sheet / PDF &amp; Foto AI Agent)
-        </h1>
-        <p className="text-sm text-slate-500">
-          Upload data Barang Keluar Marketplace, Barang Keluar Reseller, atau
-          Barang Masuk Konveksi via Excel/CSV/Sheet maupun Foto Nota/Buku Catatan
-          yang langsung dibaca &amp; dicocokkan SKU oleh AI Agent.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-slate-900">
+            Upload Data (Excel / Sheet / PDF &amp; Foto AI Agent)
+          </h1>
+          <p className="text-sm text-slate-500">
+            Upload data Barang Keluar Marketplace, Barang Keluar Reseller, atau
+            Barang Masuk Konveksi via Excel/CSV/Sheet maupun Foto Nota/Buku Catatan
+            yang langsung dibaca &amp; dicocokkan SKU oleh AI Agent.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            const next = !soundMuted;
+            setSoundMuted(next);
+            if (next) stopVoiceAlert();
+          }}
+          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border w-fit shrink-0 transition-colors ${
+            soundMuted
+              ? 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+              : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+          }`}
+          title="Aktifkan/bisukan peringatan suara otomatis saat data SKU ditolak"
+        >
+          {soundMuted ? (
+            <VolumeX className="w-4 h-4" />
+          ) : (
+            <Volume2 className="w-4 h-4" />
+          )}
+          {soundMuted ? 'Suara Peringatan: Bisu' : 'Suara Peringatan: Aktif'}
+        </button>
       </div>
 
       {/* Pilihan Jenis Data & Mode Upload */}
@@ -886,64 +1155,128 @@ export default function UploadExcelPage() {
           </div>
         )}
 
-        {/* NOTICE KHUSUS: PRODUK / SKU PADA PESANAN BELUM ADA DI DAFTAR MASTER PRODUK */}
+        {/* PENOLAKAN KETAT & KOREKSI CEPAT: PRODUK / SKU BELUM ADA DI MASTER PRODUK */}
         {uploadMode === 'excel' && activeUnmatchedNotice.length > 0 && (
-          <div className="p-4 rounded-2xl border-2 border-amber-300 bg-amber-50/90 text-amber-950 space-y-3">
+          <div className="p-4 rounded-2xl border-2 border-rose-400 bg-rose-50/95 text-rose-950 space-y-3 shadow-xs">
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <ShieldAlert className="w-6 h-6 text-rose-600 shrink-0 mt-0.5 animate-pulse" />
                 <div className="space-y-0.5">
-                  <h3 className="text-sm font-bold text-amber-950">
-                    Peringatan: {activeUnmatchedNotice.length} Produk / SKU Tidak Ditemukan di Daftar Master Produk!
+                  <h3 className="text-sm font-extrabold text-rose-900">
+                    DATA DITOLAK — WAJIB PEMBETULAN ({previewUnmatchedRowCount || activeUnmatchedNotice.reduce((s, u) => s + u.count, 0)} baris / {activeUnmatchedNotice.length} produk belum ada di Master Produk)
                   </h3>
-                  <p className="text-xs text-amber-900/90">
-                    {savedUnmatched.length > 0
-                      ? 'Pesanan sudah tersimpan, tetapi item di bawah belum punya pasangan di Master Produk (/produk) sehingga stok & HPP-nya belum terpotong otomatis. Tambahkan ke Master Produk agar sinkron.'
-                      : `Sistem sudah mencoba mencocokkan SKU lintas toko (walau beda nama judul produk), tetapi ${previewUnmatchedRowCount} baris pesanan (${activeUnmatchedNotice.length} SKU unik) di bawah memang belum terdaftar di Master Produk.`}
+                  <p className="text-xs text-rose-900/90">
+                    Penyimpanan dikunci agar tidak salah potong stok. Pilih SKU pengganti langsung di daftar bawah (1 klik untuk semua baris serupa), hapus baris tidak valid di tabel, atau tambahkan produk baru di Master Produk lalu klik <strong>Cek Ulang Katalog</strong>.
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  onClick={() =>
+                    triggerRejectionSound(
+                      previewUnmatchedRowCount ||
+                        activeUnmatchedNotice.reduce((s, u) => s + u.count, 0),
+                      activeUnmatchedNotice.length
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 shadow-xs"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  Putar Suara Peringatan
+                </button>
+                {rows.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={checkingCatalog}
+                    onClick={() => verifyRowsAgainstCatalog(rows)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-900 text-xs font-bold hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${checkingCatalog ? 'animate-spin' : ''}`}
+                    />
+                    Cek Ulang Katalog
+                  </button>
+                )}
+                <button
+                  type="button"
                   onClick={() => handleExportUnmatchedExcel(activeUnmatchedNotice)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-semibold hover:bg-amber-100"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-900 text-xs font-semibold hover:bg-rose-100"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Export Excel SKU
+                  Export Excel
                 </button>
                 <Link
                   href="/produk"
+                  target="_blank"
+                  rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 shadow-xs"
                 >
-                  Tambah ke Master Produk
+                  Tambah di /produk
                   <ExternalLink className="w-3.5 h-3.5" />
                 </Link>
               </div>
             </div>
 
-            <div className="max-h-44 overflow-y-auto rounded-xl border border-amber-200 bg-white divide-y divide-amber-100 text-xs">
-              {activeUnmatchedNotice.slice(0, 25).map((item, idx) => (
-                <div
-                  key={`${item.sku}-${idx}`}
-                  className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
-                >
-                  <div className="min-w-0">
-                    <span className="font-mono font-bold text-rose-700">{item.sku}</span>
-                    {item.product_name && item.product_name !== item.sku && (
-                      <span className="text-slate-600 ml-2 truncate">
-                        — {item.product_name}
+            <div className="max-h-60 overflow-y-auto rounded-xl border border-rose-200 bg-white divide-y divide-rose-100 text-xs">
+              {activeUnmatchedNotice.slice(0, 30).map((item, idx) => {
+                const draftVal = batchFixDraft[item.key] ?? '';
+                const draftValid = Boolean(
+                  uploadCatalogOptions.find(
+                    (c) =>
+                      c.id === draftVal.trim() ||
+                      c.sku.toLowerCase() === draftVal.trim().toLowerCase()
+                  )
+                );
+                return (
+                  <div
+                    key={`${item.key}-${idx}`}
+                    className="px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono font-bold text-rose-700">{item.sku}</span>
+                      {item.product_name && item.product_name !== item.sku && (
+                        <span className="text-slate-600 ml-2 truncate">
+                          — {item.product_name}
+                        </span>
+                      )}
+                      <span className="ml-2 inline-flex px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">
+                        {item.count} baris • {item.total_qty} pcs
                       </span>
+                    </div>
+
+                    {rows.length > 0 && uploadCatalogOptions.length > 0 && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          list="sapapa-upload-catalog-skus"
+                          value={draftVal}
+                          onChange={(e) =>
+                            setBatchFixDraft((prev) => ({
+                              ...prev,
+                              [item.key]: e.target.value,
+                            }))
+                          }
+                          placeholder="Ketik/pilih SKU Master Produk pengganti..."
+                          className="w-60 px-2.5 py-1.5 rounded-lg border border-rose-300 bg-rose-50/40 font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-rose-400"
+                        />
+                        <button
+                          type="button"
+                          disabled={!draftValid}
+                          onClick={() =>
+                            handleBatchCorrectUnmatchedGroup(item.key, draftVal)
+                          }
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-40 whitespace-nowrap"
+                        >
+                          Terapkan ({item.count})
+                        </button>
+                      </div>
                     )}
                   </div>
-                  <div className="shrink-0 font-semibold text-amber-900">
-                    {item.count} baris • {item.total_qty} pcs
-                  </div>
-                </div>
-              ))}
-              {activeUnmatchedNotice.length > 25 && (
-                <div className="px-3 py-1.5 text-[11px] text-amber-800 bg-amber-50/70">
-                  + {activeUnmatchedNotice.length - 25} produk lainnya — klik &quot;Export Excel SKU&quot; untuk melihat daftar lengkap.
+                );
+              })}
+              {activeUnmatchedNotice.length > 30 && (
+                <div className="px-3 py-1.5 text-[11px] text-rose-800 bg-rose-50/70">
+                  + {activeUnmatchedNotice.length - 30} produk lainnya — klik &quot;Export Excel&quot; untuk melihat daftar lengkap.
                 </div>
               )}
             </div>
@@ -1135,18 +1468,34 @@ export default function UploadExcelPage() {
                   <button
                     type="button"
                     onClick={handleImportSubmit}
-                    disabled={submitting}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 shadow-xs"
+                    disabled={submitting || checkingCatalog}
+                    className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-white disabled:opacity-60 shadow-xs transition-colors ${
+                      previewUnmatchedRowCount > 0
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-indigo-600 hover:bg-indigo-700'
+                    }`}
                   >
-                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {dataType === 'barang_masuk'
-                      ? `Simpan Barang Masuk (+${totalExcelQty} pcs)`
-                      : 'Simpan ke Supabase & Potong Stok'}
+                    {(submitting || checkingCatalog) && (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    )}
+                    {previewUnmatchedRowCount > 0
+                      ? `Ditolak — Betulkan ${previewUnmatchedRowCount} SKU Dulu`
+                      : dataType === 'barang_masuk'
+                        ? `Simpan Barang Masuk (+${totalExcelQty} pcs)`
+                        : 'Simpan ke Supabase & Potong Stok'}
                   </button>
                 </div>
               </div>
 
-              <div className="overflow-x-auto max-h-96">
+              <datalist id="sapapa-upload-catalog-skus">
+                {uploadCatalogOptions.map((c) => (
+                  <option key={c.id} value={c.sku}>
+                    {c.label}
+                  </option>
+                ))}
+              </datalist>
+
+              <div className="overflow-x-auto max-h-[480px]">
                 <table className="w-full text-sm text-left">
                   <thead className="bg-slate-50 text-slate-600 text-xs uppercase sticky top-0">
                     <tr>
@@ -1189,22 +1538,66 @@ export default function UploadExcelPage() {
                               : r.channel}
                           </td>
                         )}
-                        <td className="px-4 py-2.5 font-mono text-xs font-semibold">
-                          <div>{r.sku}</div>
+                        <td className="px-4 py-2.5 font-mono text-xs font-semibold min-w-[240px]">
                           {r._match_status === 'unmatched' ? (
-                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-sans font-bold">
-                              ⚠ Belum di Master Produk
-                            </span>
-                          ) : r._matched_sku &&
-                            r._matched_sku.toUpperCase() !== String(r.sku || '').toUpperCase() ? (
-                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-sans font-semibold">
-                              ✓ Cocok: {r._matched_sku}
-                            </span>
-                          ) : r._match_status ? (
-                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-sans font-semibold">
-                              ✓ Cocok Katalog
-                            </span>
-                          ) : null}
+                            <div className="space-y-1.5">
+                              <div className="text-rose-800 break-all">{r.sku}</div>
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 text-[10px] font-sans font-bold">
+                                ⛔ DITOLAK — Pilih SKU Pembetulan
+                              </span>
+                              {r._candidates && r._candidates.length > 0 && (
+                                <select
+                                  value=""
+                                  onChange={(e) => {
+                                    if (e.target.value) {
+                                      handleCorrectUploadRowSku(idx, e.target.value);
+                                    }
+                                  }}
+                                  className="w-full px-2 py-1 rounded-lg border border-rose-300 bg-white text-[11px] font-sans text-slate-800"
+                                >
+                                  <option value="">-- Pilih rekomendasi terdekat --</option>
+                                  {r._candidates.map((c) => (
+                                    <option key={c.variant_id} value={c.variant_id}>
+                                      {c.sku} (Stok: {c.stock_qty}) [{c.score}%]
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                              {uploadCatalogOptions.length > 0 && (
+                                <input
+                                  key={`fix-${r.order_no}-${idx}-${r.sku}`}
+                                  list="sapapa-upload-catalog-skus"
+                                  defaultValue=""
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    const hit = uploadCatalogOptions.find(
+                                      (c) => c.sku.toLowerCase() === val.trim().toLowerCase()
+                                    );
+                                    if (hit) {
+                                      handleCorrectUploadRowSku(idx, hit.id);
+                                    }
+                                  }}
+                                  placeholder="Cari & pilih SKU Master Produk..."
+                                  className="w-full px-2 py-1 rounded-lg border border-rose-300 bg-white font-mono text-[11px] text-slate-800"
+                                />
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              <div>{r.sku}</div>
+                              {r._matched_sku &&
+                              r._matched_sku.toUpperCase() !==
+                                String(r.sku || '').toUpperCase() ? (
+                                <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-sans font-semibold">
+                                  ✓ Cocok: {r._matched_sku}
+                                </span>
+                              ) : r._match_status ? (
+                                <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-sans font-semibold">
+                                  ✓ Cocok Katalog
+                                </span>
+                              ) : null}
+                            </>
+                          )}
                         </td>
                         <td className="px-4 py-2.5 text-slate-800 max-w-xs truncate">
                           {r.product_name}
@@ -1492,32 +1885,58 @@ export default function UploadExcelPage() {
                   <button
                     type="button"
                     onClick={handleApplyAgentItems}
-                    disabled={readyAgentItems.length === 0 || applyingAgent}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 shadow-xs"
+                    disabled={
+                      applyingAgent ||
+                      (unmatchedAgentItems.length === 0 && readyAgentItems.length === 0)
+                    }
+                    className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-bold text-white disabled:opacity-50 shadow-xs transition-colors ${
+                      unmatchedAgentItems.length > 0
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
                   >
                     {applyingAgent && <Loader2 className="w-4 h-4 animate-spin" />}
-                    {activeDocType === 'barang_masuk'
-                      ? `Terapkan ke Stok (+${readyAgentPcs} pcs)`
-                      : `Terapkan Keluar (-${readyAgentPcs} pcs)`}
+                    {unmatchedAgentItems.length > 0
+                      ? `Ditolak — Betulkan ${unmatchedAgentItems.length} SKU Dulu`
+                      : activeDocType === 'barang_masuk'
+                        ? `Terapkan ke Stok (+${readyAgentPcs} pcs)`
+                        : `Terapkan Keluar (-${readyAgentPcs} pcs)`}
                   </button>
                 </div>
               </div>
 
               {unmatchedAgentItems.length > 0 && (
-                <div className="px-5 py-3 bg-amber-50 border-b border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
-                  <div className="flex items-center gap-2 font-semibold">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <div className="px-5 py-3 bg-rose-50 border-b border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-950">
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                     <span>
-                      {unmatchedAgentItems.length} baris belum ditemukan di Master Produk — pilih SKU manual di dropdown atau tambahkan produk baru di Master Produk.
+                      DATA DITOLAK: {unmatchedAgentItems.length} baris belum cocok dengan Master Produk — pilih SKU pengganti atau hapus baris sebelum menerapkan.
                     </span>
                   </div>
-                  <Link
-                    href="/produk"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700 w-fit shrink-0"
-                  >
-                    Buka Master Produk
-                    <ExternalLink className="w-3 h-3" />
-                  </Link>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        triggerRejectionSound(
+                          unmatchedAgentItems.length,
+                          unmatchedAgentItems.length
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700"
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      Suara Peringatan
+                    </button>
+                    <Link
+                      href="/produk"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700"
+                    >
+                      Tambah di /produk
+                      <ExternalLink className="w-3 h-3" />
+                    </Link>
+                  </div>
                 </div>
               )}
 

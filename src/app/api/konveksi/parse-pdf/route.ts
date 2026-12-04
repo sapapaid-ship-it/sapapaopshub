@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { extractText } from 'unpdf';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 
 export const runtime = 'nodejs';
@@ -301,13 +302,16 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Auto-match dengan katalog product_variants di Supabase jika tersedia
+  // Auto-match dengan katalog product_variants di Supabase (paginasi penuh >1000 varian)
   const supabase = getSupabaseAdmin();
   if (supabase && rawItems.length > 0) {
-    const { data: variants } = await supabase
-      .from('product_variants')
-      .select('id, sku, color, size, hpp, products(name)')
-      .limit(2000);
+    const { data: variants } = await fetchAllRows<Record<string, unknown>>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, hpp, products(name)')
+        .order('id', { ascending: true })
+        .range(from, to)
+    );
 
     if (variants && variants.length > 0) {
       const catalog = variants.map((v) => {

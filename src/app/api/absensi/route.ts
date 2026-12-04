@@ -135,13 +135,25 @@ export async function PATCH(req: NextRequest) {
     });
   }
 
-  const { error } = await supabase
+  // Cegah IDOR: karyawan non-owner hanya boleh check-out absensinya sendiri
+  let updQuery = supabase
     .from('attendances')
     .update({ check_out_at: new Date().toISOString() })
     .eq('id', body.id);
+  if (auth.user.role !== 'owner') {
+    updQuery = updQuery.eq('employee_name', auth.user.full_name);
+  }
+
+  const { data: updatedRows, error } = await updQuery.select('id');
 
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+  if (!updatedRows || updatedRows.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Data absensi tidak ditemukan atau bukan milik akun Anda.' },
+      { status: 403 }
+    );
   }
 
   return NextResponse.json({

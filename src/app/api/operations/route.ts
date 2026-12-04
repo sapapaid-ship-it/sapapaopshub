@@ -400,7 +400,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await Promise.all([
+    const [itemsRes, mvRes, cfRes] = await Promise.all([
       supabase.from('order_items').insert(
         invoiceItems.map((it) => ({
           order_id: order.id,
@@ -434,8 +434,16 @@ export async function POST(req: NextRequest) {
             description: `${paymentStatus === 'lunas' ? 'Pelunasan' : 'DP'} Order Reseller ${orderNo} (${customerName}, ${totalPcs} pcs)`,
             reference_id: orderNo,
           })
-        : Promise.resolve(),
+        : Promise.resolve({ error: null }),
     ]);
+
+    const writeErr = itemsRes.error || mvRes.error || cfRes.error;
+    if (writeErr) {
+      return NextResponse.json(
+        { ok: false, error: `Sebagian data order reseller gagal tersimpan: ${writeErr.message}` },
+        { status: 500 }
+      );
+    }
 
     await logActivity(auth.user, {
       module: 'produk',
@@ -684,34 +692,68 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Data retur tidak ditemukan.' }, { status: 404 });
   }
 
-  const { error: updErr } = await supabase
+  // Wajib scan barcode fisik di kantor sebelum boleh Valid Restock (sama seperti PATCH /api/resi)
+  if (
+    body.status === 'valid_restock' &&
+    (!existing.office_scanned || existing.arrival_status !== 'sudah_datang')
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          'Paket retur belum di-scan fisik di kantor! Scan resi retur di menu Resi & Retur terlebih dahulu sebelum mengembalikan stok.',
+      },
+      { status: 400 }
+    );
+  }
+
+  let updQuery = supabase
     .from('returns')
     .update({
       status: body.status,
-      validated_by: body.validated_by || 'Admin Ops',
+      validated_by: body.validated_by || auth.user.full_name || 'Admin Ops',
       validated_at: new Date().toISOString(),
     })
     .eq('id', body.return_id);
 
+  // Atomic guard: cegah klik ganda menggandakan restock return_restock!
+  if (body.status === 'valid_restock') {
+    updQuery = updQuery.neq('status', 'valid_restock');
+  }
+
+  const { data: updatedRows, error: updErr } = await updQuery.select('id');
+
   if (updErr) {
     return NextResponse.json({ ok: false, error: updErr.message }, { status: 500 });
   }
+  if (body.status === 'valid_restock' && (!updatedRows || updatedRows.length === 0)) {
+    return NextResponse.json(
+      { ok: false, error: 'Retur ini sudah pernah di-restock ke gudang.' },
+      { status: 409 }
+    );
+  }
 
-  // Jika sebelumnya bukan valid_restock dan sekarang menjadi valid_restock -> kembalikan stok otomatis!
+  // Jika transisi berhasil menjadi valid_restock -> kembalikan stok otomatis tepat 1 kali!
   if (
     existing.status !== 'valid_restock' &&
     body.status === 'valid_restock' &&
     existing.variant_id
   ) {
-    await supabase.from('inventory_movements').insert({
+    const { error: mvErr } = await supabase.from('inventory_movements').insert({
       variant_id: existing.variant_id,
       movement_type: 'return_restock',
       qty_change: Number(existing.qty),
       reference_type: 'return',
       reference_id: existing.return_no,
       notes: `Restock otomatis retur valid ${existing.return_no}`,
-      created_by: body.validated_by || 'Admin Ops',
+      created_by: body.validated_by || auth.user.full_name || 'Admin Ops',
     });
+    if (mvErr) {
+      return NextResponse.json(
+        { ok: false, error: `Status diperbarui tapi gagal tambah stok: ${mvErr.message}` },
+        { status: 500 }
+      );
+    }
   }
 
   return NextResponse.json({

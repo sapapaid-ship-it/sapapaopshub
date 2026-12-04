@@ -13,6 +13,7 @@ import {
   Printer,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { escapeHtml } from '@/lib/number-parser';
 import {
   CashflowRow,
   HostAffiliateRow,
@@ -206,14 +207,14 @@ export default function OperasionalPage() {
         (it, idx) => `
       <tr>
         <td>${idx + 1}</td>
-        <td><strong>${it.product_name}</strong><br/><span style="font-size:11px;color:#64748b">${it.sku} (${it.color} / ${it.size})</span></td>
+        <td><strong>${escapeHtml(it.product_name)}</strong><br/><span style="font-size:11px;color:#64748b">${escapeHtml(it.sku)} (${escapeHtml(it.color)} / ${escapeHtml(it.size)})</span></td>
         <td style="text-align:center">${it.qty}</td>
         <td style="text-align:right">${formatRupiah(it.unit_price)}</td>
         <td style="text-align:right;font-weight:600">${formatRupiah(it.subtotal)}</td>
       </tr>`
       )
       .join('');
-    w.document.write(`<!doctype html><html><head><title>Invoice ${inv.order_no}</title>
+    w.document.write(`<!doctype html><html><head><title>Invoice ${escapeHtml(inv.order_no)}</title>
       <style>
         body{font-family:system-ui,sans-serif;padding:28px;color:#0f172a;font-size:13px}
         .hdr{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:16px}
@@ -231,13 +232,13 @@ export default function OperasionalPage() {
       <div class="hdr">
         <div>
           <h1>INVOICE RESELLER — SAPAPA</h1>
-          <div style="color:#64748b;font-size:12px;margin-top:2px">No. Nota: <strong>${inv.order_no}</strong> • Tanggal: ${inv.order_date}</div>
+          <div style="color:#64748b;font-size:12px;margin-top:2px">No. Nota: <strong>${escapeHtml(inv.order_no)}</strong> • Tanggal: ${escapeHtml(inv.order_date)}</div>
         </div>
-        <span class="badge">${inv.payment_status}</span>
+        <span class="badge">${escapeHtml(inv.payment_status)}</span>
       </div>
       <div style="margin-bottom:12px">
-        <div><strong>Kepada:</strong> ${inv.customer_name} ${inv.customer_phone ? `(${inv.customer_phone})` : ''}</div>
-        ${inv.notes ? `<div style="color:#64748b;font-size:12px">Catatan: ${inv.notes}</div>` : ''}
+        <div><strong>Kepada:</strong> ${escapeHtml(inv.customer_name)} ${inv.customer_phone ? `(${escapeHtml(inv.customer_phone)})` : ''}</div>
+        ${inv.notes ? `<div style="color:#64748b;font-size:12px">Catatan: ${escapeHtml(inv.notes)}</div>` : ''}
       </div>
       <table>
         <thead><tr><th>#</th><th>Produk &amp; Varian</th><th style="text-align:center">Qty</th><th style="text-align:right">Harga</th><th style="text-align:right">Subtotal</th></tr></thead>
@@ -256,19 +257,29 @@ export default function OperasionalPage() {
   const cartTotalPcs = resCart.reduce((s, c) => s + c.qty, 0);
   const cartTotalAmount = resCart.reduce((s, c) => s + c.qty * c.unit_price, 0);
 
+  const [validatingReturnId, setValidatingReturnId] = useState<string | null>(null);
+
   async function handleValidateReturn(returnId: string, status: ReturnStatus) {
+    if (validatingReturnId === returnId) return;
+    setValidatingReturnId(returnId);
     setFeedback(null);
-    const res = await fetch('/api/operations', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ return_id: returnId, status }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: json.message });
-      loadOps();
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal memvalidasi retur.' });
+    try {
+      const res = await fetch('/api/operations', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ return_id: returnId, status }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        loadOps();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal memvalidasi retur.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat memvalidasi retur.' });
+    } finally {
+      setValidatingReturnId(null);
     }
   }
 

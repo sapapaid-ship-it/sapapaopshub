@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
+import { parseIdNumber } from '@/lib/number-parser';
 import TablePagination from '@/components/TablePagination';
 import {
   Calculator,
@@ -138,21 +139,23 @@ export default function ProdukMarginPage() {
     { ...EMPTY_VARIANT },
   ]);
 
-  async function loadData() {
-    const cached = getClientCache<{
-      is_demo?: boolean;
-      variants?: ProductVariantWithProduct[];
-      fee_settings?: MarketplaceFeeSetting[];
-    }>('produk:list', 90_000);
-    if (cached) {
-      setIsDemo(Boolean(cached.is_demo));
-      setVariants(cached.variants ?? []);
-      if (Array.isArray(cached.fee_settings)) {
-        const map = { ...DEFAULT_MARKETPLACE_FEES };
-        for (const f of cached.fee_settings) {
-          map[f.channel] = f;
+  async function loadData(useCache = false) {
+    if (useCache) {
+      const cached = getClientCache<{
+        is_demo?: boolean;
+        variants?: ProductVariantWithProduct[];
+        fee_settings?: MarketplaceFeeSetting[];
+      }>('produk:list', 90_000);
+      if (cached) {
+        setIsDemo(Boolean(cached.is_demo));
+        setVariants(cached.variants ?? []);
+        if (Array.isArray(cached.fee_settings)) {
+          const map = { ...DEFAULT_MARKETPLACE_FEES };
+          for (const f of cached.fee_settings) {
+            map[f.channel] = f;
+          }
+          setFeeSettings(map);
         }
-        setFeeSettings(map);
       }
     }
 
@@ -177,7 +180,7 @@ export default function ProdukMarginPage() {
   }
 
   useEffect(() => {
-    loadData();
+    loadData(true);
   }, []);
 
   function updateDraft(idx: number, field: keyof DraftVariant, val: string) {
@@ -564,9 +567,12 @@ export default function ProdukMarginPage() {
           return row;
         });
 
-        // Jika kategori juga diubah, kirim lewat bulk_set kategori sekalian
+        const hasRowPriceUpdates = updates.some((u) => Object.keys(u).length > 1);
+
+        // Jika kategori diubah (baik sendiri maupun bersama harga), kirim lewat bulk_set kategori
+        let catRes: Response | null = null;
         if (bulkCategory.trim()) {
-          await fetch('/api/produk', {
+          catRes = await fetch('/api/produk', {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -578,11 +584,21 @@ export default function ProdukMarginPage() {
           });
         }
 
-        res = await fetch('/api/produk', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'bulk_rows', updates }),
-        });
+        if (hasRowPriceUpdates) {
+          res = await fetch('/api/produk', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'bulk_rows', updates }),
+          });
+        } else if (catRes) {
+          res = catRes;
+        } else {
+          res = await fetch('/api/produk', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'bulk_rows', updates }),
+          });
+        }
       }
 
       const json = await res.json();
@@ -745,7 +761,7 @@ export default function ProdukMarginPage() {
           if (keys.some((cand) => kl === cand || kl.includes(cand))) {
             const raw = row[k];
             if (raw === '' || raw === null || raw === undefined) continue;
-            const n = Number(String(raw).replace(/[^0-9.-]/g, ''));
+            const n = parseIdNumber(raw);
             if (Number.isFinite(n)) return n;
           }
         }

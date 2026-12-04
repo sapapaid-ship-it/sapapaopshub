@@ -302,37 +302,83 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
       ? commentMatch[1].trim()
       : '';
 
-  // Cari variasi "Warna,Ukuran" & kode variasi "Nama-Warna-Ukuran"
-  const varCodeMatch = flat.match(/\b([A-Za-z0-9]+-[A-Za-z0-9\s]+-[A-Za-z0-9/]+)\b/);
-  const varNameMatch = flat.match(/\b([A-Za-z\s]+,(?:Allsize|All Size|S\/M|L\/XL|XXXL|XXL|XL|L|M|S))\b/i);
-  const qtyMatch = flat.match(/(?:Allsize|All Size|S\/M|L\/XL|XXL|XL|L|M|S)\s+(\d{1,3})\b/i);
-
-  const sku = (varCodeMatch?.[1] || varNameMatch?.[1] || 'UNKNOWN')
-    .replace(/\uFFFD/g, '-')
-    .trim()
-    .toUpperCase();
-  const qty = qtyMatch ? Math.max(1, Number(qtyMatch[1])) : 1;
   const orderList = uniqueOrders.length > 0 ? uniqueOrders : [`SHP-${trackingNo}`];
 
-  const defaultNote = trackingNo
-    ? `${isCod ? 'COD' : 'Non-COD'} (Label PDF Shopee)`
-    : 'Daftar Pesanan PDF Shopee';
+  const extractShopeeBlockInfo = (blockText: string, fallbackTrack: string) => {
+    const bTrackMatch =
+      blockText.match(/\b(SPXID[A-Z0-9]{8,20})\b/) ||
+      blockText.match(/\b(ID2\d{10,16}[A-Z]?)\b/) ||
+      blockText.match(/\b(SHPE[A-Z0-9]{8,20})\b/) ||
+      blockText.match(/\b((?:JY|JP|JX|JT|JD)\d{8,14})\b/) ||
+      blockText.match(/\b(CM\d{8,14})\b/) ||
+      blockText.match(/\b(NLID[A-Z0-9]{8,16})\b/) ||
+      blockText.match(/\b(00\d{10})\b/);
+    const bTracking = bTrackMatch ? bTrackMatch[1].trim().toUpperCase() : fallbackTrack;
 
-  for (const ordNo of orderList) {
+    // Tolak format tanggal (mis. "03-12-2026" dari "Batas Kirim: 03-12-2026") agar tidak pernah terbaca sebagai SKU!
+    const codeCandidates = Array.from(
+      blockText.matchAll(/\b([A-Za-z0-9]+-[A-Za-z0-9\s]+-[A-Za-z0-9/]+)\b/g)
+    ).map((m) => m[1].trim());
+    const validVarCode = codeCandidates.find(
+      (c) =>
+        !/^\d{1,2}-\d{1,2}-\d{4}$/.test(c) &&
+        !/^\d{4}-\d{1,2}-\d{1,2}$/.test(c) &&
+        !/^\d+-\d+-\d+$/.test(c) &&
+        /[A-Za-z]/.test(c)
+    );
+
+    const bVarNameMatch = blockText.match(
+      /\b([A-Za-z\s]+,(?:Allsize|All Size|S\/M|L\/XL|XXXL|XXL|XL|L|M|S))\b/i
+    );
+    const bQtyMatch = blockText.match(
+      /(?:Allsize|All Size|S\/M|L\/XL|XXL|XL|L|M|S)\s+(\d{1,3})\b/i
+    );
+    const bSku = (validVarCode || bVarNameMatch?.[1] || 'UNKNOWN')
+      .replace(/\uFFFD/g, '-')
+      .trim()
+      .toUpperCase();
+    const bQty = bQtyMatch ? Math.max(1, Number(bQtyMatch[1])) : 1;
+    const bCourier = bTracking ? detectCourier(bTracking) : courier;
+
+    return {
+      tracking: bTracking,
+      courier: bCourier,
+      sku: bSku,
+      varName: bVarNameMatch?.[1] || '',
+      qty: bQty,
+    };
+  };
+
+  for (let i = 0; i < orderList.length; i++) {
+    const ordNo = orderList[i];
+    // Untuk halaman multi-order (Picking List Shopee), potong teks per blok order agar tidak menduplikasi item/resi order pertama
+    let blockText = flat;
+    if (orderList.length > 1) {
+      const startPos = flat.indexOf(ordNo);
+      const nextPos = i + 1 < orderList.length ? flat.indexOf(orderList[i + 1], startPos + ordNo.length) : -1;
+      if (startPos >= 0) {
+        blockText = flat.slice(startPos, nextPos > startPos ? nextPos : undefined);
+      }
+    }
+    const info = extractShopeeBlockInfo(blockText, orderList.length === 1 ? trackingNo : '');
+    const defaultNote = info.tracking
+      ? `${isCod ? 'COD' : 'Non-COD'} (Label PDF Shopee)`
+      : 'Daftar Pesanan PDF Shopee';
+
     rows.push({
       order_no: ordNo,
       channel: 'shopee',
       order_date: orderDate,
       customer_name: buyerName,
       status: 'completed',
-      sku,
-      product_name: varNameMatch ? `${sku} (${varNameMatch[1]})` : sku,
-      qty,
+      sku: info.sku,
+      product_name: info.varName ? `${info.sku} (${info.varName})` : info.sku,
+      qty: info.qty,
       gross_amount: 0,
       admin_fee: 0,
       net_amount: 0,
-      tracking_no: trackingNo || undefined,
-      courier,
+      tracking_no: info.tracking || undefined,
+      courier: info.courier,
       store_name: storeName,
       order_note: buyerNote ? `${buyerNote} | ${defaultNote}` : defaultNote,
     });
@@ -370,9 +416,23 @@ export async function POST(req: NextRequest) {
       : undefined;
 
   const arrayBuffer = await file.arrayBuffer();
-  const { text: pages } = await extractText(new Uint8Array(arrayBuffer), {
-    mergePages: false,
-  });
+  let pages: string | string[];
+  try {
+    const extracted = await extractText(new Uint8Array(arrayBuffer), {
+      mergePages: false,
+    });
+    pages = extracted.text;
+  } catch (err) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `File PDF tidak dapat dibaca (rusak, terenkripsi, atau bukan PDF valid): ${
+          err instanceof Error ? err.message : 'PDF error'
+        }`,
+      },
+      { status: 400 }
+    );
+  }
 
   const pageList = Array.isArray(pages) ? pages : [String(pages || '')];
   const parsed: ParsedMarketplaceRow[] = [];
@@ -451,8 +511,32 @@ export async function POST(req: NextRequest) {
     string,
     { sku: string; product_name: string; count: number; total_qty: number }
   >();
+  let catalogOptions: Array<{
+    id: string;
+    sku: string;
+    label: string;
+    product_name: string;
+    color: string;
+    size: string;
+    stock_qty: number;
+    shopee_price: number;
+    tiktok_price: number;
+    fix_price: number;
+  }> = [];
+  const rowCandidates: Array<
+    Array<{
+      variant_id: string;
+      sku: string;
+      product_name: string;
+      color: string;
+      size: string;
+      stock_qty: number;
+      score: number;
+    }>
+  > = [];
+
   if (supabase && parsed.length > 0) {
-    const [{ matchItem }, { data: priceRows }] = await Promise.all([
+    const [{ variants, matchItem }, { data: priceRows }] = await Promise.all([
       loadCatalogMatcher(supabase),
       fetchAllRows<Record<string, unknown>>((from, to) =>
         supabase
@@ -482,6 +566,7 @@ export async function POST(req: NextRequest) {
         color: row.color,
         size: row.size,
       });
+      rowCandidates.push(res.candidates.slice(0, 5));
       if (res.matched) {
         row.variant_id = res.matched.id;
         row.sku = res.matched.sku;
@@ -507,6 +592,24 @@ export async function POST(req: NextRequest) {
         unmatchedDetailMap.set(key, cur);
       }
     }
+
+    if (unmatchedCount > 0) {
+      catalogOptions = variants.map((v) => {
+        const p = priceById.get(v.id);
+        return {
+          id: v.id,
+          sku: v.sku,
+          label: `${v.sku} — ${v.product_name} (${v.color} / ${v.size}) [Stok: ${v.stock_qty}]`,
+          product_name: v.product_name,
+          color: v.color,
+          size: v.size,
+          stock_qty: v.stock_qty,
+          shopee_price: p?.shopee || p?.fix || 0,
+          tiktok_price: p?.tiktok || p?.fix || 0,
+          fix_price: p?.fix || 0,
+        };
+      });
+    }
   }
 
   return NextResponse.json({
@@ -517,6 +620,8 @@ export async function POST(req: NextRequest) {
     unmatched_details: Array.from(unmatchedDetailMap.values()).sort(
       (a, b) => b.total_qty - a.total_qty
     ),
+    row_candidates: rowCandidates,
+    catalog_options: catalogOptions,
     rows: parsed,
   });
 }

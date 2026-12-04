@@ -316,9 +316,10 @@ export async function GET(req: NextRequest) {
   const returnQtyBySku = new Map<string, number>();
   const returnQtyByProduct = new Map<string, number>();
 
+  // Chunk kecil (50 order_id per batch) agar order multi-item tidak pernah menabrak batas 1.000 baris PostgREST
   const orderIdChunks: string[][] = [];
-  for (let i = 0; i < orderIds.length; i += 200) {
-    orderIdChunks.push(orderIds.slice(i, i + 200));
+  for (let i = 0; i < orderIds.length; i += 50) {
+    orderIdChunks.push(orderIds.slice(i, i + 50));
   }
   const orderNoChunks: string[][] = [];
   for (let i = 0; i < orderNos.length; i += 200) {
