@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
+import { loadCatalogMatcher } from '@/lib/sku-matcher';
 import { Channel } from '@/lib/types';
 
 export interface ImportedOrderRow {
@@ -12,6 +13,9 @@ export interface ImportedOrderRow {
   status?: string;
   sku: string;
   product_name: string;
+  color?: string;
+  size?: string;
+  variant_id?: string;
   qty: number;
   gross_amount: number;
   admin_fee: number;
@@ -148,9 +152,10 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // Jika jenis data = BARANG MASUK -> langsung tambah stok via inventory_movements ('in')
+  // Jika jenis data = BARANG MASUK -> cocokkan SKU (exact + fuzzy produk/warna/ukuran) lalu tambah stok
   if (dataType === 'barang_masuk') {
-    const { findMatch } = await fetchAllVariantsForMatching(supabase);
+    const { variants, matchItem } = await loadCatalogMatcher(supabase);
+    const variantById = new Map(variants.map((v) => [v.id, v]));
 
     const unmatched = new Set<string>();
     const movements: Array<{
@@ -162,29 +167,75 @@ export async function POST(req: NextRequest) {
       notes: string;
       created_by: string;
     }> = [];
+    let totalPcsAdded = 0;
 
     for (const r of rows) {
-      const skuUpper = String(r.sku || '').trim().toUpperCase();
-      const matched = findMatch(skuUpper);
       const qty = Math.max(1, Math.round(Number(r.qty || 1)));
+      let matched = r.variant_id ? variantById.get(String(r.variant_id)) ?? null : null;
       if (!matched) {
-        if (skuUpper) unmatched.add(skuUpper);
+        const res = matchItem({
+          sku: r.sku,
+          product_name: r.product_name,
+          color: r.color,
+          size: r.size,
+        });
+        matched = res.matched;
+      }
+
+      if (!matched) {
+        const label =
+          [r.product_name, r.color, r.size].filter(Boolean).join(' / ') ||
+          String(r.sku || '').trim();
+        if (label) unmatched.add(label);
         continue;
       }
+
+      totalPcsAdded += qty;
       movements.push({
         variant_id: matched.id,
         movement_type: 'in',
         qty_change: qty,
         reference_type: 'excel_import',
         reference_id: r.order_no || `IN-${Date.now()}`,
-        notes: `Import Barang Masuk Excel (${r.product_name || matched.sku})`,
-        created_by: auth.user.full_name,
+        notes: `Barang Masuk Excel (${matched.sku}${r.order_note ? ` — ${r.order_note}` : ''})`,
+        created_by: auth.user.full_name || auth.user.username,
       });
     }
 
-    if (movements.length > 0) {
-      await supabase.from('inventory_movements').insert(movements);
+    if (movements.length === 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `0 dari ${rows.length} baris cocok dengan katalog SKU SAPAPA. Contoh tidak cocok: ${Array.from(unmatched).slice(0, 6).join(', ')}. Pastikan nama produk/SKU/warna sesuai katalog atau pakai Template Excel Barang Masuk.`,
+          unmatched_skus: Array.from(unmatched),
+        },
+        { status: 400 }
+      );
     }
+
+    for (let i = 0; i < movements.length; i += 200) {
+      const chunk = movements.slice(i, i + 200);
+      const { error: mvErr } = await supabase.from('inventory_movements').insert(chunk);
+      if (mvErr) {
+        return NextResponse.json(
+          { ok: false, error: `Gagal menyimpan mutasi stok: ${mvErr.message}` },
+          { status: 500 }
+        );
+      }
+    }
+
+    await logActivity(auth.user, {
+      module: 'upload',
+      action: 'import_stock_in',
+      target_id: defaultStoreName,
+      summary: `Barang Masuk Excel: ${movements.length} SKU (+${totalPcsAdded} pcs)${unmatched.size > 0 ? `, ${unmatched.size} belum cocok` : ''}`,
+      metadata: {
+        total_rows: rows.length,
+        matched_rows: movements.length,
+        total_pcs_added: totalPcsAdded,
+        unmatched_count: unmatched.size,
+      },
+    });
 
     return NextResponse.json({
       ok: true,
@@ -192,11 +243,11 @@ export async function POST(req: NextRequest) {
       summary: {
         total_rows: rows.length,
         orders_inserted: movements.length,
-        orders_skipped_duplicate: 0,
-        stock_deducted_items: movements.length,
+        orders_skipped_duplicate: unmatched.size,
+        stock_deducted_items: totalPcsAdded,
         unmatched_skus: Array.from(unmatched),
       },
-      message: `Barang Masuk: ${movements.length} baris stok berhasil ditambahkan!`,
+      message: `Barang Masuk berhasil! ${movements.length} baris SKU (+${totalPcsAdded} pcs) ditambahkan ke stok gudang${unmatched.size > 0 ? ` (${unmatched.size} baris belum cocok katalog)` : ''}.`,
     });
   }
 

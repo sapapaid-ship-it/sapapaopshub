@@ -11,6 +11,9 @@ export interface ParsedMarketplaceRow {
   status: string;
   sku: string;
   product_name: string;
+  color?: string;
+  size?: string;
+  variant_id?: string;
   qty: number;
   gross_amount: number;
   admin_fee: number;
@@ -1056,5 +1059,357 @@ export function parseMarketplaceReturnsFile(
     skippedNonPhysical,
     skippedNoTracking,
     rows: parsed,
+  };
+}
+
+// ============================================================================
+// PARSER KHUSUS BARANG MASUK / RESTOCK / KONVEKSI (Excel / CSV / Sheet)
+// Mendukung: Tabel Standar, Matrix Ukuran (S/M/L/XL/XXL/S-M/L-XL/All Size),
+// Multi-baris header/judul, sel merge nama produk, dan penjumlahan "1+8+34"
+// ============================================================================
+
+export interface StockInParseResult {
+  sheetName: string;
+  detectedFormat: 'standard_table' | 'size_matrix' | 'free_text' | 'empty';
+  headers: string[];
+  rows: ParsedMarketplaceRow[];
+}
+
+function evalStockQty(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+  }
+  const s = String(raw ?? '').trim();
+  if (!s) return 0;
+  const cleaned = s.replace(/pcs|buah|potong/gi, '').trim();
+  if (/^\d+(?:\s*\+\s*\d+)+$/.test(cleaned)) {
+    return cleaned
+      .split('+')
+      .reduce((sum, p) => sum + Math.max(0, parseInt(p.trim(), 10) || 0), 0);
+  }
+  const num = parseFloat(cleaned.replace(/[^0-9.]/g, ''));
+  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+}
+
+const SIZE_COL_REGEX =
+  /^(s|m|l|xl|xxl|xxxl|2xl|3xl|4xl|s\s*[/\-]\s*m|m\s*[/\-]\s*l|l\s*[/\-]\s*xl|xl\s*[/\-]\s*xxl|all\s*size|allsize|free\s*size|one\s*size)$/i;
+
+export function parseStockInFile(buffer: ArrayBuffer): StockInParseResult {
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const todayStr = getTodayDateWIB();
+  const dateCompact = todayStr.replace(/-/g, '');
+
+  // Pilih sheet terbaik yang berisi data terbanyak
+  let bestSheetName = workbook.SheetNames[0] || 'Sheet1';
+  let bestGrid: unknown[][] = [];
+
+  for (const name of workbook.SheetNames) {
+    const ws = workbook.Sheets[name];
+    if (!ws) continue;
+    const grid = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+      header: 1,
+      defval: '',
+    });
+    const nonEmptyCount = grid.filter((r) =>
+      Array.isArray(r) && r.some((c) => String(c ?? '').trim() !== '')
+    ).length;
+    if (nonEmptyCount > bestGrid.length) {
+      bestSheetName = name;
+      bestGrid = grid;
+    }
+  }
+
+  if (bestGrid.length === 0) {
+    return {
+      sheetName: bestSheetName,
+      detectedFormat: 'empty',
+      headers: [],
+      rows: [],
+    };
+  }
+
+  // Cari baris header (cek hingga 15 baris pertama untuk lewati judul/tanggal di atas sheet)
+  let headerRowIdx = -1;
+  let headerCells: string[] = [];
+
+  for (let i = 0; i < Math.min(15, bestGrid.length); i++) {
+    const row = bestGrid[i] || [];
+    const normalized = row.map((c) => String(c ?? '').trim().toLowerCase());
+    const joined = normalized.join(' | ');
+    const hasProductOrSku =
+      /\b(sku|kode\s*(sku|barang|produk|variasi)|nama\s*(produk|barang|item)|produk|barang|artikel|model|item)\b/i.test(
+        joined
+      );
+    const hasQtyOrSize =
+      /\b(qty|jumlah|masuk|stok\s*masuk|barang\s*masuk|pcs|total|banyaknya|unit)\b/i.test(
+        joined
+      ) || normalized.some((c) => SIZE_COL_REGEX.test(c));
+
+    if (hasProductOrSku && hasQtyOrSize) {
+      headerRowIdx = i;
+      headerCells = row.map((c) => String(c ?? '').trim());
+      break;
+    }
+  }
+
+  // Jika tidak ada header baku, cek apakah baris 0 punya >=2 kolom header non-angka
+  if (headerRowIdx === -1) {
+    for (let i = 0; i < Math.min(8, bestGrid.length); i++) {
+      const row = (bestGrid[i] || []).map((c) => String(c ?? '').trim());
+      const nonEmpty = row.filter(Boolean);
+      if (nonEmpty.length >= 2 && nonEmpty.every((v) => !/^\d+$/.test(v))) {
+        const joined = nonEmpty.join(' ').toLowerCase();
+        if (
+          /sku|produk|barang|warna|size|ukuran|qty|jumlah|masuk|nama/.test(joined)
+        ) {
+          headerRowIdx = i;
+          headerCells = row;
+          break;
+        }
+      }
+    }
+  }
+
+  // MODE 1 & 2: Ada Header Tabel
+  if (headerRowIdx >= 0) {
+    const lowerHeaders = headerCells.map((h) => h.toLowerCase().trim());
+    const findCol = (patterns: RegExp[]) => {
+      for (const re of patterns) {
+        const idx = lowerHeaders.findIndex((h) => re.test(h));
+        if (idx >= 0) return idx;
+      }
+      return -1;
+    };
+
+    const skuCol = findCol([
+      /^sku$/,
+      /nomor referensi sku|seller\s*sku|kode\s*sku|kode\s*variasi/,
+      /\bsku\b/,
+      /kode\s*barang/,
+    ]);
+    const prodCol = findCol([
+      /^nama\s*produk$|^nama\s*barang$|^produk$|^barang$|^artikel$|^model$/,
+      /nama\s*(produk|barang|item)|produk|artikel|model|deskripsi|item/,
+    ]);
+    const colorCol = findCol([/^warna$|^color$|^colour$/, /warna|color|varian|variasi/]);
+    const sizeCol = findCol([/^ukuran$|^size$/, /ukuran|size/]);
+    const qtyCol = findCol([
+      /^qty$|^jumlah$|^masuk$|^stok\s*masuk$|^barang\s*masuk$|^pcs$/,
+      /qty|jumlah|masuk|pcs|quantity|banyaknya/,
+    ]);
+    const dateCol = findCol([/^tanggal$|^date$|^tgl$/, /tanggal|date|tgl/]);
+    const refCol = findCol([/no\.?\s*(nota|po|ref|surat|pesanan)|referensi|order\s*id/]);
+    const noteCol = findCol([/catatan|keterangan|note|supplier|konveksi/]);
+    const priceCol = findCol([/hpp|harga\s*beli|harga\s*modal|harga|biaya/]);
+
+    // Deteksi apakah ada kolom matrix ukuran (mis. kolom S, M, L, XL, XXL, S/M, L/XL, All Size)
+    const sizeMatrixCols: Array<{ idx: number; sizeLabel: string }> = [];
+    lowerHeaders.forEach((h, idx) => {
+      if (idx === skuCol || idx === prodCol || idx === colorCol || idx === sizeCol) return;
+      if (SIZE_COL_REGEX.test(h)) {
+        sizeMatrixCols.push({ idx, sizeLabel: headerCells[idx].trim().toUpperCase() });
+      }
+    });
+
+    const parsedRows: ParsedMarketplaceRow[] = [];
+    let lastProdName = '';
+    let lastRefNo = '';
+    let lastDate = todayStr;
+    let seq = 0;
+
+    for (let rIdx = headerRowIdx + 1; rIdx < bestGrid.length; rIdx++) {
+      const row = bestGrid[rIdx] || [];
+      const rowValues = row.map((c) => String(c ?? '').trim());
+      if (rowValues.every((v) => !v)) continue;
+
+      const joinedLower = rowValues.join(' ').toLowerCase();
+      if (/^(total|grand\s*total|jumlah\s*total|subtotal)\b/.test(joinedLower.trim())) {
+        continue;
+      }
+
+      const rawSku = skuCol >= 0 ? rowValues[skuCol] || '' : '';
+      let rawProd = prodCol >= 0 ? rowValues[prodCol] || '' : '';
+      let rawColor = colorCol >= 0 ? rowValues[colorCol] || '' : '';
+      let rawSize = sizeCol >= 0 ? rowValues[sizeCol] || '' : '';
+      const rawDate = dateCol >= 0 && row[dateCol] ? parseDate(row[dateCol]) : lastDate;
+      const rawRef = refCol >= 0 ? rowValues[refCol] || '' : '';
+      const rawNote = noteCol >= 0 ? rowValues[noteCol] || '' : '';
+      const rawPrice = priceCol >= 0 ? parseCurrency(row[priceCol]) : 0;
+
+      if (rawDate) lastDate = rawDate;
+      if (rawRef) lastRefNo = rawRef;
+
+      // Carry forward nama produk jika sel di-merge / dikosongkan di baris variasi berikutnya
+      if (!rawProd && !rawSku && (rawColor || rawSize)) {
+        rawProd = lastProdName;
+      } else if (rawProd) {
+        lastProdName = rawProd;
+      }
+
+      // Jika kolom varian berisi "Warna, Ukuran" atau "Warna / Ukuran"
+      if (rawColor && !rawSize && (rawColor.includes(',') || rawColor.includes('/'))) {
+        const parts = rawColor.split(/[,/]/).map((p) => p.trim()).filter(Boolean);
+        if (parts.length === 2 && SIZE_COL_REGEX.test(parts[1])) {
+          rawColor = parts[0];
+          rawSize = parts[1].toUpperCase();
+        } else if (parts.length === 2 && SIZE_COL_REGEX.test(parts[0])) {
+          rawSize = parts[0].toUpperCase();
+          rawColor = parts[1];
+        }
+      }
+
+      // MODE MATRIX UKURAN (mis. kolom S | M | L | XL | S/M | L/XL)
+      if (sizeMatrixCols.length >= 2 && (rawProd || rawSku)) {
+        for (const sc of sizeMatrixCols) {
+          const q = evalStockQty(row[sc.idx]);
+          if (q <= 0) continue;
+          seq += 1;
+          const composedSku =
+            rawSku ||
+            [rawProd, sc.sizeLabel, rawColor].filter(Boolean).join('- ').trim();
+          parsedRows.push({
+            order_no: lastRefNo || `IN-${dateCompact}-${String(seq).padStart(3, '0')}`,
+            channel: 'reseller',
+            order_date: rawDate,
+            customer_name: rawNote || 'Barang Masuk Konveksi',
+            status: 'completed',
+            sku: composedSku.toUpperCase(),
+            product_name: rawProd || rawSku,
+            color: rawColor || undefined,
+            size: sc.sizeLabel,
+            qty: q,
+            gross_amount: rawPrice * q,
+            admin_fee: 0,
+            net_amount: rawPrice * q,
+            order_note: rawNote || undefined,
+          });
+        }
+        continue;
+      }
+
+      // MODE TABEL STANDAR
+      let qty = qtyCol >= 0 ? evalStockQty(row[qtyCol]) : 0;
+      // Fallback: jika tidak ketemu kolom Qty bernama standar, ambil kolom angka positif terakhir di baris
+      if (qtyCol === -1) {
+        for (let c = row.length - 1; c >= 0; c--) {
+          if (c === skuCol || c === prodCol || c === colorCol || c === sizeCol || c === dateCol) {
+            continue;
+          }
+          const cand = evalStockQty(row[c]);
+          if (cand > 0 && cand < 100000) {
+            qty = cand;
+            break;
+          }
+        }
+      }
+
+      if (qty <= 0 || (!rawSku && !rawProd)) continue;
+      seq += 1;
+
+      const composedSku =
+        rawSku ||
+        (rawSize || rawColor
+          ? `${rawProd}${rawSize ? `- ${rawSize}` : ''}${rawColor ? ` -${rawColor}` : ''}`
+          : rawProd);
+
+      parsedRows.push({
+        order_no: lastRefNo || `IN-${dateCompact}-${String(seq).padStart(3, '0')}`,
+        channel: 'reseller',
+        order_date: rawDate,
+        customer_name: rawNote || 'Barang Masuk Konveksi',
+        status: 'completed',
+        sku: composedSku.toUpperCase(),
+        product_name: rawProd || rawSku,
+        color: rawColor || undefined,
+        size: rawSize || undefined,
+        qty,
+        gross_amount: rawPrice * qty,
+        admin_fee: 0,
+        net_amount: rawPrice * qty,
+        order_note: rawNote || undefined,
+      });
+    }
+
+    if (parsedRows.length > 0) {
+      return {
+        sheetName: bestSheetName,
+        detectedFormat: sizeMatrixCols.length >= 2 ? 'size_matrix' : 'standard_table',
+        headers: headerCells.filter(Boolean),
+        rows: parsedRows,
+      };
+    }
+  }
+
+  // MODE 3: Fallback Free-Text / Tanpa Header (mis. kolom A berisi "Barton cream L/XL 44" atau kolom A=SKU, kolom B=Qty)
+  const fallbackRows: ParsedMarketplaceRow[] = [];
+  let seq = 0;
+  let lastProd = '';
+
+  for (const row of bestGrid) {
+    const vals = (row || []).map((c) => String(c ?? '').trim()).filter(Boolean);
+    if (vals.length === 0) continue;
+
+    // Kasus A: 2+ kolom tanpa header (kolom 0 = nama/SKU, kolom terakhir = qty)
+    if (vals.length >= 2) {
+      const q = evalStockQty(vals[vals.length - 1]);
+      if (q > 0 && q < 100000 && !/^(total|grand\s*total|jumlah)/i.test(vals[0])) {
+        seq += 1;
+        const label = vals.slice(0, -1).join(' ');
+        const prod = vals[0];
+        const color = vals.length >= 3 ? vals[1] : undefined;
+        const size = vals.length >= 4 ? vals[2] : undefined;
+        lastProd = prod;
+        fallbackRows.push({
+          order_no: `IN-${dateCompact}-${String(seq).padStart(3, '0')}`,
+          channel: 'reseller',
+          order_date: todayStr,
+          customer_name: 'Barang Masuk Sheet',
+          status: 'completed',
+          sku: label.toUpperCase(),
+          product_name: prod,
+          color,
+          size,
+          qty: q,
+          gross_amount: 0,
+          admin_fee: 0,
+          net_amount: 0,
+        });
+        continue;
+      }
+    }
+
+    // Kasus B: 1 kolom teks catatan ("Barton cream L/XL 1 + 1 + 8 + 34")
+    const line = vals.join(' ');
+    const qtyMatch = line.match(/(?:[x×=:]\s*)?(\d+(?:\s*\+\s*\d+)*)\s*(?:pcs)?\s*$/i);
+    if (!qtyMatch) continue;
+    const q = evalStockQty(qtyMatch[1]);
+    if (q <= 0 || q >= 100000) continue;
+    const desc = line.slice(0, qtyMatch.index).trim();
+    if (!desc || /^(total|grand|jumlah|senin|selasa|rabu|kamis|jumat|sabtu|minggu)/i.test(desc)) {
+      continue;
+    }
+    seq += 1;
+    const prod = desc || lastProd;
+    lastProd = prod;
+    fallbackRows.push({
+      order_no: `IN-${dateCompact}-${String(seq).padStart(3, '0')}`,
+      channel: 'reseller',
+      order_date: todayStr,
+      customer_name: 'Barang Masuk Sheet',
+      status: 'completed',
+      sku: desc.toUpperCase(),
+      product_name: prod,
+      qty: q,
+      gross_amount: 0,
+      admin_fee: 0,
+      net_amount: 0,
+    });
+  }
+
+  return {
+    sheetName: bestSheetName,
+    detectedFormat: fallbackRows.length > 0 ? 'free_text' : 'empty',
+    headers: headerCells.filter(Boolean),
+    rows: fallbackRows,
   };
 }

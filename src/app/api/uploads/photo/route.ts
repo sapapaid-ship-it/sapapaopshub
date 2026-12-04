@@ -16,29 +16,65 @@ export async function GET() {
     });
   }
 
-  const { data, error } = await supabase
-    .from('document_uploads')
-    .select('*')
-    .order('created_at', { ascending: false })
-    .limit(40);
+  const [docRes, keyRes] = await Promise.all([
+    supabase
+      .from('document_uploads')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(40),
+    supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'GEMINI_API_KEY')
+      .maybeSingle(),
+  ]);
 
-  if (error) {
+  if (docRes.error) {
     return NextResponse.json(
       {
         ok: false,
-        error: error.message.includes('document_uploads')
+        error: docRes.error.message.includes('document_uploads')
           ? 'Tabel document_uploads belum dibuat di Supabase. Jalankan migration_ops_v2.sql di SQL Editor.'
-          : error.message,
+          : docRes.error.message,
       },
       { status: 500 }
     );
   }
 
+  const geminiConfigured = Boolean(
+    (keyRes.data?.value && String(keyRes.data.value).trim()) ||
+      (process.env.GEMINI_API_KEY || '').trim()
+  );
+
   return NextResponse.json({
     ok: true,
     is_demo: false,
-    uploads: data ?? [],
+    gemini_configured: geminiConfigured,
+    is_owner: auth.user.role === 'owner',
+    uploads: docRes.data ?? [],
   });
+}
+
+export async function DELETE(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_gudang'], 'upload');
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const id = Number(req.nextUrl.searchParams.get('id') || 0);
+  if (!id) {
+    return NextResponse.json({ ok: false, error: 'id foto wajib diisi.' }, { status: 400 });
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: true, is_demo: true, message: 'Mode Demo: Foto dihapus.' });
+  }
+
+  const { error } = await supabase.from('document_uploads').delete().eq('id', id);
+  if (error) {
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ ok: true, message: `Foto #${id} berhasil dihapus.` });
 }
 
 export async function POST(req: NextRequest) {
