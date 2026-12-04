@@ -544,9 +544,10 @@ export default function StokPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
+              disabled={submittingStock}
+              className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              Simpan Produk & SKU
+              {submittingStock ? 'Menyimpan...' : 'Simpan Produk & SKU'}
             </button>
           </div>
         </form>
@@ -613,9 +614,10 @@ export default function StokPage() {
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+              disabled={submittingStock}
+              className="px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
             >
-              Tambah Stok
+              {submittingStock ? 'Menyimpan...' : 'Tambah Stok'}
             </button>
           </div>
         </form>

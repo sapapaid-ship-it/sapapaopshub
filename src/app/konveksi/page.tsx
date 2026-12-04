@@ -1198,10 +1198,14 @@ export default function KonveksiPage() {
                               </span>
                             ) : (
                               <button
+                                disabled={syncingPurchaseId === p.id}
                                 onClick={() => handleSyncStock(p.id)}
-                                className="inline-flex items-center gap-1 text-[11px] text-amber-700 font-semibold hover:underline"
+                                className="inline-flex items-center gap-1 text-[11px] text-amber-700 font-semibold hover:underline disabled:opacity-50"
                               >
-                                <PackagePlus className="h-3 w-3" /> Terima ke Stok
+                                <PackagePlus className="h-3 w-3" />{' '}
+                                {syncingPurchaseId === p.id
+                                  ? 'Memproses...'
+                                  : 'Terima ke Stok'}
                               </button>
                             )}
                           </div>

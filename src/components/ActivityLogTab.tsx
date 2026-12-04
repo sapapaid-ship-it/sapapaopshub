@@ -46,6 +46,8 @@ export default function ActivityLogTab() {
       if (json.ok) {
         setLogs(json.logs ?? []);
       }
+    } catch {
+      // Abaikan error jaringan
     } finally {
       setLoading(false);
     }

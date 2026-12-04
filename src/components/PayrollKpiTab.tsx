@@ -73,6 +73,8 @@ export default function PayrollKpiTab() {
         setHosts(json.hosts ?? []);
         setIsOwner(Boolean(json.is_owner));
       }
+    } catch {
+      // Abaikan error jaringan
     } finally {
       setLoading(false);
     }

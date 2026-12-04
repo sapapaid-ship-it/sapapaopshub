@@ -127,6 +127,8 @@ export default function BiayaPage() {
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan API Key.' });
       }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat menyimpan API Key.' });
     } finally {
       setSavingApi(false);
     }

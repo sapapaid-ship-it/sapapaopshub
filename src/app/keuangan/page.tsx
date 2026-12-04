@@ -71,22 +71,26 @@ export default function KeuanganPage() {
       params.set('month', month);
     }
 
-    const res = await fetch(`/api/keuangan?${params.toString()}`, {
-      cache: 'no-store',
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setIsDemo(Boolean(json.is_demo));
-      setIncome(json.income_statement);
-      setPrevIncome(json.prev_income_statement ?? null);
-      setInventory(json.inventory_valuation);
-      if (json.auto_balance) {
-        setAutoBalance(json.auto_balance);
+    try {
+      const res = await fetch(`/api/keuangan?${params.toString()}`, {
+        cache: 'no-store',
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setIsDemo(Boolean(json.is_demo));
+        setIncome(json.income_statement);
+        setPrevIncome(json.prev_income_statement ?? null);
+        setInventory(json.inventory_valuation);
+        if (json.auto_balance) {
+          setAutoBalance(json.auto_balance);
+        }
+        setItems(json.balance_sheet_items ?? []);
+        setAccumulatedProfit(Number(json.accumulated_net_profit || 0));
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Akses ditolak.' });
       }
-      setItems(json.balance_sheet_items ?? []);
-      setAccumulatedProfit(Number(json.accumulated_net_profit || 0));
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Akses ditolak.' });
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal memuat data keuangan dari server.' });
     }
   }
 
@@ -122,25 +126,29 @@ export default function KeuanganPage() {
       return;
     }
 
-    const res = await fetch('/api/keuangan', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        group_type: groupType,
-        account_name: accountName,
-        amount: numAmount,
-        notes,
-      }),
-    });
-    const json = await res.json();
-    if (json.ok) {
-      setFeedback({ type: 'success', text: json.message });
-      setAccountName('');
-      setAmount('');
-      setNotes('');
-      loadKeuangan(Boolean(startDate && endDate));
-    } else {
-      setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan pos neraca.' });
+    try {
+      const res = await fetch('/api/keuangan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          group_type: groupType,
+          account_name: accountName,
+          amount: numAmount,
+          notes,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setAccountName('');
+        setAmount('');
+        setNotes('');
+        loadKeuangan(Boolean(startDate && endDate));
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan pos neraca.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat menyimpan pos neraca.' });
     }
   }
 
@@ -149,10 +157,16 @@ export default function KeuanganPage() {
       setItems((prev) => prev.filter((i) => i.id !== id));
       return;
     }
-    const res = await fetch(`/api/keuangan?id=${id}`, { method: 'DELETE' });
-    const json = await res.json();
-    if (json.ok) {
-      loadKeuangan(Boolean(startDate && endDate));
+    try {
+      const res = await fetch(`/api/keuangan?id=${id}`, { method: 'DELETE' });
+      const json = await res.json();
+      if (json.ok) {
+        loadKeuangan(Boolean(startDate && endDate));
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menghapus pos neraca.' });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat menghapus pos neraca.' });
     }
   }
 

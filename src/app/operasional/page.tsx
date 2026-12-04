@@ -1004,24 +1004,27 @@ export default function OperasionalPage() {
                         {r.status === 'pending' && (
                           <>
                             <button
+                              disabled={validatingReturnId === r.id}
                               onClick={() =>
                                 handleValidateReturn(r.id, 'valid_restock')
                               }
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700"
+                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
                             >
-                              Valid Restock
+                              {validatingReturnId === r.id ? 'Proses...' : 'Valid Restock'}
                             </button>
                             <button
+                              disabled={validatingReturnId === r.id}
                               onClick={() =>
                                 handleValidateReturn(r.id, 'valid_damaged')
                               }
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600"
+                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-50"
                             >
                               Rusak
                             </button>
                             <button
+                              disabled={validatingReturnId === r.id}
                               onClick={() => handleValidateReturn(r.id, 'rejected')}
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-200 text-slate-700 hover:bg-slate-300"
+                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-50"
                             >
                               Tolak
                             </button>

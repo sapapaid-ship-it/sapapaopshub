@@ -882,26 +882,31 @@ export default function ResiPage() {
       return;
     }
 
-    const res = await fetch('/api/resi', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        shipment_id: s.id,
-        is_pinned: nextPinned,
-        issue_tag: nextTag,
-      }),
-    });
-    const json = await res.json();
-    if (!json.ok) {
-      setFeedback({ type: 'error', text: json.error || 'Gagal memperbarui pin.' });
-      loadResi();
-    } else {
-      setFeedback({
-        type: 'success',
-        text: nextPinned
-          ? `Resi ${s.tracking_no} ditandai & di-pin di atas tabel.`
-          : `Pin pada resi ${s.tracking_no} dilepas.`,
+    try {
+      const res = await fetch('/api/resi', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shipment_id: s.id,
+          is_pinned: nextPinned,
+          issue_tag: nextTag,
+        }),
       });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setFeedback({ type: 'error', text: json.error || 'Gagal memperbarui pin.' });
+        loadResi();
+      } else {
+        setFeedback({
+          type: 'success',
+          text: nextPinned
+            ? `Resi ${s.tracking_no} ditandai & di-pin di atas tabel.`
+            : `Pin pada resi ${s.tracking_no} dilepas.`,
+        });
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat memperbarui pin.' });
+      loadResi();
     }
   }
 
