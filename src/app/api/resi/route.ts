@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
@@ -107,11 +108,16 @@ export async function GET() {
       .order('is_pinned', { ascending: false })
       .order('shipped_at', { ascending: false })
       .limit(500),
-    supabase
-      .from('returns')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(2000),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('returns')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000 }
+    ),
     supabase.from('v_resi_summary').select('*').maybeSingle(),
   ]);
 

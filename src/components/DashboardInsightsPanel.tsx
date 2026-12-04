@@ -76,6 +76,20 @@ interface InsightsResponse {
         min_stock_alert: number;
       }>;
     };
+    unregistered_products?: {
+      count: number;
+      total_orders: number;
+      total_qty: number;
+      items: Array<{
+        sku: string;
+        product_name: string;
+        order_count: number;
+        total_qty: number;
+        latest_order_no: string;
+        latest_date: string;
+        store_name: string;
+      }>;
+    };
   };
   trend: {
     start_date: string;
@@ -109,7 +123,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
   const [trendDays, setTrendDays] = useState<14 | 30>(14);
   const [data, setData] = useState<InsightsResponse | null>(null);
   const [expandedCard, setExpandedCard] = useState<
-    'none' | 'retur' | 'minus' | 'konveksi' | 'stok'
+    'none' | 'retur' | 'minus' | 'konveksi' | 'stok' | 'unregistered'
   >('none');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
@@ -143,11 +157,18 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
   if (!data) return null;
 
   const ac = data.action_center;
+  const unreg = ac.unregistered_products ?? {
+    count: 0,
+    total_orders: 0,
+    total_qty: 0,
+    items: [],
+  };
   const totalUrgent =
     ac.return_discrepancies.count +
     ac.negative_settlements.count +
     ac.konveksi_due.count +
-    ac.low_stock_critical.count;
+    ac.low_stock_critical.count +
+    unreg.count;
 
   const series = data.trend?.series ?? [];
   const maxVal = Math.max(
@@ -212,6 +233,39 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
             {totalUrgent > 0 ? `${totalUrgent} Perlu Aksi` : 'Semua Aman'}
           </span>
         </div>
+
+        {/* Banner Notice: Pesanan Mengandung Produk Belum Terdaftar di Master Produk */}
+        {unreg.count > 0 && (
+          <div
+            onClick={() =>
+              setExpandedCard(
+                expandedCard === 'unregistered' ? 'none' : 'unregistered'
+              )
+            }
+            className={`cursor-pointer rounded-xl p-3.5 border-2 border-amber-300 bg-amber-50/90 hover:border-amber-400 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+              expandedCard === 'unregistered' ? 'ring-2 ring-amber-300' : ''
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="text-xs">
+                <div className="font-bold text-amber-950">
+                  {unreg.count} Produk / SKU pada Pesanan Belum Ada di Daftar Master Produk!
+                </div>
+                <div className="text-amber-900/90 mt-0.5">
+                  Terdapat di {unreg.total_orders} pesanan ({unreg.total_qty} pcs) — stok &amp; HPP tidak terpotong otomatis sebelum didaftarkan. Klik untuk lihat daftar SKU.
+                </div>
+              </div>
+            </div>
+            <Link
+              href="/produk"
+              onClick={(e) => e.stopPropagation()}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 shrink-0 w-fit"
+            >
+              Tambah di Master Produk <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {/* Card A: Selisih Klaim Retur */}
@@ -479,6 +533,47 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                         </div>
                         <span className="font-bold text-rose-700">
                           Sisa {it.stock_qty} pcs (Min {it.min_stock_alert})
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+
+            {expandedCard === 'unregistered' && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-bold text-amber-950">
+                    Produk / SKU Pesanan yang Belum Terdaftar di Master Produk (Top 10):
+                  </div>
+                  <Link
+                    href="/produk"
+                    className="text-indigo-700 font-semibold hover:underline"
+                  >
+                    Buka Master Produk →
+                  </Link>
+                </div>
+                {unreg.items.length === 0 ? (
+                  <div className="text-slate-500">Semua produk pesanan sudah terdaftar di katalog.</div>
+                ) : (
+                  <div className="space-y-1">
+                    {unreg.items.map((it, idx) => (
+                      <div
+                        key={`${it.sku}-${idx}`}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 bg-white px-3 py-1.5 rounded-lg border border-amber-200"
+                      >
+                        <div className="truncate">
+                          <span className="font-mono font-bold text-rose-700">
+                            {it.sku}
+                          </span>{' '}
+                          <span className="text-slate-700">• {it.product_name}</span>{' '}
+                          <span className="text-[10px] text-slate-400">
+                            ({it.store_name} • terakhir {it.latest_date})
+                          </span>
+                        </div>
+                        <span className="font-bold text-amber-900 shrink-0">
+                          {it.order_count} baris • {it.total_qty} pcs
                         </span>
                       </div>
                     ))}

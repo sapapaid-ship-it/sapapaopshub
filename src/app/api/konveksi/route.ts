@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 
 interface KonveksiItemInput {
@@ -85,11 +86,14 @@ export async function GET(req: NextRequest) {
     const [purchRes, allSuppRes, varRes] = await Promise.all([
       q,
       supabase.from('konveksi_purchases').select('supplier_name'),
-      supabase
-        .from('product_variants')
-        .select('id, sku, color, size, hpp, stock_qty, products(name)')
-        .order('sku', { ascending: true })
-        .limit(1500),
+      fetchAllRows<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, sku, color, size, hpp, stock_qty, products(name)')
+          .order('sku', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
     ]);
 
     if (purchRes.error) {

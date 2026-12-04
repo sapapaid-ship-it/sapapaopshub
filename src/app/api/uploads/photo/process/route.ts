@@ -72,8 +72,9 @@ async function extractItemsWithGeminiVision(params: {
     `3. Jika sebuah baris menjorok ke dalam dan hanya menulis warna/ukuran/angka (misal "hitam S/M 1" di bawah baris "Fun cream L/XL 18"), WARISI nama produk dari baris sebelumnya ("Fun").\n` +
     `4. Normalisasi singkatan warna fashion bila jelas (misal "bw" -> "BW", "muda" -> "Abu Muda", "abu" -> "Abu", "marun" -> "Maroon", "krem" -> "Cream").\n` +
     `5. Normalisasi ukuran bila ada: "S/M", "L/XL", "S", "M", "L", "XL", "XXL", "All Size". Jika tidak tertulis ukuran, kosongkan "".\n` +
-    `6. Abaikan baris coretan yang dicoret/dibatalkan.\n` +
-    `7. Kembalikan HANYA JSON valid dengan format persis:\n` +
+    `6. PENTING MULTI-TOKO: Tiap toko marketplace SAPAPA (SAPAPA, By.Fanna, your.outwear) sering memakai judul produk marketing yang berbeda-beda (seperti "Sweater Wanita Oversize Korean Style..."), padahal nama model inti / SKU + warna + ukurannya hampir sama (misal "Barton", "33", "Wonderfull 81", "Zipper Crop Sherpa", "1986", "Fun"). Selalu ekstrak NAMA MODEL INTI / SKU-nya (buang kata marketing umum seperti Sweater/Jaket/Hoodie/Wanita/Oversize/Korean Style/Tebal/Fleece) agar cocok dengan katalog utama!\n` +
+    `7. Abaikan baris coretan yang dicoret/dibatalkan.\n` +
+    `8. Kembalikan HANYA JSON valid dengan format persis:\n` +
     `{\n` +
     `  "document_date": "YYYY-MM-DD atau teks tanggal di atas nota",\n` +
     `  "summary_note": "ringkasan singkat nota",\n` +

@@ -72,6 +72,7 @@ export async function GET(req: NextRequest) {
         negative_settlements: { count: 2, total_minus: -185000, items: [] },
         konveksi_due: { count: 1, total_remaining: 4500000, items: [] },
         low_stock_critical: { count: 4, items: [] },
+        unregistered_products: { count: 0, total_orders: 0, total_qty: 0, items: [] },
       },
       trend: {
         start_date: demoSeries[0].date,
@@ -126,11 +127,24 @@ export async function GET(req: NextRequest) {
       })
     : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
+  const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>((from, to) => {
+    let q = supabase
+      .from('order_items')
+      .select('id, sku, product_name, qty, orders!inner(order_no, store_name, order_date, status)')
+      .is('variant_id', null)
+      .neq('orders.status', 'cancelled')
+      .order('id', { ascending: false })
+      .range(from, to);
+    if (hasStoreFilter) q = q.eq('orders.store_name', storeFilter);
+    return q;
+  });
+
   const [
     unscannedReturnsRes,
     negSettlementRes,
     konveksiDueRes,
     lowStockRes,
+    unregisteredOrderItemsRes,
     trendOrdersRes,
     trendAdsRes,
     trendHostRes,
@@ -163,6 +177,7 @@ export async function GET(req: NextRequest) {
           .limit(50)
       : Promise.resolve({ data: [], error: null }),
     supabase.from('v_low_stock_alerts').select('*').limit(15),
+    unregisteredOrderItemsPromise,
     trendOrdersPromise,
     trendAdsPromise,
     isOwner && !hasStoreFilter
@@ -202,6 +217,61 @@ export async function GET(req: NextRequest) {
 
   // 4. Stok kritis
   const lowRows = (lowStockRes.data ?? []) as Array<Record<string, unknown>>;
+
+  // 4b. Pesanan dengan Produk/SKU yang belum terdaftar di Master Produk (variant_id IS NULL)
+  const unregRaw = (
+    unregisteredOrderItemsRes.error ? [] : unregisteredOrderItemsRes.data ?? []
+  ) as Array<Record<string, unknown>>;
+  const unregOrderNos = new Set<string>();
+  let unregTotalQty = 0;
+  const unregMap = new Map<
+    string,
+    {
+      sku: string;
+      product_name: string;
+      order_count: number;
+      total_qty: number;
+      latest_order_no: string;
+      latest_date: string;
+      store_name: string;
+    }
+  >();
+  for (const row of unregRaw) {
+    const ord = row.orders as
+      | { order_no?: string; store_name?: string; order_date?: string }
+      | null;
+    const skuLabel = String(row.sku || '').trim() || 'UNKNOWN';
+    const prodLabel = String(row.product_name || '').trim() || skuLabel;
+    const qty = Math.max(1, Math.round(Number(row.qty || 1)));
+    const orderNo = String(ord?.order_no || '');
+    const orderDate = String(ord?.order_date || '');
+    const stName = String(ord?.store_name || 'SAPAPA');
+
+    if (orderNo) unregOrderNos.add(orderNo);
+    unregTotalQty += qty;
+
+    const key = (skuLabel !== 'UNKNOWN' ? skuLabel : prodLabel).toUpperCase();
+    const cur = unregMap.get(key) ?? {
+      sku: skuLabel,
+      product_name: prodLabel,
+      order_count: 0,
+      total_qty: 0,
+      latest_order_no: orderNo,
+      latest_date: orderDate,
+      store_name: stName,
+    };
+    cur.order_count += 1;
+    cur.total_qty += qty;
+    if (orderDate > cur.latest_date) {
+      cur.latest_date = orderDate;
+      cur.latest_order_no = orderNo;
+      cur.store_name = stName;
+    }
+    unregMap.set(key, cur);
+  }
+  const unregisteredItemsSorted = Array.from(unregMap.values()).sort(
+    (a, b) => b.total_qty - a.total_qty
+  );
 
   // 5. Grafik Tren Harian + True ROAS & Break-Even ROAS (khusus Owner)
   const dailyMap = new Map<
@@ -323,6 +393,12 @@ export async function GET(req: NextRequest) {
           stock_qty: Number(r.stock_qty || 0),
           min_stock_alert: Number(r.min_stock_alert || 5),
         })),
+      },
+      unregistered_products: {
+        count: unregisteredItemsSorted.length,
+        total_orders: unregOrderNos.size,
+        total_qty: unregTotalQty,
+        items: unregisteredItemsSorted.slice(0, 10),
       },
     },
     trend: {

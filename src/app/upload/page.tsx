@@ -1,11 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState, DragEvent } from 'react';
+import Link from 'next/link';
 import {
   UploadCloud,
   FileSpreadsheet,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
+  ExternalLink,
   Loader2,
   Trash2,
   Image as ImageIcon,
@@ -33,6 +36,18 @@ interface CatalogOption {
   label: string;
   stock_qty: number;
 }
+
+interface UnmatchedProductNotice {
+  sku: string;
+  product_name: string;
+  count: number;
+  total_qty: number;
+}
+
+type PreviewUploadRow = ParsedMarketplaceRow & {
+  _match_status?: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
+  _matched_sku?: string | null;
+};
 
 function compressPhoto(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -90,9 +105,12 @@ export default function UploadExcelPage() {
   const [storeName, setStoreName] = useState<string>('');
   const [detectedChannel, setDetectedChannel] = useState<Channel | 'unknown'>('unknown');
   const [overrideChannel, setOverrideChannel] = useState<Channel | 'auto'>('auto');
-  const [rows, setRows] = useState<ParsedMarketplaceRow[]>([]);
+  const [rows, setRows] = useState<PreviewUploadRow[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [parsingFile, setParsingFile] = useState(false);
+  const [checkingCatalog, setCheckingCatalog] = useState(false);
+  const [showOnlyUnmatched, setShowOnlyUnmatched] = useState(false);
+  const [savedUnmatched, setSavedUnmatched] = useState<UnmatchedProductNotice[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   // Photo & AI Agent State
@@ -141,8 +159,79 @@ export default function UploadExcelPage() {
     loadPhotoHistory();
   }, []);
 
+  async function verifyRowsAgainstCatalog(parsedRows: ParsedMarketplaceRow[]) {
+    if (parsedRows.length === 0) return;
+    setCheckingCatalog(true);
+    try {
+      const res = await fetch('/api/marketplace/check-skus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: parsedRows.map((r) => ({
+            sku: r.sku,
+            product_name: r.product_name,
+            color: r.color,
+            size: r.size,
+            variant_id: r.variant_id,
+            qty: r.qty,
+          })),
+        }),
+      });
+      const json = await res.json();
+      if (json.ok && Array.isArray(json.results)) {
+        const resultMap = new Map<
+          number,
+          {
+            matched: boolean;
+            variant_id: string | null;
+            matched_sku: string | null;
+            confidence: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
+          }
+        >();
+        for (const item of json.results) {
+          resultMap.set(Number(item.index), item);
+        }
+        setRows(
+          parsedRows.map((r, idx) => {
+            const m = resultMap.get(idx);
+            if (!m) return r;
+            return {
+              ...r,
+              variant_id: m.variant_id || r.variant_id,
+              _match_status: m.confidence,
+              _matched_sku: m.matched_sku,
+            };
+          })
+        );
+      }
+    } catch {
+      // Abaikan error jaringan pengecekan preview — validasi tetap jalan saat simpan
+    } finally {
+      setCheckingCatalog(false);
+    }
+  }
+
+  async function handleExportUnmatchedExcel(items: UnmatchedProductNotice[]) {
+    if (items.length === 0) return;
+    const XLSX = await import('xlsx');
+    const data = items.map((it, idx) => ({
+      No: idx + 1,
+      'SKU Marketplace': it.sku,
+      'Nama Produk di Pesanan': it.product_name,
+      'Jumlah Baris/Order': it.count,
+      'Total Qty (Pcs)': it.total_qty,
+      Keterangan: 'Belum ada di Master Produk (/produk) — silakan tambahkan atau samakan SKU',
+    }));
+    const ws = XLSX.utils.json_to_sheet(data);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'SKU Belum Terdaftar');
+    XLSX.writeFile(wb, `SAPAPA-Produk-Belum-Terdaftar-${getTodayDateWIB()}.xlsx`);
+  }
+
   async function parseExcelOrPdfFile(file: File, targetDataType: UploadDataType) {
     setResultMsg(null);
+    setSavedUnmatched([]);
+    setShowOnlyUnmatched(false);
     setFileName(file.name);
     setDetectedFormatLabel('');
     lastRawFileRef.current = file;
@@ -172,21 +261,31 @@ export default function UploadExcelPage() {
         } else {
           setDetectedChannel(json.detectedChannel || 'unknown');
           setDetectedFormatLabel(`Label PDF (${json.total_pages || 1} halaman)`);
-          setRows(json.rows ?? []);
-          if (!storeName && json.rows?.[0]?.store_name) {
-            setStoreName(json.rows[0].store_name);
+          const pdfRows: PreviewUploadRow[] = (json.rows ?? []).map(
+            (r: ParsedMarketplaceRow) => ({
+              ...r,
+              _match_status: r.variant_id ? 'exact' : 'unmatched',
+              _matched_sku: r.variant_id ? r.sku : null,
+            })
+          );
+          setRows(pdfRows);
+          if (!storeName && pdfRows[0]?.store_name) {
+            setStoreName(pdfRows[0].store_name);
           }
-          if (!json.rows || json.rows.length === 0) {
+          if (pdfRows.length === 0) {
             setResultMsg({
               type: 'error',
               text: 'Tidak ditemukan nomor resi / pesanan di dalam PDF tersebut.',
             });
           } else {
+            const unmCount = Number(json.unmatched_count || 0);
             setResultMsg({
-              type: 'success',
-              text: `Berhasil membaca ${json.rows.length} pesanan dari ${json.total_pages} halaman PDF!`,
+              type: unmCount > 0 ? 'info' : 'success',
+              text: `Berhasil membaca ${pdfRows.length} pesanan dari ${json.total_pages} halaman PDF!${unmCount > 0 ? ` (${unmCount} baris produk belum terdaftar di Master Produk)` : ''}`,
               detail:
-                'Silakan cek preview di bawah lalu klik "Simpan ke Supabase & Potong Stok".',
+                unmCount > 0
+                  ? 'Periksa peringatan kuning/merah di bawah untuk produk yang belum ada di daftar Master Produk sebelum menyimpan.'
+                  : 'Semua produk cocok dengan Master Produk! Silakan klik "Simpan ke Supabase & Potong Stok".',
             });
           }
         }
@@ -227,8 +326,9 @@ export default function UploadExcelPage() {
             type: 'success',
             text: `Berhasil membaca ${parsedStock.rows.length} baris Barang Masuk (total +${totalPcs} pcs) — ${fmtLabel}!`,
             detail:
-              'Cek preview di bawah (bisa edit Qty/hapus baris) lalu klik "Simpan Barang Masuk (+Stok)".',
+              'Sedang mencocokkan SKU ke Master Produk... Cek preview di bawah lalu klik "Simpan Barang Masuk (+Stok)".',
           });
+          await verifyRowsAgainstCatalog(parsedStock.rows);
         }
         return;
       }
@@ -259,8 +359,10 @@ export default function UploadExcelPage() {
         setResultMsg({
           type: 'success',
           text: `Berhasil membaca ${parsed.rows.length} baris data pesanan dari "${file.name}"!`,
-          detail: 'Cek preview di bawah lalu klik "Simpan ke Supabase & Potong Stok".',
+          detail:
+            'Otomatis mencocokkan SKU lintas toko ke Master Produk... Cek preview & notice di bawah sebelum menyimpan.',
         });
+        await verifyRowsAgainstCatalog(parsed.rows);
       }
     } catch (err) {
       setResultMsg({
@@ -338,29 +440,58 @@ export default function UploadExcelPage() {
     if (rows.length === 0 || submitting) return;
     setSubmitting(true);
     setResultMsg(null);
+    setSavedUnmatched([]);
     try {
+      const cleanRows = rows.map((r) => {
+        const { _match_status, _matched_sku, ...rest } = r;
+        void _match_status;
+        void _matched_sku;
+        return storeName.trim() ? { ...rest, store_name: storeName.trim() } : rest;
+      });
       const res = await fetch('/api/marketplace/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          rows: storeName.trim()
-            ? rows.map((r) => ({ ...r, store_name: storeName.trim() }))
-            : rows,
+          rows: cleanRows,
           data_type: dataType,
           store_name: storeName.trim() || undefined,
         }),
       });
       const json = await res.json();
       if (!res.ok || !json.ok) {
+        if (Array.isArray(json.unmatched_details) && json.unmatched_details.length > 0) {
+          setSavedUnmatched(
+            json.unmatched_details.map(
+              (u: { sku: string; product_name: string; order_count?: number; count?: number; total_qty: number }) => ({
+                sku: u.sku,
+                product_name: u.product_name,
+                count: Number(u.order_count ?? u.count ?? 1),
+                total_qty: Number(u.total_qty ?? 1),
+              })
+            )
+          );
+        }
         setResultMsg({
           type: 'error',
           text: json.error || `Gagal mengimpor data (HTTP ${res.status}).`,
         });
       } else {
         const s = json.summary;
+        const details: UnmatchedProductNotice[] = Array.isArray(s.unmatched_details)
+          ? s.unmatched_details.map(
+              (u: { sku: string; product_name: string; order_count?: number; count?: number; total_qty: number }) => ({
+                sku: u.sku,
+                product_name: u.product_name,
+                count: Number(u.order_count ?? u.count ?? 1),
+                total_qty: Number(u.total_qty ?? 1),
+              })
+            )
+          : [];
+        setSavedUnmatched(details);
+
         const unmatchedNote =
           s.unmatched_skus?.length > 0
-            ? `Belum cocok katalog (${s.unmatched_skus.length}): ${s.unmatched_skus.slice(0, 12).join(', ')}`
+            ? `⚠️ ${s.unmatched_skus.length} produk/SKU BELUM ADA di Master Produk (${s.unmatched_skus.slice(0, 8).join(', ')})`
             : 'Semua SKU cocok & stok terupdate otomatis.';
         setResultMsg({
           type: 'success',
@@ -620,6 +751,40 @@ export default function UploadExcelPage() {
   const totalExcelQty = rows.reduce((s, r) => s + r.qty, 0);
   const readyAgentItems = agentItems.filter((it) => it.variant_id && it.qty > 0);
   const readyAgentPcs = readyAgentItems.reduce((s, it) => s + it.qty, 0);
+  const unmatchedAgentItems = agentItems.filter((it) => !it.variant_id);
+
+  // Hitung produk belum terdaftar di Master Produk secara live dari preview rows
+  const previewUnmatchedList: UnmatchedProductNotice[] = (() => {
+    const map = new Map<string, UnmatchedProductNotice>();
+    for (const r of rows) {
+      if (r._match_status !== 'unmatched') continue;
+      const skuLabel = String(r.sku || '').trim() || 'UNKNOWN';
+      const prodLabel =
+        String(r.product_name || '').trim() ||
+        [r.color, r.size].filter(Boolean).join(' / ') ||
+        skuLabel;
+      const key = (skuLabel !== 'UNKNOWN' ? skuLabel : prodLabel).toUpperCase();
+      const cur = map.get(key) ?? {
+        sku: skuLabel,
+        product_name: prodLabel,
+        count: 0,
+        total_qty: 0,
+      };
+      cur.count += 1;
+      cur.total_qty += r.qty;
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.total_qty - a.total_qty);
+  })();
+  const previewUnmatchedRowCount = rows.filter((r) => r._match_status === 'unmatched').length;
+  const previewMatchedRowCount = rows.filter(
+    (r) => r._match_status && r._match_status !== 'unmatched'
+  ).length;
+  const activeUnmatchedNotice =
+    savedUnmatched.length > 0 ? savedUnmatched : previewUnmatchedList;
+  const displayedRowsWithIdx = rows
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ r }) => (!showOnlyUnmatched ? true : r._match_status === 'unmatched'));
 
   return (
     <div className="space-y-6">
@@ -716,6 +881,70 @@ export default function UploadExcelPage() {
               <p className="font-semibold">{resultMsg.text}</p>
               {resultMsg.detail && (
                 <p className="text-xs mt-1 opacity-90">{resultMsg.detail}</p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* NOTICE KHUSUS: PRODUK / SKU PADA PESANAN BELUM ADA DI DAFTAR MASTER PRODUK */}
+        {uploadMode === 'excel' && activeUnmatchedNotice.length > 0 && (
+          <div className="p-4 rounded-2xl border-2 border-amber-300 bg-amber-50/90 text-amber-950 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <h3 className="text-sm font-bold text-amber-950">
+                    Peringatan: {activeUnmatchedNotice.length} Produk / SKU Tidak Ditemukan di Daftar Master Produk!
+                  </h3>
+                  <p className="text-xs text-amber-900/90">
+                    {savedUnmatched.length > 0
+                      ? 'Pesanan sudah tersimpan, tetapi item di bawah belum punya pasangan di Master Produk (/produk) sehingga stok & HPP-nya belum terpotong otomatis. Tambahkan ke Master Produk agar sinkron.'
+                      : `Sistem sudah mencoba mencocokkan SKU lintas toko (walau beda nama judul produk), tetapi ${previewUnmatchedRowCount} baris pesanan (${activeUnmatchedNotice.length} SKU unik) di bawah memang belum terdaftar di Master Produk.`}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleExportUnmatchedExcel(activeUnmatchedNotice)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-semibold hover:bg-amber-100"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Excel SKU
+                </button>
+                <Link
+                  href="/produk"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 shadow-xs"
+                >
+                  Tambah ke Master Produk
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </Link>
+              </div>
+            </div>
+
+            <div className="max-h-44 overflow-y-auto rounded-xl border border-amber-200 bg-white divide-y divide-amber-100 text-xs">
+              {activeUnmatchedNotice.slice(0, 25).map((item, idx) => (
+                <div
+                  key={`${item.sku}-${idx}`}
+                  className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1"
+                >
+                  <div className="min-w-0">
+                    <span className="font-mono font-bold text-rose-700">{item.sku}</span>
+                    {item.product_name && item.product_name !== item.sku && (
+                      <span className="text-slate-600 ml-2 truncate">
+                        — {item.product_name}
+                      </span>
+                    )}
+                  </div>
+                  <div className="shrink-0 font-semibold text-amber-900">
+                    {item.count} baris • {item.total_qty} pcs
+                  </div>
+                </div>
+              ))}
+              {activeUnmatchedNotice.length > 25 && (
+                <div className="px-3 py-1.5 text-[11px] text-amber-800 bg-amber-50/70">
+                  + {activeUnmatchedNotice.length - 25} produk lainnya — klik &quot;Export Excel SKU&quot; untuk melihat daftar lengkap.
+                </div>
               )}
             </div>
           </div>
@@ -848,8 +1077,36 @@ export default function UploadExcelPage() {
             <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">
-                    Preview Data ({rows.length} baris)
+                  <h2 className="text-base font-bold text-slate-900 flex flex-wrap items-center gap-2">
+                    <span>Preview Data ({rows.length} baris)</span>
+                    {checkingCatalog ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        Mencocokkan Katalog...
+                      </span>
+                    ) : (
+                      <>
+                        {previewMatchedRowCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                            ✓ {previewMatchedRowCount} Cocok Katalog
+                          </span>
+                        )}
+                        {previewUnmatchedRowCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowOnlyUnmatched((v) => !v)}
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-bold border transition-colors ${
+                              showOnlyUnmatched
+                                ? 'bg-rose-600 text-white border-rose-600'
+                                : 'bg-rose-100 text-rose-800 border-rose-200 hover:bg-rose-200'
+                            }`}
+                          >
+                            ⚠ {previewUnmatchedRowCount} Belum di Produk{' '}
+                            {showOnlyUnmatched ? '(Filter Aktif)' : '(Klik Filter)'}
+                          </button>
+                        )}
+                      </>
+                    )}
                   </h2>
                   <p className="text-xs text-slate-500">
                     {dataType === 'barang_masuk'
@@ -865,6 +1122,8 @@ export default function UploadExcelPage() {
                       setRows([]);
                       setFileName('');
                       setDetectedFormatLabel('');
+                      setSavedUnmatched([]);
+                      setShowOnlyUnmatched(false);
                       lastRawFileRef.current = null;
                       setResultMsg(null);
                     }}
@@ -910,8 +1169,15 @@ export default function UploadExcelPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {rows.slice(0, 150).map((r, idx) => (
-                      <tr key={`${r.order_no}-${idx}`} className="hover:bg-slate-50">
+                    {displayedRowsWithIdx.slice(0, 150).map(({ r, idx }) => (
+                      <tr
+                        key={`${r.order_no}-${idx}`}
+                        className={
+                          r._match_status === 'unmatched'
+                            ? 'bg-rose-50/50 hover:bg-rose-50'
+                            : 'hover:bg-slate-50'
+                        }
+                      >
                         <td className="px-4 py-2.5 font-mono text-xs text-slate-800">
                           <div>{r.order_no}</div>
                           <div className="text-[10px] text-slate-400">{r.order_date}</div>
@@ -924,7 +1190,21 @@ export default function UploadExcelPage() {
                           </td>
                         )}
                         <td className="px-4 py-2.5 font-mono text-xs font-semibold">
-                          {r.sku}
+                          <div>{r.sku}</div>
+                          {r._match_status === 'unmatched' ? (
+                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-sans font-bold">
+                              ⚠ Belum di Master Produk
+                            </span>
+                          ) : r._matched_sku &&
+                            r._matched_sku.toUpperCase() !== String(r.sku || '').toUpperCase() ? (
+                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-sans font-semibold">
+                              ✓ Cocok: {r._matched_sku}
+                            </span>
+                          ) : r._match_status ? (
+                            <span className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px] font-sans font-semibold">
+                              ✓ Cocok Katalog
+                            </span>
+                          ) : null}
                         </td>
                         <td className="px-4 py-2.5 text-slate-800 max-w-xs truncate">
                           {r.product_name}
@@ -1222,6 +1502,24 @@ export default function UploadExcelPage() {
                   </button>
                 </div>
               </div>
+
+              {unmatchedAgentItems.length > 0 && (
+                <div className="px-5 py-3 bg-amber-50 border-b border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      {unmatchedAgentItems.length} baris belum ditemukan di Master Produk — pilih SKU manual di dropdown atau tambahkan produk baru di Master Produk.
+                    </span>
+                  </div>
+                  <Link
+                    href="/produk"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700 w-fit shrink-0"
+                  >
+                    Buka Master Produk
+                    <ExternalLink className="w-3 h-3" />
+                  </Link>
+                </div>
+              )}
 
               <datalist id="sapapa-agent-catalog-skus">
                 {catalogOptions.map((c) => (

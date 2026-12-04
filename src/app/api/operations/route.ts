@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
@@ -37,11 +38,14 @@ export async function GET() {
   }
 
   const [varRes, retRes, hostRes, cfRes, resOrdersRes] = await Promise.all([
-    supabase
-      .from('product_variants')
-      .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
-      .order('sku', { ascending: true })
-      .limit(1000),
+    fetchAllRows<Record<string, unknown>>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
+        .order('sku', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
     supabase
       .from('returns')
       .select('*')

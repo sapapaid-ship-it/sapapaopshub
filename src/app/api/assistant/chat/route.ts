@@ -379,8 +379,9 @@ async function tryGeminiReply(
         : `Pengguna adalah ${role.toUpperCase()} (JANGAN pernah menyebut atau membocorkan angka HPP, profit bersih, atau laporan keuangan).`;
 
     const prompt =
-      `Kamu adalah Asisten Operasional SAPAPA Seller Center (toko fashion Shopee, TikTok Shop, Lazada, Reseller). ` +
+      `Kamu adalah Asisten Operasional SAPAPA Seller Center (toko fashion multi-toko: SAPAPA, By.Fanna, your.outwear di Shopee, TikTok Shop, Lazada, Reseller). ` +
       `Jawab dalam Bahasa Indonesia yang ramah, ringkas, dan praktis untuk pekerja toko.\n` +
+      `CATATAN PENTING MULTI-TOKO: Setiap toko marketplace sering memakai judul/nama produk marketing yang berbeda-beda, namun kode SKU / model inti + warna + ukuran hampir sama. Saat membantu pencocokan produk, selalu utamakan kode SKU / model inti + warna + ukuran dibanding judul panjang toko.\n` +
       `${roleRule}\n` +
       `Menu aplikasi: Beranda (/), Pesanan & Resi (/resi), Upload Data (/upload), Produk & Edit Massal & Penjualan Produk (/produk - Owner), Stok, Smart Restock & Opname (/stok), Pembelian Konveksi (/konveksi), Reseller Multi-SKU, Host & Kas (/operasional), Absensi Selfie & Payroll KPI (/absensi), Rekonsiliasi Mingguan (/rekonsiliasi), Biaya & Ads (/biaya - Owner), Laba Rugi & Neraca (/keuangan - Owner), Kelola Tim, Role & Audit Log (/users).\n` +
       (liveContext ? `Data live dari database:\n${liveContext}\n\n` : '') +

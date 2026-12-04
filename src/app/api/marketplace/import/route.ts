@@ -26,85 +26,20 @@ export interface ImportedOrderRow {
   store_name?: string;
 }
 
-function normalizeToken(s: string): string {
-  return s
-    .toUpperCase()
-    .replace(/CROPE/g, 'CROP')
-    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
-    .replace(/BROKEN\s*WHITE/g, 'BW')
-    .replace(/[^A-Z0-9]/g, '');
-}
-
-function buildSkuTokenSignature(sku: string): string {
-  const tokens = sku
-    .toUpperCase()
-    .replace(/CROPE/g, 'CROP')
-    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
-    .replace(/BROKEN\s*WHITE/g, 'BW')
-    .split(/[-,\s/]+/)
-    .map((t) => t.replace(/[^A-Z0-9]/g, ''))
-    .filter(Boolean)
-    .sort();
-  return tokens.join('|');
-}
-
-async function fetchAllVariantsForMatching(
-  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
-) {
-  const all: Array<{
-    id: string;
-    sku: string;
-    color: string;
-    size: string;
-    hpp: number;
-    packing_cost: number;
-  }> = [];
-  for (let from = 0; ; from += 1000) {
-    const { data } = await supabase
-      .from('product_variants')
-      .select('id, sku, color, size, hpp, packing_cost')
-      .order('id', { ascending: true })
-      .range(from, from + 999);
-    if (!data || data.length === 0) break;
-    for (const v of data) {
-      all.push({
-        id: String(v.id),
-        sku: String(v.sku),
-        color: String(v.color ?? ''),
-        size: String(v.size ?? ''),
-        hpp: Number(v.hpp || 0),
-        packing_cost: Number(v.packing_cost || 0),
-      });
+function getTrackingVariants(code: string): string[] {
+  const clean = String(code || '').trim().toUpperCase();
+  if (!clean) return [];
+  const set = new Set<string>([clean]);
+  if (/^\d{10,12}$/.test(clean)) {
+    const stripped = clean.replace(/^0+/, '');
+    if (stripped) set.add(stripped);
+    if (clean.length === 10 && !clean.startsWith('0')) {
+      set.add(`00${clean}`);
+    } else if (clean.length === 11 && clean.startsWith('0') && !clean.startsWith('00')) {
+      set.add(`0${clean}`);
     }
-    if (data.length < 1000) break;
   }
-
-  const exactMap = new Map<string, { id: string; sku: string; hpp: number }>();
-  const compactMap = new Map<string, { id: string; sku: string; hpp: number }>();
-  const sigMap = new Map<string, { id: string; sku: string; hpp: number }>();
-
-  for (const v of all) {
-    const entry = {
-      id: v.id,
-      sku: v.sku,
-      hpp: v.hpp + v.packing_cost,
-    };
-    exactMap.set(v.sku.trim().toUpperCase(), entry);
-    compactMap.set(normalizeToken(v.sku), entry);
-    sigMap.set(buildSkuTokenSignature(v.sku), entry);
-  }
-
-  const findMatch = (rawSku: string) => {
-    const clean = String(rawSku || '').trim().toUpperCase();
-    if (!clean) return undefined;
-    return (
-      exactMap.get(clean) ??
-      compactMap.get(normalizeToken(clean)) ??
-      sigMap.get(buildSkuTokenSignature(clean))
-    );
-  };
-
-  return { findMatch };
+  return Array.from(set);
 }
 
 export async function POST(req: NextRequest) {
@@ -158,6 +93,10 @@ export async function POST(req: NextRequest) {
     const variantById = new Map(variants.map((v) => [v.id, v]));
 
     const unmatched = new Set<string>();
+    const unmatchedDetailMap = new Map<
+      string,
+      { sku: string; product_name: string; order_count: number; total_qty: number }
+    >();
     const movements: Array<{
       variant_id: string;
       movement_type: 'in';
@@ -186,7 +125,21 @@ export async function POST(req: NextRequest) {
         const label =
           [r.product_name, r.color, r.size].filter(Boolean).join(' / ') ||
           String(r.sku || '').trim();
-        if (label) unmatched.add(label);
+        if (label) {
+          unmatched.add(label);
+          const key = label.toUpperCase();
+          const cur = unmatchedDetailMap.get(key) ?? {
+            sku: String(r.sku || '').trim() || label,
+            product_name:
+              [r.product_name, r.color, r.size].filter(Boolean).join(' • ') ||
+              String(r.sku || 'Produk Belum Terdaftar'),
+            order_count: 0,
+            total_qty: 0,
+          };
+          cur.order_count += 1;
+          cur.total_qty += qty;
+          unmatchedDetailMap.set(key, cur);
+        }
         continue;
       }
 
@@ -202,12 +155,17 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const unmatchedDetailsIn = Array.from(unmatchedDetailMap.values()).sort(
+      (a, b) => b.total_qty - a.total_qty
+    );
+
     if (movements.length === 0) {
       return NextResponse.json(
         {
           ok: false,
-          error: `0 dari ${rows.length} baris cocok dengan katalog SKU SAPAPA. Contoh tidak cocok: ${Array.from(unmatched).slice(0, 6).join(', ')}. Pastikan nama produk/SKU/warna sesuai katalog atau pakai Template Excel Barang Masuk.`,
+          error: `0 dari ${rows.length} baris cocok dengan katalog SKU SAPAPA. Contoh tidak cocok: ${Array.from(unmatched).slice(0, 6).join(', ')}. Pastikan nama produk/SKU/warna sesuai katalog atau tambahkan dulu di Master Produk (/produk).`,
           unmatched_skus: Array.from(unmatched),
+          unmatched_details: unmatchedDetailsIn,
         },
         { status: 400 }
       );
@@ -246,8 +204,9 @@ export async function POST(req: NextRequest) {
         orders_skipped_duplicate: unmatched.size,
         stock_deducted_items: totalPcsAdded,
         unmatched_skus: Array.from(unmatched),
+        unmatched_details: unmatchedDetailsIn,
       },
-      message: `Barang Masuk berhasil! ${movements.length} baris SKU (+${totalPcsAdded} pcs) ditambahkan ke stok gudang${unmatched.size > 0 ? ` (${unmatched.size} baris belum cocok katalog)` : ''}.`,
+      message: `Barang Masuk berhasil! ${movements.length} baris SKU (+${totalPcsAdded} pcs) ditambahkan ke stok gudang${unmatched.size > 0 ? ` • ⚠️ ${unmatched.size} produk belum terdaftar di Master Produk!` : ''}.`,
     });
   }
 
@@ -285,12 +244,12 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Ambil shipments yang sudah ada berdasarkan tracking_no (untuk validasi 2 arah dengan scan gudang)
+  // Ambil shipments yang sudah ada berdasarkan tracking_no + varian leading-zero SiCepat (validasi 2 arah dengan scan gudang)
   const allTrackingNos = Array.from(
     new Set(
-      normalizedRows
-        .map((r) => String(r.tracking_no || '').trim().toUpperCase())
-        .filter(Boolean)
+      normalizedRows.flatMap((r) =>
+        getTrackingVariants(String(r.tracking_no || '').trim().toUpperCase())
+      )
     )
   );
   const existingShipmentByTracking = new Map<
@@ -314,7 +273,7 @@ export async function POST(req: NextRequest) {
     for (const s of (shpRows ?? []) as Array<Record<string, unknown>>) {
       const tn = String(s.tracking_no || '').trim().toUpperCase();
       if (!tn) continue;
-      existingShipmentByTracking.set(tn, {
+      const entry = {
         id: String(s.id),
         tracking_no: tn,
         order_no: s.order_no ? String(s.order_no) : null,
@@ -322,15 +281,22 @@ export async function POST(req: NextRequest) {
         scanned_by: s.scanned_by ? String(s.scanned_by) : null,
         item_summary: s.item_summary ? String(s.item_summary) : null,
         order_note: s.order_note ? String(s.order_note) : null,
-      });
+      };
+      for (const variantKey of getTrackingVariants(tn)) {
+        if (!existingShipmentByTracking.has(variantKey)) {
+          existingShipmentByTracking.set(variantKey, entry);
+        }
+      }
     }
   }
 
-  // Ambil seluruh SKU product_variants (paginated + smart matcher) + pengaturan biaya marketplace
-  const [{ findMatch }, { data: feeRows }] = await Promise.all([
-    fetchAllVariantsForMatching(supabase),
-    supabase.from('marketplace_fee_settings').select('*'),
-  ]);
+  // Ambil seluruh SKU product_variants (SKU-first multi-toko matcher) + pengaturan biaya marketplace
+  const [{ variants: catalogVariants, matchItem: matchCatalogItem }, { data: feeRows }] =
+    await Promise.all([
+      loadCatalogMatcher(supabase),
+      supabase.from('marketplace_fee_settings').select('*'),
+    ]);
+  const catalogById = new Map(catalogVariants.map((v) => [v.id, v]));
 
   const feeMap = new Map<
     string,
@@ -356,6 +322,10 @@ export async function POST(req: NextRequest) {
   let shipmentsAutoMatched = 0;
   let shipmentsPendingScan = 0;
   const unmatchedSkus = new Set<string>();
+  const unmatchedDetailMap = new Map<
+    string,
+    { sku: string; product_name: string; order_count: number; total_qty: number }
+  >();
 
   // Helper sinkronisasi resi 2 arah:
   // - Jika resi SUDAH discan gudang (shipped/delivered), isi ID Pesanan & Nama Barang TANPA menimpa bukti scan gudang!
@@ -535,8 +505,17 @@ export async function POST(req: NextRequest) {
     for (const item of items) {
       const skuUpper = String(item.sku || '').trim().toUpperCase();
       const qty = Math.max(1, Math.round(Number(item.qty || 1)));
-      const matched = findMatch(skuUpper);
-      const unitHpp = (matched ? matched.hpp : 0) + opsPackingPerPcs;
+      // Prioritaskan variant_id eksplisit -> SKU-first multi-toko fuzzy matcher (tahan beda judul produk antar toko!)
+      const matched =
+        (item.variant_id ? catalogById.get(String(item.variant_id)) : undefined) ??
+        matchCatalogItem({
+          sku: item.sku,
+          product_name: item.product_name,
+          color: item.color,
+          size: item.size,
+        }).matched;
+      const unitHpp =
+        (matched ? matched.hpp + matched.packing_cost : 0) + opsPackingPerPcs;
       const subtotal = Number(item.gross_amount || 0);
       const unitPrice = qty > 0 ? subtotal / qty : subtotal;
 
@@ -544,8 +523,20 @@ export async function POST(req: NextRequest) {
         totalHpp += unitHpp * qty;
       }
 
-      if (!matched && skuUpper) {
-        unmatchedSkus.add(skuUpper);
+      if (!matched) {
+        const keyLabel = skuUpper || String(item.product_name || 'UNKNOWN').trim().toUpperCase();
+        if (keyLabel) {
+          unmatchedSkus.add(keyLabel);
+          const cur = unmatchedDetailMap.get(keyLabel) ?? {
+            sku: skuUpper || 'UNKNOWN',
+            product_name: item.product_name || skuUpper || 'Produk Belum Terdaftar',
+            order_count: 0,
+            total_qty: 0,
+          };
+          cur.order_count += 1;
+          cur.total_qty += qty;
+          unmatchedDetailMap.set(keyLabel, cur);
+        }
       }
 
       itemPayloads.push({
@@ -644,6 +635,10 @@ export async function POST(req: NextRequest) {
     },
   });
 
+  const unmatchedDetails = Array.from(unmatchedDetailMap.values()).sort(
+    (a, b) => b.total_qty - a.total_qty
+  );
+
   return NextResponse.json({
     ok: true,
     is_demo: false,
@@ -655,7 +650,8 @@ export async function POST(req: NextRequest) {
       shipments_auto_matched: shipmentsAutoMatched,
       shipments_pending_scan: shipmentsPendingScan,
       unmatched_skus: Array.from(unmatchedSkus),
+      unmatched_details: unmatchedDetails,
     },
-    message: `Berhasil impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati)${shipmentsAutoMatched > 0 ? ` • ${shipmentsAutoMatched} resi scan gudang langsung cocok & tervalidasi` : ''}${shipmentsPendingScan > 0 ? ` • ${shipmentsPendingScan} resi menunggu scan gudang` : ''}.`,
+    message: `Berhasil impor ${ordersInserted} order baru (${ordersSkippedDuplicate} duplikat dilewati)${shipmentsAutoMatched > 0 ? ` • ${shipmentsAutoMatched} resi scan gudang langsung cocok & tervalidasi` : ''}${shipmentsPendingScan > 0 ? ` • ${shipmentsPendingScan} resi menunggu scan gudang` : ''}${unmatchedDetails.length > 0 ? ` • ⚠️ ${unmatchedDetails.length} produk/SKU belum terdaftar di Master Produk!` : ''}.`,
   });
 }

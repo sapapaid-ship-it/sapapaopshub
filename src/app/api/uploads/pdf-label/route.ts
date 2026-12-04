@@ -2,34 +2,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { extractText } from 'unpdf';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { detectCourier } from '@/lib/courier-detector';
 import { getTodayDateWIB } from '@/lib/format';
 import { ParsedMarketplaceRow } from '@/lib/marketplace-parser';
+import {
+  extractTrailingColor,
+  loadCatalogMatcher,
+  normalizeSizeToken,
+} from '@/lib/sku-matcher';
 import { Channel } from '@/lib/types';
-
-function normalizeToken(s: string): string {
-  return s
-    .toUpperCase()
-    .replace(/CROPE/g, 'CROP')
-    .replace(/PIKSEL/g, 'PIXEL')
-    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
-    .replace(/BROKEN\s*WHITE/g, 'BW')
-    .replace(/[^A-Z0-9]/g, '');
-}
-
-function buildSkuTokenSignature(sku: string): string {
-  return sku
-    .toUpperCase()
-    .replace(/CROPE/g, 'CROP')
-    .replace(/PIKSEL/g, 'PIXEL')
-    .replace(/ALL\s*SIZE/g, 'ALLSIZE')
-    .replace(/BROKEN\s*WHITE/g, 'BW')
-    .split(/[-,\s/]+/)
-    .map((t) => t.replace(/[^A-Z0-9]/g, ''))
-    .filter(Boolean)
-    .sort()
-    .join('|');
-}
 
 function parseShipDate(pageText: string): string {
   const m =
@@ -41,7 +23,11 @@ function parseShipDate(pageText: string): string {
   return getTodayDateWIB();
 }
 
-function buildCatalogSku(sellerSku: string, variation: string): string {
+function buildCatalogSku(sellerSku: string, variation: string): {
+  sku: string;
+  color: string;
+  size: string;
+} {
   const cleanSeller = sellerSku.trim();
   const cleanVar = variation.trim();
   if (cleanSeller && cleanVar) {
@@ -49,15 +35,30 @@ function buildCatalogSku(sellerSku: string, variation: string): string {
     if (parts.length >= 2) {
       const a = parts[0];
       const b = parts.slice(1).join(' ');
-      // Deteksi apakah bagian pertama adalah ukuran (S/M, L/XL, L, XL, XXL, Allsize)
       const isASize = /^(S|M|L|XL|XXL|XXXL|S\/M|L\/XL|ALL\s*SIZE|ALLSIZE)$/i.test(a);
-      const size = isASize ? a : b;
-      const color = isASize ? b : a;
-      return `${cleanSeller}- ${size} -${color}`;
+      const rawSize = isASize ? a : b;
+      const rawColor = isASize ? b : a;
+      const cleanSize = normalizeSizeToken(rawSize).replace(/^ALLSIZE$/, 'All Size');
+      // PENTING: Ambil hanya warna di ujung (buang judul panjang marketing toko!)
+      const cleanColor = extractTrailingColor(rawColor);
+      return {
+        sku: `${cleanSeller}- ${cleanSize} -${cleanColor}`,
+        color: cleanColor,
+        size: cleanSize,
+      };
     }
-    return `${cleanSeller}- All Size -${cleanVar}`;
+    const cleanColor = extractTrailingColor(cleanVar);
+    return {
+      sku: `${cleanSeller}- All Size -${cleanColor}`,
+      color: cleanColor,
+      size: 'All Size',
+    };
   }
-  return cleanSeller || cleanVar || 'UNKNOWN';
+  return {
+    sku: cleanSeller || cleanVar || 'UNKNOWN',
+    color: '',
+    size: '',
+  };
 }
 
 function extractStoreName(pageText: string, fallback = 'SAPAPA'): string {
@@ -172,26 +173,55 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
   const jumlahMatch = flat.match(/Jumlah\s*:\s*(\d+)\s*pcs\s*,\s*Barang\s*:\s*([^\n]+)/i);
   const fallbackVar = jumlahMatch ? jumlahMatch[2].replace(/\bCOD\b/g, '').trim() : '';
 
-  // Coba parse item dari productBlock (bisa 1 item atau multi-item seperti halaman 19 & 44)
-  const items: Array<{ product_name: string; variation: string; seller_sku: string; qty: number }> = [];
+  // Coba parse item dari productBlock (bisa 1 item atau multi-item)
+  const items: Array<{
+    product_name: string;
+    variation: string;
+    color: string;
+    size: string;
+    seller_sku: string;
+    qty: number;
+  }> = [];
 
   if (productBlock) {
-    // Cari pola variasi "Warna, Ukuran" diikuti Seller SKU dan angka Qty di akhir baris
+    // Pola variasi: "<judul/warna>, <SIZE>" diikuti Seller SKU (termasuk angka seperti "Wonderfull 81" / "1987" / "33") lalu angka Qty di akhir baris
     const itemRegex =
-      /([A-Za-z0-9\s/]+,\s*(?:S\/M|L\/XL|XXXL|XXL|XL|L|M|S|Allsize|All Size|M\s*\([^)]+\)|[A-Za-z\s]+?))\s+([A-Za-z0-9][A-Za-z0-9\s\-]{0,30}?)\s+(\d{1,3})(?=\s|$|\n)/gi;
+      /([^\n,]+,\s*(?:S\/M|L\/XL|M\/L|XL\/XXL|XXXL|XXL|XL|L|M|S|Allsize|All Size|M\s*\([^)]+\)))\s+([A-Za-z0-9][A-Za-z0-9 \-_\/]{0,36}?)\s+(\d{1,3})(?=[ \t]*(?:\n|$))/gi;
     let m: RegExpExecArray | null;
     while ((m = itemRegex.exec(productBlock)) !== null) {
-      const variation = m[1].replace(/\s+/g, ' ').trim();
-      const sellerSku = m[2].replace(/\s+/g, ' ').trim();
-      const qty = Math.max(1, Number(m[3] || 1));
+      const rawVariation = m[1].replace(/\s+/g, ' ').trim();
+      let sellerSku = m[2].replace(/\s+/g, ' ').trim();
+      let qty = Math.max(1, Number(m[3] || 1));
       if (sellerSku.toLowerCase() === 'qty') continue;
+
+      // Bersihkan warna dari judul panjang marketing di depan variasi (mis. "Sweater Halfzip ... Basic Cream, L/XL" -> "Cream, L/XL")
+      const commaIdx = rawVariation.lastIndexOf(',');
+      const rawColorPart = commaIdx >= 0 ? rawVariation.slice(0, commaIdx) : rawVariation;
+      const rawSizePart = commaIdx >= 0 ? rawVariation.slice(commaIdx + 1).trim() : '';
+      const cleanColor = extractTrailingColor(rawColorPart);
+      const cleanSize = normalizeSizeToken(rawSizePart).replace(/^ALLSIZE$/, 'All Size');
+      const cleanVar = [cleanColor, cleanSize].filter(Boolean).join(', ');
+
+      // Proteksi anti-bug angka model di Seller SKU (contoh "Wonderfull 81" dengan Qty Total: 1 jangan terbaca qty=81!)
+      if (qty >= 10 && qtyTotal > 0 && qty > qtyTotal) {
+        sellerSku = `${sellerSku} ${qty}`.trim();
+        qty = qtyTotal;
+      }
+
       items.push({
-        product_name: `${sellerSku} (${variation})`,
-        variation,
+        product_name: cleanVar ? `${sellerSku} (${cleanVar})` : sellerSku,
+        variation: cleanVar,
+        color: cleanColor,
+        size: cleanSize,
         seller_sku: sellerSku,
         qty,
       });
     }
+  }
+
+  // Rekonsiliasi tambahan: bila 1 item terbaca tetapi qty !== qtyTotal (dan qty > qtyTotal), gunakan qtyTotal
+  if (items.length === 1 && qtyTotal > 0 && items[0].qty > qtyTotal) {
+    items[0].qty = qtyTotal;
   }
 
   if (items.length === 0) {
@@ -202,31 +232,39 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
       : fallbackVar
         ? `Produk (${fallbackVar})`
         : 'Produk TikTok Shop';
+    const built = buildCatalogSku('', fallbackVar);
     items.push({
       product_name: shortName,
       variation: fallbackVar,
+      color: built.color,
+      size: built.size,
       seller_sku: '',
       qty: qtyTotal,
     });
   }
 
-  return items.map((it) => ({
-    order_no: orderNo || `TT-${trackingNo}`,
-    channel: 'tiktok' as Channel,
-    order_date: orderDate,
-    customer_name: buyerName,
-    status: 'completed',
-    sku: buildCatalogSku(it.seller_sku, it.variation).toUpperCase(),
-    product_name: it.product_name,
-    qty: it.qty,
-    gross_amount: 0,
-    admin_fee: 0,
-    net_amount: 0,
-    tracking_no: trackingNo || undefined,
-    courier,
-    store_name: storeName,
-    order_note: isCod ? 'COD (Label PDF TikTok Shop)' : 'Non-COD (Label PDF TikTok Shop)',
-  }));
+  return items.map((it) => {
+    const built = buildCatalogSku(it.seller_sku, it.variation);
+    return {
+      order_no: orderNo || `TT-${trackingNo}`,
+      channel: 'tiktok' as Channel,
+      order_date: orderDate,
+      customer_name: buyerName,
+      status: 'completed',
+      sku: built.sku.toUpperCase(),
+      product_name: it.product_name,
+      color: it.color || built.color || undefined,
+      size: it.size || built.size || undefined,
+      qty: it.qty,
+      gross_amount: 0,
+      admin_fee: 0,
+      net_amount: 0,
+      tracking_no: trackingNo || undefined,
+      courier,
+      store_name: storeName,
+      order_note: isCod ? 'COD (Label PDF TikTok Shop)' : 'Non-COD (Label PDF TikTok Shop)',
+    };
+  });
 }
 
 function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
@@ -406,55 +444,67 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Enrich harga jual & SKU resmi dari master katalog Supabase (karena label PDF tidak mencetak harga)
+  // Enrich harga jual & SKU resmi dari master katalog Supabase menggunakan Multi-Store SKU-First Matcher
   const supabase = getSupabaseAdmin();
+  let unmatchedCount = 0;
+  const unmatchedDetailMap = new Map<
+    string,
+    { sku: string; product_name: string; count: number; total_qty: number }
+  >();
   if (supabase && parsed.length > 0) {
-    const allVars: Array<{
-      sku: string;
-      harga_jual_shopee: number;
-      harga_jual_tiktok: number;
-      harga_fix: number;
-    }> = [];
-    for (let from = 0; ; from += 1000) {
-      const { data } = await supabase
-        .from('product_variants')
-        .select('sku, harga_jual_shopee, harga_jual_tiktok, harga_fix')
-        .order('id', { ascending: true })
-        .range(from, from + 999);
-      if (!data || data.length === 0) break;
-      for (const v of data) {
-        allVars.push({
-          sku: String(v.sku),
-          harga_jual_shopee: Number(v.harga_jual_shopee || 0),
-          harga_jual_tiktok: Number(v.harga_jual_tiktok || 0),
-          harga_fix: Number(v.harga_fix || 0),
-        });
-      }
-      if (data.length < 1000) break;
-    }
+    const [{ matchItem }, { data: priceRows }] = await Promise.all([
+      loadCatalogMatcher(supabase),
+      fetchAllRows<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, harga_jual_shopee, harga_jual_tiktok, harga_fix')
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+    ]);
 
-    const exactMap = new Map<string, (typeof allVars)[number]>();
-    const compactMap = new Map<string, (typeof allVars)[number]>();
-    const sigMap = new Map<string, (typeof allVars)[number]>();
-    for (const v of allVars) {
-      exactMap.set(v.sku.trim().toUpperCase(), v);
-      compactMap.set(normalizeToken(v.sku), v);
-      sigMap.set(buildSkuTokenSignature(v.sku), v);
+    const priceById = new Map<
+      string,
+      { shopee: number; tiktok: number; fix: number }
+    >();
+    for (const p of priceRows) {
+      priceById.set(String(p.id), {
+        shopee: Number(p.harga_jual_shopee || 0),
+        tiktok: Number(p.harga_jual_tiktok || 0),
+        fix: Number(p.harga_fix || 0),
+      });
     }
 
     for (const row of parsed) {
-      const m =
-        exactMap.get(row.sku) ??
-        compactMap.get(normalizeToken(row.sku)) ??
-        sigMap.get(buildSkuTokenSignature(row.sku));
-      if (m) {
-        row.sku = m.sku;
-        const unitPrice =
-          row.channel === 'tiktok'
-            ? m.harga_jual_tiktok || m.harga_fix
-            : m.harga_jual_shopee || m.harga_fix;
+      const res = matchItem({
+        sku: row.sku,
+        product_name: row.product_name,
+        color: row.color,
+        size: row.size,
+      });
+      if (res.matched) {
+        row.variant_id = res.matched.id;
+        row.sku = res.matched.sku;
+        const p = priceById.get(res.matched.id);
+        const unitPrice = p
+          ? row.channel === 'tiktok'
+            ? p.tiktok || p.fix
+            : p.shopee || p.fix
+          : 0;
         row.gross_amount = unitPrice * row.qty;
         row.net_amount = row.gross_amount;
+      } else {
+        unmatchedCount += 1;
+        const key = (row.sku || row.product_name || 'UNKNOWN').trim().toUpperCase();
+        const cur = unmatchedDetailMap.get(key) ?? {
+          sku: row.sku || 'UNKNOWN',
+          product_name: row.product_name || row.sku || 'Produk Belum Terdaftar',
+          count: 0,
+          total_qty: 0,
+        };
+        cur.count += 1;
+        cur.total_qty += row.qty;
+        unmatchedDetailMap.set(key, cur);
       }
     }
   }
@@ -463,6 +513,10 @@ export async function POST(req: NextRequest) {
     ok: true,
     total_pages: pageList.length,
     detectedChannel: overrideChannel ?? detectedChannel,
+    unmatched_count: unmatchedCount,
+    unmatched_details: Array.from(unmatchedDetailMap.values()).sort(
+      (a, b) => b.total_qty - a.total_qty
+    ),
     rows: parsed,
   });
 }
