@@ -83,7 +83,7 @@ async function extractItemsWithGeminiVision(params: {
     `  ]\n` +
     `}`;
 
-  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
   let lastError = 'Gagal menghubungi Gemini Vision API.';
 
   for (const model of models) {
@@ -116,8 +116,17 @@ async function extractItemsWithGeminiVision(params: {
     }
 
     const json = await res.json();
+    const parts = (json?.candidates?.[0]?.content?.parts ?? []) as Array<{
+      text?: string;
+      thought?: boolean;
+    }>;
     const rawContent: string =
-      json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      parts
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('\n') ||
+      parts.find((p) => typeof p.text === 'string')?.text ||
+      '';
     if (!rawContent.trim()) {
       lastError = `Gemini (${model}) mengembalikan respon kosong.`;
       continue;
