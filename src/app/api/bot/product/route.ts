@@ -49,10 +49,11 @@ export async function POST(req: NextRequest) {
   }
 
   let productId: string | null = null;
+  const escapedProductName = productName.replace(/[%_\\]/g, '\\$&');
   const { data: existingProd } = await supabase
     .from('products')
     .select('id')
-    .ilike('name', productName)
+    .ilike('name', escapedProductName)
     .maybeSingle();
 
   if (existingProd) {
@@ -72,7 +73,12 @@ export async function POST(req: NextRequest) {
     productId = newProd.id;
   }
 
-  const hargaFix = Number(body.harga_fix || body.harga_jual_shopee || 0);
+  const safeNum = (val: unknown, fallback = 0) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  const hargaFix = safeNum(body.harga_fix, safeNum(body.harga_jual_shopee, 0));
+  const hppVal = safeNum(body.hpp, 0);
 
   const { data: newVar, error: varErr } = await supabase
     .from('product_variants')
@@ -81,13 +87,13 @@ export async function POST(req: NextRequest) {
       sku,
       color: body.color || '-',
       size: body.size || 'All Size',
-      hpp: Number(body.hpp || 0),
-      packing_cost: Number(body.packing_cost || 0),
-      harga_jual_shopee: Number(body.harga_jual_shopee || hargaFix),
-      harga_jual_tiktok: Number(body.harga_jual_tiktok || hargaFix),
-      harga_jual_lazada: Number(body.harga_jual_lazada || hargaFix),
+      hpp: hppVal,
+      packing_cost: safeNum(body.packing_cost, 0),
+      harga_jual_shopee: safeNum(body.harga_jual_shopee, hargaFix),
+      harga_jual_tiktok: safeNum(body.harga_jual_tiktok, hargaFix),
+      harga_jual_lazada: safeNum(body.harga_jual_lazada, hargaFix),
       harga_fix: hargaFix,
-      harga_reseller: Number(body.harga_reseller || 0),
+      harga_reseller: safeNum(body.harga_reseller, 0),
       stock_qty: 0,
     })
     .select('id')
@@ -100,9 +106,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const initStock = Math.max(0, Number(body.initial_stock || 0));
+  const rawInitStock = Number(body.initial_stock || 0);
+  const initStock = Number.isFinite(rawInitStock)
+    ? Math.max(0, Math.round(rawInitStock))
+    : 0;
   if (initStock > 0) {
-    await supabase.from('inventory_movements').insert({
+    const { error: mvErr } = await supabase.from('inventory_movements').insert({
       variant_id: newVar.id,
       movement_type: 'in',
       qty_change: initStock,
@@ -111,10 +120,16 @@ export async function POST(req: NextRequest) {
       notes: 'Stok awal tambah produk via Bot WA',
       created_by: 'grok-bot',
     });
+    if (mvErr) {
+      return NextResponse.json(
+        { ok: false, error: `SKU ${sku} dibuat, namun gagal mencatat stok awal: ${mvErr.message}` },
+        { status: 500 }
+      );
+    }
   }
 
   return NextResponse.json({
     ok: true,
-    message: `Produk "${productName}" (${sku}) berhasil ditambahkan. HPP: ${formatRupiah(body.hpp || 0)}, Harga Fix: ${formatRupiah(hargaFix)}.`,
+    message: `Produk "${productName}" (${sku}) berhasil ditambahkan. HPP: ${formatRupiah(hppVal)}, Harga Fix: ${formatRupiah(hargaFix)}.`,
   });
 }

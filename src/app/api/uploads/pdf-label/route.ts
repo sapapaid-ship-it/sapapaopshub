@@ -13,6 +13,9 @@ import {
 } from '@/lib/sku-matcher';
 import { Channel } from '@/lib/types';
 
+export const runtime = 'nodejs';
+export const maxDuration = 60;
+
 function parseShipDate(pageText: string): string {
   const m =
     pageText.match(/(?:Ship|Shipping Date|Download)\s*[:：]?\s*(?:\d{2}:\d{2}\s*(?:AM|PM)?\s*)?(\d{2})[-/](\d{2})[-/](\d{4})/i) ||
@@ -134,13 +137,15 @@ function parseTikTokLabelPage(pageText: string): ParsedMarketplaceRow[] {
   const storeName = extractStoreName(flat, 'SAPAPA');
   const buyerName = extractBuyerName(flat, 'Customer TikTok Shop');
 
-  // Tracking number (JY..., GTL..., 0069..., SPXID..., JP..., JX..., NLID...)
+  // Tracking number (JY..., GTL..., 0069..., SPXID..., JP..., JX..., CM..., JN/TL..., 1000..., NLID...)
   const trackMatch =
     flat.match(/\b(JY\d{8,14})\b/) ||
     flat.match(/\b(GTL\d{8,14})\b/) ||
     flat.match(/\b(SPXID[A-Z0-9]{8,20})\b/) ||
     flat.match(/\b(00\d{10})\b/) ||
     flat.match(/\b((?:JP|JX|JT|JD)\d{8,14})\b/) ||
+    flat.match(/\b((?:CM|JN|TL)\d{8,14})\b/) ||
+    flat.match(/\b(1000\d{10,12})\b/) ||
     flat.match(/\b(NLID[A-Z0-9]{8,16})\b/);
 
   const orderMatch =
@@ -277,14 +282,15 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
     : parseShipDate(flat);
   const rows: ParsedMarketplaceRow[] = [];
 
-  // Tracking number Shopee (SPXID..., ID26...A, SHPE..., CM..., JP/JX/JY/JT/JD..., 00..., NLID...)
+  // Tracking number Shopee (SPXID..., ID26...A, SHPE..., CM/JN/TL..., JP/JX/JY/JT/JD..., 1000..., 00..., NLID...)
   const trackMatch =
     flat.match(/(?:No\.?\s*Resi|Resi)\s*[:：]\s*([A-Z0-9]{8,24})/i) ||
     flat.match(/\b(SPXID[A-Z0-9]{8,20})\b/) ||
     flat.match(/\b(ID2\d{10,16}[A-Z]?)\b/) ||
     flat.match(/\b(SHPE[A-Z0-9]{8,20})\b/) ||
     flat.match(/\b((?:JY|JP|JX|JT|JD)\d{8,14})\b/) ||
-    flat.match(/\b(CM\d{8,14})\b/) ||
+    flat.match(/\b((?:CM|JN|TL)\d{8,14})\b/) ||
+    flat.match(/\b(1000\d{10,12})\b/) ||
     flat.match(/\b(NLID[A-Z0-9]{8,16})\b/) ||
     flat.match(/\b(00\d{10})\b/);
   const trackingNo = trackMatch ? trackMatch[1].trim().toUpperCase() : '';
@@ -310,7 +316,8 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
       blockText.match(/\b(ID2\d{10,16}[A-Z]?)\b/) ||
       blockText.match(/\b(SHPE[A-Z0-9]{8,20})\b/) ||
       blockText.match(/\b((?:JY|JP|JX|JT|JD)\d{8,14})\b/) ||
-      blockText.match(/\b(CM\d{8,14})\b/) ||
+      blockText.match(/\b((?:CM|JN|TL)\d{8,14})\b/) ||
+      blockText.match(/\b(1000\d{10,12})\b/) ||
       blockText.match(/\b(NLID[A-Z0-9]{8,16})\b/) ||
       blockText.match(/\b(00\d{10})\b/);
     const bTracking = bTrackMatch ? bTrackMatch[1].trim().toUpperCase() : fallbackTrack;
@@ -330,9 +337,15 @@ function parseShopeePickingPage(pageText: string): ParsedMarketplaceRow[] {
     const bVarNameMatch = blockText.match(
       /\b([A-Za-z\s]+,(?:Allsize|All Size|S\/M|L\/XL|XXXL|XXL|XL|L|M|S))\b/i
     );
-    const bQtyMatch = blockText.match(
-      /(?:Allsize|All Size|S\/M|L\/XL|XXL|XL|L|M|S)\s+(\d{1,3})\b/i
-    );
+    // Wajib word boundary & hanya cari Qty di teks variasi/tabel produk (cegah "Batas Kirim 05-12-2026" terbaca "m 05" -> qty=5!)
+    const itemAnchor = bVarNameMatch?.[0] || validVarCode || '';
+    const anchorPos = itemAnchor ? blockText.indexOf(itemAnchor) : -1;
+    const qtySearchScope = anchorPos >= 0 ? blockText.slice(anchorPos, anchorPos + 160) : '';
+    const bQtyMatch =
+      qtySearchScope.match(
+        /(?:^|[\s,])(?:Allsize|All Size|S\/M|L\/XL|XXXL|XXL|XL|L|M|S)\s+(\d{1,2})(?!\s*[-/]\d)\b/i
+      ) ||
+      blockText.match(/(?:Qty|Jumlah)\s*[:：]?\s*(\d{1,2})\b/i);
     const bSku = (validVarCode || bVarNameMatch?.[1] || 'UNKNOWN')
       .replace(/\uFFFD/g, '-')
       .trim()

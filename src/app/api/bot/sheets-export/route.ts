@@ -4,6 +4,8 @@ import { getSessionUser } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 
+export const maxDuration = 60;
+
 export async function GET(req: NextRequest) {
   // Izinkan akses via Owner session (dari Dashboard) ATAU x-api-key (dari Google Apps Script / Bot)
   const sessionUser = await getSessionUser();
@@ -22,21 +24,8 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const variants: Record<string, unknown>[] = [];
-  for (let from = 0; ; from += 1000) {
-    const { data } = await supabase
-      .from('product_variants')
-      .select(
-        'sku, color, size, hpp, packing_cost, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, min_stock_alert, products(name, category)'
-      )
-      .order('sku', { ascending: true })
-      .range(from, from + 999);
-    if (!data || data.length === 0) break;
-    variants.push(...(data as Record<string, unknown>[]));
-    if (data.length < 1000) break;
-  }
-
   const [
+    variantsRes,
     ordRes,
     shpRes,
     retRes,
@@ -46,6 +35,18 @@ export async function GET(req: NextRequest) {
     lrRes,
     invRes,
   ] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('product_variants')
+          .select(
+            'id, sku, color, size, hpp, packing_cost, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, min_stock_alert, products(name, category)'
+          )
+          .order('sku', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
         supabase
@@ -71,30 +72,50 @@ export async function GET(req: NextRequest) {
           .range(from, to),
       { pageSize: 1000, maxRows: 10000 }
     ),
-    supabase
-      .from('returns')
-      .select(
-        'created_at, return_no, order_no, channel, return_tracking_no, original_tracking_no, courier, sku, qty, arrival_status, arrived_at, status, refund_amount, reason'
-      )
-      .order('created_at', { ascending: false })
-      .limit(1000),
-    supabase
-      .from('ad_spends')
-      .select('ad_date, platform, campaign_name, spend_amount, notes')
-      .order('ad_date', { ascending: false })
-      .limit(1000),
-    supabase
-      .from('hosts_affiliates')
-      .select(
-        'session_date, name, handle, role, session_hours, base_fee, sales_generated, commission_rate, commission_amount, status'
-      )
-      .order('session_date', { ascending: false })
-      .limit(1000),
-    supabase
-      .from('cashflow')
-      .select('flow_date, flow_type, category, channel, amount, description')
-      .order('flow_date', { ascending: false })
-      .limit(1000),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('returns')
+          .select(
+            'id, created_at, return_no, order_no, channel, return_tracking_no, original_tracking_no, courier, sku, qty, arrival_status, arrived_at, status, refund_amount, reason'
+          )
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('ad_spends')
+          .select('id, ad_date, platform, campaign_name, spend_amount, notes')
+          .order('ad_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('hosts_affiliates')
+          .select(
+            'id, session_date, name, handle, role, session_hours, base_fee, sales_generated, commission_rate, commission_amount, status'
+          )
+          .order('session_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('cashflow')
+          .select('id, flow_date, flow_type, category, channel, amount, description')
+          .order('flow_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
     supabase
       .from('v_monthly_income_statement')
       .select('*')
@@ -102,12 +123,36 @@ export async function GET(req: NextRequest) {
     supabase.from('v_inventory_valuation').select('*').maybeSingle(),
   ]);
 
-  const orders = ordRes.data ?? [];
-  const shipments = shpRes.data ?? [];
-  const returns = retRes.data ?? [];
-  const ads = adsRes.data ?? [];
-  const hosts = hostRes.data ?? [];
-  const cashflow = cfRes.data ?? [];
+  // JANGAN kembalikan sheet kosong jika ada query gagal (mencegah Google Sheet backup tertimpa kosong!)
+  const queryErrors = [
+    variantsRes.error && `product_variants: ${variantsRes.error.message}`,
+    ordRes.error && `orders: ${ordRes.error.message}`,
+    shpRes.error && `shipments: ${shpRes.error.message}`,
+    retRes.error && `returns: ${retRes.error.message}`,
+    adsRes.error && `ad_spends: ${adsRes.error.message}`,
+    hostRes.error && `hosts_affiliates: ${hostRes.error.message}`,
+    cfRes.error && `cashflow: ${cfRes.error.message}`,
+    lrRes.error && `v_monthly_income_statement: ${lrRes.error.message}`,
+    invRes.error && `v_inventory_valuation: ${invRes.error.message}`,
+  ].filter(Boolean);
+
+  if (queryErrors.length > 0) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Gagal mengekspor data lengkap dari database (${queryErrors.join('; ')}). Sync dibatalkan agar backup tidak tertimpa data kosong.`,
+      },
+      { status: 500 }
+    );
+  }
+
+  const variants = variantsRes.data;
+  const orders = ordRes.data;
+  const shipments = shpRes.data;
+  const returns = retRes.data;
+  const ads = adsRes.data;
+  const hosts = hostRes.data;
+  const cashflow = cfRes.data;
   const labaRugi = lrRes.data ?? [];
   const inv = invRes.data ?? {
     total_inventory_value: 0,
@@ -121,7 +166,7 @@ export async function GET(req: NextRequest) {
     .slice(0, 19);
 
   const pendingReturns = returns.filter(
-    (r: { status: string }) => r.status === 'pending'
+    (r) => String(r.status || '') === 'pending'
   ).length;
 
   return NextResponse.json({

@@ -3,8 +3,14 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { loadCatalogMatcher } from '@/lib/sku-matcher';
-import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
+import {
+  canonicalizeTrackingForCourier,
+  expandSicepatTrackingVariants,
+} from '@/lib/tracking-utils';
 import { Channel } from '@/lib/types';
+
+export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 export interface ImportedOrderRow {
   order_no: string;
@@ -467,6 +473,7 @@ export async function POST(req: NextRequest) {
         : 'pending_scan';
 
     // Jika sudah ada baris pending_scan (termasuk beda awalan "00" SiCepat), update by ID agar tidak bikin baris duplikat!
+    const canonicalTracking = canonicalizeTrackingForCourier(params.trackingNo);
     if (existingShp) {
       await supabase
         .from('shipments')
@@ -483,32 +490,99 @@ export async function POST(req: NextRequest) {
             : {}),
         })
         .eq('id', existingShp.id);
+      const updatedEntry = {
+        ...existingShp,
+        order_no: params.orderNo,
+        delivery_status: shipmentStatus,
+        item_summary: params.itemSummary || existingShp.item_summary,
+        order_note: params.orderNote || existingShp.order_note,
+      };
+      for (const vk of getTrackingVariants(existingShp.tracking_no)) {
+        existingShipmentByTracking.set(vk, updatedEntry);
+      }
       return;
     }
 
-    await supabase.from('shipments').upsert(
-      {
-        tracking_no: params.trackingNo,
-        order_no: params.orderNo,
-        channel: params.channel,
-        store_name: params.storeName,
-        courier: params.courier || 'Lainnya',
-        scanned_by: params.isFromPdfLabel
-          ? 'pdf-upload (menunggu scan)'
-          : 'pesanan-upload (menunggu scan)',
-        delivery_status: shipmentStatus,
-        item_summary: params.itemSummary || null,
-        order_note: params.orderNote || null,
-        ...(params.isCancelled
-          ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan (Upload Pesanan)' }
-          : {}),
-      },
-      { onConflict: 'tracking_no' }
-    );
+    const { data: upsertedShp } = await supabase
+      .from('shipments')
+      .upsert(
+        {
+          tracking_no: canonicalTracking,
+          order_no: params.orderNo,
+          channel: params.channel,
+          store_name: params.storeName,
+          courier: params.courier || 'Lainnya',
+          scanned_by: params.isFromPdfLabel
+            ? 'pdf-upload (menunggu scan)'
+            : 'pesanan-upload (menunggu scan)',
+          delivery_status: shipmentStatus,
+          item_summary: params.itemSummary || null,
+          order_note: params.orderNote || null,
+          ...(params.isCancelled
+            ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan (Upload Pesanan)' }
+            : {}),
+        },
+        { onConflict: 'tracking_no' }
+      )
+      .select('id')
+      .maybeSingle();
+
+    const newEntry = {
+      id: String(upsertedShp?.id || canonicalTracking),
+      tracking_no: canonicalTracking,
+      order_no: params.orderNo,
+      delivery_status: shipmentStatus,
+      scanned_by: params.isFromPdfLabel
+        ? 'pdf-upload (menunggu scan)'
+        : 'pesanan-upload (menunggu scan)',
+      item_summary: params.itemSummary || null,
+      order_note: params.orderNote || null,
+    };
+    for (const vk of getTrackingVariants(canonicalTracking)) {
+      existingShipmentByTracking.set(vk, newEntry);
+    }
     if (shipmentStatus === 'pending_scan') {
       shipmentsPendingScan += 1;
     }
   };
+
+  interface PreparedOrderBatch {
+    orderNo: string;
+    orderPayload: Record<string, unknown>;
+    itemPayloads: Array<{
+      variant_id: string | null;
+      sku: string;
+      product_name: string;
+      qty: number;
+      unit_price: number;
+      unit_hpp: number;
+      subtotal: number;
+    }>;
+    movementPayloads: Array<{
+      variant_id: string;
+      movement_type: 'out';
+      qty_change: number;
+      reference_type: 'excel_import';
+      reference_id: string;
+      notes: string;
+      created_by: string;
+    }>;
+    shipmentSync: {
+      trackingNo: string;
+      orderNo: string;
+      channel: Channel;
+      storeName: string;
+      courier: string;
+      isCancelled: boolean;
+      isReturned: boolean;
+      isFromPdfLabel: boolean;
+      itemSummary: string | null;
+      orderNote: string | null;
+    } | null;
+  }
+
+  const preparedOrders: PreparedOrderBatch[] = [];
+  const duplicateShipmentSyncs: Array<NonNullable<PreparedOrderBatch['shipmentSync']>> = [];
 
   for (const [orderNo, items] of grouped.entries()) {
     const first = items[0];
@@ -530,7 +604,7 @@ export async function POST(req: NextRequest) {
 
     if (existingSet.has(orderNo)) {
       ordersSkippedDuplicate += 1;
-      // Meski order sudah ada di DB, tetap cocokkan resi jika resi baru di-scan gudang atau belum terisi ID Pesanan/Nama Barang
+      // Tetap sinkronkan resi jika belum terisi ATAU jika pesanan baru berubah status jadi batal/retur!
       if (trackingNo) {
         const fallbackSummary = items
           .map((i) => {
@@ -540,8 +614,11 @@ export async function POST(req: NextRequest) {
           })
           .join('; ');
         const ex = existingShipmentByTracking.get(trackingNo);
-        if (!ex || !ex.order_no || !ex.item_summary) {
-          await syncShipmentFromOrder({
+        const needsStatusUpdate =
+          (isCancelled && ex?.delivery_status !== 'cancelled') ||
+          (isReturned && ex?.delivery_status !== 'returned' && ex?.delivery_status !== 'cancelled');
+        if (!ex || !ex.order_no || !ex.item_summary || needsStatusUpdate) {
+          duplicateShipmentSyncs.push({
             trackingNo,
             orderNo,
             channel: first.channel,
@@ -566,7 +643,7 @@ export async function POST(req: NextRequest) {
       : items.reduce((s, i) => s + Number(i.admin_fee || 0), 0);
     let netAmount = isCancelled
       ? 0
-      : items.reduce((s, i) => s + Number(i.net_amount || 0), 0);
+      : Math.max(0, items.reduce((s, i) => s + Number(i.net_amount || 0), 0));
 
     // Jika file Excel tidak menyertakan kolom biaya admin (0), hitung otomatis dari marketplace_fee_settings
     if (!isCancelled && adminFee === 0 && grossAmount > 0) {
@@ -579,32 +656,13 @@ export async function POST(req: NextRequest) {
     }
 
     let totalHpp = 0;
-    const itemPayloads: Array<{
-      variant_id: string | null;
-      sku: string;
-      product_name: string;
-      qty: number;
-      unit_price: number;
-      unit_hpp: number;
-      subtotal: number;
-    }> = [];
-
-    const movementPayloads: Array<{
-      variant_id: string;
-      movement_type: 'out';
-      qty_change: number;
-      reference_type: 'excel_import';
-      reference_id: string;
-      notes: string;
-      created_by: string;
-    }> = [];
-
+    const itemPayloads: PreparedOrderBatch['itemPayloads'] = [];
+    const movementPayloads: PreparedOrderBatch['movementPayloads'] = [];
     const opsPackingPerPcs = feeMap.get(first.channel)?.ops_packing_cost ?? 0;
 
     for (const item of items) {
       const skuUpper = String(item.sku || '').trim().toUpperCase();
       const qty = Math.max(1, Math.round(Number(item.qty || 1)));
-      // Prioritaskan variant_id eksplisit -> SKU-first multi-toko fuzzy matcher (tahan beda judul produk antar toko!)
       const matched =
         (item.variant_id ? catalogById.get(String(item.variant_id)) : undefined) ??
         matchCatalogItem({
@@ -665,9 +723,9 @@ export async function POST(req: NextRequest) {
       .map((p) => `${p.product_name} [${p.sku}] (x${p.qty})`)
       .join('; ');
 
-    const { data: insertedOrder, error: orderErr } = await supabase
-      .from('orders')
-      .insert({
+    preparedOrders.push({
+      orderNo,
+      orderPayload: {
         order_no: orderNo,
         channel: first.channel,
         store_name: resolvedStoreName,
@@ -679,43 +737,137 @@ export async function POST(req: NextRequest) {
         net_amount: netAmount,
         total_hpp: totalHpp,
         notes: combinedOrderNote || `Imported from ${first.channel.toUpperCase()} Excel`,
-      })
-      .select('id')
-      .single();
+      },
+      itemPayloads,
+      movementPayloads,
+      shipmentSync: trackingNo
+        ? {
+            trackingNo,
+            orderNo,
+            channel: first.channel,
+            storeName: resolvedStoreName,
+            courier: first.courier || 'Lainnya',
+            isCancelled,
+            isReturned,
+            isFromPdfLabel,
+            itemSummary: itemSummaryText || null,
+            orderNote: combinedOrderNote || null,
+          }
+        : null,
+    });
+  }
 
-    if (orderErr || !insertedOrder) {
-      continue;
+  // BATCH INSERT ORDERS -> ORDER_ITEMS -> INVENTORY_MOVEMENTS (jauh lebih cepat & anti timeout Vercel!)
+  const insertedOrderIdByNo = new Map<string, string>();
+  for (let i = 0; i < preparedOrders.length; i += 150) {
+    const chunk = preparedOrders.slice(i, i + 150);
+    const { data: insertedRows, error: ordBatchErr } = await supabase
+      .from('orders')
+      .insert(chunk.map((c) => c.orderPayload))
+      .select('id, order_no');
+    if (ordBatchErr) {
+      return NextResponse.json(
+        { ok: false, error: `Gagal menyimpan pesanan ke database: ${ordBatchErr.message}` },
+        { status: 500 }
+      );
     }
-
-    ordersInserted += 1;
-
-    await supabase.from('order_items').insert(
-      itemPayloads.map((p) => ({
-        ...p,
-        order_id: insertedOrder.id,
-      }))
-    );
-
-    if (movementPayloads.length > 0) {
-      await supabase.from('inventory_movements').insert(movementPayloads);
-      stockDeductedItems += movementPayloads.length;
+    for (const row of (insertedRows ?? []) as Array<{ id: string; order_no: string }>) {
+      insertedOrderIdByNo.set(String(row.order_no), String(row.id));
     }
+  }
+  ordersInserted = insertedOrderIdByNo.size;
 
-    // Sinkronkan nomor resi 2 arah dengan scan gudang (tidak pernah menimpa bukti scan gudang!)
-    if (trackingNo) {
-      await syncShipmentFromOrder({
-        trackingNo,
-        orderNo,
-        channel: first.channel,
-        storeName: resolvedStoreName,
-        courier: first.courier || 'Lainnya',
-        isCancelled,
-        isReturned,
-        isFromPdfLabel,
-        itemSummary: itemSummaryText || null,
-        orderNote: combinedOrderNote || null,
+  const allOrderItemRows: Array<Record<string, unknown>> = [];
+  const allMovementRows: PreparedOrderBatch['movementPayloads'] = [];
+  const allNewShipmentSyncs: Array<NonNullable<PreparedOrderBatch['shipmentSync']>> = [];
+
+  for (const po of preparedOrders) {
+    const oid = insertedOrderIdByNo.get(po.orderNo);
+    if (!oid) continue;
+    for (const ip of po.itemPayloads) {
+      allOrderItemRows.push({ ...ip, order_id: oid });
+    }
+    for (const mp of po.movementPayloads) {
+      allMovementRows.push(mp);
+    }
+    if (po.shipmentSync) {
+      allNewShipmentSyncs.push(po.shipmentSync);
+    }
+  }
+
+  for (let i = 0; i < allOrderItemRows.length; i += 200) {
+    const { error: oiErr } = await supabase
+      .from('order_items')
+      .insert(allOrderItemRows.slice(i, i + 200));
+    if (oiErr) {
+      return NextResponse.json(
+        { ok: false, error: `Gagal menyimpan rincian item pesanan: ${oiErr.message}` },
+        { status: 500 }
+      );
+    }
+  }
+
+  for (let i = 0; i < allMovementRows.length; i += 200) {
+    const chunk = allMovementRows.slice(i, i + 200);
+    const { error: mvErr } = await supabase.from('inventory_movements').insert(chunk);
+    if (mvErr) {
+      return NextResponse.json(
+        { ok: false, error: `Gagal memotong stok gudang: ${mvErr.message}` },
+        { status: 500 }
+      );
+    }
+    stockDeductedItems += chunk.length;
+  }
+
+  // Sinkronisasi resi: batch-upsert untuk resi baru, paralel terkendali untuk update resi eksisting
+  const combinedSyncs = [...allNewShipmentSyncs, ...duplicateShipmentSyncs];
+  const freshShipmentsToUpsert: Array<Record<string, unknown>> = [];
+  const existingSyncsToRun: Array<NonNullable<PreparedOrderBatch['shipmentSync']>> = [];
+  const seenFreshTrackings = new Set<string>();
+
+  for (const s of combinedSyncs) {
+    const canon = canonicalizeTrackingForCourier(s.trackingNo);
+    const hasExisting = Boolean(existingShipmentByTracking.get(s.trackingNo) || existingShipmentByTracking.get(canon));
+    if (hasExisting || seenFreshTrackings.has(canon)) {
+      existingSyncsToRun.push(s);
+    } else {
+      seenFreshTrackings.add(canon);
+      const st = s.isCancelled ? 'cancelled' : s.isReturned ? 'returned' : 'pending_scan';
+      freshShipmentsToUpsert.push({
+        tracking_no: canon,
+        order_no: s.orderNo,
+        channel: s.channel,
+        store_name: s.storeName,
+        courier: s.courier || 'Lainnya',
+        scanned_by: s.isFromPdfLabel
+          ? 'pdf-upload (menunggu scan)'
+          : 'pesanan-upload (menunggu scan)',
+        delivery_status: st,
+        item_summary: s.itemSummary || null,
+        order_note: s.orderNote || null,
+        ...(s.isCancelled
+          ? { is_pinned: true, issue_tag: 'Pesanan Dibatalkan (Upload Pesanan)' }
+          : {}),
       });
+      if (st === 'pending_scan') shipmentsPendingScan += 1;
     }
+  }
+
+  for (let i = 0; i < freshShipmentsToUpsert.length; i += 200) {
+    const chunk = freshShipmentsToUpsert.slice(i, i + 200);
+    const { error: shpUpErr } = await supabase
+      .from('shipments')
+      .upsert(chunk, { onConflict: 'tracking_no' });
+    if (shpUpErr) {
+      return NextResponse.json(
+        { ok: false, error: `Pesanan tersimpan, namun sinkronisasi resi gagal: ${shpUpErr.message}` },
+        { status: 500 }
+      );
+    }
+  }
+
+  for (const s of existingSyncsToRun) {
+    await syncShipmentFromOrder(s);
   }
 
   await logActivity(auth.user, {

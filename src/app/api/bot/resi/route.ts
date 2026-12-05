@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyBotApiKey } from '@/lib/bot-auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { DEMO_RETURNS, DEMO_SHIPMENTS } from '@/lib/demo-data';
+import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
 
 export async function GET(req: NextRequest) {
   const authError = verifyBotApiKey(req);
@@ -16,7 +17,13 @@ export async function GET(req: NextRequest) {
   }
 
   const supabase = getSupabaseAdmin();
-  const safeQ = q.replace(/[%_]/g, '');
+  const safeQ = q.replace(/[%_,()\\]/g, '').trim();
+  if (!safeQ) {
+    return NextResponse.json(
+      { ok: false, error: 'Kata kunci pencarian resi/order tidak valid.' },
+      { status: 400 }
+    );
+  }
 
   if (!supabase) {
     const keyword = safeQ.toLowerCase();
@@ -58,23 +65,39 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  const variants = Array.from(
+    new Set([safeQ, ...expandSicepatTrackingVariants(safeQ).map((v) => v.replace(/[%_,()\\]/g, '').trim()).filter(Boolean)])
+  );
+  const shipOrFilter = variants
+    .flatMap((v) => [`tracking_no.ilike.%${v}%`, `order_no.ilike.%${v}%`])
+    .join(',');
+  const retOrFilter = variants
+    .flatMap((v) => [
+      `return_tracking_no.ilike.%${v}%`,
+      `original_tracking_no.ilike.%${v}%`,
+      `order_no.ilike.%${v}%`,
+      `return_no.ilike.%${v}%`,
+    ])
+    .join(',');
+
   const [shipRes, retRes] = await Promise.all([
     supabase
       .from('shipments')
       .select('*')
-      .or(`tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%`)
+      .or(shipOrFilter)
       .limit(10),
     supabase
       .from('returns')
       .select('*')
-      .or(
-        `return_tracking_no.ilike.%${safeQ}%,original_tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%,return_no.ilike.%${safeQ}%`
-      )
+      .or(retOrFilter)
       .limit(10),
   ]);
 
   if (shipRes.error) {
     return NextResponse.json({ ok: false, error: shipRes.error.message }, { status: 500 });
+  }
+  if (retRes.error) {
+    return NextResponse.json({ ok: false, error: retRes.error.message }, { status: 500 });
   }
 
   const shipments = shipRes.data ?? [];

@@ -4,7 +4,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'rekonsiliasi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const sp = req.nextUrl.searchParams;
@@ -249,7 +249,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'rekonsiliasi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

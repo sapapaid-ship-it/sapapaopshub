@@ -12,13 +12,23 @@ export async function GET(req: NextRequest) {
   }
 
   const status = req.nextUrl.searchParams.get('status') || 'pending_agent';
+  const includeImage = req.nextUrl.searchParams.get('include_image') !== '0';
+  const requestedLimit = Number(req.nextUrl.searchParams.get('limit') || 0);
+  // Batasi maksimal 5 baris saat menyertakan base64 file_data_url agar tidak melewati limit 4.5 MB Vercel
+  const safeLimit = includeImage
+    ? Math.min(5, Math.max(1, requestedLimit || 5))
+    : Math.min(50, Math.max(1, requestedLimit || 20));
+
+  const selectCols = includeImage
+    ? '*'
+    : 'id, doc_type, file_name, notes, ai_status, ai_extracted_json, uploaded_by, created_at';
 
   const { data, error } = await supabase
     .from('document_uploads')
-    .select('*')
+    .select(selectCols)
     .eq('ai_status', status)
     .order('created_at', { ascending: true })
-    .limit(20);
+    .limit(safeLimit);
 
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
@@ -55,10 +65,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: true, is_demo: true });
   }
 
+  const allowedStatuses = new Set(['processed', 'failed', 'pending_agent']);
+  const nextStatus = body.ai_status || 'processed';
+  if (!allowedStatuses.has(nextStatus)) {
+    return NextResponse.json(
+      { ok: false, error: 'ai_status tidak valid (harus processed, failed, atau pending_agent).' },
+      { status: 400 }
+    );
+  }
+
   const { error } = await supabase
     .from('document_uploads')
     .update({
-      ai_status: body.ai_status || 'processed',
+      ai_status: nextStatus,
       ai_extracted_json: body.ai_extracted_json ?? null,
     })
     .eq('id', body.id);

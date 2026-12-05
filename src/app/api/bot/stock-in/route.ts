@@ -41,11 +41,12 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const escapedSku = sku.replace(/[%_\\]/g, '\\$&');
   const { data: variant, error: findErr } = await supabase
     .from('product_variants')
     .select('id, sku, color, size, stock_qty, products(name)')
-    .ilike('sku', sku)
-    .single();
+    .ilike('sku', escapedSku)
+    .maybeSingle();
 
   if (findErr || !variant) {
     return NextResponse.json(

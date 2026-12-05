@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { requirePermission } from '@/lib/auth';
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'users');
+  const auth = await requirePermission('users');
   if (auth.errorResponse) return auth.errorResponse;
 
   const { searchParams } = new URL(req.url);

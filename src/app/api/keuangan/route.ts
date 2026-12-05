@@ -19,7 +19,7 @@ function getPrevMonthStr(ym: string): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'keuangan');
+  const auth = await requireRole(['owner', 'admin_keuangan'], 'keuangan');
   if (auth.errorResponse) return auth.errorResponse;
 
   const monthParam =
@@ -332,7 +332,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'keuangan');
+  const auth = await requireRole(['owner', 'admin_keuangan'], 'keuangan');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -406,7 +406,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'keuangan');
+  const auth = await requireRole(['owner', 'admin_keuangan'], 'keuangan');
   if (auth.errorResponse) return auth.errorResponse;
 
   const id = req.nextUrl.searchParams.get('id');

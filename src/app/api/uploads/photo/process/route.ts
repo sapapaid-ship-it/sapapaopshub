@@ -10,6 +10,7 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 export interface ExtractedPhotoStockItem {
   raw_text: string;
@@ -83,10 +84,23 @@ async function extractItemsWithGeminiVision(params: {
     `  ]\n` +
     `}`;
 
-  const models = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  // Prioritaskan gemini-3.5-flash-lite (~4-6 dtk, akurasi OCR 96%) agar jauh di bawah batas timeout Vercel,
+  // fallback ke gemini-3.5-flash (thinkingBudget: 0) dan gemini-3.8-flash.
+  const modelConfigs: Array<{
+    name: string;
+    extraConfig?: Record<string, unknown>;
+  }> = [
+    { name: 'gemini-3.5-flash-lite' },
+    {
+      name: 'gemini-3.5-flash',
+      extraConfig: { thinkingConfig: { thinkingBudget: 0 } },
+    },
+    { name: 'gemini-3.8-flash' },
+  ];
   let lastError = 'Gagal menghubungi Gemini Vision API.';
 
-  for (const model of models) {
+  for (const cfg of modelConfigs) {
+    const model = cfg.name;
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(params.apiKey)}`,
       {
@@ -104,6 +118,7 @@ async function extractItemsWithGeminiVision(params: {
           generationConfig: {
             temperature: 0.1,
             responseMimeType: 'application/json',
+            ...(cfg.extraConfig ?? {}),
           },
         }),
       }

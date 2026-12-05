@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 
+export const maxDuration = 60;
+
 export async function GET() {
-  const auth = await requireRole(['owner'], 'produk');
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -126,7 +129,7 @@ interface VariantInput {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'produk');
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -159,10 +162,11 @@ export async function POST(req: NextRequest) {
   }
 
   let productId: string | null = null;
+  const escapedProductName = productName.replace(/[%_\\]/g, '\\$&');
   const { data: existingProd } = await supabase
     .from('products')
     .select('id')
-    .ilike('name', productName)
+    .ilike('name', escapedProductName)
     .maybeSingle();
 
   if (existingProd) {
@@ -219,17 +223,26 @@ export async function POST(req: NextRequest) {
     }
 
     createdCount += 1;
-    const initStock = Math.max(0, Number(v.initial_stock || 0));
+    const rawInitStock = Number(v.initial_stock || 0);
+    const initStock = Number.isFinite(rawInitStock)
+      ? Math.max(0, Math.round(rawInitStock))
+      : 0;
     if (initStock > 0) {
-      await supabase.from('inventory_movements').insert({
+      const { error: mvErr } = await supabase.from('inventory_movements').insert({
         variant_id: newVar.id,
         movement_type: 'in',
         qty_change: initStock,
         reference_type: 'manual',
         reference_id: 'INITIAL-STOCK',
         notes: 'Stok awal dari Master Produk',
-        created_by: 'dashboard',
+        created_by: auth.user.full_name || auth.user.username || 'dashboard',
       });
+      if (mvErr) {
+        return NextResponse.json(
+          { ok: false, error: `SKU ${sku} tersimpan, namun gagal catat stok awal: ${mvErr.message}` },
+          { status: 500 }
+        );
+      }
     }
   }
 
@@ -254,7 +267,7 @@ interface BulkRowUpdate {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner'], 'produk');
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: Partial<VariantInput> & {
@@ -424,23 +437,29 @@ export async function PATCH(req: NextRequest) {
       });
     }
 
-    // Jika ada baris yang hanya mengirim SKU (misal dari import Excel), resolve SKU -> variant_id + product_id
-    const skusToResolve = Array.from(
-      new Set(
-        rows
-          .filter((r) => !r.variant_id && r.sku)
-          .map((r) => String(r.sku).trim().toUpperCase())
-      )
-    );
+    // Jika ada baris yang hanya mengirim SKU (misal dari import Excel), resolve SKU -> variant_id + product_id secara case-insensitive
+    const hasSkusToResolve = rows.some((r) => !r.variant_id && r.sku);
     const skuMap = new Map<string, { id: string; product_id: string }>();
-    for (let i = 0; i < skusToResolve.length; i += 200) {
-      const chunk = skusToResolve.slice(i, i + 200);
-      const { data: found } = await supabase
-        .from('product_variants')
-        .select('id, sku, product_id')
-        .in('sku', chunk);
-      for (const f of found ?? []) {
-        skuMap.set(String(f.sku).toUpperCase(), {
+    if (hasSkusToResolve) {
+      const allVarsRes = await fetchAllRows<{
+        id: string;
+        sku: string;
+        product_id: string;
+      }>((from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, sku, product_id')
+          .order('id', { ascending: true })
+          .range(from, to)
+      );
+      if (allVarsRes.error) {
+        return NextResponse.json(
+          { ok: false, error: allVarsRes.error.message },
+          { status: 500 }
+        );
+      }
+      for (const f of allVarsRes.data) {
+        skuMap.set(String(f.sku).trim().toUpperCase(), {
           id: String(f.id),
           product_id: String(f.product_id),
         });

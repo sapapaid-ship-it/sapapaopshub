@@ -63,9 +63,9 @@ export async function GET(req: NextRequest) {
     .eq('products.is_active', true)
     .limit(25);
 
-  if (q) {
-    // Filter by SKU, color, or size directly; product name filtered in JS if needed or via or()
-    const safeQ = q.replace(/[%_]/g, '');
+  const safeQ = q.replace(/[%_,()\\]/g, '').trim();
+  if (safeQ) {
+    // Filter by SKU, color, or size directly; product name filtered via fallback query if needed
     query = query.or(
       `sku.ilike.%${safeQ}%,color.ilike.%${safeQ}%,size.ilike.%${safeQ}%`
     );
@@ -96,8 +96,7 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  if (q && rows.length === 0) {
-    const safeQ = q.replace(/[%_]/g, '');
+  if (safeQ && rows.length === 0) {
     const byProductRes = await supabase
       .from('product_variants')
       .select(
@@ -123,7 +122,13 @@ export async function GET(req: NextRequest) {
       .eq('products.is_active', true)
       .limit(25);
 
-    if (!byProductRes.error && byProductRes.data) {
+    if (byProductRes.error) {
+      return NextResponse.json(
+        { ok: false, error: byProductRes.error.message },
+        { status: 500 }
+      );
+    }
+    if (byProductRes.data) {
       rows = byProductRes.data.map((row: Record<string, unknown>) => {
         const prod = row.products as { name: string; category: string } | null;
         return {

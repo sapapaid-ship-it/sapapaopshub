@@ -16,6 +16,8 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 import { ArrivalStatus, ReturnStatus } from '@/lib/types';
 
+export const maxDuration = 60;
+
 async function resolveBinderbyteApiKey(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
 ): Promise<string> {

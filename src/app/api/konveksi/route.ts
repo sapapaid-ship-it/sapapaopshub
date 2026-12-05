@@ -16,7 +16,7 @@ interface KonveksiItemInput {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'konveksi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const sp = req.nextUrl.searchParams;
@@ -193,7 +193,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'konveksi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -428,7 +428,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'konveksi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

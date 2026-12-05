@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyBotApiKey } from '@/lib/bot-auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
   DEMO_DAILY_REPORT,
@@ -74,23 +75,33 @@ export async function GET(req: NextRequest) {
         .select('*')
         .eq('report_date', dateParam)
         .maybeSingle(),
-      supabase
-        .from('returns')
-        .select('marketplace_status')
-        .eq('arrival_status', 'belum_datang')
-        .limit(400),
+      fetchAllRows<{ id: string; marketplace_status?: string }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select('id, marketplace_status')
+            .eq('arrival_status', 'belum_datang')
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
       supabase
         .from('settlement_items')
         .select('id', { count: 'exact', head: true })
         .eq('needs_action', true)
         .in('action_status', ['open', 'investigating']),
-      supabase
-        .from('konveksi_purchases')
-        .select('remaining_amount')
-        .in('payment_status', ['unpaid', 'partial'])
-        .not('due_date', 'is', null)
-        .lte('due_date', dueLimitYmd)
-        .limit(50),
+      fetchAllRows<{ id: string; remaining_amount?: number }>(
+        (from, to) =>
+          supabase
+            .from('konveksi_purchases')
+            .select('id, remaining_amount')
+            .in('payment_status', ['unpaid', 'partial'])
+            .not('due_date', 'is', null)
+            .lte('due_date', dueLimitYmd)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000 }
+      ),
     ]);
 
     if (reportRes.error) {

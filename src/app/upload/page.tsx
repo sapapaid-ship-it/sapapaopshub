@@ -46,6 +46,8 @@ interface CatalogOption {
   stock_qty: number;
   shopee_price?: number;
   tiktok_price?: number;
+  lazada_price?: number;
+  reseller_price?: number;
   fix_price?: number;
 }
 
@@ -217,7 +219,11 @@ export default function UploadExcelPage() {
     const unitPrice =
       row.channel === 'tiktok'
         ? found.tiktok_price || found.fix_price || 0
-        : found.shopee_price || found.fix_price || 0;
+        : row.channel === 'lazada'
+          ? found.lazada_price || found.fix_price || 0
+          : row.channel === 'reseller'
+            ? found.reseller_price || found.fix_price || 0
+            : found.shopee_price || found.fix_price || 0;
     const recalcAmount =
       dataType !== 'barang_masuk' && row.gross_amount === 0 && unitPrice > 0
         ? unitPrice * row.qty
@@ -309,6 +315,8 @@ export default function UploadExcelPage() {
             confidence: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
             shopee_price?: number;
             tiktok_price?: number;
+            lazada_price?: number;
+            reseller_price?: number;
             candidates?: RowCandidate[];
           }
         >();
@@ -323,7 +331,7 @@ export default function UploadExcelPage() {
           if (!m) return r;
           const nextRow: PreviewUploadRow = {
             ...r,
-            variant_id: m.variant_id || r.variant_id,
+            variant_id: m.matched ? m.variant_id || r.variant_id : undefined,
             _match_status: m.confidence,
             _matched_sku: m.matched_sku,
             _candidates: m.candidates ?? [],
@@ -338,7 +346,11 @@ export default function UploadExcelPage() {
             const unitP =
               nextRow.channel === 'tiktok'
                 ? Number(m.tiktok_price || 0)
-                : Number(m.shopee_price || 0);
+                : nextRow.channel === 'lazada'
+                  ? Number(m.lazada_price || 0)
+                  : nextRow.channel === 'reseller'
+                    ? Number(m.reseller_price || 0)
+                    : Number(m.shopee_price || 0);
             if (unitP > 0) {
               nextRow.gross_amount = unitP * nextRow.qty;
               nextRow.net_amount = nextRow.gross_amount;
@@ -368,9 +380,19 @@ export default function UploadExcelPage() {
             playSuccessChime();
           }
         }
+      } else if (!json.ok) {
+        setResultMsg({
+          type: 'error',
+          text: json.error || 'Gagal mencocokkan SKU dengan Master Produk.',
+          detail: 'Klik "Cek Ulang Katalog" sebelum menyimpan.',
+        });
       }
     } catch {
-      // Abaikan error jaringan pengecekan preview — validasi ketat tetap jalan saat simpan
+      setResultMsg({
+        type: 'error',
+        text: 'Gagal menghubungi server pengecekan katalog SKU.',
+        detail: 'Periksa koneksi lalu klik "Cek Ulang Katalog" sebelum menyimpan.',
+      });
     } finally {
       setCheckingCatalog(false);
     }
@@ -442,9 +464,7 @@ export default function UploadExcelPage() {
             })
           );
           setRows(pdfRows);
-          if (!storeName && pdfRows[0]?.store_name) {
-            setStoreName(pdfRows[0].store_name);
-          }
+          // Jangan kunci storeName dari halaman 1 PDF agar PDF multi-toko & upload berikutnya tetap menjaga nama toko masing-masing halaman!
           if (pdfRows.length === 0) {
             setResultMsg({
               type: 'error',
@@ -692,6 +712,10 @@ export default function UploadExcelPage() {
             Number(json.unmatched_count || list.length),
             list.length
           );
+          // Jika opsi koreksi inline belum termuat (misal check-skus sempat gagal jaringan), muat ulang agar form koreksi langsung tampil
+          if (uploadCatalogOptions.length === 0 && rows.length > 0) {
+            verifyRowsAgainstCatalog(rows, { dataTypeOverride: dataType });
+          }
         }
         setResultMsg({
           type: 'error',

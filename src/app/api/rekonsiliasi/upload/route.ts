@@ -9,6 +9,7 @@ import {
 } from '@/lib/settlement-parser';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const out: T[][] = [];
@@ -46,7 +47,7 @@ function mapCategoryToSettlementStatus(cat: SettlementCategory): string {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'rekonsiliasi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let formData: FormData;

@@ -6,6 +6,7 @@ import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 
 export const runtime = 'nodejs';
+export const maxDuration = 60;
 
 interface ParsedKonveksiItem {
   variant_id: string | null;
@@ -165,7 +166,7 @@ function normalizeMatch(s: string): string {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'konveksi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let formData: FormData;

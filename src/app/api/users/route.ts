@@ -99,6 +99,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  if (role === 'owner' && auth.user.role !== 'owner') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Hanya Owner yang dapat membuat akun Owner.' },
+      { status: 403 }
+    );
+  }
+
   const roles = await getAllRoles();
   if (!roles.some((r) => r.slug === role)) {
     return NextResponse.json(
@@ -178,12 +185,44 @@ export async function PATCH(req: NextRequest) {
     });
   }
 
+  const { data: targetUser, error: findErr } = await supabase
+    .from('app_users')
+    .select('id, username, role, is_active')
+    .eq('id', body.id)
+    .maybeSingle();
+
+  if (findErr) {
+    return NextResponse.json({ ok: false, error: findErr.message }, { status: 500 });
+  }
+  if (!targetUser) {
+    return NextResponse.json({ ok: false, error: 'Akun user tidak ditemukan.' }, { status: 404 });
+  }
+
+  if (targetUser.role === 'owner' && auth.user.role !== 'owner') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Hanya Owner yang dapat mengubah akun Owner.' },
+      { status: 403 }
+    );
+  }
+
   const updates: Record<string, unknown> = {};
   if (body.full_name && body.full_name.trim()) {
     updates.full_name = body.full_name.trim();
   }
   if (body.role) {
     const cleanRole = String(body.role).trim().toLowerCase();
+    if (cleanRole === 'owner' && auth.user.role !== 'owner') {
+      return NextResponse.json(
+        { ok: false, error: 'Forbidden: Hanya Owner yang dapat menetapkan role Owner.' },
+        { status: 403 }
+      );
+    }
+    if (Number(body.id) === auth.user.id && cleanRole !== targetUser.role) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak dapat mengubah role akun Anda sendiri.' },
+        { status: 400 }
+      );
+    }
     const roles = await getAllRoles();
     if (!roles.some((r) => r.slug === cleanRole)) {
       return NextResponse.json(
@@ -193,9 +232,52 @@ export async function PATCH(req: NextRequest) {
     }
     updates.role = cleanRole;
   }
-  if (body.is_active !== undefined) updates.is_active = body.is_active;
-  if (body.new_password && body.new_password.length >= 4) {
+  if (body.is_active !== undefined) {
+    if (Number(body.id) === auth.user.id && body.is_active === false) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak dapat menonaktifkan akun yang sedang login.' },
+        { status: 400 }
+      );
+    }
+    updates.is_active = body.is_active;
+  }
+  if (body.new_password !== undefined && body.new_password !== '') {
+    if (body.new_password.length < 4) {
+      return NextResponse.json(
+        { ok: false, error: 'Password baru minimal 4 karakter.' },
+        { status: 400 }
+      );
+    }
     updates.password_hash = hashPassword(body.new_password);
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Tidak ada perubahan data yang dikirim.' },
+      { status: 400 }
+    );
+  }
+
+  // Cegah menonaktifkan atau menurunkan role Owner aktif terakhir
+  const losingOwnerRole =
+    targetUser.role === 'owner' &&
+    targetUser.is_active &&
+    ((updates.role && updates.role !== 'owner') || updates.is_active === false);
+  if (losingOwnerRole) {
+    const { count: activeOwnerCount } = await supabase
+      .from('app_users')
+      .select('id', { count: 'exact', head: true })
+      .eq('role', 'owner')
+      .eq('is_active', true);
+    if ((activeOwnerCount ?? 0) <= 1) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Tidak dapat mengubah/menonaktifkan Owner aktif terakhir di sistem.',
+        },
+        { status: 400 }
+      );
+    }
   }
 
   const { error } = await supabase
@@ -242,6 +324,38 @@ export async function DELETE(req: NextRequest) {
 
   const supabase = getSupabaseAdmin();
   if (!supabase) return NextResponse.json({ ok: true, is_demo: true });
+
+  const { data: targetUser, error: findErr } = await supabase
+    .from('app_users')
+    .select('id, username, role, is_active')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (findErr) {
+    return NextResponse.json({ ok: false, error: findErr.message }, { status: 500 });
+  }
+  if (!targetUser) {
+    return NextResponse.json({ ok: false, error: 'Akun user tidak ditemukan.' }, { status: 404 });
+  }
+  if (targetUser.role === 'owner' && auth.user.role !== 'owner') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Hanya Owner yang dapat menghapus akun Owner.' },
+      { status: 403 }
+    );
+  }
+  if (targetUser.role === 'owner' && targetUser.is_active) {
+    const { count: activeOwnerCount } = await supabase
+      .from('app_users')
+      .select('id', { count: 'exact', head: true })
+      .eq('role', 'owner')
+      .eq('is_active', true);
+    if ((activeOwnerCount ?? 0) <= 1) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak dapat menghapus Owner aktif terakhir di sistem.' },
+        { status: 400 }
+      );
+    }
+  }
 
   const { error } = await supabase.from('app_users').delete().eq('id', id);
   if (error) {

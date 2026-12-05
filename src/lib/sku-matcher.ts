@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from './supabase';
 import { fetchAllRows } from './supabase-paginate';
+import { parseIdIntQty } from './number-parser';
 
 export interface CatalogVariantEntry {
   id: string;
@@ -225,7 +226,16 @@ export function extractTrailingColor(raw: string): string {
   }
 
   const words = clean.split(/\s+/).filter(Boolean);
-  if (words.length <= 2) return clean;
+  if (words.length === 1) return clean;
+  if (words.length === 2) {
+    const firstClean = words[0].toLowerCase().replace(/[^a-z]/g, '');
+    const secondClean = words[1].toLowerCase().replace(/[^a-z]/g, '');
+    // Jika pola "<Model> <Warna>" (mis. "Barton Dusty", "1986 Marun", "Fun Hitam"), ambil HANYA kata warna di ujung!
+    if (KNOWN_COLOR_WORDS.has(secondClean) && !KNOWN_COLOR_WORDS.has(firstClean)) {
+      return words[1];
+    }
+    return clean;
+  }
 
   // Cek 2 kata terakhir jika sama-sama kata warna (mis. "Hitam Bw" -> ambil warna terakhir "Bw", kecuali multi-word color)
   const lastWord = words[words.length - 1];
@@ -291,11 +301,11 @@ export function normalizeSizeToken(s: string): string {
   const clean = String(s || '')
     .toUpperCase()
     .replace(/\s+/g, '')
-    .replace(/ALLSIZE|ALL|FREE|FREESIZE|ONESIZE/g, 'ALLSIZE')
-    .replace(/S-M|S\\M/g, 'S/M')
-    .replace(/L-XL|L\\XL|L1XL|LIXL/g, 'L/XL')
-    .replace(/M-L/g, 'M/L')
-    .replace(/XL-XXL/g, 'XL/XXL')
+    .replace(/^(ALLSIZE|ALL|FREESIZE|FREE|ONESIZE)$/, 'ALLSIZE')
+    .replace(/^S[-\\]M$/, 'S/M')
+    .replace(/^(L[-\\]XL|L1XL|LIXL)$/, 'L/XL')
+    .replace(/^M[-\\]L$/, 'M/L')
+    .replace(/^XL[-\\]XXL$/, 'XL/XXL')
     .trim();
   return clean;
 }
@@ -364,13 +374,16 @@ function sizeMatchScore(querySize: string, variantSize: string): number {
 export async function loadCatalogMatcher(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
 ) {
-  const { data } = await fetchAllRows<Record<string, unknown>>((from, to) =>
+  const { data, error } = await fetchAllRows<Record<string, unknown>>((from, to) =>
     supabase
       .from('product_variants')
       .select('id, product_id, sku, color, size, hpp, packing_cost, stock_qty, products(name)')
       .order('id', { ascending: true })
       .range(from, to)
   );
+  if (error) {
+    throw new Error(`Gagal memuat katalog Master Produk dari database: ${error.message}`);
+  }
 
   const variants: CatalogVariantEntry[] = data.map((v) => {
     const prod = v.products as { name?: string } | null;
@@ -706,20 +719,18 @@ export function evaluateQtyExpression(raw: unknown): number {
   }
   const str = String(raw ?? '').trim();
   if (!str) return 0;
-  // Cek pola penjumlahan seperti "1+1+8+34" atau "11 + 47 + 120"
-  if (/^\d+(?:\s*\+\s*\d+)+$/.test(str)) {
-    return str
-      .split('+')
-      .reduce((sum, part) => sum + Math.max(0, parseInt(part.trim(), 10) || 0), 0);
+  // Tangani satuan lusin ("2 lusin" / "1,5 lsn" -> 24 / 18 pcs) dan kodi ("1 kodi" -> 20 pcs)
+  const lusinMatch = str.match(/^(\d+(?:[.,]\d+)?)\s*(?:lusin|lsn)\b/i);
+  if (lusinMatch) {
+    const val = Number(lusinMatch[1].replace(',', '.'));
+    return Number.isFinite(val) ? Math.max(0, Math.round(val * 12)) : 0;
   }
-  const cleaned = str.replace(/pcs|buah|potong|lusin/gi, '').trim();
-  if (/^\d+(?:\s*\+\s*\d+)+$/.test(cleaned)) {
-    return cleaned
-      .split('+')
-      .reduce((sum, part) => sum + Math.max(0, parseInt(part.trim(), 10) || 0), 0);
+  const kodiMatch = str.match(/^(\d+(?:[.,]\d+)?)\s*kodi\b/i);
+  if (kodiMatch) {
+    const val = Number(kodiMatch[1].replace(',', '.'));
+    return Number.isFinite(val) ? Math.max(0, Math.round(val * 20)) : 0;
   }
-  const num = parseFloat(cleaned.replace(/[^0-9.]/g, ''));
-  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+  return parseIdIntQty(str);
 }
 
 /**
@@ -767,8 +778,10 @@ export function parseFreeTextStockLines(text: string): ParsedStockLine[] {
       }
     }
 
-    // Ambil angka / penjumlahan qty di akhir baris: "... 1 + 1 + 8 + 34" atau "... 16" atau "... x20"
-    const qtyMatch = rawLine.match(/(?:[x×=:]\s*)?(\d+(?:\s*\+\s*\d+)*)\s*(?:pcs)?\s*$/i);
+    // Ambil angka / penjumlahan qty / satuan lusin/kodi di akhir baris: "... 1 + 1 + 8 + 34", "... 16 pcs", "... 2 lusin"
+    const qtyMatch = rawLine.match(
+      /(?:[x×=:]\s*)?(\d+(?:[.,]\d+)?(?:\s*\+\s*\d+)*\s*(?:lusin|lsn|kodi|pcs|buah|potong)?)\s*$/i
+    );
     if (!qtyMatch) continue;
     const qty = evaluateQtyExpression(qtyMatch[1]);
     if (qty <= 0) continue;

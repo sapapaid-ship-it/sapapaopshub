@@ -79,6 +79,7 @@ export async function POST(req: NextRequest) {
     unit_hpp: number;
     subtotal: number;
   }> = [];
+  const requestedQtyByVariant = new Map<string, { sku: string; stock_qty: number; total_qty: number }>();
 
   for (const item of items) {
     const sku = (item.sku || '').trim().toUpperCase();
@@ -90,12 +91,22 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    if (
+      item.unit_price !== undefined &&
+      (!Number.isFinite(Number(item.unit_price)) || Number(item.unit_price) < 0)
+    ) {
+      return NextResponse.json(
+        { ok: false, error: `Harga satuan tidak valid untuk SKU "${sku}".` },
+        { status: 400 }
+      );
+    }
 
+    const escapedSku = sku.replace(/[%_\\]/g, '\\$&');
     const { data: variant, error: varErr } = await supabase
       .from('product_variants')
       .select('id, sku, hpp, harga_reseller, stock_qty, products(name)')
-      .ilike('sku', sku)
-      .single();
+      .ilike('sku', escapedSku)
+      .maybeSingle();
 
     if (varErr || !variant) {
       return NextResponse.json(
@@ -104,11 +115,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (Number(variant.stock_qty) < qty) {
+    const agg = requestedQtyByVariant.get(variant.id) ?? {
+      sku: variant.sku,
+      stock_qty: Number(variant.stock_qty),
+      total_qty: 0,
+    };
+    agg.total_qty += qty;
+    requestedQtyByVariant.set(variant.id, agg);
+
+    if (agg.stock_qty < agg.total_qty) {
       return NextResponse.json(
         {
           ok: false,
-          error: `Stok ${variant.sku} tidak cukup (tersedia: ${variant.stock_qty}, diminta: ${qty}).`,
+          error: `Stok ${variant.sku} tidak cukup (tersedia: ${agg.stock_qty}, total diminta: ${agg.total_qty}).`,
         },
         { status: 400 }
       );
@@ -117,8 +136,8 @@ export async function POST(req: NextRequest) {
     const unitPrice =
       item.unit_price !== undefined
         ? Number(item.unit_price)
-        : Number(variant.harga_reseller);
-    const unitHpp = Number(variant.hpp);
+        : Number(variant.harga_reseller || 0);
+    const unitHpp = Number(variant.hpp || 0);
     const subtotal = unitPrice * qty;
     const prod = variant.products as unknown as { name: string } | null;
 
@@ -172,7 +191,14 @@ export async function POST(req: NextRequest) {
     subtotal: ri.subtotal,
   }));
 
-  await supabase.from('order_items').insert(orderItemsPayload);
+  const { error: itemsErr } = await supabase.from('order_items').insert(orderItemsPayload);
+  if (itemsErr) {
+    await supabase.from('orders').delete().eq('id', order.id);
+    return NextResponse.json(
+      { ok: false, error: `Gagal menyimpan detail item order: ${itemsErr.message}` },
+      { status: 500 }
+    );
+  }
 
   // Potong stok otomatis via inventory_movements (trigger update stock_qty)
   const movementsPayload = resolvedItems.map((ri) => ({
@@ -185,7 +211,15 @@ export async function POST(req: NextRequest) {
     created_by: 'grok-bot',
   }));
 
-  await supabase.from('inventory_movements').insert(movementsPayload);
+  const { error: movErr } = await supabase.from('inventory_movements').insert(movementsPayload);
+  if (movErr) {
+    await supabase.from('order_items').delete().eq('order_id', order.id);
+    await supabase.from('orders').delete().eq('id', order.id);
+    return NextResponse.json(
+      { ok: false, error: `Gagal memotong stok order: ${movErr.message}` },
+      { status: 500 }
+    );
+  }
 
   return NextResponse.json({
     ok: true,

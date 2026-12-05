@@ -91,11 +91,18 @@ export function playSuccessChime(): void {
   }
 }
 
+let pendingSpeakTimer: number | null = null;
+
 /**
- * Hentikan suara bicara yang sedang aktif.
+ * Hentikan suara bicara yang sedang aktif maupun yang baru dijadwalkan.
  */
 export function stopVoiceAlert(): void {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  if (typeof window === 'undefined') return;
+  if (pendingSpeakTimer !== null) {
+    window.clearTimeout(pendingSpeakTimer);
+    pendingSpeakTimer = null;
+  }
+  if (!('speechSynthesis' in window)) return;
   try {
     window.speechSynthesis.cancel();
   } catch {
@@ -111,15 +118,16 @@ export function playRejectionVoiceAlert(
   options?: { muted?: boolean }
 ): void {
   if (options?.muted) return;
+  stopVoiceAlert();
   playWarningBeep();
 
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
 
   try {
     const synth = window.speechSynthesis;
-    synth.cancel();
 
     const speakNow = () => {
+      pendingSpeakTimer = null;
       const utter = new SpeechSynthesisUtterance(message);
       utter.lang = 'id-ID';
       utter.rate = 1.02;
@@ -138,7 +146,7 @@ export function playRejectionVoiceAlert(
     };
 
     // Beri jeda singkat agar alarm beep terdengar jelas terlebih dahulu
-    window.setTimeout(speakNow, 680);
+    pendingSpeakTimer = window.setTimeout(speakNow, 680);
   } catch {
     // Fallback sudah tertutup oleh playWarningBeep()
   }

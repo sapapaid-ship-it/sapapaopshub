@@ -25,15 +25,24 @@ export interface ParsedMarketplaceRow {
   store_name?: string;
 }
 
-function normalizeCourier(raw: unknown): string {
+function normalizeCourier(raw: unknown, trackingNo?: string): string {
   const s = String(raw ?? '').toUpperCase();
-  if (!s) return 'Lainnya';
-  if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX';
-  if (s.includes('J&T') || s.includes('JNT')) return 'J&T';
-  if (s.includes('JNE')) return 'JNE';
-  if (s.includes('SICEPAT')) return 'SiCepat';
-  if (s.includes('NINJA')) return 'Ninja';
-  if (s.includes('ANTERAJA')) return 'AnterAja';
+  if (s) {
+    if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX Express';
+    if (s.includes('GTL') || s.includes('GOTO')) return 'GTL (GoTo Logistics)';
+    if (s.includes('J&T') || s.includes('JNT')) return 'J&T Express';
+    if (s.includes('JNE')) return 'JNE';
+    if (s.includes('SICEPAT')) return 'SiCepat';
+    if (s.includes('POS')) return 'Pos Indonesia';
+    if (s.includes('NINJA')) return 'Ninja Xpress';
+    if (s.includes('ANTERAJA')) return 'AnterAja';
+    if (s.includes('ID EXPRESS')) return 'ID Express';
+    if (s.includes('LAZADA') || s.includes('LEX')) return 'Lazada Logistics (LEX)';
+  }
+  if (trackingNo) {
+    const det = detectCourier(trackingNo);
+    if (det && det !== 'Lainnya') return det;
+  }
   return 'Lainnya';
 }
 
@@ -76,15 +85,35 @@ function parseDate(val: unknown): string {
     if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
   }
   const str = String(val).trim();
+  const validYmd = (y: number, m: number, d: number): string | null => {
+    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const maxDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    if (d > maxDay) return null;
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  };
   // Coba ambil YYYY-MM-DD atau YYYY/M/D
   const isoMatch = str.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
   if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+    const res = validYmd(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+    if (res) return res;
   }
-  // Coba format DD-MM-YYYY atau D/M/YYYY
-  const idMatch = str.match(/(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-  if (idMatch) {
-    return `${idMatch[3]}-${idMatch[2].padStart(2, '0')}-${idMatch[1].padStart(2, '0')}`;
+  // Coba format DD-MM-YYYY, D/M/YYYY, atau MM/DD/YYYY (disambiguasi bila bagian ke-2 > 12)
+  const dmyMatch = str.match(/(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmyMatch) {
+    const a = Number(dmyMatch[1]);
+    const b = Number(dmyMatch[2]);
+    const y = Number(dmyMatch[3]);
+    const res = b > 12 ? validYmd(y, a, b) : validYmd(y, b, a) || validYmd(y, a, b);
+    if (res) return res;
+  }
+  // Format Excel short date M/D/YY atau D/M/YY (ketika sheet dibaca dengan raw: false)
+  const shortMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2})(?:\s|$)/);
+  if (shortMatch) {
+    const a = Number(shortMatch[1]);
+    const b = Number(shortMatch[2]);
+    const y = 2000 + Number(shortMatch[3]);
+    const res = b > 12 ? validYmd(y, a, b) : validYmd(y, b, a) || validYmd(y, a, b);
+    if (res) return res;
   }
   return getTodayDateWIB();
 }
@@ -451,7 +480,7 @@ export function parseMarketplaceFile(
           ? isDuplicateOrderRow
             ? 0
             : parseCurrency(netRaw)
-          : Math.max(0, grossAmount - adminFee);
+          : grossAmount - adminFee;
 
     const rawSkuText = String(skuRaw ?? '').trim();
     const rawVarText = String(variationRaw ?? '').trim();
@@ -461,6 +490,7 @@ export function parseMarketplaceFile(
           ? rawSkuText
           : buildSkuFromVariation(rawSkuText, '', rawVarText)
         : rawVarText || 'UNKNOWN';
+    const cleanTracking = String(trackingRaw ?? '').trim() || undefined;
 
     parsedRows.push({
       order_no: orderNo,
@@ -474,8 +504,8 @@ export function parseMarketplaceFile(
       gross_amount: grossAmount,
       admin_fee: adminFee,
       net_amount: netAmount,
-      tracking_no: String(trackingRaw ?? '').trim() || undefined,
-      courier: trackingRaw ? normalizeCourier(courierRaw) : undefined,
+      tracking_no: cleanTracking,
+      courier: cleanTracking ? normalizeCourier(courierRaw, cleanTracking) : undefined,
       order_note: String(noteRaw ?? '').trim() || undefined,
     });
   }
@@ -630,10 +660,13 @@ export function parseMarketplaceReturnsFile(
   const workbook = XLSX.read(buffer, { type: 'array', raw: true });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
-  const rawRowsRaw = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-    defval: '',
-    raw: true,
-  });
+  if (sheet) repairWorksheetRef(sheet);
+  const rawRowsRaw = sheet
+    ? XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+        defval: '',
+        raw: true,
+      })
+    : [];
 
   if (rawRowsRaw.length === 0) {
     return {

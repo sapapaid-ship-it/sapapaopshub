@@ -242,10 +242,11 @@ export async function POST(req: NextRequest) {
 
   // Cek apakah produk dengan nama yang sama sudah ada
   let productId: string | null = null;
+  const escapedProductName = productName.replace(/[%_\\]/g, '\\$&');
   const { data: existingProd } = await supabase
     .from('products')
     .select('id')
-    .ilike('name', productName)
+    .ilike('name', escapedProductName)
     .maybeSingle();
 
   if (existingProd) {
@@ -269,7 +270,20 @@ export async function POST(req: NextRequest) {
     productId = newProd.id;
   }
 
-  const initialStock = Math.max(0, Number(body.initial_stock || 0));
+  const rawInitialStock = Number(body.initial_stock || 0);
+  const initialStock = Number.isFinite(rawInitialStock)
+    ? Math.max(0, Math.round(rawInitialStock))
+    : 0;
+  const hargaFix = Number.isFinite(Number(body.harga_fix))
+    ? Math.max(0, Number(body.harga_fix))
+    : 0;
+  const hppVal = Number.isFinite(Number(body.hpp)) ? Math.max(0, Number(body.hpp)) : 0;
+  const hargaReseller = Number.isFinite(Number(body.harga_reseller))
+    ? Math.max(0, Number(body.harga_reseller))
+    : 0;
+  const minAlert = Number.isFinite(Number(body.min_stock_alert))
+    ? Math.max(0, Math.round(Number(body.min_stock_alert)))
+    : 5;
 
   const { data: newVar, error: varErr } = await supabase
     .from('product_variants')
@@ -278,11 +292,14 @@ export async function POST(req: NextRequest) {
       sku,
       color: body.color || '-',
       size: body.size || 'All Size',
-      hpp: Number(body.hpp || 0),
-      harga_fix: Number(body.harga_fix || 0),
-      harga_reseller: Number(body.harga_reseller || 0),
+      hpp: hppVal,
+      harga_jual_shopee: hargaFix,
+      harga_jual_tiktok: hargaFix,
+      harga_jual_lazada: hargaFix,
+      harga_fix: hargaFix,
+      harga_reseller: hargaReseller,
       stock_qty: 0, // Diisi via trigger inventory_movements jika initialStock > 0
-      min_stock_alert: Number(body.min_stock_alert || 5),
+      min_stock_alert: minAlert,
     })
     .select('id')
     .single();
@@ -295,7 +312,7 @@ export async function POST(req: NextRequest) {
   }
 
   if (initialStock > 0) {
-    await supabase.from('inventory_movements').insert({
+    const { error: mvErr } = await supabase.from('inventory_movements').insert({
       variant_id: newVar.id,
       movement_type: 'in',
       qty_change: initialStock,
@@ -304,6 +321,12 @@ export async function POST(req: NextRequest) {
       notes: 'Stok awal saat tambah produk/varian',
       created_by: auth.user.full_name || auth.user.username,
     });
+    if (mvErr) {
+      return NextResponse.json(
+        { ok: false, error: `SKU ${sku} dibuat, namun gagal mencatat stok awal: ${mvErr.message}` },
+        { status: 500 }
+      );
+    }
   }
 
   await logActivity(auth.user, {

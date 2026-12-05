@@ -64,11 +64,16 @@ export function parseIdNumber(val: unknown): number {
     if (parts.length > 2) {
       // Multiple dots: "1.250.000" -> semua pemisah ribuan
       normalized = parts.join('');
-    } else if (parts[1].length === 3) {
-      // Single dot dengan tepat 3 digit di belakang: "50.000" / "1.200" -> ribuan (format ID)
+    } else if (
+      parts[1].length === 3 &&
+      parts[0].length >= 1 &&
+      parts[0].length <= 3 &&
+      parts[0] !== '0'
+    ) {
+      // Single dot ribuan format ID: "50.000", "1.200" (bukan "0.500" atau "50000.000")
       normalized = parts.join('');
     } else {
-      // Desimal: "12.5" atau "12.50"
+      // Desimal: "0.500", "50000.000", "12.5"
       normalized = s;
     }
   } else if (hasComma) {
@@ -76,11 +81,16 @@ export function parseIdNumber(val: unknown): number {
     if (parts.length > 2) {
       // Multiple commas: "1,250,000" -> semua pemisah ribuan
       normalized = parts.join('');
-    } else if (parts[1].length === 3) {
-      // Single comma dengan tepat 3 digit di belakang: "150,000" -> ribuan
+    } else if (
+      parts[1].length === 3 &&
+      parts[0].length >= 1 &&
+      parts[0].length <= 3 &&
+      parts[0] !== '0'
+    ) {
+      // Single comma ribuan: "150,000", "1,200" (bukan "0,500")
       normalized = parts.join('');
     } else {
-      // Desimal ID: "12,5" atau "12,50"
+      // Desimal ID: "0,500", "12,5" atau "12,50"
       normalized = parts.join('.');
     }
   }
