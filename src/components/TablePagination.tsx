@@ -1,5 +1,7 @@
 'use client';
 
+import { ChevronsLeft, ChevronsRight } from 'lucide-react';
+
 interface TablePaginationProps {
   totalItems: number;
   page: number;
@@ -26,19 +28,20 @@ export default function TablePagination({
   const endIdx = Math.min(totalItems, safePage * effectiveSize);
 
   return (
-    <div className="px-4 py-3 border-t border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
-      <div className="flex items-center gap-2">
+    <div className="px-4 py-3 border-t border-slate-200 bg-[#FAF9F7] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 tabular-nums">
+      <div className="flex items-center gap-2.5">
         <span>
-          Menampilkan <strong>{startIdx}–{endIdx}</strong> dari{' '}
-          <strong>{totalItems.toLocaleString('id-ID')}</strong> {itemLabel}
+          Menampilkan <strong className="text-slate-900">{startIdx}–{endIdx}</strong> dari{' '}
+          <strong className="text-slate-900">{totalItems.toLocaleString('id-ID')}</strong> {itemLabel}
         </span>
         <select
+          aria-label="Jumlah baris per halaman"
           value={pageSize}
           onChange={(e) => {
             onPageSizeChange(Number(e.target.value));
             onPageChange(1);
           }}
-          className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+          className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-slate-300 transition-colors duration-150"
         >
           <option value={50}>50 / hal</option>
           <option value={100}>100 / hal</option>
@@ -48,20 +51,21 @@ export default function TablePagination({
       </div>
 
       {totalPages > 1 && (
-        <div className="flex items-center gap-1.5">
+        <nav aria-label="Navigasi halaman tabel" className="flex items-center gap-1.5">
           <button
             type="button"
             disabled={safePage <= 1}
             onClick={() => onPageChange(1)}
-            className="px-2 py-1 rounded-lg border border-slate-200 bg-white font-semibold hover:bg-slate-100 disabled:opacity-40"
+            aria-label="Halaman pertama"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors duration-150"
           >
-            «
+            <ChevronsLeft className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
           <button
             type="button"
             disabled={safePage <= 1}
             onClick={() => onPageChange(safePage - 1)}
-            className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white font-semibold hover:bg-slate-100 disabled:opacity-40"
+            className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors duration-150"
           >
             Sebelumnya
           </button>
@@ -72,7 +76,7 @@ export default function TablePagination({
             type="button"
             disabled={safePage >= totalPages}
             onClick={() => onPageChange(safePage + 1)}
-            className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white font-semibold hover:bg-slate-100 disabled:opacity-40"
+            className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors duration-150"
           >
             Berikutnya
           </button>
@@ -80,11 +84,12 @@ export default function TablePagination({
             type="button"
             disabled={safePage >= totalPages}
             onClick={() => onPageChange(totalPages)}
-            className="px-2 py-1 rounded-lg border border-slate-200 bg-white font-semibold hover:bg-slate-100 disabled:opacity-40"
+            aria-label="Halaman terakhir"
+            className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 transition-colors duration-150"
           >
-            »
+            <ChevronsRight className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
-        </div>
+        </nav>
       )}
     </div>
   );

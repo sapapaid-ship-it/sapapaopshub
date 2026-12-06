@@ -3363,7 +3363,7 @@ export default function ResiPage() {
                 setFilterReturnKind('all');
                 setFilterArrival(filterArrival === 'belum_datang' ? 'all' : 'belum_datang');
               }}
-              className={`p-3.5 rounded-2xl border text-left transition-all ${
+              className={`p-3.5 rounded-2xl border text-left transition-colors duration-150 tabular-nums ${
                 filterArrival === 'belum_datang' && !onlyDiscrepancy
                   ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-200'
                   : 'bg-white border-slate-200 hover:border-amber-300'
@@ -3390,7 +3390,7 @@ export default function ResiPage() {
                   setFilterReturnKind('all');
                 }
               }}
-              className={`p-3.5 rounded-2xl border text-left transition-all ${
+              className={`p-3.5 rounded-2xl border text-left transition-colors duration-150 tabular-nums ${
                 onlyDiscrepancy
                   ? 'bg-rose-50 border-rose-500 ring-2 ring-rose-200'
                   : 'bg-white border-rose-200 hover:border-rose-400'
@@ -3416,7 +3416,7 @@ export default function ResiPage() {
                 setFilterArrival('sudah_datang');
                 setFilterStatus(filterStatus === 'pending' ? 'all' : 'pending');
               }}
-              className={`p-3.5 rounded-2xl border text-left transition-all ${
+              className={`p-3.5 rounded-2xl border text-left transition-colors duration-150 tabular-nums ${
                 filterArrival === 'sudah_datang' && filterStatus === 'pending'
                   ? 'bg-emerald-50 border-emerald-400 ring-2 ring-emerald-200'
                   : 'bg-white border-slate-200 hover:border-emerald-300'
@@ -3442,7 +3442,7 @@ export default function ResiPage() {
                   filterReturnKind === 'unmatched_scan' ? 'all' : 'unmatched_scan'
                 );
               }}
-              className={`p-3.5 rounded-2xl border text-left transition-all ${
+              className={`p-3.5 rounded-2xl border text-left transition-colors duration-150 tabular-nums ${
                 filterReturnKind === 'unmatched_scan'
                   ? 'bg-sky-50 border-sky-400 ring-2 ring-sky-200'
                   : 'bg-white border-slate-200 hover:border-sky-300'

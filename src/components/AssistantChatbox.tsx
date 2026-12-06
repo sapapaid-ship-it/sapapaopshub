@@ -99,14 +99,30 @@ export default function AssistantChatbox({
       id: 'welcome',
       sender: 'assistant',
       text: `Halo${userName ? ` **${userName}**` : ''}! Bingung cara pakai fitur atau mau cek stok & resi cepat? Tanya langsung di sini ya.`,
-      time: new Date().toLocaleTimeString('id-ID', {
-        hour: '2-digit',
-        minute: '2-digit',
-      }),
+      time: '',
     },
   ]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const initTime = new Date().toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    setMessages((prev) =>
+      prev.map((m) => (m.id === 'welcome' && !m.time ? { ...m, time: initTime } : m))
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
 
   useEffect(() => {
     if (open && scrollRef.current) {
@@ -197,19 +213,23 @@ export default function AssistantChatbox({
   return (
     <div className="fixed bottom-20 md:bottom-6 right-4 md:right-6 z-40 print:hidden">
       {open ? (
-        <div className="w-[calc(100vw-2rem)] sm:w-[380px] h-[520px] max-h-[78vh] bg-white rounded-2xl border border-neutral-200 shadow-2xl flex flex-col overflow-hidden">
+        <div
+          role="dialog"
+          aria-label="Asisten SAPAPA"
+          className="w-[calc(100vw-2rem)] sm:w-[380px] h-[520px] max-h-[78vh] bg-white rounded-2xl border border-[#E6E3DC] shadow-2xl flex flex-col overflow-hidden"
+        >
           {/* Header Hitam Seller Center */}
-          <div className="bg-[#111214] text-white px-4 py-3 flex items-center justify-between">
+          <div className="bg-[#121211] text-white px-4 py-3 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-white text-[#111214] flex items-center justify-center">
-                <Bot className="w-4 h-4" />
+              <div className="w-8 h-8 rounded-xl bg-[#FAF9F7] text-[#121211] flex items-center justify-center">
+                <Bot className="w-4 h-4" aria-hidden="true" />
               </div>
               <div>
                 <h3 className="text-xs font-bold leading-tight">
                   Asisten SAPAPA
                 </h3>
                 <p className="text-[11px] text-neutral-400 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" aria-hidden="true" />
                   Bantuan Tim &amp; Cek Data Live
                 </p>
               </div>
@@ -219,17 +239,19 @@ export default function AssistantChatbox({
                 type="button"
                 onClick={handleReset}
                 title="Bersihkan chat"
-                className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10"
+                aria-label="Bersihkan riwayat obrolan"
+                className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors duration-150"
               >
-                <Trash2 className="w-4 h-4" />
+                <Trash2 className="w-4 h-4" aria-hidden="true" />
               </button>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
                 title="Tutup"
-                className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10"
+                aria-label="Tutup jendela Asisten SAPAPA"
+                className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors duration-150"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -237,7 +259,8 @@ export default function AssistantChatbox({
           {/* Messages */}
           <div
             ref={scrollRef}
-            className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#f7f7f8]"
+            aria-live="polite"
+            className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-3 bg-[#FAF9F7]"
           >
             {messages.map((m) => (
               <div
@@ -249,39 +272,41 @@ export default function AssistantChatbox({
                 <div
                   className={`max-w-[86%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
                     m.sender === 'user'
-                      ? 'bg-[#111214] text-white rounded-br-sm'
-                      : 'bg-white text-neutral-700 border border-neutral-200/90 rounded-bl-sm shadow-2xs'
+                      ? 'bg-[#141413] text-white rounded-br-sm'
+                      : 'bg-white text-slate-700 border border-[#E6E3DC] rounded-bl-sm'
                   }`}
                 >
                   {m.sender === 'user' ? m.text : renderFormattedText(m.text)}
                 </div>
-                <span className="text-[10px] text-neutral-400 mt-1 px-1">
-                  {m.time}
-                </span>
+                {m.time && (
+                  <span className="text-[10px] text-slate-400 mt-1 px-1 tabular-nums">
+                    {m.time}
+                  </span>
+                )}
               </div>
             ))}
 
             {sending && (
               <div className="flex items-start">
-                <div className="bg-white border border-neutral-200 rounded-2xl rounded-bl-sm px-3.5 py-2.5 text-xs text-neutral-500 flex items-center gap-2">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Asisten sedang mengecek...</span>
+                <div className="bg-white border border-[#E6E3DC] rounded-2xl rounded-bl-sm px-3.5 py-2.5 text-xs text-slate-500 flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  <span>Asisten sedang mengecek…</span>
                 </div>
               </div>
             )}
           </div>
 
           {/* Quick Prompt Chips */}
-          <div className="px-3 py-2 bg-white border-t border-neutral-100 flex gap-1.5 overflow-x-auto">
+          <div className="px-3 py-2 bg-white border-t border-slate-100 flex gap-1.5 overflow-x-auto">
             {quickPrompts.map((prompt) => (
               <button
                 key={prompt}
                 type="button"
                 disabled={sending}
                 onClick={() => sendMessage(prompt)}
-                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[11px] font-medium text-neutral-700 transition-colors"
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F4F2ED] hover:bg-[#EAE6DD] text-[11px] font-medium text-slate-700 transition-colors duration-150"
               >
-                <Sparkles className="w-3 h-3 text-neutral-500" />
+                <Sparkles className="w-3 h-3 text-slate-500" aria-hidden="true" />
                 {prompt}
               </button>
             ))}
@@ -290,20 +315,24 @@ export default function AssistantChatbox({
           {/* Input */}
           <form
             onSubmit={handleSubmit}
-            className="p-3 bg-white border-t border-neutral-200 flex items-center gap-2"
+            className="p-3 bg-white border-t border-[#E6E3DC] flex items-center gap-2"
           >
             <input
+              name="assistant_prompt"
+              autoComplete="off"
+              aria-label="Ketik pertanyaan untuk Asisten SAPAPA"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Tanya cara kerja, cek stok, atau cek resi..."
-              className="flex-1 px-3 py-2 rounded-xl border border-neutral-200 text-xs focus:outline-none focus:ring-2 focus:ring-neutral-900"
+              placeholder="Tanya cara kerja, cek stok, atau cek resi…"
+              className="flex-1 px-3 py-2 rounded-xl border border-[#E6E3DC] text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]"
             />
             <button
               type="submit"
               disabled={sending || !input.trim()}
-              className="p-2 rounded-xl bg-[#111214] text-white hover:bg-neutral-800 disabled:opacity-40 transition-colors shrink-0"
+              aria-label="Kirim pesan"
+              className="p-2 rounded-xl bg-[#141413] text-white hover:bg-neutral-800 disabled:opacity-40 transition-colors duration-150 shrink-0"
             >
-              <Send className="w-4 h-4" />
+              <Send className="w-4 h-4" aria-hidden="true" />
             </button>
           </form>
         </div>
@@ -311,9 +340,10 @@ export default function AssistantChatbox({
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#111214] text-white hover:bg-neutral-800 shadow-lg border border-white/10 text-xs font-semibold transition-all hover:scale-[1.02]"
+          aria-label="Buka Asisten SAPAPA"
+          className="inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#141413] text-white hover:bg-neutral-800 shadow-lg border border-white/10 text-xs font-semibold transition-transform transition-colors duration-150 hover:scale-[1.02]"
         >
-          <MessageSquare className="w-4 h-4" />
+          <MessageSquare className="w-4 h-4" aria-hidden="true" />
           <span>Tanya Asisten</span>
         </button>
       )}

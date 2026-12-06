@@ -311,7 +311,7 @@ export default function SmartRestockTab() {
             setUrgencyFilter(urgencyFilter === 'dead_stock' ? 'actionable' : 'dead_stock');
             setPage(1);
           }}
-          className={`rounded-2xl p-4 border text-left transition-all shadow-xs ${
+          className={`rounded-2xl p-4 border text-left transition-colors duration-150 tabular-nums ${
             urgencyFilter === 'dead_stock'
               ? 'bg-slate-900 text-white border-slate-900 ring-2 ring-slate-400'
               : 'bg-white border-slate-300 hover:border-slate-500'

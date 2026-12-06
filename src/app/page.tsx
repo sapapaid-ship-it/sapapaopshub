@@ -64,27 +64,27 @@ function shiftDateWIB(baseDate: string, diffDays: number): string {
 
 const CHANNEL_META: Record<
   Channel,
-  { label: string; badge: string; accent: string }
+  { label: string; badge: string; dot: string }
 > = {
   shopee: {
     label: 'Shopee',
-    badge: 'bg-orange-100 text-orange-700',
-    accent: 'border-l-orange-500',
+    badge: 'bg-orange-50 text-orange-800 border border-orange-200/80',
+    dot: 'bg-orange-500',
   },
   tiktok: {
     label: 'TikTok Shop',
-    badge: 'bg-slate-900 text-white',
-    accent: 'border-l-slate-900',
+    badge: 'bg-[#141413] text-white border border-[#141413]',
+    dot: 'bg-[#141413]',
   },
   lazada: {
     label: 'Lazada',
-    badge: 'bg-blue-100 text-blue-700',
-    accent: 'border-l-blue-600',
+    badge: 'bg-blue-50 text-blue-800 border border-blue-200/80',
+    dot: 'bg-blue-600',
   },
   reseller: {
     label: 'Reseller',
-    badge: 'bg-emerald-100 text-emerald-700',
-    accent: 'border-l-emerald-500',
+    badge: 'bg-emerald-50 text-emerald-800 border border-emerald-200/80',
+    dot: 'bg-emerald-600',
   },
 };
 
@@ -223,10 +223,11 @@ export default function DashboardPage() {
             </span>
           )}
           <button
+            type="button"
             onClick={() => loadDashboard(startDate, endDate, selectedStore)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors duration-150"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             Refresh
           </button>
           {isOwner && (
@@ -235,27 +236,28 @@ export default function DashboardPage() {
                 href="https://docs.google.com/spreadsheets/d/13NubTIRRRnQT1GC4HxYTPB6O77ELD0xRFu-a5GLuLkY/edit"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 shadow-xs"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
               >
-                <ExternalLink className="w-4 h-4" />
+                <ExternalLink className="w-4 h-4" aria-hidden="true" />
                 Google Sheets
               </a>
               <button
+                type="button"
                 onClick={handleDownloadAllSheets}
                 disabled={exportingSheets}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors duration-150"
               >
-                <Download className="w-4 h-4" />
-                {exportingSheets ? 'Menyiapkan...' : 'Backup Excel'}
+                <Download className="w-4 h-4" aria-hidden="true" />
+                {exportingSheets ? 'Menyiapkan…' : 'Backup Excel'}
               </button>
             </>
           )}
           {!isCs && (
             <Link
               href="/upload"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors duration-150"
             >
-              <FileSpreadsheet className="w-4 h-4" />
+              <FileSpreadsheet className="w-4 h-4" aria-hidden="true" />
               Upload Excel
             </Link>
           )}
@@ -263,10 +265,10 @@ export default function DashboardPage() {
       </div>
 
       {/* Filter Tanggal Seller Center */}
-      <div className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="bg-white rounded-2xl p-3.5 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 mr-1">
-            <Calendar className="w-3.5 h-3.5" />
+            <Calendar className="w-3.5 h-3.5" aria-hidden="true" />
             Periode:
           </span>
           {(
@@ -281,9 +283,10 @@ export default function DashboardPage() {
               key={p.id}
               type="button"
               onClick={() => applyPreset(p.id)}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+              aria-pressed={activePreset === p.id}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors duration-150 ${
                 activePreset === p.id
-                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  ? 'bg-indigo-600 text-white'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
               }`}
             >
@@ -293,9 +296,10 @@ export default function DashboardPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-200 bg-slate-50">
-            <Store className="w-3.5 h-3.5 text-slate-500" />
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus-within:ring-2 focus-within:ring-[#141413]/25">
+            <Store className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
             <select
+              aria-label="Filter toko"
               value={selectedStore}
               onChange={(e) => {
                 const st = e.target.value;
@@ -316,6 +320,7 @@ export default function DashboardPage() {
           </div>
           <input
             type="date"
+            aria-label="Tanggal mulai"
             value={startDate}
             onChange={(e) => {
               const val = e.target.value;
@@ -325,11 +330,12 @@ export default function DashboardPage() {
               setEndDate(nextEnd);
               if (val) loadDashboard(val, nextEnd, selectedStore);
             }}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
           />
           <span className="text-xs text-slate-400">s/d</span>
           <input
             type="date"
+            aria-label="Tanggal akhir"
             value={endDate}
             onChange={(e) => {
               const val = e.target.value;
@@ -339,7 +345,7 @@ export default function DashboardPage() {
               setStartDate(nextStart);
               if (val) loadDashboard(nextStart, val, selectedStore);
             }}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white"
+            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
           />
         </div>
       </div>
@@ -351,20 +357,41 @@ export default function DashboardPage() {
         store={selectedStore}
       />
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* KPI Cards (dengan Skeleton saat muat awal agar tidak berkedip Rp 0) */}
+      {loading && !data ? (
+        <div
+          aria-busy="true"
+          aria-label="Memuat metrik utama"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4"
+        >
+          {[0, 1, 2, 3].map((k) => (
+            <div
+              key={k}
+              className="bg-white rounded-2xl p-5 border border-slate-200 space-y-3 animate-pulse motion-reduce:animate-none"
+            >
+              <div className="flex items-center justify-between">
+                <div className="h-3 w-28 rounded bg-slate-200" />
+                <div className="w-9 h-9 rounded-xl bg-slate-100" />
+              </div>
+              <div className="h-7 w-36 rounded bg-slate-200" />
+              <div className="h-3 w-40 rounded bg-slate-100" />
+            </div>
+          ))}
+        </div>
+      ) : (
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
         {isOwner && (
           <>
-            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+            <div className="bg-white rounded-2xl p-5 border border-slate-200">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                   Omzet Bersih Hari Ini
                 </span>
                 <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                  <Wallet className="w-5 h-5" />
+                  <Wallet className="w-5 h-5" aria-hidden="true" />
                 </div>
               </div>
-              <p className="mt-3 text-2xl font-bold text-slate-900">
+              <p className="mt-3 text-2xl font-bold text-slate-900 tracking-tight">
                 {formatRupiah(totals.net)}
               </p>
               <p className="mt-1 text-xs text-slate-500">
@@ -372,16 +399,16 @@ export default function DashboardPage() {
               </p>
             </div>
 
-            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+            <div className="bg-white rounded-2xl p-5 border border-slate-200">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                   Estimasi Profit Bersih
                 </span>
-                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                  <TrendingUp className="w-5 h-5" />
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                  <TrendingUp className="w-5 h-5" aria-hidden="true" />
                 </div>
               </div>
-              <p className="mt-3 text-2xl font-bold text-emerald-600">
+              <p className="mt-3 text-2xl font-bold text-emerald-700 tracking-tight">
                 {formatRupiah(totals.profit)}
               </p>
               <p className="mt-1 text-xs text-slate-500">
@@ -391,16 +418,16 @@ export default function DashboardPage() {
           </>
         )}
 
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
               Jumlah Paket
             </span>
-            <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
-              <Package className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-700 flex items-center justify-center">
+              <Package className="w-5 h-5" aria-hidden="true" />
             </div>
           </div>
-          <p className="mt-3 text-2xl font-bold text-slate-900">
+          <p className="mt-3 text-2xl font-bold text-slate-900 tracking-tight">
             {formatNumber(isOwner ? totals.orders : data?.today_packages_count ?? 0)}{' '}
             <span className="text-sm font-medium text-slate-500">paket</span>
           </p>
@@ -411,16 +438,16 @@ export default function DashboardPage() {
           </p>
         </div>
 
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+            <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
               Stok Menipis &amp; Retur
             </span>
-            <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
-              <AlertTriangle className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center">
+              <AlertTriangle className="w-5 h-5" aria-hidden="true" />
             </div>
           </div>
-          <p className="mt-3 text-2xl font-bold text-rose-600">
+          <p className="mt-3 text-2xl font-bold text-rose-700 tracking-tight">
             {lowStock.length}{' '}
             <span className="text-sm font-medium text-slate-500">SKU</span>
           </p>
@@ -429,6 +456,7 @@ export default function DashboardPage() {
           </p>
         </div>
       </div>
+      )}
 
       {isOwner && (
         <>
@@ -456,7 +484,7 @@ export default function DashboardPage() {
           ].map(({ title, p }) => (
             <div
               key={title}
-              className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-3"
+              className="bg-white rounded-2xl p-5 border border-slate-200 space-y-3 tabular-nums"
             >
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-slate-900">{title}</span>
@@ -557,7 +585,7 @@ export default function DashboardPage() {
           }
 
           return (
-            <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-3">
+            <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-3 tabular-nums">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -604,7 +632,7 @@ export default function DashboardPage() {
                       disabled={savingTarget}
                       className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-60"
                     >
-                      {savingTarget ? 'Menyimpan...' : 'Simpan'}
+                      {savingTarget ? 'Menyimpan…' : 'Simpan'}
                     </button>
                     <button
                       type="button"
@@ -642,7 +670,7 @@ export default function DashboardPage() {
                     </div>
                     <div className="relative w-full h-3 rounded-full bg-slate-100 overflow-hidden">
                       <div
-                        className={`h-full rounded-full transition-all ${
+                        className={`h-full rounded-full transition-[width] duration-300 ${
                           pct >= 100
                             ? 'bg-emerald-500'
                             : isAhead
@@ -713,19 +741,20 @@ export default function DashboardPage() {
           </h2>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
           {allChannelKeys.map((chKey) => {
             const meta = CHANNEL_META[chKey];
             const row = channels.find((c) => c.channel === chKey);
             return (
               <div
                 key={chKey}
-                className={`bg-white rounded-2xl p-4 border border-slate-200 border-l-4 ${meta.accent} shadow-xs`}
+                className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-slate-300 transition-colors duration-150"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span
-                    className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${meta.badge}`}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${meta.badge}`}
                   >
+                    <span className={`w-1.5 h-1.5 rounded-full ${chKey === 'tiktok' ? 'bg-white' : meta.dot}`} aria-hidden="true" />
                     {meta.label}
                   </span>
                   <span className="text-xs font-medium text-slate-500">
@@ -740,7 +769,7 @@ export default function DashboardPage() {
                 </div>
                 <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
                   <span className="text-slate-500">Est. Profit</span>
-                  <span className="font-semibold text-emerald-600">
+                  <span className="font-semibold text-emerald-700">
                     {formatRupiah(row?.estimasi_profit ?? 0)}
                   </span>
                 </div>
@@ -768,13 +797,13 @@ export default function DashboardPage() {
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                 Resi Terkirim Hari Ini
               </span>
-              <Truck className="w-5 h-5 text-indigo-600" />
+              <Truck className="w-5 h-5 text-indigo-600" aria-hidden="true" />
             </div>
             <p className="mt-2 text-2xl font-bold text-slate-900">
               {formatNumber(data?.resi_summary?.total_resi_hari_ini ?? 0)}{' '}
@@ -789,32 +818,32 @@ export default function DashboardPage() {
             </p>
           </div>
 
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                 Retur Belum Datang
               </span>
-              <AlertTriangle className="w-5 h-5 text-amber-500" />
+              <AlertTriangle className="w-5 h-5 text-amber-600" aria-hidden="true" />
             </div>
-            <p className="mt-2 text-2xl font-bold text-amber-600">
+            <p className="mt-2 text-2xl font-bold text-amber-700">
               {formatNumber(data?.resi_summary?.retur_belum_datang ?? 0)}{' '}
               <span className="text-sm font-medium text-slate-500">paket</span>
             </p>
-            <p className="mt-1 text-xs text-rose-600 font-medium">
+            <p className="mt-1 text-xs text-rose-700 font-medium">
               {(data?.resi_summary?.retur_overdue_7d ?? 0) > 0
                 ? `${data?.resi_summary?.retur_overdue_7d} paket lewat 7 hari (siap klaim!)`
                 : 'Tidak ada retur overdue > 7 hari'}
             </p>
           </div>
 
-          <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+          <div className="bg-white rounded-2xl p-4 border border-slate-200">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                 Retur Sudah Datang (Butuh Cek)
               </span>
-              <PackageCheck className="w-5 h-5 text-emerald-600" />
+              <PackageCheck className="w-5 h-5 text-emerald-700" aria-hidden="true" />
             </div>
-            <p className="mt-2 text-2xl font-bold text-emerald-600">
+            <p className="mt-2 text-2xl font-bold text-emerald-700">
               {formatNumber(data?.resi_summary?.retur_sudah_datang_pending ?? 0)}{' '}
               <span className="text-sm font-medium text-slate-500">paket</span>
             </p>
@@ -826,7 +855,7 @@ export default function DashboardPage() {
       </section>
 
       {/* Low Stock Alerts Table */}
-      <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">

@@ -177,6 +177,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [todayLabel, setTodayLabel] = useState('');
+
+  useEffect(() => {
+    setTodayLabel(
+      new Date().toLocaleDateString('id-ID', {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      })
+    );
+  }, []);
 
   useEffect(() => {
     if (pathname === '/login') return;
@@ -228,38 +240,42 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     .slice(0, 2)
     .toUpperCase();
 
-  const todayLabel = new Date().toLocaleDateString('id-ID', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
-
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[#f6f6f7] text-[#141518]">
-      {/* Sidebar Desktop — Seller Center Obsidian Black */}
-      <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#111214] text-white border-r border-neutral-800/80 print:hidden">
-        <div className="px-5 py-4 border-b border-white/10 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-white text-[#111214] flex items-center justify-center shadow-xs shrink-0">
-            <Store className="w-5 h-5" />
+    <div className="min-h-screen flex flex-col md:flex-row bg-[#FAF9F7] text-[#141413]">
+      {/* Skip to Main Content — Web Interface Guidelines Accessibility */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[#141413] focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
+      >
+        Langsung ke konten utama
+      </a>
+
+      {/* Sidebar Desktop — Tailored Obsidian Atelier Rail */}
+      <aside
+        aria-label="Navigasi utama"
+        className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#121211] text-white border-r border-white/[0.08] print:hidden"
+      >
+        <div className="px-5 py-4 border-b border-white/[0.08] flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-[#FAF9F7] text-[#121211] flex items-center justify-center shrink-0 ring-1 ring-white/20">
+            <Store className="w-[18px] h-[18px]" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-sm font-bold tracking-tight text-white truncate">
+            <div className="text-sm font-bold tracking-tight text-white truncate" translate="no">
               SAPAPA Seller Center
-            </h1>
+            </div>
             <p className="text-[11px] text-neutral-400 truncate">
               Fashion Multi-Channel Ops
             </p>
           </div>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-5 overflow-y-auto">
+        <nav className="flex-1 px-3 py-4 space-y-5 overflow-y-auto overscroll-contain">
           {SECTION_ORDER.map((section) => {
             const items = visibleNav.filter((item) => item.section === section);
             if (items.length === 0) return null;
             return (
               <div key={section} className="space-y-1">
-                <p className="px-3 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+                <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-neutral-500">
                   {section}
                 </p>
                 {items.map((item) => {
@@ -269,18 +285,28 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                     <Link
                       key={item.href}
                       href={item.href}
-                      className={`flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] font-medium transition-all ${
+                      aria-current={active ? 'page' : undefined}
+                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
                         active
-                          ? 'bg-white text-[#111214] font-semibold shadow-xs'
-                          : 'text-neutral-300 hover:bg-white/8 hover:text-white'
+                          ? 'bg-[#FAF9F7] text-[#121211] font-semibold'
+                          : 'text-neutral-300 font-medium hover:bg-white/[0.07] hover:text-white'
                       }`}
                     >
                       <Icon
-                        className={`w-4 h-4 shrink-0 ${
-                          active ? 'text-[#111214]' : 'text-neutral-400'
+                        aria-hidden="true"
+                        className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
+                          active
+                            ? 'text-[#121211]'
+                            : 'text-neutral-400 group-hover:text-neutral-200'
                         }`}
                       />
-                      <span className="truncate">{item.label}</span>
+                      <span className="truncate flex-1">{item.label}</span>
+                      {active && (
+                        <span
+                          aria-hidden="true"
+                          className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0"
+                        />
+                      )}
                     </Link>
                   );
                 })}
@@ -289,11 +315,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="p-3.5 border-t border-white/10">
+        <div className="p-3.5 border-t border-white/[0.08]">
           {user && (
-            <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl bg-white/5">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.05] border border-white/[0.06]">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-white text-[#111214] text-xs font-bold flex items-center justify-center shrink-0">
+                <div className="w-8 h-8 rounded-lg bg-[#FAF9F7] text-[#121211] text-xs font-bold flex items-center justify-center shrink-0">
                   {initials}
                 </div>
                 <div className="min-w-0">
@@ -310,89 +336,97 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 </div>
               </div>
               <button
+                type="button"
                 onClick={handleLogout}
-                title="Logout"
-                className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors"
+                title="Keluar dari akun"
+                aria-label="Keluar dari akun"
+                className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
           )}
         </div>
       </aside>
 
-      {/* Header Mobile — Obsidian Black */}
-      <header className="md:hidden sticky top-0 z-30 bg-[#111214] text-white px-4 py-3 flex items-center justify-between border-b border-white/10 print:hidden">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-white text-[#111214] flex items-center justify-center">
-            <Store className="w-4 h-4" />
+      {/* Header Mobile — Obsidian Atelier */}
+      <header className="md:hidden sticky top-0 z-30 bg-[#121211] text-white px-4 py-3 flex items-center justify-between border-b border-white/10 print:hidden">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[#FAF9F7] text-[#121211] flex items-center justify-center shrink-0">
+            <Store className="w-4 h-4" aria-hidden="true" />
           </div>
-          <div>
-            <span className="font-bold text-sm block leading-tight">
+          <div className="min-w-0">
+            <span className="font-bold text-sm block leading-tight truncate" translate="no">
               SAPAPA Seller Center
             </span>
-            <span className="text-[11px] text-neutral-400 block leading-tight">
+            <span className="text-[11px] text-neutral-400 block leading-tight truncate">
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
-            aria-label="Cari cepat"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/10 text-neutral-100 hover:bg-white/20"
+            aria-label="Buka pencarian cepat"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-neutral-100 hover:bg-white/20 transition-colors duration-150"
           >
-            <Search className="w-3.5 h-3.5" />
+            <Search className="w-3.5 h-3.5" aria-hidden="true" />
             Cari
           </button>
           {user && (
             <button
+              type="button"
               onClick={handleLogout}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/10 text-neutral-200 hover:bg-white/15"
+              aria-label="Keluar dari akun"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-neutral-200 hover:bg-white/15 transition-colors duration-150"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               Keluar
             </button>
           )}
         </div>
       </header>
 
-      {/* Content Area + Sticky White Seller Center Topbar */}
+      {/* Content Area + Sticky Warm-White Topbar */}
       <div className="flex-1 md:pl-64 flex flex-col min-w-0 print:pl-0">
-        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-white/95 backdrop-blur border-b border-neutral-200/80 px-6 lg:px-8 items-center justify-between print:hidden">
-          <div className="flex items-center gap-2 text-xs text-neutral-500">
-            <span className="font-medium text-neutral-400">Seller Center</span>
-            <ChevronRight className="w-3.5 h-3.5 text-neutral-300" />
-            <span className="font-medium text-neutral-500">
+        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-[#FAF9F7]/90 backdrop-blur-md border-b border-[#E6E3DC] px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
+          <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
+            <span className="font-medium text-slate-400 shrink-0" translate="no">
+              Seller Center
+            </span>
+            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
+            <span className="font-medium text-slate-500 truncate">
               {activeItem?.section || 'Utama'}
             </span>
-            <ChevronRight className="w-3.5 h-3.5 text-neutral-300" />
-            <span className="font-semibold text-[#111214]">
+            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
+            <span className="font-semibold text-[#141413] truncate">
               {activeItem?.label || 'Beranda'}
             </span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-xs text-slate-600 transition-colors"
+              className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 border border-[#E6E3DC] text-xs text-slate-500 hover:text-slate-800 transition-colors duration-150"
               title="Pencarian cepat lintas menu (Ctrl+K)"
             >
-              <Search className="w-3.5 h-3.5 text-slate-500" />
-              <span>Cari resi, order, SKU, PO...</span>
-              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-white border border-slate-300 rounded text-slate-500">
-                Ctrl K
+              <Search className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              <span>Cari resi, order, SKU, PO…</span>
+              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-[#F4F2ED] border border-[#E6E3DC] rounded text-slate-600">
+                Ctrl&nbsp;K
               </kbd>
             </button>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/70 text-[11px] font-medium text-emerald-800">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-semibold text-emerald-800">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" aria-hidden="true" />
               Toko Aktif
             </span>
-            <span className="text-xs text-neutral-500 font-medium">
-              {todayLabel}
-            </span>
+            {todayLabel && (
+              <span className="text-xs text-slate-500 font-medium tabular-nums">
+                {todayLabel}
+              </span>
+            )}
             {user && badge && (
               <span
                 className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${badge.lightCls}`}
@@ -403,12 +437,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        <main className="flex-1 pb-20 md:pb-8 print:pb-0">
+        <main id="main-content" className="flex-1 pb-24 md:pb-10 print:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
             {isAccessDenied ? (
-              <div className="max-w-md mx-auto mt-12 rounded-2xl border border-rose-200 bg-white p-6 text-center shadow-sm space-y-3">
+              <div className="max-w-md mx-auto mt-12 rounded-2xl border border-rose-200 bg-white p-6 text-center space-y-3">
                 <div className="mx-auto w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
-                  <ShieldAlert className="w-6 h-6" />
+                  <ShieldAlert className="w-6 h-6" aria-hidden="true" />
                 </div>
                 <h2 className="text-lg font-bold text-slate-900">
                   Akses Halaman Dibatasi
@@ -419,7 +453,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 {visibleNav[0] && (
                   <Link
                     href={visibleNav[0].href}
-                    className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                    className="inline-flex items-center justify-center rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors duration-150"
                   >
                     Kembali ke {visibleNav[0].label}
                   </Link>
@@ -432,8 +466,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* Bottom Nav Mobile — Crisp White + Black Active */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-neutral-200 flex overflow-x-auto print:hidden">
+      {/* Bottom Nav Mobile — Warm Crisp White + Safe Area */}
+      <nav
+        aria-label="Navigasi bawah mobile"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E6E3DC] flex overflow-x-auto pb-safe print:hidden"
+      >
         {visibleNav.map((item) => {
           const Icon = item.icon;
           const active = pathname === item.href;
@@ -441,13 +478,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <Link
               key={item.href}
               href={item.href}
-              className={`flex-1 min-w-[64px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors ${
+              aria-current={active ? 'page' : undefined}
+              className={`flex-1 min-w-[66px] min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
                 active
-                  ? 'text-[#111214] font-bold border-t-2 border-[#111214]'
-                  : 'text-neutral-400 font-medium'
+                  ? 'text-[#141413] font-bold border-t-2 border-[#141413]'
+                  : 'text-slate-400 font-medium hover:text-slate-700'
               }`}
             >
-              <Icon className="w-5 h-5 mb-0.5" />
+              <Icon className="w-5 h-5 mb-0.5" aria-hidden="true" />
               <span>{item.shortLabel}</span>
             </Link>
           );

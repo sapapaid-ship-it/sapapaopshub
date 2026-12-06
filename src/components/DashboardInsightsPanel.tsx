@@ -197,20 +197,34 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
 
   const hoveredPoint = hoveredIdx !== null ? series[hoveredIdx] ?? null : null;
 
+  const toggleCard = (card: 'retur' | 'minus' | 'konveksi' | 'stok' | 'unregistered') => {
+    setExpandedCard((prev) => (prev === card ? 'none' : card));
+  };
+
+  const handleCardKeyDown = (
+    e: React.KeyboardEvent,
+    card: 'retur' | 'minus' | 'konveksi' | 'stok' | 'unregistered'
+  ) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleCard(card);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* 1. ACTION CENTER / RADAR MASALAH HARIAN */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-4">
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <div
               className={`p-2 rounded-xl ${
                 totalUrgent > 0
-                  ? 'bg-rose-100 text-rose-700'
-                  : 'bg-emerald-100 text-emerald-700'
+                  ? 'bg-rose-50 text-rose-700 border border-rose-200/70'
+                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200/70'
               }`}
             >
-              <BellRing className="w-4 h-4" />
+              <BellRing className="w-4 h-4" aria-hidden="true" />
             </div>
             <div>
               <h2 className="text-sm font-bold text-slate-900">
@@ -224,7 +238,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
             </div>
           </div>
           <span
-            className={`px-2.5 py-1 rounded-full text-xs font-bold w-fit ${
+            className={`px-2.5 py-1 rounded-full text-xs font-bold w-fit tabular-nums ${
               totalUrgent > 0
                 ? 'bg-rose-50 text-rose-700 border border-rose-200'
                 : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
@@ -237,22 +251,22 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
         {/* Banner Notice: Pesanan Mengandung Produk Belum Terdaftar di Master Produk */}
         {unreg.count > 0 && (
           <div
-            onClick={() =>
-              setExpandedCard(
-                expandedCard === 'unregistered' ? 'none' : 'unregistered'
-              )
-            }
-            className={`cursor-pointer rounded-xl p-3.5 border-2 border-amber-300 bg-amber-50/90 hover:border-amber-400 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+            role="button"
+            tabIndex={0}
+            aria-expanded={expandedCard === 'unregistered'}
+            onClick={() => toggleCard('unregistered')}
+            onKeyDown={(e) => handleCardKeyDown(e, 'unregistered')}
+            className={`cursor-pointer rounded-xl p-3.5 border-2 border-amber-300 bg-amber-50/90 hover:border-amber-400 transition-colors duration-150 flex flex-col sm:flex-row sm:items-center justify-between gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] ${
               expandedCard === 'unregistered' ? 'ring-2 ring-amber-300' : ''
             }`}
           >
             <div className="flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
               <div className="text-xs">
                 <div className="font-bold text-amber-950">
                   {unreg.count} Produk / SKU pada Pesanan Belum Ada di Daftar Master Produk!
                 </div>
-                <div className="text-amber-900/90 mt-0.5">
+                <div className="text-amber-900/90 mt-0.5 tabular-nums">
                   Terdapat di {unreg.total_orders} pesanan ({unreg.total_qty} pcs) — stok &amp; HPP tidak terpotong otomatis sebelum didaftarkan. Klik untuk lihat daftar SKU.
                 </div>
               </div>
@@ -260,28 +274,30 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
             <Link
               href="/produk"
               onClick={(e) => e.stopPropagation()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 shrink-0 w-fit"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-bold hover:bg-amber-800 shrink-0 w-fit transition-colors duration-150"
             >
-              Tambah di Master Produk <ArrowRight className="w-3.5 h-3.5" />
+              Tambah di Master Produk <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
             </Link>
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">
           {/* Card A: Selisih Klaim Retur */}
           <div
-            onClick={() =>
-              setExpandedCard(expandedCard === 'retur' ? 'none' : 'retur')
-            }
-            className={`cursor-pointer rounded-xl p-3.5 border transition-all ${
+            role="button"
+            tabIndex={0}
+            aria-expanded={expandedCard === 'retur'}
+            onClick={() => toggleCard('retur')}
+            onKeyDown={(e) => handleCardKeyDown(e, 'retur')}
+            className={`cursor-pointer rounded-xl p-3.5 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] ${
               ac.return_discrepancies.count > 0
                 ? 'bg-rose-50/70 border-rose-200 hover:border-rose-400'
-                : 'bg-slate-50 border-slate-200'
+                : 'bg-slate-50 border-slate-200 hover:border-slate-300'
             } ${expandedCard === 'retur' ? 'ring-2 ring-rose-300' : ''}`}
           >
             <div className="flex items-center justify-between text-xs font-bold text-rose-800">
               <span className="flex items-center gap-1.5">
-                <RotateCcw className="w-3.5 h-3.5" />
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                 Selisih Klaim Retur
               </span>
               <Link
@@ -289,7 +305,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 onClick={(e) => e.stopPropagation()}
                 className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
               >
-                Buka <ArrowRight className="w-3 h-3" />
+                Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
               </Link>
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
@@ -303,18 +319,20 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
 
           {/* Card B: Pesanan Minus Rekonsiliasi */}
           <div
-            onClick={() =>
-              setExpandedCard(expandedCard === 'minus' ? 'none' : 'minus')
-            }
-            className={`cursor-pointer rounded-xl p-3.5 border transition-all ${
+            role="button"
+            tabIndex={0}
+            aria-expanded={expandedCard === 'minus'}
+            onClick={() => toggleCard('minus')}
+            onKeyDown={(e) => handleCardKeyDown(e, 'minus')}
+            className={`cursor-pointer rounded-xl p-3.5 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] ${
               ac.negative_settlements.count > 0
                 ? 'bg-amber-50/70 border-amber-200 hover:border-amber-400'
-                : 'bg-slate-50 border-slate-200'
+                : 'bg-slate-50 border-slate-200 hover:border-slate-300'
             } ${expandedCard === 'minus' ? 'ring-2 ring-amber-300' : ''}`}
           >
             <div className="flex items-center justify-between text-xs font-bold text-amber-900">
               <span className="flex items-center gap-1.5">
-                <Scale className="w-3.5 h-3.5" />
+                <Scale className="w-3.5 h-3.5" aria-hidden="true" />
                 Pesanan Minus (Rekon)
               </span>
               <Link
@@ -322,7 +340,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 onClick={(e) => e.stopPropagation()}
                 className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
               >
-                Buka <ArrowRight className="w-3 h-3" />
+                Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
               </Link>
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
@@ -338,18 +356,20 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
 
           {/* Card C: Tagihan Konveksi Jatuh Tempo */}
           <div
-            onClick={() =>
-              setExpandedCard(expandedCard === 'konveksi' ? 'none' : 'konveksi')
-            }
-            className={`cursor-pointer rounded-xl p-3.5 border transition-all ${
+            role="button"
+            tabIndex={0}
+            aria-expanded={expandedCard === 'konveksi'}
+            onClick={() => toggleCard('konveksi')}
+            onKeyDown={(e) => handleCardKeyDown(e, 'konveksi')}
+            className={`cursor-pointer rounded-xl p-3.5 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] ${
               ac.konveksi_due.count > 0
                 ? 'bg-orange-50/70 border-orange-200 hover:border-orange-400'
-                : 'bg-slate-50 border-slate-200'
+                : 'bg-slate-50 border-slate-200 hover:border-slate-300'
             } ${expandedCard === 'konveksi' ? 'ring-2 ring-orange-300' : ''}`}
           >
             <div className="flex items-center justify-between text-xs font-bold text-orange-900">
               <span className="flex items-center gap-1.5">
-                <Factory className="w-3.5 h-3.5" />
+                <Factory className="w-3.5 h-3.5" aria-hidden="true" />
                 Konveksi Jatuh Tempo
               </span>
               <Link
@@ -357,7 +377,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 onClick={(e) => e.stopPropagation()}
                 className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
               >
-                Buka <ArrowRight className="w-3 h-3" />
+                Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
               </Link>
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
@@ -373,18 +393,20 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
 
           {/* Card D: Stok Kritis / Restock */}
           <div
-            onClick={() =>
-              setExpandedCard(expandedCard === 'stok' ? 'none' : 'stok')
-            }
-            className={`cursor-pointer rounded-xl p-3.5 border transition-all ${
+            role="button"
+            tabIndex={0}
+            aria-expanded={expandedCard === 'stok'}
+            onClick={() => toggleCard('stok')}
+            onKeyDown={(e) => handleCardKeyDown(e, 'stok')}
+            className={`cursor-pointer rounded-xl p-3.5 border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] ${
               ac.low_stock_critical.count > 0
-                ? 'bg-indigo-50/70 border-indigo-200 hover:border-indigo-400'
-                : 'bg-slate-50 border-slate-200'
+                ? 'bg-indigo-50/80 border-indigo-200 hover:border-indigo-400'
+                : 'bg-slate-50 border-slate-200 hover:border-slate-300'
             } ${expandedCard === 'stok' ? 'ring-2 ring-indigo-300' : ''}`}
           >
             <div className="flex items-center justify-between text-xs font-bold text-indigo-900">
               <span className="flex items-center gap-1.5">
-                <Boxes className="w-3.5 h-3.5" />
+                <Boxes className="w-3.5 h-3.5" aria-hidden="true" />
                 Stok Kritis &amp; Restock
               </span>
               <Link
@@ -392,7 +414,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 onClick={(e) => e.stopPropagation()}
                 className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
               >
-                Restock <ArrowRight className="w-3 h-3" />
+                Restock <ArrowRight className="w-3 h-3" aria-hidden="true" />
               </Link>
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
@@ -589,11 +611,11 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
       {data.true_roas && series.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {/* Grafik Tren Omzet vs Ads vs Profit */}
-          <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+          <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                  <TrendingUp className="w-4 h-4 text-indigo-600" />
+                  <TrendingUp className="w-4 h-4 text-indigo-600" aria-hidden="true" />
                   Grafik Tren Harian: Omzet vs Biaya Ads vs Profit Bersih
                 </h2>
                 <p className="text-xs text-slate-500">
@@ -604,7 +626,8 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 <button
                   type="button"
                   onClick={() => setTrendDays(14)}
-                  className={`px-2.5 py-1 rounded-lg font-semibold ${
+                  aria-pressed={trendDays === 14}
+                  className={`px-2.5 py-1 rounded-lg font-semibold transition-colors duration-150 ${
                     trendDays === 14
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-600 hover:text-slate-900'
@@ -615,7 +638,8 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 <button
                   type="button"
                   onClick={() => setTrendDays(30)}
-                  className={`px-2.5 py-1 rounded-lg font-semibold ${
+                  aria-pressed={trendDays === 30}
+                  className={`px-2.5 py-1 rounded-lg font-semibold transition-colors duration-150 ${
                     trendDays === 30
                       ? 'bg-indigo-600 text-white'
                       : 'text-slate-600 hover:text-slate-900'
@@ -627,23 +651,23 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
             </div>
 
             {/* Legenda + Hover Info */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
               <div className="flex items-center gap-3">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-indigo-500 inline-block" />
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#1C1B19] inline-block" aria-hidden="true" />
                   Omzet Kotor
                 </span>
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-rose-400 inline-block" />
+                  <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block" aria-hidden="true" />
                   Biaya Ads
                 </span>
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                  <span className="w-3 h-0.5 bg-emerald-600 inline-block" />
+                  <span className="w-3 h-0.5 bg-emerald-600 inline-block" aria-hidden="true" />
                   Profit Bersih
                 </span>
               </div>
               {hoveredPoint && (
-                <div className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-medium flex flex-wrap gap-2">
+                <div className="px-2.5 py-1 rounded-lg bg-[#141413] text-white font-medium flex flex-wrap gap-2">
                   <span>{hoveredPoint.date}</span>
                   <span>Omzet: {formatRupiah(hoveredPoint.omzet)}</span>
                   <span className="text-rose-300">Ads: {formatRupiah(hoveredPoint.ads)}</span>
@@ -654,7 +678,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
               )}
             </div>
 
-            {/* Pure SVG Responsive Chart (0 external chart library overhead!) */}
+            {/* Pure SVG Responsive Chart — Obsidian Atelier Palette */}
             <div className="w-full overflow-x-auto">
               <svg
                 viewBox={`0 0 ${chartW} ${chartH}`}
@@ -672,7 +696,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                       x2={chartW - padR}
                       y1={y}
                       y2={y}
-                      stroke="#e2e8f0"
+                      stroke="#E6E3DC"
                       strokeDasharray={ratio === 0 ? undefined : '3 3'}
                     />
                   );
@@ -699,7 +723,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                         y={padT}
                         width={stepX}
                         height={plotH}
-                        fill={isHovered ? '#eef2ff' : 'transparent'}
+                        fill={isHovered ? '#F4F2ED' : 'transparent'}
                       />
                       {/* Omzet Bar */}
                       <rect
@@ -708,8 +732,8 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                         width={barW}
                         height={Math.max(1, omzetH)}
                         rx={3}
-                        fill={isHovered ? '#4338ca' : '#6366f1'}
-                        opacity={0.85}
+                        fill={isHovered ? '#141413' : '#2C2A27'}
+                        opacity={isHovered ? 1 : 0.85}
                       />
                       {/* Ads Bar */}
                       <rect
@@ -718,7 +742,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                         width={Math.max(4, barW * 0.55)}
                         height={Math.max(0, adsH)}
                         rx={2}
-                        fill="#fb7185"
+                        fill="#E11D48"
                         opacity={0.9}
                       />
                       {showLabel && (
@@ -727,7 +751,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                           y={chartH - 8}
                           textAnchor="middle"
                           fontSize="9"
-                          fill="#64748b"
+                          fill="#6B675E"
                         >
                           {formatShortDate(p.date)}
                         </text>
@@ -740,7 +764,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 {series.length > 1 && (
                   <polyline
                     fill="none"
-                    stroke="#059669"
+                    stroke="#047857"
                     strokeWidth="2.5"
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -756,7 +780,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                       cx={cx}
                       cy={cy}
                       r={hoveredIdx === i ? 4.5 : 2.8}
-                      fill={p.profit_bersih < 0 ? '#e11d48' : '#059669'}
+                      fill={p.profit_bersih < 0 ? '#BE123C' : '#047857'}
                       stroke="#ffffff"
                       strokeWidth="1.2"
                     />
@@ -767,7 +791,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
           </div>
 
           {/* Kartu True ROAS vs Break-Even ROAS */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-col justify-between space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col justify-between space-y-4 tabular-nums">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900">

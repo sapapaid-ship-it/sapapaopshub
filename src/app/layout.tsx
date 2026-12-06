@@ -1,9 +1,24 @@
 import type { Metadata, Viewport } from 'next';
+import { Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 import AppShell from '@/components/AppShell';
 
+const plusJakartaSans = Plus_Jakarta_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-jakarta',
+  display: 'swap',
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-jetbrains',
+  display: 'swap',
+});
+
 export const viewport: Viewport = {
-  themeColor: '#111214',
+  themeColor: '#121211',
   width: 'device-width',
   initialScale: 1,
   maximumScale: 5,
@@ -34,8 +49,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="id">
-      <body className="antialiased bg-[#f6f6f7] text-[#141518]">
+    <html
+      lang="id"
+      className={`${plusJakartaSans.variable} ${jetbrainsMono.variable}`}
+    >
+      <body className="font-sans antialiased bg-[#FAF9F7] text-[#141413]">
         <AppShell>{children}</AppShell>
       </body>
     </html>

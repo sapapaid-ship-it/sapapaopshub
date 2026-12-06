@@ -730,7 +730,7 @@ export default function KonveksiPage() {
                 value={poNumber}
                 onChange={(e) => setPoNumber(e.target.value)}
                 placeholder="INV-20261203-001"
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
             <div>
@@ -742,7 +742,7 @@ export default function KonveksiPage() {
                 required
                 value={purchaseDate}
                 onChange={(e) => setPurchaseDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
             <div>
@@ -756,7 +756,7 @@ export default function KonveksiPage() {
                 value={supplierName}
                 onChange={(e) => setSupplierName(e.target.value)}
                 placeholder="Contoh: Konveksi Berkah Bandung"
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
               <datalist id="konveksi-suppliers-list">
                 {suppliers.map((s) => (
@@ -773,7 +773,7 @@ export default function KonveksiPage() {
                 value={supplierPhone}
                 onChange={(e) => setSupplierPhone(e.target.value)}
                 placeholder="0812xxxxxxxx"
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
             <div>
@@ -784,7 +784,7 @@ export default function KonveksiPage() {
                 type="date"
                 value={dueDate}
                 onChange={(e) => setDueDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
           </div>
@@ -1097,8 +1097,8 @@ export default function KonveksiPage() {
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari Nota / Konveksi / Barang..."
-                className="rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs w-52 focus:border-indigo-500 focus:outline-none"
+                placeholder="Cari Nota / Konveksi / Barang…"
+                className="rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs w-52 focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
             <button

@@ -456,7 +456,7 @@ export default function RekonsiliasiPage() {
               value={storeInput}
               onChange={(e) => setStoreInput(e.target.value)}
               placeholder="Otomatis / SAPAPA / By.Fanna"
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none w-48"
+              className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25 w-48"
             />
           </div>
         </div>
@@ -783,8 +783,8 @@ export default function RekonsiliasiPage() {
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari No. Pesanan / Resi..."
-                className="rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs w-48 focus:border-indigo-500 focus:outline-none"
+                placeholder="Cari No. Pesanan / Resi…"
+                className="rounded-lg border border-slate-300 pl-8 pr-3 py-1.5 text-xs w-48 focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
               />
             </div>
           </div>
@@ -933,8 +933,8 @@ export default function RekonsiliasiPage() {
                                   (e.target as HTMLInputElement).blur();
                                 }
                               }}
-                              placeholder="Catatan / No. Tiket CS..."
-                              className="w-full rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-700 focus:border-indigo-400 focus:outline-none"
+                              placeholder="Catatan / No. Tiket CS…"
+                              className="w-full rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-700 focus:border-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413]/25"
                             />
                           </td>
                         </tr>
