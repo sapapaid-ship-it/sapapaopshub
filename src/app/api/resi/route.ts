@@ -381,8 +381,9 @@ export async function POST(req: NextRequest) {
 
     if (rawEntries.length > 0) {
       for (const e of rawEntries) {
-        const tn = String(e?.tracking_no || '').trim().toUpperCase();
-        if (!tn) continue;
+        const rawTn = String(e?.tracking_no || '').trim().toUpperCase();
+        if (!rawTn) continue;
+        const tn = canonicalizeTrackingForCourier(rawTn);
         batchDuplicateCount.set(tn, (batchDuplicateCount.get(tn) || 0) + 1);
         rawList.push(tn);
         if (!entryMap.has(tn)) {
@@ -400,8 +401,9 @@ export async function POST(req: NextRequest) {
           ? [body.tracking_no]
           : [];
       for (const x of arr) {
-        const tn = String(x || '').trim().toUpperCase();
-        if (!tn) continue;
+        const rawTn = String(x || '').trim().toUpperCase();
+        if (!rawTn) continue;
+        const tn = canonicalizeTrackingForCourier(rawTn);
         batchDuplicateCount.set(tn, (batchDuplicateCount.get(tn) || 0) + 1);
         rawList.push(tn);
       }
@@ -632,12 +634,15 @@ export async function POST(req: NextRequest) {
     >();
 
     if (binderApiKey && scanIntent === 'ship') {
+      // Pada bulk scan besar (>50 resi), batasi cek live BinderByte ke 12 resi agar tidak pernah timeout Vercel 60s
+      // (sisanya bisa disinkronkan lewat tombol Sync Tracking Kurir)
+      const liveCap = nonReturnList.length > 50 ? 12 : 30;
       const toLiveCheck = nonReturnList
         .filter((tn) => {
           const ex = existingShipmentMap.get(tn);
           return !ex || ex.delivery_status === 'pending_scan';
         })
-        .slice(0, 60);
+        .slice(0, liveCap);
 
       for (const liveChunk of chunkArray(toLiveCheck, 6)) {
         await Promise.all(
@@ -737,6 +742,12 @@ export async function POST(req: NextRequest) {
 
     let syncedFromPendingCount = 0;
     let unmatchedNoOrderCount = 0;
+    const bulkShippedPendingIds: string[] = [];
+    const customPendingUpdates: Array<{
+      id: string;
+      payload: Record<string, unknown>;
+    }> = [];
+    const scanBatchTimestamp = new Date().toISOString();
 
     for (const trackingNo of validFormatList) {
       const detected =
@@ -854,18 +865,23 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          await supabase
-            .from('shipments')
-            .update({
-              delivery_status: nextStatus,
-              scanned_by: scannedBy,
-              shipped_at: new Date().toISOString(),
-              courier_last_status: lastDesc,
-              courier_last_location: lastLoc,
-              courier_last_checked_at: checkedAt,
-              ...(pinFlag ? { is_pinned: true, issue_tag: issueTag } : {}),
-            })
-            .eq('id', existingShp.id);
+          if (!live && nextStatus === 'shipped' && !pinFlag) {
+            // Kumpulkan ID untuk bulk UPDATE (.in('id', chunk)) agar 900+ resi selesai dalam <0.5 detik (anti timeout!)
+            bulkShippedPendingIds.push(existingShp.id);
+          } else {
+            customPendingUpdates.push({
+              id: existingShp.id,
+              payload: {
+                delivery_status: nextStatus,
+                scanned_by: scannedBy,
+                shipped_at: scanBatchTimestamp,
+                courier_last_status: lastDesc,
+                courier_last_location: lastLoc,
+                courier_last_checked_at: checkedAt,
+                ...(pinFlag ? { is_pinned: true, issue_tag: issueTag } : {}),
+              },
+            });
+          }
 
           if (nextStatus === 'cancelled') {
             await restoreOrderStockIfNeeded(existingShp.order_no, trackingNo);
@@ -1019,6 +1035,36 @@ export async function POST(req: NextRequest) {
               ? `Tersimpan (${detected}) — Belum ada di Data Pesanan (otomatis terisi saat upload pesanan).${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`
               : `Validasi OK (${detected}) tersimpan.${dupInSameBatch ? ' (Duplikat dalam file dilewati)' : ''}`,
         });
+      }
+    }
+
+    // 3b) Eksekusi bulk update untuk semua resi pending_scan -> shipped secara cepat (chunk 200)
+    if (bulkShippedPendingIds.length > 0) {
+      for (const idChunk of chunkArray(bulkShippedPendingIds, CHUNK_SIZE)) {
+        const { error: bulkUpdErr } = await supabase
+          .from('shipments')
+          .update({
+            delivery_status: 'shipped',
+            scanned_by: scannedBy,
+            shipped_at: scanBatchTimestamp,
+          })
+          .in('id', idChunk);
+        if (bulkUpdErr) {
+          return NextResponse.json(
+            { ok: false, error: `Gagal memperbarui status resi terkirim: ${bulkUpdErr.message}` },
+            { status: 500 }
+          );
+        }
+      }
+    }
+
+    if (customPendingUpdates.length > 0) {
+      for (const batch of chunkArray(customPendingUpdates, 15)) {
+        await Promise.all(
+          batch.map((u) =>
+            supabase.from('shipments').update(u.payload).eq('id', u.id)
+          )
+        );
       }
     }
 

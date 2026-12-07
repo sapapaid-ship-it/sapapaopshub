@@ -244,14 +244,20 @@ export async function POST(req: NextRequest) {
 
   const orderNos = Array.from(grouped.keys());
   const existingSet = new Set<string>();
+  const orderChunks: string[][] = [];
   for (let i = 0; i < orderNos.length; i += 200) {
-    const chunk = orderNos.slice(i, i + 200);
-    const { data: existingOrders } = await supabase
-      .from('orders')
-      .select('order_no')
-      .in('order_no', chunk);
-    for (const o of (existingOrders ?? []) as Array<{ order_no: string }>) {
-      existingSet.add(o.order_no);
+    orderChunks.push(orderNos.slice(i, i + 200));
+  }
+  for (let i = 0; i < orderChunks.length; i += 4) {
+    const resList = await Promise.all(
+      orderChunks.slice(i, i + 4).map((chunk) =>
+        supabase.from('orders').select('order_no').in('order_no', chunk)
+      )
+    );
+    for (const res of resList) {
+      for (const o of (res.data ?? []) as Array<{ order_no: string }>) {
+        existingSet.add(o.order_no);
+      }
     }
   }
 
@@ -866,8 +872,9 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  for (const s of existingSyncsToRun) {
-    await syncShipmentFromOrder(s);
+  for (let i = 0; i < existingSyncsToRun.length; i += 20) {
+    const batch = existingSyncsToRun.slice(i, i + 20);
+    await Promise.all(batch.map((s) => syncShipmentFromOrder(s)));
   }
 
   await logActivity(auth.user, {

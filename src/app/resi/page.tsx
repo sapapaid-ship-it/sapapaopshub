@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   ScanBarcode,
   PackageCheck,
@@ -252,6 +253,7 @@ export default function ResiPage() {
   const [scanLogs, setScanLogs] = useState<ScanLogItem[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [bulkSubmitting, setBulkSubmitting] = useState(false);
+  const [bulkProgressText, setBulkProgressText] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [duplicateAlertResi, setDuplicateAlertResi] = useState<string | null>(null);
   const [cancelledAlertResi, setCancelledAlertResi] = useState<string | null>(null);
@@ -571,29 +573,80 @@ export default function ResiPage() {
       return true;
     }
 
-    let json: Record<string, unknown>;
+    // Auto-chunk batch besar (400 resi per request) agar 900–3.000 resi anti-timeout & 0 resi terlewat!
+    const CHUNK_SIZE = 400;
+    const totalChunks = Math.ceil(trackingNos.length / CHUNK_SIZE);
+    const allResults: Array<{
+      tracking_no: string;
+      courier: string;
+      kind: 'retur_datang' | 'terkirim' | 'batal' | 'bermasalah';
+      status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
+      message: string;
+      issue_tag?: string | null;
+    }> = [];
+    let aggValidSaved = 0;
+    let aggSyncedFromPending = 0;
+    let aggUnmatchedNoOrder = 0;
+    let aggReturDatang = 0;
+    let aggProblemCount = 0;
+    let aggDuplicateCount = 0;
+
     try {
-      const res = await fetch('/api/resi', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'rapid_scan',
-          tracking_nos: trackingNos,
-          entries: structuredEntries,
-          scan_intent: scanIntent,
-          channel: scanChannel,
-          courier: overrideCourier,
-          scanned_by: scannedBy,
-        }),
-      });
-      json = await res.json();
-      if (!res.ok || !json.ok) {
-        playBeep('error', soundEnabled);
-        setFeedback({
-          type: 'error',
-          text: String(json.error || `Gagal memproses scan (HTTP ${res.status}).`),
+      for (let c = 0; c < totalChunks; c++) {
+        const start = c * CHUNK_SIZE;
+        const chunkNos = trackingNos.slice(start, start + CHUNK_SIZE);
+        const chunkEntries = structuredEntries
+          ? structuredEntries.slice(start, start + CHUNK_SIZE)
+          : undefined;
+        if (totalChunks > 1) {
+          setBulkProgressText(
+            `Memvalidasi batch ${c + 1}/${totalChunks} (${Math.min(start + chunkNos.length, trackingNos.length)}/${trackingNos.length} resi)…`
+          );
+        }
+        const res = await fetch('/api/resi', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'rapid_scan',
+            tracking_nos: chunkNos,
+            entries: chunkEntries,
+            scan_intent: scanIntent,
+            channel: scanChannel,
+            courier: overrideCourier,
+            scanned_by: scannedBy,
+          }),
         });
-        return false;
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          playBeep('error', soundEnabled);
+          setFeedback({
+            type: 'error',
+            text: String(
+              json.error ||
+                `Gagal memproses batch ${c + 1}/${totalChunks} (HTTP ${res.status}).`
+            ),
+          });
+          if (allResults.length > 0) loadResi();
+          return false;
+        }
+        const chunkRes = (json.results ?? []) as typeof allResults;
+        allResults.push(...chunkRes);
+        const vs = json.validation_summary as
+          | {
+              valid_saved?: number;
+              synced_from_pending?: number;
+              unmatched_no_order?: number;
+              retur_datang?: number;
+              problem_count?: number;
+              duplicate_count?: number;
+            }
+          | undefined;
+        aggValidSaved += vs?.valid_saved ?? chunkRes.filter((r) => r.status === 'success').length;
+        aggSyncedFromPending += vs?.synced_from_pending ?? 0;
+        aggUnmatchedNoOrder += vs?.unmatched_no_order ?? 0;
+        aggReturDatang += vs?.retur_datang ?? 0;
+        aggProblemCount += vs?.problem_count ?? 0;
+        aggDuplicateCount += vs?.duplicate_count ?? 0;
       }
     } catch {
       playBeep('error', soundEnabled);
@@ -601,17 +654,13 @@ export default function ResiPage() {
         type: 'error',
         text: 'Gagal menghubungi server scan resi. Daftar resi Anda tidak dihapus — silakan coba lagi.',
       });
+      if (allResults.length > 0) loadResi();
       return false;
+    } finally {
+      setBulkProgressText('');
     }
 
-    const results = (json.results ?? []) as Array<{
-      tracking_no: string;
-      courier: string;
-      kind: 'retur_datang' | 'terkirim' | 'batal' | 'bermasalah';
-      status: 'success' | 'duplicate' | 'cancelled' | 'warning' | 'error';
-      message: string;
-      issue_tag?: string | null;
-    }>;
+    const results = allResults;
 
     const newLogs: ScanLogItem[] = results.map((r) => ({
       id: `${Date.now()}-${r.tracking_no}`,
@@ -640,25 +689,14 @@ export default function ResiPage() {
     );
 
     if (results.length > 1 || scanMode === 'bulk') {
-      const vs = json.validation_summary as
-        | {
-            total?: number;
-            valid_saved?: number;
-            synced_from_pending?: number;
-            unmatched_no_order?: number;
-            retur_datang?: number;
-            problem_count?: number;
-            duplicate_count?: number;
-          }
-        | undefined;
       setBulkReport({
-        total: vs?.total ?? results.length,
-        valid_saved: vs?.valid_saved ?? okCount,
-        synced_from_pending: vs?.synced_from_pending ?? 0,
-        unmatched_no_order: vs?.unmatched_no_order ?? 0,
-        retur_datang: vs?.retur_datang ?? 0,
-        problem_count: vs?.problem_count ?? problemItems.length,
-        duplicate_count: vs?.duplicate_count ?? dupItems.length,
+        total: results.length,
+        valid_saved: aggValidSaved,
+        synced_from_pending: aggSyncedFromPending,
+        unmatched_no_order: aggUnmatchedNoOrder,
+        retur_datang: aggReturDatang,
+        problem_count: aggProblemCount || problemItems.length,
+        duplicate_count: aggDuplicateCount || dupItems.length,
         problems: [...problemItems, ...dupItems].map((p) => ({
           tracking_no: p.tracking_no,
           courier: p.courier,
@@ -689,11 +727,8 @@ export default function ResiPage() {
       playBeep(problemItems.length > 0 && okCount === 0 ? 'error' : 'ok', soundEnabled);
     }
 
-    const valSum = json.validation_summary as
-      | { synced_from_pending?: number; unmatched_no_order?: number }
-      | undefined;
-    const syncedCount = valSum?.synced_from_pending ?? 0;
-    const unmatchedCount = valSum?.unmatched_no_order ?? 0;
+    const syncedCount = aggSyncedFromPending;
+    const unmatchedCount = aggUnmatchedNoOrder;
 
     if (problemItems.length > 0 || dupItems.length > 0) {
       setFeedback({
@@ -743,10 +778,22 @@ export default function ResiPage() {
       const [ab, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
       const wb = XLSX.read(ab, { type: 'array' });
       const ws = wb.Sheets[wb.SheetNames[0]];
+      // Perbaiki !ref worksheet bila file Excel marketplace punya metadata range terpotong
+      let maxR = 0;
+      let maxC = 0;
+      for (const k of Object.keys(ws)) {
+        if (k.startsWith('!')) continue;
+        const pos = XLSX.utils.decode_cell(k);
+        if (pos.r > maxR) maxR = pos.r;
+        if (pos.c > maxC) maxC = pos.c;
+      }
+      if (maxR > 0 || maxC > 0) {
+        ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: maxR, c: maxC } });
+      }
       const rows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
         header: 1,
         defval: '',
-        raw: false,
+        raw: true,
       });
       if (rows.length === 0) return;
 
@@ -761,7 +808,13 @@ export default function ResiPage() {
 
       for (let i = startIdx; i < rows.length; i++) {
         const r = rows[i];
-        const tn = String(r[targetCol] ?? '').trim().toUpperCase();
+        const rawCell = r[targetCol];
+        let tn = '';
+        if (typeof rawCell === 'number' && Number.isFinite(rawCell)) {
+          tn = Math.round(rawCell).toFixed(0);
+        } else {
+          tn = String(rawCell ?? '').trim().toUpperCase();
+        }
         if (!tn) continue;
         extractedLines.push(tn);
       }
@@ -824,10 +877,10 @@ export default function ResiPage() {
     }
 
     if (trackingList.length === 0) return;
-    if (trackingList.length > 1000) {
+    if (trackingList.length > 3000) {
       setFeedback({
         type: 'error',
-        text: `Maksimal 1.000 resi per sekali simpan (saat ini ${trackingList.length} resi unik).`,
+        text: `Maksimal 3.000 resi per sekali proses (saat ini ${trackingList.length} resi unik).`,
       });
       return;
     }
@@ -1888,7 +1941,7 @@ export default function ResiPage() {
                       }`}
                     >
                       <Layers className="w-3.5 h-3.5" />
-                      Bulk Upload &amp; Validasi (Hingga 1.000 Resi)
+                      Bulk Upload &amp; Validasi (Hingga 3.000 Resi)
                     </button>
                   </div>
 
@@ -2099,32 +2152,40 @@ export default function ResiPage() {
                       <span className="text-indigo-900">
                         <strong>Khusus Nomor Resi Saja:</strong> Tempel hasil scan barcode (1 resi per baris) atau import Excel/TXT resi — sistem otomatis memvalidasi &amp; mencocokkan ID Pesanan + Nama Barang dari <strong>Data Pesanan yang di-upload</strong>.
                       </span>
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 shrink-0">
-                        <UploadCloud className="w-3.5 h-3.5" />
-                        Import File Daftar Resi
-                        <input
-                          type="file"
-                          accept=".xlsx,.xls,.csv,.txt"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) handleBulkFileImport(f);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Link
+                          href="/upload"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Mass Upload hingga 10 PDF →
+                        </Link>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">
+                          <UploadCloud className="w-3.5 h-3.5" />
+                          Import File Daftar Resi
+                          <input
+                            type="file"
+                            accept=".xlsx,.xls,.csv,.txt"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) handleBulkFileImport(f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
                     </div>
                     <textarea
                       rows={5}
                       value={bulkText}
                       onChange={(e) => setBulkText(e.target.value)}
                       placeholder={
-                        'Cukup scan / tempel nomor resi saja (1 baris = 1 nomor resi, hingga 1.000 resi):\nSPXID069812345009\nJX6591827364\nID260412345678A'
+                        'Cukup scan / tempel nomor resi saja (1 baris = 1 nomor resi, hingga 3.000 resi — otomatis dibagi per 400 resi):\nSPXID069812345009\nJX6591827364\n006928619929'
                       }
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-mono uppercase focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                     <div className="flex items-center justify-between">
-                      <span className="text-xs text-slate-500">
+                      <span className="text-xs text-slate-500 tabular-nums">
                         Terdeteksi{' '}
                         {
                           bulkText
@@ -2132,7 +2193,7 @@ export default function ResiPage() {
                             .map((l) => l.trim())
                             .filter(Boolean).length
                         }{' '}
-                        nomor resi (maks. 1.000/batch)
+                        nomor resi (maks. 3.000/proses)
                       </span>
                       <button
                         type="submit"
@@ -2144,7 +2205,7 @@ export default function ResiPage() {
                         }`}
                       >
                         {bulkSubmitting
-                          ? 'Memvalidasi Per Resi...'
+                          ? bulkProgressText || 'Memvalidasi Per Resi…'
                           : scanIntent === 'cancel'
                             ? 'Validasi Batal Massal'
                             : 'Validasi & Simpan Resi'}

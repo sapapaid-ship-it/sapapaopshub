@@ -32,18 +32,21 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'Pos Indonesia';
   }
 
-  // GTL (GoTo Logistics / Tokopedia-TikTok forward GTL... & TikTok return TG...)
-  if (code.startsWith('GTL') || /^TG\d{8,}$/.test(code)) {
+  // GTL (GoTo Logistics / Tokopedia-TikTok forward GTL... & TikTok return TG... / TKP...)
+  if (code.startsWith('GTL') || /^(?:TG|TKP)\d{8,}$/.test(code)) {
     return 'GTL (GoTo Logistics)';
   }
 
-  // J&T Express (JP, JX, JD, JT, JY)
+  // J&T Express (JP, JX, JD, JT, JY, JO, JS, JB)
   if (
     code.startsWith('JP') ||
     code.startsWith('JX') ||
     code.startsWith('JD') ||
     code.startsWith('JT') ||
-    code.startsWith('JY')
+    code.startsWith('JY') ||
+    code.startsWith('JO') ||
+    code.startsWith('JS') ||
+    code.startsWith('JB')
   ) {
     return 'J&T Express';
   }
@@ -54,7 +57,7 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   }
 
   // Lazada Logistics (LEX)
-  if (code.startsWith('LXAD') || code.startsWith('LZD')) {
+  if (code.startsWith('LXAD') || code.startsWith('LZD') || code.startsWith('LEX')) {
     return 'Lazada Logistics (LEX)';
   }
 
@@ -68,16 +71,17 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'ID Express';
   }
 
-  // SiCepat: 00* (12 digit angka)
-  if (/^00\d{10}$/.test(code)) {
+  // SiCepat: 00* (11-13 digit angka)
+  if (/^00\d{9,11}$/.test(code)) {
     return 'SiCepat';
   }
 
-  // JNE: CM*, TL*, JN*, atau pola angka JNE (13-16 digit diawali 01/02/03/88)
+  // JNE: CM*, TL*, JN*, TJ*, atau pola angka JNE (13-16 digit diawali 01/02/03/88)
   if (
     code.startsWith('CM') ||
     code.startsWith('TL') ||
     code.startsWith('JN') ||
+    code.startsWith('TJ') ||
     /^(01|02|03|88)\d{11,14}$/.test(code)
   ) {
     return 'JNE';

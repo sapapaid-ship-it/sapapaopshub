@@ -22,6 +22,7 @@ import {
   VolumeX,
   RefreshCw,
   ShieldAlert,
+  Search,
 } from 'lucide-react';
 import type { ParsedMarketplaceRow } from '@/lib/marketplace-parser';
 import type { ExtractedPhotoStockItem } from '@/app/api/uploads/photo/process/route';
@@ -32,6 +33,28 @@ import {
   playSuccessChime,
   stopVoiceAlert,
 } from '@/lib/audio-alert';
+import TablePagination from '@/components/TablePagination';
+
+const MAX_PDF_FILES = 10;
+
+interface SkippedPdfPageReport {
+  fileName: string;
+  page: number;
+  reason: string;
+  preview: string;
+}
+
+interface PdfFileReport {
+  fileName: string;
+  status: 'pending' | 'parsing' | 'done' | 'error';
+  totalPages: number;
+  parsedPages: number;
+  rowCount: number;
+  uniqueTrackings: number;
+  unmatchedCount: number;
+  skippedPages: Array<{ page: number; reason: string; preview: string }>;
+  error?: string;
+}
 
 const DATA_TYPE_LABELS: Record<UploadDataType, string> = {
   barang_keluar_marketplace: 'Barang Keluar — Marketplace (Shopee / TikTok / Lazada)',
@@ -149,13 +172,20 @@ export default function UploadExcelPage() {
   const [rows, setRows] = useState<PreviewUploadRow[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [parsingFile, setParsingFile] = useState(false);
+  const [parseProgressText, setParseProgressText] = useState('');
+  const [pdfFileReports, setPdfFileReports] = useState<PdfFileReport[]>([]);
+  const [skippedPageReports, setSkippedPageReports] = useState<SkippedPdfPageReport[]>([]);
   const [checkingCatalog, setCheckingCatalog] = useState(false);
   const [showOnlyUnmatched, setShowOnlyUnmatched] = useState(false);
+  const [previewSearch, setPreviewSearch] = useState('');
+  const [previewPage, setPreviewPage] = useState(1);
+  const [previewPageSize, setPreviewPageSize] = useState(50);
   const [savedUnmatched, setSavedUnmatched] = useState<UnmatchedProductNotice[]>([]);
   const [uploadCatalogOptions, setUploadCatalogOptions] = useState<CatalogOption[]>([]);
   const [batchFixDraft, setBatchFixDraft] = useState<Record<string, string>>({});
   const [soundMuted, setSoundMuted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitProgressText, setSubmitProgressText] = useState('');
   const prevUnmatchedCountRef = useRef<number>(0);
 
   // Photo & AI Agent State
@@ -290,102 +320,122 @@ export default function UploadExcelPage() {
     const effectiveDataType = opts?.dataTypeOverride ?? dataType;
     setCheckingCatalog(true);
     try {
-      const res = await fetch('/api/marketplace/check-skus', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rows: parsedRows.map((r) => ({
-            sku: r.sku,
-            product_name: r.product_name,
-            color: r.color,
-            size: r.size,
-            variant_id: r.variant_id,
-            qty: r.qty,
-          })),
-        }),
-      });
-      const json = await res.json();
-      if (json.ok && Array.isArray(json.results)) {
-        const resultMap = new Map<
-          number,
-          {
-            matched: boolean;
-            variant_id: string | null;
-            matched_sku: string | null;
-            confidence: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
-            shopee_price?: number;
-            tiktok_price?: number;
-            lazada_price?: number;
-            reseller_price?: number;
-            candidates?: RowCandidate[];
-          }
-        >();
-        for (const item of json.results) {
-          resultMap.set(Number(item.index), item);
+      // Proses per batch 400 baris agar 1.000-2.500 baris dari 10 PDF tidak pernah timeout / 413 Vercel!
+      const CHUNK = 400;
+      const resultMap = new Map<
+        number,
+        {
+          matched: boolean;
+          variant_id: string | null;
+          matched_sku: string | null;
+          confidence: 'exact' | 'fuzzy' | 'ambiguous' | 'unmatched';
+          shopee_price?: number;
+          tiktok_price?: number;
+          lazada_price?: number;
+          reseller_price?: number;
+          candidates?: RowCandidate[];
         }
-        if (Array.isArray(json.catalog_options) && json.catalog_options.length > 0) {
-          setUploadCatalogOptions(json.catalog_options);
-        }
-        const nextRows: PreviewUploadRow[] = parsedRows.map((r, idx) => {
-          const m = resultMap.get(idx);
-          if (!m) return r;
-          const nextRow: PreviewUploadRow = {
-            ...r,
-            variant_id: m.matched ? m.variant_id || r.variant_id : undefined,
-            _match_status: m.confidence,
-            _matched_sku: m.matched_sku,
-            _candidates: m.candidates ?? [],
-            _unmatched_key:
-              m.confidence === 'unmatched' ? computeUnmatchedKey(r) : undefined,
-          };
-          if (
-            m.matched &&
-            effectiveDataType !== 'barang_masuk' &&
-            nextRow.gross_amount === 0
-          ) {
-            const unitP =
-              nextRow.channel === 'tiktok'
-                ? Number(m.tiktok_price || 0)
-                : nextRow.channel === 'lazada'
-                  ? Number(m.lazada_price || 0)
-                  : nextRow.channel === 'reseller'
-                    ? Number(m.reseller_price || 0)
-                    : Number(m.shopee_price || 0);
-            if (unitP > 0) {
-              nextRow.gross_amount = unitP * nextRow.qty;
-              nextRow.net_amount = nextRow.gross_amount;
-            }
-          }
-          return nextRow;
-        });
-        setRows(nextRows);
+      >();
+      let loadedCatalogOpts: CatalogOption[] = [];
+      let totalUnmatched = 0;
+      const uniqueUnmKeys = new Set<string>();
 
-        const unmCount = Number(json.unmatched_count || 0);
-        const unmUnique = Array.isArray(json.unmatched_details)
-          ? json.unmatched_details.length
-          : 0;
-        if (unmCount > 0) {
-          setShowOnlyUnmatched(nextRows.length > 10);
+      for (let offset = 0; offset < parsedRows.length; offset += CHUNK) {
+        const slice = parsedRows.slice(offset, offset + CHUNK);
+        const res = await fetch('/api/marketplace/check-skus', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rows: slice.map((r) => ({
+              sku: r.sku,
+              product_name: r.product_name,
+              color: r.color,
+              size: r.size,
+              variant_id: r.variant_id,
+              qty: r.qty,
+            })),
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok || !Array.isArray(json.results)) {
           setResultMsg({
             type: 'error',
-            text: `DATA DITOLAK! ${unmCount} baris (${unmUnique} produk/SKU) tidak ada di Master Produk.`,
-            detail:
-              'Mohon lakukan pembetulan SKU langsung pada panel merah / tabel di bawah (atau tambahkan produk di Master Produk lalu klik "Cek Ulang Katalog") sebelum menyimpan.',
+            text: json.error || `Gagal mencocokkan SKU batch ${Math.floor(offset / CHUNK) + 1} (HTTP ${res.status}).`,
+            detail: 'Klik "Cek Ulang Katalog" sebelum menyimpan.',
           });
-          triggerRejectionSound(unmCount, unmUnique);
-        } else {
-          setSavedUnmatched([]);
-          setShowOnlyUnmatched(false);
-          if (!opts?.silentIfClean && !soundMuted) {
-            playSuccessChime();
+          return;
+        }
+        if (
+          loadedCatalogOpts.length === 0 &&
+          Array.isArray(json.catalog_options) &&
+          json.catalog_options.length > 0
+        ) {
+          loadedCatalogOpts = json.catalog_options;
+        }
+        for (const item of json.results) {
+          const globalIdx = offset + Number(item.index);
+          resultMap.set(globalIdx, item);
+          if (!item.matched) {
+            totalUnmatched += 1;
+            uniqueUnmKeys.add(computeUnmatchedKey(parsedRows[globalIdx]));
           }
         }
-      } else if (!json.ok) {
+      }
+
+      if (loadedCatalogOpts.length > 0) {
+        setUploadCatalogOptions(loadedCatalogOpts);
+      }
+
+      const nextRows: PreviewUploadRow[] = parsedRows.map((r, idx) => {
+        const m = resultMap.get(idx);
+        if (!m) return r;
+        const nextRow: PreviewUploadRow = {
+          ...r,
+          variant_id: m.matched ? m.variant_id || r.variant_id : undefined,
+          _match_status: m.confidence,
+          _matched_sku: m.matched_sku,
+          _candidates: m.candidates ?? [],
+          _unmatched_key:
+            m.confidence === 'unmatched' ? computeUnmatchedKey(r) : undefined,
+        };
+        if (
+          m.matched &&
+          effectiveDataType !== 'barang_masuk' &&
+          nextRow.gross_amount === 0
+        ) {
+          const unitP =
+            nextRow.channel === 'tiktok'
+              ? Number(m.tiktok_price || 0)
+              : nextRow.channel === 'lazada'
+                ? Number(m.lazada_price || 0)
+                : nextRow.channel === 'reseller'
+                  ? Number(m.reseller_price || 0)
+                  : Number(m.shopee_price || 0);
+          if (unitP > 0) {
+            nextRow.gross_amount = unitP * nextRow.qty;
+            nextRow.net_amount = nextRow.gross_amount;
+          }
+        }
+        return nextRow;
+      });
+      setRows(nextRows);
+
+      if (totalUnmatched > 0) {
+        setShowOnlyUnmatched(nextRows.length > 10);
+        setPreviewPage(1);
         setResultMsg({
           type: 'error',
-          text: json.error || 'Gagal mencocokkan SKU dengan Master Produk.',
-          detail: 'Klik "Cek Ulang Katalog" sebelum menyimpan.',
+          text: `DATA DITOLAK! ${totalUnmatched} baris (${uniqueUnmKeys.size} produk/SKU) tidak ada di Master Produk.`,
+          detail:
+            'Mohon lakukan pembetulan SKU langsung pada panel merah / tabel di bawah (atau tambahkan produk di Master Produk lalu klik "Cek Ulang Katalog") sebelum menyimpan.',
         });
+        triggerRejectionSound(totalUnmatched, uniqueUnmKeys.size);
+      } else {
+        setSavedUnmatched([]);
+        setShowOnlyUnmatched(false);
+        if (!opts?.silentIfClean && !soundMuted) {
+          playSuccessChime();
+        }
       }
     } catch {
       setResultMsg({
@@ -415,89 +465,268 @@ export default function UploadExcelPage() {
     XLSX.writeFile(wb, `SAPAPA-Produk-Belum-Terdaftar-${getTodayDateWIB()}.xlsx`);
   }
 
-  async function parseExcelOrPdfFile(file: File, targetDataType: UploadDataType) {
+  async function parseMultiplePdfFiles(
+    selectedFiles: File[],
+    opts?: { append?: boolean }
+  ) {
+    const appendMode = Boolean(opts?.append);
+    const pdfsOnly = selectedFiles.filter(
+      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    );
+    if (pdfsOnly.length === 0) return;
+
+    const existingFileCount = appendMode ? pdfFileReports.length : 0;
+    const remainingSlots = Math.max(0, MAX_PDF_FILES - existingFileCount);
+    if (remainingSlots === 0) {
+      setResultMsg({
+        type: 'error',
+        text: `Maksimal ${MAX_PDF_FILES} file PDF sekaligus dalam 1 batch upload.`,
+        detail: 'Simpan atau bersihkan batch saat ini terlebih dahulu untuk mengupload batch PDF berikutnya.',
+      });
+      return;
+    }
+
+    const cappedNotice =
+      pdfsOnly.length > remainingSlots
+        ? `Dipilih ${pdfsOnly.length} PDF, hanya ${remainingSlots} file pertama yang diproses (maks. ${MAX_PDF_FILES} PDF/batch).`
+        : '';
+    const batchFiles = pdfsOnly.slice(0, remainingSlots);
+
     setResultMsg(null);
     setSavedUnmatched([]);
     setShowOnlyUnmatched(false);
-    setFileName(file.name);
-    setDetectedFormatLabel('');
-    lastRawFileRef.current = file;
+    setPreviewPage(1);
+    setParsingFile(true);
+    lastRawFileRef.current = batchFiles.length === 1 && !appendMode ? batchFiles[0] : null;
 
+    const initialReports: PdfFileReport[] = batchFiles.map((f) => ({
+      fileName: f.name,
+      status: 'pending',
+      totalPages: 0,
+      parsedPages: 0,
+      rowCount: 0,
+      uniqueTrackings: 0,
+      unmatchedCount: 0,
+      skippedPages: [],
+    }));
+
+    const baseReports = appendMode ? [...pdfFileReports] : [];
+    const baseRows = appendMode ? [...rows] : [];
+    const baseSkipped = appendMode ? [...skippedPageReports] : [];
+    if (!appendMode) {
+      setRows([]);
+      setSkippedPageReports([]);
+    }
+    setPdfFileReports([...baseReports, ...initialReports]);
+
+    const seenCrossKeys = new Set<string>(
+      baseRows.map(
+        (r) =>
+          `${r.order_no}|${r.tracking_no || ''}|${r.sku}|${r.product_name}`
+      )
+    );
+    const mergedRows: PreviewUploadRow[] = [...baseRows];
+    const mergedSkipped: SkippedPdfPageReport[] = [...baseSkipped];
+    const finalReports: PdfFileReport[] = [...baseReports, ...initialReports];
+    let hasCatalogOpts = uploadCatalogOptions.length > 0;
+    let lastChannel: Channel | 'unknown' = appendMode ? detectedChannel : 'unknown';
+    let totalCrossFileDup = 0;
+    let totalPagesAll = baseReports.reduce((s, r) => s + r.totalPages, 0);
+    let failedFiles = 0;
+
+    try {
+      for (let i = 0; i < batchFiles.length; i++) {
+        const file = batchFiles[i];
+        const reportIdx = baseReports.length + i;
+        setParseProgressText(
+          `Membaca PDF ${i + 1}/${batchFiles.length}: ${file.name}…`
+        );
+        finalReports[reportIdx] = { ...finalReports[reportIdx], status: 'parsing' };
+        setPdfFileReports([...finalReports]);
+
+        try {
+          const fd = new FormData();
+          fd.append('file', file);
+          fd.append('channel', overrideChannel);
+          if (hasCatalogOpts) {
+            fd.append('skip_catalog_options', '1');
+          }
+          const res = await fetch('/api/uploads/pdf-label', {
+            method: 'POST',
+            body: fd,
+          });
+          const json = await res.json();
+          if (!res.ok || !json.ok) {
+            failedFiles += 1;
+            finalReports[reportIdx] = {
+              ...finalReports[reportIdx],
+              status: 'error',
+              error: json.error || `Gagal membaca PDF (HTTP ${res.status})`,
+            };
+          } else {
+            if (
+              !hasCatalogOpts &&
+              Array.isArray(json.catalog_options) &&
+              json.catalog_options.length > 0
+            ) {
+              setUploadCatalogOptions(json.catalog_options);
+              hasCatalogOpts = true;
+            }
+            if (lastChannel === 'unknown' && json.detectedChannel && json.detectedChannel !== 'unknown') {
+              lastChannel = json.detectedChannel;
+            }
+            const rowCands: RowCandidate[][] = Array.isArray(json.row_candidates)
+              ? json.row_candidates
+              : [];
+            const fileRows: PreviewUploadRow[] = (json.rows ?? []).map(
+              (r: ParsedMarketplaceRow, rIdx: number) => ({
+                ...r,
+                _match_status: r.variant_id ? 'exact' : 'unmatched',
+                _matched_sku: r.variant_id ? r.sku : null,
+                _candidates: rowCands[rIdx] ?? [],
+                _unmatched_key: r.variant_id ? undefined : computeUnmatchedKey(r),
+              })
+            );
+
+            let addedFromFile = 0;
+            for (const row of fileRows) {
+              const key = `${row.order_no}|${row.tracking_no || ''}|${row.sku}|${row.product_name}`;
+              if (seenCrossKeys.has(key)) {
+                totalCrossFileDup += 1;
+                continue;
+              }
+              seenCrossKeys.add(key);
+              mergedRows.push(row);
+              addedFromFile += 1;
+            }
+
+            const fileSkipped: Array<{ page: number; reason: string; preview: string }> =
+              Array.isArray(json.skipped_pages) ? json.skipped_pages : [];
+            for (const sp of fileSkipped) {
+              mergedSkipped.push({ fileName: file.name, ...sp });
+            }
+
+            const tPages = Number(json.total_pages || 0);
+            totalPagesAll += tPages;
+            finalReports[reportIdx] = {
+              fileName: file.name,
+              status: 'done',
+              totalPages: tPages,
+              parsedPages: Number(json.parsed_pages || 0),
+              rowCount: addedFromFile,
+              uniqueTrackings: Number(json.unique_tracking_count || 0),
+              unmatchedCount: Number(json.unmatched_count || 0),
+              skippedPages: fileSkipped,
+            };
+          }
+        } catch (err) {
+          failedFiles += 1;
+          finalReports[reportIdx] = {
+            ...finalReports[reportIdx],
+            status: 'error',
+            error: err instanceof Error ? err.message : 'Koneksi terputus saat membaca PDF',
+          };
+        }
+
+        setPdfFileReports([...finalReports]);
+        setRows([...mergedRows]);
+        setSkippedPageReports([...mergedSkipped]);
+      }
+
+      const totalFilesCount = finalReports.length;
+      setFileName(
+        totalFilesCount === 1
+          ? finalReports[0].fileName
+          : `${totalFilesCount} file PDF (${finalReports.map((r) => r.fileName).join(', ').slice(0, 80)}${finalReports.map((r) => r.fileName).join(', ').length > 80 ? '…' : ''})`
+      );
+      setDetectedChannel(lastChannel);
+      setDetectedFormatLabel(
+        `Mass Label PDF (${totalFilesCount} file • ${totalPagesAll} halaman)`
+      );
+
+      const totalUnmatched = mergedRows.filter((r) => r._match_status === 'unmatched').length;
+      const uniqueUnmCount = new Set(
+        mergedRows
+          .filter((r) => r._match_status === 'unmatched')
+          .map((r) => r._unmatched_key || computeUnmatchedKey(r))
+      ).size;
+      const uniqueTrackTotal = new Set(
+        mergedRows.map((r) => r.tracking_no).filter(Boolean)
+      ).size;
+
+      if (mergedRows.length === 0) {
+        setResultMsg({
+          type: 'error',
+          text: 'Tidak ditemukan nomor resi / pesanan di dalam file PDF yang dipilih.',
+          detail:
+            failedFiles > 0
+              ? `${failedFiles} file gagal dibaca. Periksa detail status per file di bawah.`
+              : 'Pastikan PDF label bukan hasil scan foto/gambar tanpa lapisan teks.',
+        });
+      } else if (totalUnmatched > 0) {
+        setShowOnlyUnmatched(mergedRows.length > 10);
+        setResultMsg({
+          type: 'error',
+          text: `DATA DITOLAK! ${totalUnmatched} dari ${mergedRows.length} baris (${uniqueUnmCount} SKU/produk) belum cocok dengan Master Produk.`,
+          detail: [
+            `Terbaca ${uniqueTrackTotal} resi unik dari ${totalFilesCount} PDF (${totalPagesAll} hal).`,
+            mergedSkipped.length > 0 ? `${mergedSkipped.length} halaman dilewati (lihat rincian kuning).` : '',
+            totalCrossFileDup > 0 ? `${totalCrossFileDup} baris duplikat lintas PDF dilewati.` : '',
+            cappedNotice,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        });
+        triggerRejectionSound(totalUnmatched, uniqueUnmCount);
+      } else {
+        if (!soundMuted) playSuccessChime();
+        setResultMsg({
+          type: mergedSkipped.length > 0 || failedFiles > 0 ? 'info' : 'success',
+          text: `Berhasil membaca ${mergedRows.length} baris (${uniqueTrackTotal} resi unik) dari ${totalFilesCount} PDF (${totalPagesAll} halaman) — semua SKU valid!`,
+          detail: [
+            mergedSkipped.length > 0
+              ? `Perhatian: ${mergedSkipped.length} halaman tidak menghasilkan resi (cek panel rincian di bawah).`
+              : 'Semua halaman & produk cocok dengan Master Produk! Klik "Simpan ke Supabase & Potong Stok".',
+            failedFiles > 0 ? `${failedFiles} file PDF gagal dibaca.` : '',
+            totalCrossFileDup > 0 ? `${totalCrossFileDup} duplikat lintas PDF dilewati.` : '',
+            cappedNotice,
+          ]
+            .filter(Boolean)
+            .join(' '),
+        });
+      }
+    } finally {
+      setParsingFile(false);
+      setParseProgressText('');
+    }
+  }
+
+  async function parseExcelOrPdfFile(
+    file: File,
+    targetDataType: UploadDataType
+  ) {
     const isPdf =
       file.type === 'application/pdf' ||
       file.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      await parseMultiplePdfFiles([file], { append: false });
+      return;
+    }
+
+    setResultMsg(null);
+    setSavedUnmatched([]);
+    setShowOnlyUnmatched(false);
+    setPdfFileReports([]);
+    setSkippedPageReports([]);
+    setPreviewPage(1);
+    setFileName(file.name);
+    setDetectedFormatLabel('');
+    lastRawFileRef.current = file;
 
     setParsingFile(true);
     setRows([]);
 
     try {
-      if (isPdf) {
-        const fd = new FormData();
-        fd.append('file', file);
-        fd.append('channel', overrideChannel);
-        const res = await fetch('/api/uploads/pdf-label', {
-          method: 'POST',
-          body: fd,
-        });
-        const json = await res.json();
-        if (!json.ok) {
-          setResultMsg({
-            type: 'error',
-            text: json.error || 'Gagal membaca file PDF label.',
-          });
-        } else {
-          setDetectedChannel(json.detectedChannel || 'unknown');
-          setDetectedFormatLabel(`Label PDF (${json.total_pages || 1} halaman)`);
-          const rowCands: RowCandidate[][] = Array.isArray(json.row_candidates)
-            ? json.row_candidates
-            : [];
-          if (Array.isArray(json.catalog_options) && json.catalog_options.length > 0) {
-            setUploadCatalogOptions(json.catalog_options);
-          }
-          const pdfRows: PreviewUploadRow[] = (json.rows ?? []).map(
-            (r: ParsedMarketplaceRow, i: number) => ({
-              ...r,
-              _match_status: r.variant_id ? 'exact' : 'unmatched',
-              _matched_sku: r.variant_id ? r.sku : null,
-              _candidates: rowCands[i] ?? [],
-              _unmatched_key: r.variant_id ? undefined : computeUnmatchedKey(r),
-            })
-          );
-          setRows(pdfRows);
-          // Jangan kunci storeName dari halaman 1 PDF agar PDF multi-toko & upload berikutnya tetap menjaga nama toko masing-masing halaman!
-          if (pdfRows.length === 0) {
-            setResultMsg({
-              type: 'error',
-              text: 'Tidak ditemukan nomor resi / pesanan di dalam PDF tersebut.',
-            });
-          } else {
-            const unmCount = Number(json.unmatched_count || 0);
-            const unmUnique = Array.isArray(json.unmatched_details)
-              ? json.unmatched_details.length
-              : unmCount;
-            if (unmCount > 0) {
-              setShowOnlyUnmatched(pdfRows.length > 10);
-              setResultMsg({
-                type: 'error',
-                text: `DATA DITOLAK! ${unmCount} dari ${pdfRows.length} baris PDF (${unmUnique} SKU/produk) tidak ada di Master Produk.`,
-                detail:
-                  'Mohon betulkan SKU langsung pada kotak koreksi merah di bawah (atau hapus baris tidak valid) sebelum menyimpan ke Supabase.',
-              });
-              triggerRejectionSound(unmCount, unmUnique);
-            } else {
-              if (!soundMuted) playSuccessChime();
-              setResultMsg({
-                type: 'success',
-                text: `Berhasil membaca ${pdfRows.length} pesanan dari ${json.total_pages} halaman PDF — semua SKU valid!`,
-                detail:
-                  'Semua produk cocok dengan Master Produk! Silakan klik "Simpan ke Supabase & Potong Stok".',
-              });
-            }
-          }
-        }
-        return;
-      }
-
       const [buffer, parserMod] = await Promise.all([
         file.arrayBuffer(),
         import('@/lib/marketplace-parser'),
@@ -624,18 +853,34 @@ export default function UploadExcelPage() {
     XLSX.writeFile(wb, `SAPAPA-Template-Barang-Masuk-${getTodayDateWIB()}.xlsx`);
   }
 
+  function handleSelectedFiles(fileList: FileList | File[], opts?: { append?: boolean }) {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const first = files[0];
+    if (files.length === 1 && first.type.startsWith('image/')) {
+      setUploadMode('photo');
+      setAgentSubMode('photo');
+      handlePhotoSelect(first);
+      return;
+    }
+
+    const pdfFiles = files.filter(
+      (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+    );
+    if (pdfFiles.length > 0 && dataType !== 'barang_masuk') {
+      parseMultiplePdfFiles(pdfFiles, { append: opts?.append });
+      return;
+    }
+
+    parseExcelOrPdfFile(first, dataType);
+  }
+
   function onDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      if (file.type.startsWith('image/')) {
-        setUploadMode('photo');
-        setAgentSubMode('photo');
-        handlePhotoSelect(file);
-      } else {
-        parseExcelOrPdfFile(file, dataType);
-      }
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleSelectedFiles(e.dataTransfer.files, { append: false });
     }
   }
 
@@ -663,6 +908,7 @@ export default function UploadExcelPage() {
     }
 
     setSubmitting(true);
+    setSubmitProgressText('');
     setResultMsg(null);
     setSavedUnmatched([]);
     try {
@@ -680,65 +926,139 @@ export default function UploadExcelPage() {
         void _unmatched_key;
         return storeName.trim() ? { ...rest, store_name: storeName.trim() } : rest;
       });
-      const res = await fetch('/api/marketplace/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          rows: cleanRows,
-          data_type: dataType,
-          store_name: storeName.trim() || undefined,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.ok) {
-        if (Array.isArray(json.unmatched_details) && json.unmatched_details.length > 0) {
-          const list: UnmatchedProductNotice[] = json.unmatched_details.map(
-            (u: {
-              sku: string;
-              product_name: string;
-              order_count?: number;
-              count?: number;
-              total_qty: number;
-            }) => ({
-              key: computeUnmatchedKey({ sku: u.sku, product_name: u.product_name }),
-              sku: u.sku,
-              product_name: u.product_name,
-              count: Number(u.order_count ?? u.count ?? 1),
-              total_qty: Number(u.total_qty ?? 1),
-            })
-          );
-          setSavedUnmatched(list);
-          triggerRejectionSound(
-            Number(json.unmatched_count || list.length),
-            list.length
-          );
-          // Jika opsi koreksi inline belum termuat (misal check-skus sempat gagal jaringan), muat ulang agar form koreksi langsung tampil
-          if (uploadCatalogOptions.length === 0 && rows.length > 0) {
-            verifyRowsAgainstCatalog(rows, { dataTypeOverride: dataType });
-          }
+
+      // Bagi per batch agar 900–2.500 baris (10 PDF) TIDAK pernah timeout Vercel atau kena limit body 4.5 MB!
+      // Kelompokkan berdasarkan order_no agar 1 pesanan multi-item TIDAK pernah terbelah antar batch.
+      const rowChunks: (typeof cleanRows)[] = [];
+      if (dataType === 'barang_masuk') {
+        for (let i = 0; i < cleanRows.length; i += 350) {
+          rowChunks.push(cleanRows.slice(i, i + 350));
         }
-        setResultMsg({
-          type: 'error',
-          text: json.error || `Gagal mengimpor data (HTTP ${res.status}).`,
-        });
       } else {
-        const s = json.summary;
-        stopVoiceAlert();
-        if (!soundMuted) playSuccessChime();
-        setResultMsg({
-          type: 'success',
-          text: json.message,
-          detail:
-            dataType === 'barang_masuk'
-              ? `SKU Ditambah: ${s.orders_inserted} | Total +${s.stock_deducted_items} pcs | Semua SKU valid & stok terupdate otomatis.`
-              : `Order Masuk: ${s.orders_inserted} | Duplikat dilewati: ${s.orders_skipped_duplicate} | Semua SKU valid & stok terpotong otomatis.`,
-        });
-        setRows([]);
-        setFileName('');
-        setDetectedFormatLabel('');
-        setShowOnlyUnmatched(false);
-        lastRawFileRef.current = null;
+        const byOrder = new Map<string, typeof cleanRows>();
+        for (const r of cleanRows) {
+          const k = String(r.order_no || '').trim() || `ROW-${byOrder.size}`;
+          const list = byOrder.get(k) ?? [];
+          list.push(r);
+          byOrder.set(k, list);
+        }
+        const MAX_ORDERS_PER_CHUNK = 300;
+        let curChunk: typeof cleanRows = [];
+        let curOrderCount = 0;
+        for (const items of byOrder.values()) {
+          if (curOrderCount >= MAX_ORDERS_PER_CHUNK && curChunk.length > 0) {
+            rowChunks.push(curChunk);
+            curChunk = [];
+            curOrderCount = 0;
+          }
+          curChunk.push(...items);
+          curOrderCount += 1;
+        }
+        if (curChunk.length > 0) rowChunks.push(curChunk);
       }
+
+      let totalOrdersInserted = 0;
+      let totalOrdersSkippedDup = 0;
+      let totalStockDeducted = 0;
+      let totalAutoMatched = 0;
+      let totalPendingScan = 0;
+      const savedOrderNos = new Set<string>();
+
+      for (let cIdx = 0; cIdx < rowChunks.length; cIdx++) {
+        const chunk = rowChunks[cIdx];
+        if (rowChunks.length > 1) {
+          setSubmitProgressText(
+            `Menyimpan batch ${cIdx + 1}/${rowChunks.length} (${chunk.length} baris)…`
+          );
+        }
+        const res = await fetch('/api/marketplace/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rows: chunk,
+            data_type: dataType,
+            store_name: storeName.trim() || undefined,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          if (Array.isArray(json.unmatched_details) && json.unmatched_details.length > 0) {
+            const list: UnmatchedProductNotice[] = json.unmatched_details.map(
+              (u: {
+                sku: string;
+                product_name: string;
+                order_count?: number;
+                count?: number;
+                total_qty: number;
+              }) => ({
+                key: computeUnmatchedKey({ sku: u.sku, product_name: u.product_name }),
+                sku: u.sku,
+                product_name: u.product_name,
+                count: Number(u.order_count ?? u.count ?? 1),
+                total_qty: Number(u.total_qty ?? 1),
+              })
+            );
+            setSavedUnmatched(list);
+            triggerRejectionSound(
+              Number(json.unmatched_count || list.length),
+              list.length
+            );
+            if (uploadCatalogOptions.length === 0 && rows.length > 0) {
+              verifyRowsAgainstCatalog(rows, { dataTypeOverride: dataType });
+            }
+          }
+          // Jika batch sebelumnya sudah berhasil tersimpan, buang baris yg sudah tersimpan agar klik Simpan ulang tinggal melanjutkan sisanya
+          if (savedOrderNos.size > 0 && dataType !== 'barang_masuk') {
+            setRows((prev) =>
+              prev.filter((r) => !savedOrderNos.has(String(r.order_no || '').trim()))
+            );
+          }
+          setResultMsg({
+            type: 'error',
+            text:
+              json.error ||
+              `Gagal mengimpor batch ${cIdx + 1}/${rowChunks.length} (HTTP ${res.status}).`,
+            detail:
+              totalOrdersInserted > 0
+                ? `${totalOrdersInserted} pesanan pada batch sebelumnya sudah tersimpan aman. Perbaiki lalu klik Simpan lagi untuk sisa baris.`
+                : undefined,
+          });
+          return;
+        }
+
+        const s = json.summary ?? {};
+        totalOrdersInserted += Number(s.orders_inserted || 0);
+        totalOrdersSkippedDup += Number(s.orders_skipped_duplicate || 0);
+        totalStockDeducted += Number(s.stock_deducted_items || 0);
+        totalAutoMatched += Number(s.shipments_auto_matched || 0);
+        totalPendingScan += Number(s.shipments_pending_scan || 0);
+        for (const r of chunk) {
+          if (r.order_no) savedOrderNos.add(String(r.order_no).trim());
+        }
+      }
+
+      stopVoiceAlert();
+      if (!soundMuted) playSuccessChime();
+      setResultMsg({
+        type: 'success',
+        text:
+          dataType === 'barang_masuk'
+            ? `Barang Masuk berhasil! ${totalOrdersInserted} baris SKU (+${totalStockDeducted} pcs) ditambahkan ke stok gudang.`
+            : `Berhasil impor ${totalOrdersInserted} order baru (${totalOrdersSkippedDup} duplikat dilewati)${totalAutoMatched > 0 ? ` • ${totalAutoMatched} resi scan gudang langsung cocok` : ''}${totalPendingScan > 0 ? ` • ${totalPendingScan} resi menunggu scan gudang` : ''}!`,
+        detail:
+          dataType === 'barang_masuk'
+            ? `Diproses dalam ${rowChunks.length} batch • Semua SKU valid & stok terupdate otomatis.`
+            : `Diproses dalam ${rowChunks.length} batch • Semua SKU valid & stok terpotong otomatis.`,
+      });
+      setRows([]);
+      setFileName('');
+      setDetectedFormatLabel('');
+      setPdfFileReports([]);
+      setSkippedPageReports([]);
+      setShowOnlyUnmatched(false);
+      setPreviewSearch('');
+      setPreviewPage(1);
+      lastRawFileRef.current = null;
     } catch (err) {
       setResultMsg({
         type: 'error',
@@ -747,6 +1067,7 @@ export default function UploadExcelPage() {
       });
     } finally {
       setSubmitting(false);
+      setSubmitProgressText('');
     }
   }
 
@@ -1035,9 +1356,34 @@ export default function UploadExcelPage() {
   ).length;
   const activeUnmatchedNotice =
     previewUnmatchedList.length > 0 ? previewUnmatchedList : savedUnmatched;
+  const previewSearchLower = previewSearch.trim().toLowerCase();
   const displayedRowsWithIdx = rows
     .map((r, idx) => ({ r, idx }))
-    .filter(({ r }) => (!showOnlyUnmatched ? true : r._match_status === 'unmatched'));
+    .filter(({ r }) => (!showOnlyUnmatched ? true : r._match_status === 'unmatched'))
+    .filter(({ r }) => {
+      if (!previewSearchLower) return true;
+      return (
+        String(r.order_no || '').toLowerCase().includes(previewSearchLower) ||
+        String(r.tracking_no || '').toLowerCase().includes(previewSearchLower) ||
+        String(r.sku || '').toLowerCase().includes(previewSearchLower) ||
+        String(r.product_name || '').toLowerCase().includes(previewSearchLower) ||
+        String(r.courier || '').toLowerCase().includes(previewSearchLower)
+      );
+    });
+  const effectivePreviewSize =
+    previewPageSize <= 0 ? Math.max(1, displayedRowsWithIdx.length) : previewPageSize;
+  const totalPreviewPages = Math.max(
+    1,
+    Math.ceil(displayedRowsWithIdx.length / effectivePreviewSize)
+  );
+  const safePreviewPage = Math.min(Math.max(1, previewPage), totalPreviewPages);
+  const paginatedPreviewRows = displayedRowsWithIdx.slice(
+    (safePreviewPage - 1) * effectivePreviewSize,
+    safePreviewPage * effectivePreviewSize
+  );
+  const uniquePreviewTrackingCount = new Set(
+    rows.map((r) => r.tracking_no).filter(Boolean)
+  ).size;
 
   // Jika semua baris bermasalah baru saja selesai dibetulkan (transisi >0 -> 0), hentikan suara peringatan & beri nada sukses!
   useEffect(() => {
@@ -1387,40 +1733,68 @@ export default function UploadExcelPage() {
               <p className="text-sm font-semibold text-slate-800">
                 {dataType === 'barang_masuk'
                   ? 'Seret & lepas Sheet / Excel Barang Masuk (.xlsx / .xls / .csv) di sini'
-                  : 'Seret & lepas file Excel (.xlsx / .csv) atau PDF Label Resi (TikTok / Shopee) di sini'}
+                  : `Seret & lepas Excel (.xlsx / .csv) atau hingga ${MAX_PDF_FILES} PDF Label Resi (TikTok / Shopee) sekaligus di sini`}
               </p>
               <p className="text-xs text-slate-500 mt-1">
                 {dataType === 'barang_masuk'
                   ? 'Mendukung kolom SKU, Produk + Warna + Ukuran, Matrix Ukuran (S/M/L/XL/XXL/L-XL), maupun catatan jumlah (mis. 1+8+34).'
-                  : `Jenis data aktif: ${DATA_TYPE_LABELS[dataType]}`}
+                  : `Mendukung Mass Upload hingga ${MAX_PDF_FILES} PDF sekaligus (otomatis dipecah aman anti-timeout) • Jenis aktif: ${DATA_TYPE_LABELS[dataType]}`}
               </p>
 
-              <label className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer shadow-xs">
-                {parsingFile ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
-                ) : (
-                  <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
-                )}
-                {parsingFile
-                  ? 'Membaca file...'
-                  : dataType === 'barang_masuk'
-                    ? 'Pilih File Sheet / Excel / CSV Barang Masuk'
-                    : 'Pilih File Excel / CSV / PDF Resi'}
-                <input
-                  type="file"
-                  accept={dataType === 'barang_masuk' ? '.xlsx,.xls,.csv' : '.xlsx,.xls,.csv,.pdf'}
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) parseExcelOrPdfFile(f, dataType);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer transition-colors duration-150">
+                  {parsingFile ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                  ) : (
+                    <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                  )}
+                  {parsingFile
+                    ? parseProgressText || 'Membaca file…'
+                    : dataType === 'barang_masuk'
+                      ? 'Pilih File Sheet / Excel / CSV Barang Masuk'
+                      : `Pilih Excel / CSV atau hingga ${MAX_PDF_FILES} PDF Resi`}
+                  <input
+                    type="file"
+                    multiple={dataType !== 'barang_masuk'}
+                    accept={dataType === 'barang_masuk' ? '.xlsx,.xls,.csv' : '.xlsx,.xls,.csv,.pdf'}
+                    className="hidden"
+                    disabled={parsingFile}
+                    onChange={(e) => {
+                      if (e.target.files && e.target.files.length > 0) {
+                        handleSelectedFiles(e.target.files, { append: false });
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+
+                {dataType !== 'barang_masuk' &&
+                  pdfFileReports.length > 0 &&
+                  pdfFileReports.length < MAX_PDF_FILES && (
+                    <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer transition-colors duration-150">
+                      <Plus className="w-4 h-4" />
+                      Tambah PDF Lagi ({pdfFileReports.length}/{MAX_PDF_FILES})
+                      <input
+                        type="file"
+                        multiple
+                        accept=".pdf"
+                        className="hidden"
+                        disabled={parsingFile}
+                        onChange={(e) => {
+                          if (e.target.files && e.target.files.length > 0) {
+                            handleSelectedFiles(e.target.files, { append: true });
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  )}
+              </div>
 
               {fileName && (
-                <p className="mt-3 text-xs font-medium text-indigo-600">
+                <p className="mt-3 text-xs font-medium text-indigo-600 tabular-nums">
                   File terpilih: {fileName} ({rows.length} baris valid
+                  {uniquePreviewTrackingCount > 0 ? ` • ${uniquePreviewTrackingCount} resi unik` : ''}
                   {dataType === 'barang_masuk' && totalExcelQty > 0
                     ? ` • Total +${totalExcelQty} pcs`
                     : ''}
@@ -1428,6 +1802,98 @@ export default function UploadExcelPage() {
                 </p>
               )}
             </div>
+
+            {/* Ringkasan Per-File untuk Mass Upload PDF (hingga 10 PDF) */}
+            {pdfFileReports.length > 0 && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                  <span>
+                    Status Mass Upload PDF ({pdfFileReports.length}/{MAX_PDF_FILES} file)
+                  </span>
+                  <span className="text-slate-500 font-medium tabular-nums">
+                    Total {pdfFileReports.reduce((s, r) => s + r.totalPages, 0)} halaman •{' '}
+                    {uniquePreviewTrackingCount} resi terbaca
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {pdfFileReports.map((rep, idx) => (
+                    <div
+                      key={`${rep.fileName}-${idx}`}
+                      className={`rounded-xl border px-3 py-2 text-xs flex items-start justify-between gap-2 ${
+                        rep.status === 'error'
+                          ? 'bg-rose-50 border-rose-200 text-rose-900'
+                          : rep.skippedPages.length > 0
+                            ? 'bg-amber-50 border-amber-200 text-amber-950'
+                            : rep.status === 'done'
+                              ? 'bg-white border-emerald-200 text-slate-800'
+                              : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate flex items-center gap-1.5">
+                          <FileText className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                          <span className="truncate">{rep.fileName}</span>
+                        </div>
+                        <div className="text-[11px] mt-0.5 tabular-nums opacity-85">
+                          {rep.status === 'pending' && 'Menunggu antrean…'}
+                          {rep.status === 'parsing' && 'Sedang mengekstrak resi…'}
+                          {rep.status === 'error' && (rep.error || 'Gagal dibaca')}
+                          {rep.status === 'done' && (
+                            <>
+                              {rep.parsedPages}/{rep.totalPages} hal • {rep.uniqueTrackings} resi ({rep.rowCount} baris)
+                              {rep.skippedPages.length > 0 && (
+                                <span className="text-amber-800 font-bold">
+                                  {' '}• {rep.skippedPages.length} hal gagal
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      {rep.status === 'parsing' && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0 mt-0.5" />
+                      )}
+                      {rep.status === 'done' && rep.skippedPages.length === 0 && (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      )}
+                      {rep.status === 'done' && rep.skippedPages.length > 0 && (
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      )}
+                      {rep.status === 'error' && (
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Diagnosa Halaman PDF yang Gagal Dibaca agar TIDAK ADA RESI HILANG DIAM-DIAM */}
+                {skippedPageReports.length > 0 && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-1.5 text-xs text-amber-950">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>
+                        {skippedPageReports.length} Halaman PDF Tidak Menghasilkan Resi (Cek Agar Tidak Ada Resi Terlewat):
+                      </span>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto divide-y divide-amber-200/80 rounded-lg bg-white/90 border border-amber-200">
+                      {skippedPageReports.slice(0, 40).map((sp, i) => (
+                        <div key={`${sp.fileName}-${sp.page}-${i}`} className="px-2.5 py-1.5 text-[11px]">
+                          <span className="font-bold text-amber-900">
+                            {sp.fileName} — Hal. {sp.page}:
+                          </span>{' '}
+                          <span className="text-slate-700">{sp.reason}</span>
+                          {sp.preview && (
+                            <div className="font-mono text-[10px] text-slate-500 truncate mt-0.5">
+                              Teks: &ldquo;{sp.preview}&rdquo;
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {rows.length > 0 && (
@@ -1472,15 +1938,33 @@ export default function UploadExcelPage() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      aria-label="Cari nomor resi, nomor pesanan, atau SKU di preview"
+                      value={previewSearch}
+                      onChange={(e) => {
+                        setPreviewSearch(e.target.value);
+                        setPreviewPage(1);
+                      }}
+                      placeholder="Cari resi / order / SKU…"
+                      className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-white w-48"
+                    />
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
                       setRows([]);
                       setFileName('');
                       setDetectedFormatLabel('');
+                      setPdfFileReports([]);
+                      setSkippedPageReports([]);
                       setSavedUnmatched([]);
                       setShowOnlyUnmatched(false);
+                      setPreviewSearch('');
+                      setPreviewPage(1);
                       lastRawFileRef.current = null;
                       setResultMsg(null);
                     }}
@@ -1493,7 +1977,7 @@ export default function UploadExcelPage() {
                     type="button"
                     onClick={handleImportSubmit}
                     disabled={submitting || checkingCatalog}
-                    className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-white disabled:opacity-60 shadow-xs transition-colors ${
+                    className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold text-white disabled:opacity-60 transition-colors ${
                       previewUnmatchedRowCount > 0
                         ? 'bg-rose-600 hover:bg-rose-700'
                         : 'bg-indigo-600 hover:bg-indigo-700'
@@ -1502,11 +1986,13 @@ export default function UploadExcelPage() {
                     {(submitting || checkingCatalog) && (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     )}
-                    {previewUnmatchedRowCount > 0
-                      ? `Ditolak — Betulkan ${previewUnmatchedRowCount} SKU Dulu`
-                      : dataType === 'barang_masuk'
-                        ? `Simpan Barang Masuk (+${totalExcelQty} pcs)`
-                        : 'Simpan ke Supabase & Potong Stok'}
+                    {submitting
+                      ? submitProgressText || 'Menyimpan…'
+                      : previewUnmatchedRowCount > 0
+                        ? `Ditolak — Betulkan ${previewUnmatchedRowCount} SKU Dulu`
+                        : dataType === 'barang_masuk'
+                          ? `Simpan Barang Masuk (+${totalExcelQty} pcs)`
+                          : `Simpan ke Supabase (${rows.length} baris)`}
                   </button>
                 </div>
               </div>
@@ -1542,9 +2028,9 @@ export default function UploadExcelPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {displayedRowsWithIdx.slice(0, 150).map(({ r, idx }) => (
+                    {paginatedPreviewRows.map(({ r, idx }) => (
                       <tr
-                        key={`${r.order_no}-${idx}`}
+                        key={`${r.order_no}-${r.tracking_no || ''}-${idx}`}
                         className={
                           r._match_status === 'unmatched'
                             ? 'bg-rose-50/50 hover:bg-rose-50'
@@ -1553,6 +2039,16 @@ export default function UploadExcelPage() {
                       >
                         <td className="px-4 py-2.5 font-mono text-xs text-slate-800">
                           <div>{r.order_no}</div>
+                          {r.tracking_no && (
+                            <div className="text-[11px] font-semibold text-indigo-700">
+                              {r.tracking_no}
+                              {r.courier && r.courier !== 'Lainnya' ? (
+                                <span className="font-sans font-normal text-slate-500 ml-1">
+                                  ({r.courier})
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
                           <div className="text-[10px] text-slate-400">{r.order_date}</div>
                         </td>
                         {dataType !== 'barang_masuk' && (
@@ -1671,6 +2167,14 @@ export default function UploadExcelPage() {
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                totalItems={displayedRowsWithIdx.length}
+                page={safePreviewPage}
+                pageSize={previewPageSize}
+                onPageChange={setPreviewPage}
+                onPageSizeChange={setPreviewPageSize}
+                itemLabel="baris preview"
+              />
             </div>
           )}
         </>
@@ -2066,6 +2570,14 @@ export default function UploadExcelPage() {
                   </tbody>
                 </table>
               </div>
+              <TablePagination
+                totalItems={displayedRowsWithIdx.length}
+                page={safePreviewPage}
+                pageSize={previewPageSize}
+                onPageChange={setPreviewPage}
+                onPageSizeChange={setPreviewPageSize}
+                itemLabel="baris preview"
+              />
             </div>
           )}
 
