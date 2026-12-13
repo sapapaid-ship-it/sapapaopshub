@@ -32,7 +32,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     permissions: [
       'dashboard',
       'resi',
+      'fulfillment',
       'upload',
+      'integrasi',
       'stok',
       'konveksi',
       'absensi',
@@ -45,7 +47,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     label: 'Admin CS',
     description:
       'Customer service, cek resi/pesanan, stok & order reseller, absensi.',
-    permissions: ['dashboard', 'resi', 'stok', 'operasional', 'absensi'],
+    permissions: ['dashboard', 'resi', 'stok', 'operasional', 'crm', 'absensi'],
     is_system: true,
   },
   {

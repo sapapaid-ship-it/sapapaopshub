@@ -1,0 +1,402 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requirePermission } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import {
+  computeBundleAvailableStock,
+  computeEffectiveStockForStore,
+  isMissingTableError,
+  MarketplaceStoreRecord,
+  OmnichannelChannel,
+  SkuMappingComponent,
+  SkuMappingRecord,
+} from '@/lib/marketplace-connectors';
+
+const VALID_CHANNELS: OmnichannelChannel[] = ['shopee', 'tiktok', 'lazada', 'tokopedia'];
+
+export async function GET() {
+  const { errorResponse } = await requirePermission('integrasi');
+  if (errorResponse) return errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      mappings: [],
+      variants: [],
+      migration_required: false,
+    });
+  }
+
+  // Ambil semua varian master katalog
+  const { data: variantRows } = await fetchAllRows<{
+    id: string;
+    sku: string;
+    color: string;
+    size: string;
+    stock_qty: number;
+    min_stock_alert: number;
+    rack_location?: string | null;
+    products?: { name?: string } | Array<{ name?: string }> | null;
+  }>((from, to) =>
+    supabase
+      .from('product_variants')
+      .select('id, sku, color, size, stock_qty, min_stock_alert, products(name)')
+      .order('sku', { ascending: true })
+      .range(from, to)
+  );
+
+  const variantStockMap = new Map<string, number>();
+  const variantInfoMap = new Map<
+    string,
+    { id: string; sku: string; product_name: string; color: string; size: string; stock_qty: number }
+  >();
+  const variants = variantRows.map((v) => {
+    const prod = Array.isArray(v.products) ? v.products[0] : v.products;
+    const item = {
+      id: v.id,
+      sku: v.sku,
+      product_name: prod?.name || v.sku,
+      color: v.color || '-',
+      size: v.size || '-',
+      stock_qty: Number(v.stock_qty || 0),
+    };
+    variantStockMap.set(v.id, item.stock_qty);
+    variantInfoMap.set(v.id, item);
+    return item;
+  });
+
+  const { data: storeRows, error: storeErr } = await supabase
+    .from('marketplace_stores')
+    .select('id, store_name, channel, safety_stock_buffer, stock_allocation_pct, max_stock_cap, mode, status');
+
+  if (storeErr && isMissingTableError(storeErr)) {
+    return NextResponse.json({
+      ok: true,
+      mappings: [],
+      variants,
+      migration_required: true,
+      migration_file: 'migration_omnichannel_v4.sql',
+    });
+  }
+
+  const storeMap = new Map<string, Partial<MarketplaceStoreRecord>>();
+  for (const st of (storeRows ?? []) as Partial<MarketplaceStoreRecord>[]) {
+    if (st.id) storeMap.set(st.id, st);
+  }
+
+  const { data: mapRows, error: mapErr } = await supabase
+    .from('sku_mappings')
+    .select('*')
+    .order('updated_at', { ascending: false });
+
+  if (mapErr) {
+    if (isMissingTableError(mapErr)) {
+      return NextResponse.json({
+        ok: true,
+        mappings: [],
+        variants,
+        migration_required: true,
+        migration_file: 'migration_omnichannel_v4.sql',
+      });
+    }
+    return NextResponse.json({ ok: false, error: mapErr.message }, { status: 500 });
+  }
+
+  const enriched = ((mapRows ?? []) as SkuMappingRecord[]).map((m) => {
+    const comps = Array.isArray(m.components) ? m.components : [];
+    const hydratedComponents = comps.map((c) => {
+      const v = variantInfoMap.get(c.variant_id);
+      return {
+        variant_id: c.variant_id,
+        sku: v?.sku || c.sku,
+        product_name: v?.product_name || c.product_name || c.sku,
+        qty: Math.max(1, Number(c.qty || 1)),
+        current_stock: v?.stock_qty ?? 0,
+      };
+    });
+    const rawAvailable = computeBundleAvailableStock(comps, variantStockMap);
+    const store = m.store_id ? storeMap.get(m.store_id) : undefined;
+    const effectiveSafety =
+      m.safety_stock_override !== null && m.safety_stock_override !== undefined
+        ? Number(m.safety_stock_override)
+        : Number(store?.safety_stock_buffer ?? 2);
+    const effectivePct = Number(store?.stock_allocation_pct ?? 100);
+    const computedPushStock = computeEffectiveStockForStore({
+      warehouseStock: rawAvailable,
+      safetyBuffer: effectiveSafety,
+      allocationPct: effectivePct,
+      maxCap: store?.max_stock_cap ?? null,
+    });
+
+    return {
+      ...m,
+      store_name: store?.store_name || 'Semua Toko di Channel Ini',
+      components: hydratedComponents,
+      raw_available_stock: rawAvailable,
+      computed_push_stock: computedPushStock,
+      applied_safety_buffer: effectiveSafety,
+      applied_allocation_pct: effectivePct,
+    };
+  });
+
+  return NextResponse.json({
+    ok: true,
+    mappings: enriched,
+    variants,
+    migration_required: false,
+  });
+}
+
+export async function POST(req: NextRequest) {
+  const { user, errorResponse } = await requirePermission('integrasi');
+  if (errorResponse) return errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+
+  // Mode Auto-Map 1:1 untuk semua Master SKU ke channel/toko tertentu
+  if (body.action === 'auto_map_catalog') {
+    const channel = String(body.channel || 'shopee').toLowerCase() as OmnichannelChannel;
+    const storeId = String(body.store_id || '').trim() || null;
+    if (!VALID_CHANNELS.includes(channel)) {
+      return NextResponse.json({ ok: false, error: 'Channel tidak valid.' }, { status: 400 });
+    }
+
+    const { data: variantRows } = await fetchAllRows<{
+      id: string;
+      sku: string;
+      products?: { name?: string } | Array<{ name?: string }> | null;
+    }>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, products(name)')
+        .range(from, to)
+    );
+
+    const { data: existingMaps, error: exErr } = await supabase
+      .from('sku_mappings')
+      .select('marketplace_sku, store_id, channel')
+      .eq('channel', channel);
+
+    if (exErr) {
+      if (isMissingTableError(exErr)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            migration_required: true,
+            error: 'Jalankan migration_omnichannel_v4.sql terlebih dahulu di Supabase.',
+          },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ ok: false, error: exErr.message }, { status: 500 });
+    }
+
+    const existingSet = new Set(
+      (existingMaps ?? []).map(
+        (m: { marketplace_sku: string; store_id: string | null }) =>
+          `${m.store_id || 'ALL'}|${m.marketplace_sku.toUpperCase()}`
+      )
+    );
+
+    const toInsert = variantRows
+      .filter((v) => !existingSet.has(`${storeId || 'ALL'}|${v.sku.toUpperCase()}`))
+      .map((v) => {
+        const prod = Array.isArray(v.products) ? v.products[0] : v.products;
+        return {
+          store_id: storeId,
+          channel,
+          marketplace_sku: v.sku.toUpperCase(),
+          marketplace_product_name: prod?.name || v.sku,
+          mapping_type: 'single',
+          components: [
+            {
+              variant_id: v.id,
+              sku: v.sku,
+              product_name: prod?.name || v.sku,
+              qty: 1,
+            },
+          ],
+          sync_enabled: true,
+        };
+      });
+
+    let inserted = 0;
+    for (let i = 0; i < toInsert.length; i += 200) {
+      const chunk = toInsert.slice(i, i + 200);
+      const { error: insErr } = await supabase.from('sku_mappings').insert(chunk);
+      if (insErr) {
+        return NextResponse.json({ ok: false, error: insErr.message }, { status: 500 });
+      }
+      inserted += chunk.length;
+    }
+
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'auto_map_sku',
+      summary: `Auto-mapping ${inserted} Master SKU ke channel ${channel.toUpperCase()}`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      inserted,
+      skipped: variantRows.length - inserted,
+      message: `${inserted} SKU berhasil dipetakan otomatis (${variantRows.length - inserted} sudah ada).`,
+    });
+  }
+
+  // Create single / bundle mapping manual
+  const channel = String(body.channel || '').trim().toLowerCase() as OmnichannelChannel;
+  const marketplaceSku = String(body.marketplace_sku || '').trim().toUpperCase();
+  const mappingType = body.mapping_type === 'bundle' ? 'bundle' : 'single';
+  const rawComponents = Array.isArray(body.components)
+    ? (body.components as SkuMappingComponent[])
+    : [];
+
+  if (!VALID_CHANNELS.includes(channel)) {
+    return NextResponse.json({ ok: false, error: 'Channel tidak valid.' }, { status: 400 });
+  }
+  if (!marketplaceSku) {
+    return NextResponse.json({ ok: false, error: 'SKU Marketplace wajib diisi.' }, { status: 400 });
+  }
+  if (rawComponents.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Pilih minimal 1 komponen Master SKU.' },
+      { status: 400 }
+    );
+  }
+
+  const cleanComponents = rawComponents
+    .filter((c) => c.variant_id && c.sku)
+    .map((c) => ({
+      variant_id: String(c.variant_id),
+      sku: String(c.sku).trim(),
+      product_name: c.product_name ? String(c.product_name) : undefined,
+      qty: Math.max(1, Math.floor(Number(c.qty || 1))),
+    }));
+
+  if (cleanComponents.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Komponen Master SKU tidak valid.' },
+      { status: 400 }
+    );
+  }
+
+  const safetyOverride =
+    body.safety_stock_override !== undefined &&
+    body.safety_stock_override !== null &&
+    String(body.safety_stock_override).trim() !== ''
+      ? Math.max(0, Math.floor(Number(body.safety_stock_override)))
+      : null;
+
+  const { data, error } = await supabase
+    .from('sku_mappings')
+    .insert({
+      store_id: String(body.store_id || '').trim() || null,
+      channel,
+      marketplace_sku: marketplaceSku,
+      marketplace_item_id: String(body.marketplace_item_id || '').trim() || null,
+      marketplace_model_id: String(body.marketplace_model_id || '').trim() || null,
+      marketplace_product_name: String(body.marketplace_product_name || '').trim() || null,
+      mapping_type: cleanComponents.length > 1 || cleanComponents[0].qty > 1 ? 'bundle' : mappingType,
+      components: cleanComponents,
+      safety_stock_override: safetyOverride,
+      sync_enabled: body.sync_enabled !== false,
+      notes: String(body.notes || '').trim() || null,
+      updated_at: new Date().toISOString(),
+    })
+    .select('*')
+    .single();
+
+  if (error) {
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  await logActivity(user, {
+    module: 'integrasi',
+    action: 'create_sku_mapping',
+    target_id: data.id,
+    summary: `Memetakan ${marketplaceSku} (${channel.toUpperCase()}, ${data.mapping_type}) -> ${cleanComponents.map((c) => `${c.qty}x ${c.sku}`).join(' + ')}`,
+  });
+
+  return NextResponse.json({ ok: true, mapping: data });
+}
+
+export async function PATCH(req: NextRequest) {
+  const { errorResponse } = await requirePermission('integrasi');
+  if (errorResponse) return errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+  const id = String(body.id || '').trim();
+  if (!id) {
+    return NextResponse.json({ ok: false, error: 'ID mapping wajib diisi.' }, { status: 400 });
+  }
+
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+  if (body.sync_enabled !== undefined) patch.sync_enabled = Boolean(body.sync_enabled);
+  if (body.marketplace_item_id !== undefined) {
+    patch.marketplace_item_id = String(body.marketplace_item_id || '').trim() || null;
+  }
+  if (body.marketplace_model_id !== undefined) {
+    patch.marketplace_model_id = String(body.marketplace_model_id || '').trim() || null;
+  }
+  if (body.safety_stock_override !== undefined) {
+    patch.safety_stock_override =
+      body.safety_stock_override === null || String(body.safety_stock_override).trim() === ''
+        ? null
+        : Math.max(0, Math.floor(Number(body.safety_stock_override) || 0));
+  }
+
+  const { data, error } = await supabase
+    .from('sku_mappings')
+    .update(patch)
+    .eq('id', id)
+    .select('*')
+    .single();
+
+  if (error) {
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ ok: true, mapping: data });
+}
+
+export async function DELETE(req: NextRequest) {
+  const { user, errorResponse } = await requirePermission('integrasi');
+  if (errorResponse) return errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });
+  }
+
+  const id = req.nextUrl.searchParams.get('id')?.trim();
+  if (!id) {
+    return NextResponse.json({ ok: false, error: 'Parameter id wajib diisi.' }, { status: 400 });
+  }
+
+  const { error } = await supabase.from('sku_mappings').delete().eq('id', id);
+  if (error) {
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  await logActivity(user, {
+    module: 'integrasi',
+    action: 'delete_sku_mapping',
+    target_id: id,
+    summary: `Menghapus SKU mapping ID ${id}`,
+  });
+
+  return NextResponse.json({ ok: true });
+}

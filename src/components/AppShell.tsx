@@ -21,6 +21,9 @@ import {
   Factory,
   ShieldAlert,
   Search,
+  Plug,
+  PackageCheck,
+  Headphones,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
@@ -55,12 +58,28 @@ const NAV_ITEMS: NavItem[] = [
     icon: ScanBarcode,
   },
   {
+    permKey: 'fulfillment',
+    href: '/fulfillment',
+    label: 'Gudang WMS & Packing',
+    shortLabel: 'WMS',
+    section: 'Pesanan & Pengiriman',
+    icon: PackageCheck,
+  },
+  {
     permKey: 'upload',
     href: '/upload',
     label: 'Upload Data',
     shortLabel: 'Upload',
     section: 'Pesanan & Pengiriman',
     icon: FileSpreadsheet,
+  },
+  {
+    permKey: 'integrasi',
+    href: '/integrasi',
+    label: 'Omnichannel & Sync',
+    shortLabel: 'Omni',
+    section: 'Omnichannel',
+    icon: Plug,
   },
   {
     permKey: 'produk',
@@ -89,10 +108,18 @@ const NAV_ITEMS: NavItem[] = [
   {
     permKey: 'operasional',
     href: '/operasional',
-    label: 'Reseller, Host & Kas',
-    shortLabel: 'Ops',
+    label: 'POS, Reseller & Kas',
+    shortLabel: 'POS/Ops',
     section: 'Operasional & Tim',
     icon: ClipboardList,
+  },
+  {
+    permKey: 'crm',
+    href: '/crm',
+    label: 'CRM & Pusat CS',
+    shortLabel: 'CRM/CS',
+    section: 'Operasional & Tim',
+    icon: Headphones,
   },
   {
     permKey: 'absensi',
@@ -138,6 +165,7 @@ const NAV_ITEMS: NavItem[] = [
 
 const SECTION_ORDER = [
   'Utama',
+  'Omnichannel',
   'Pesanan & Pengiriman',
   'Katalog & Gudang',
   'Operasional & Tim',

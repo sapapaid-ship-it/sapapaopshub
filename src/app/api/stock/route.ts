@@ -31,8 +31,36 @@ export async function GET() {
     });
   }
 
-  const [variantsRes, movRes] = await Promise.all([
-    fetchAllRows<Record<string, unknown>>((from, to) =>
+  let variantsRes = await fetchAllRows<Record<string, unknown>>((from, to) =>
+    supabase
+      .from('product_variants')
+      .select(
+        `
+        id,
+        product_id,
+        sku,
+        color,
+        size,
+        hpp,
+        harga_fix,
+        harga_reseller,
+        stock_qty,
+        min_stock_alert,
+        rack_location,
+        products!inner (
+          name,
+          category,
+          is_active
+        )
+      `
+      )
+      .order('sku', { ascending: true })
+      .range(from, to)
+  );
+
+  // Fallback aman bila migration_omnichannel_v4.sql (kolom rack_location) belum dijalankan
+  if (variantsRes.error && variantsRes.error.message.toLowerCase().includes('rack_location')) {
+    variantsRes = await fetchAllRows<Record<string, unknown>>((from, to) =>
       supabase
         .from('product_variants')
         .select(
@@ -56,33 +84,34 @@ export async function GET() {
         )
         .order('sku', { ascending: true })
         .range(from, to)
-    ),
-    canEditStock
-      ? supabase
-          .from('inventory_movements')
-          .select(
-            `
-            id,
-            variant_id,
-            movement_type,
-            qty_change,
-            reference_type,
-            reference_id,
-            notes,
-            created_by,
-            created_at,
-            product_variants (
-              sku,
-              color,
-              size,
-              products ( name )
-            )
+    );
+  }
+
+  const movRes = canEditStock
+    ? await supabase
+        .from('inventory_movements')
+        .select(
           `
+          id,
+          variant_id,
+          movement_type,
+          qty_change,
+          reference_type,
+          reference_id,
+          notes,
+          created_by,
+          created_at,
+          product_variants (
+            sku,
+            color,
+            size,
+            products ( name )
           )
-          .order('created_at', { ascending: false })
-          .limit(40)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+        `
+        )
+        .order('created_at', { ascending: false })
+        .limit(40)
+    : { data: [], error: null };
 
   if (variantsRes.error) {
     return NextResponse.json(
@@ -104,6 +133,7 @@ export async function GET() {
       harga_reseller: Number(v.harga_reseller),
       stock_qty: Number(v.stock_qty),
       min_stock_alert: Number(v.min_stock_alert),
+      rack_location: v.rack_location ? String(v.rack_location) : null,
       product_name: prod?.name ?? '-',
       category: prod?.category ?? 'Fashion',
     };
@@ -341,4 +371,63 @@ export async function POST(req: NextRequest) {
     ok: true,
     message: `Produk & SKU ${sku} berhasil ditambahkan.`,
   });
+}
+
+export async function PATCH(req: NextRequest) {
+  const auth = await requirePermission('stok');
+  if (auth.errorResponse) return auth.errorResponse;
+  const role = auth.user.role;
+  const isOwner = role === 'owner';
+  const canEditStock =
+    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
+  if (!canEditStock) {
+    return NextResponse.json(
+      { ok: false, error: 'Role ini tidak memiliki izin mengubah lokasi rak.' },
+      { status: 403 }
+    );
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as {
+    variant_id?: string;
+    rack_location?: string | null;
+  };
+  const variantId = String(body.variant_id || '').trim();
+  if (!variantId) {
+    return NextResponse.json({ ok: false, error: 'variant_id wajib diisi.' }, { status: 400 });
+  }
+
+  const rack = String(body.rack_location || '').trim().toUpperCase() || null;
+  const { data, error } = await supabase
+    .from('product_variants')
+    .update({ rack_location: rack, updated_at: new Date().toISOString() })
+    .eq('id', variantId)
+    .select('id, sku, rack_location')
+    .single();
+
+  if (error) {
+    if (error.message.toLowerCase().includes('rack_location')) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Kolom rack_location belum ada. Jalankan migration_omnichannel_v4.sql di Supabase.',
+        },
+        { status: 503 }
+      );
+    }
+    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  await logActivity(auth.user, {
+    module: 'stok',
+    action: 'update_rack_location',
+    target_id: data.sku,
+    summary: `Mengatur lokasi rak ${data.sku} -> ${rack || '(kosong)'}`,
+  });
+
+  return NextResponse.json({ ok: true, variant: data });
 }

@@ -14,7 +14,11 @@ export interface ActivityLogInput {
     | 'upload'
     | 'users'
     | 'roles'
-    | 'keuangan';
+    | 'keuangan'
+    | 'integrasi'
+    | 'fulfillment'
+    | 'crm'
+    | 'pos';
   action: string;
   target_id?: string | null;
   summary: string;

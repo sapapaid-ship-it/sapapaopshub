@@ -1,11 +1,14 @@
 export type PermissionKey =
   | 'dashboard'
   | 'resi'
+  | 'fulfillment'
   | 'upload'
+  | 'integrasi'
   | 'produk'
   | 'stok'
   | 'konveksi'
   | 'operasional'
+  | 'crm'
   | 'absensi'
   | 'rekonsiliasi'
   | 'biaya'
@@ -44,11 +47,25 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
     href: '/resi',
   },
   {
+    key: 'fulfillment',
+    label: 'Gudang WMS (Picklist & Video Pack)',
+    description: 'Batch picklist per rak, scan-to-pack + rekam video bukti & manifest kurir',
+    section: 'Pesanan & Pengiriman',
+    href: '/fulfillment',
+  },
+  {
     key: 'upload',
     label: 'Upload Data (Excel / PDF Label)',
     description: 'Upload pesanan marketplace, PDF label resi & foto nota',
     section: 'Pesanan & Pengiriman',
     href: '/upload',
+  },
+  {
+    key: 'integrasi',
+    label: 'Omnichannel & Sync API',
+    description: 'Koneksi toko Shopee/TikTok, SKU mapping, bundling & sinkronisasi stok',
+    section: 'Omnichannel',
+    href: '/integrasi',
   },
   {
     key: 'produk',
@@ -73,10 +90,17 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   },
   {
     key: 'operasional',
-    label: 'Reseller, Host & Kas',
-    description: 'Input order reseller, komisi host live/affiliate & arus kas',
+    label: 'POS Kasir, Reseller & Kas',
+    description: 'POS kasir thermal, order reseller, komisi host live/affiliate & arus kas',
     section: 'Operasional & Tim',
     href: '/operasional',
+  },
+  {
+    key: 'crm',
+    label: 'CRM Pelanggan & Pusat CS',
+    description: 'Repeat buyer, VIP, blacklist COD, template balas cepat & tiket komplain',
+    section: 'Operasional & Tim',
+    href: '/crm',
   },
   {
     key: 'absensi',

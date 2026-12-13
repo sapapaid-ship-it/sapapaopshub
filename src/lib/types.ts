@@ -80,6 +80,7 @@ export interface ProductVariantWithProduct {
   harga_reseller: number;
   stock_qty: number;
   min_stock_alert: number;
+  rack_location?: string | null;
   product_name: string;
   category: string;
 }

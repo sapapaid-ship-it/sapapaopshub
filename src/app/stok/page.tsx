@@ -275,6 +275,7 @@ export default function StokPage() {
             <div class="meta">
               <span class="chip">${escapeHtml(v.color || '-')}</span>
               <span class="chip sz">${escapeHtml(v.size || 'All Size')}</span>
+              ${v.rack_location ? `<span class="chip">RAK ${escapeHtml(v.rack_location)}</span>` : ''}
             </div>
             <div class="bars">||||| || ||| | |||| ||| || | ||||| ||| ||||</div>
           </div>`);
@@ -761,6 +762,7 @@ export default function StokPage() {
                     Warna / Size{renderSortIcon('color')}
                   </button>
                 </th>
+                <th className="px-3 py-3 font-semibold uppercase">Rak</th>
                 {isOwner && (
                   <th className="px-4 py-3 text-right">
                     <button
@@ -851,6 +853,44 @@ export default function StokPage() {
                     </td>
                     <td className="px-4 py-3 text-slate-600">
                       {v.color} / {v.size}
+                    </td>
+                    <td className="px-3 py-3">
+                      {canEditStock ? (
+                        <input
+                          defaultValue={v.rack_location || ''}
+                          placeholder="A-01"
+                          onBlur={async (e) => {
+                            const nextVal = e.target.value.trim().toUpperCase();
+                            if (nextVal === (v.rack_location || '')) return;
+                            const res = await fetch('/api/stock', {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                variant_id: v.id,
+                                rack_location: nextVal || null,
+                              }),
+                            });
+                            const json = await res.json();
+                            if (json.ok) {
+                              setVariants((prev) =>
+                                prev.map((row) =>
+                                  row.id === v.id ? { ...row, rack_location: nextVal || null } : row
+                                )
+                              );
+                            } else {
+                              setFeedback({
+                                type: 'error',
+                                text: json.error || 'Gagal menyimpan lokasi rak.',
+                              });
+                            }
+                          }}
+                          className="w-16 px-2 py-1 rounded-lg border border-slate-200 font-mono text-xs uppercase bg-slate-50 focus:bg-white focus:border-indigo-500 focus:outline-none"
+                        />
+                      ) : (
+                        <span className="font-mono text-xs text-slate-500">
+                          {v.rack_location || '-'}
+                        </span>
+                      )}
                     </td>
                     {isOwner && (
                       <td className="px-4 py-3 text-right text-slate-500">
