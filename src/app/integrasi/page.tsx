@@ -814,6 +814,20 @@ export default function IntegrasiPage() {
                   />
                 </div>
 
+                {storeForm.channel === 'tiktok' && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#524F48] mb-1">
+                      TikTok Service ID (Untuk Link OAuth)
+                    </label>
+                    <input
+                      value={storeForm.partner_id}
+                      onChange={(e) => setStoreForm({ ...storeForm, partner_id: e.target.value })}
+                      placeholder="Contoh: 7721148743085655860"
+                      className="w-full px-3 py-2 rounded-xl border border-[#E6E3DC] text-xs font-mono"
+                    />
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-[11px] font-semibold text-[#524F48] mb-1">
                     {storeForm.channel === 'shopee' ? 'Shopee Partner ID' : 'App Key / Client ID'}
@@ -825,7 +839,11 @@ export default function IntegrasiPage() {
                         ? setStoreForm({ ...storeForm, partner_id: e.target.value })
                         : setStoreForm({ ...storeForm, app_key: e.target.value })
                     }
-                    placeholder="Isi setelah approval developer portal"
+                    placeholder={
+                      storeForm.channel === 'tiktok'
+                        ? 'Contoh: 6m9j0ki0l4bv2'
+                        : 'Isi setelah approval developer portal'
+                    }
                     className="w-full px-3 py-2 rounded-xl border border-[#E6E3DC] text-xs font-mono"
                   />
                 </div>
@@ -1018,6 +1036,15 @@ export default function IntegrasiPage() {
                           {st.status === 'connected' ? 'Perbarui OAuth' : 'Hubungkan OAuth'}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        disabled={syncing}
+                        onClick={() => handleTriggerSync('sync_orders', st.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                      >
+                        <Activity className="w-3 h-3" />
+                        Tarik Order
+                      </button>
                       <button
                         type="button"
                         disabled={syncing}

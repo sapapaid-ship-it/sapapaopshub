@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import {
+  fetchTikTokOrderDetail,
   MarketplaceStoreRecord,
   verifyTikTokWebhookSignature,
 } from '@/lib/marketplace-connectors';
+import {
+  ensureFreshTikTokStore,
+  upsertTikTokOrdersIntoOpsHub,
+} from '@/lib/tiktok-order-sync';
 
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -22,8 +27,9 @@ export async function POST(req: NextRequest) {
   }
 
   const shopId = payload.shop_id ? String(payload.shop_id) : null;
-  const eventType = payload.type !== undefined ? String(payload.type) : 'unknown';
+  const eventType = payload.type !== undefined ? Number(payload.type) : -1;
 
+  // Cari toko TikTok yang cocok (berdasarkan shop_id, atau fallback 1 toko TikTok connected untuk custom app 1:1)
   let matchedStore: MarketplaceStoreRecord | null = null;
   if (shopId) {
     const { data } = await supabase
@@ -33,6 +39,29 @@ export async function POST(req: NextRequest) {
       .eq('shop_id', shopId)
       .maybeSingle();
     matchedStore = (data as MarketplaceStoreRecord | null) ?? null;
+  }
+  if (!matchedStore) {
+    const { data: ttStores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'tiktok')
+      .not('app_secret', 'is', null)
+      .limit(5);
+    for (const candidate of (ttStores ?? []) as MarketplaceStoreRecord[]) {
+      if (
+        candidate.app_key &&
+        candidate.app_secret &&
+        verifyTikTokWebhookSignature({
+          appKey: candidate.app_key,
+          appSecret: candidate.app_secret,
+          rawBody,
+          receivedSignature: signature,
+        })
+      ) {
+        matchedStore = candidate;
+        break;
+      }
+    }
   }
 
   if (matchedStore?.app_key && matchedStore?.app_secret) {
@@ -68,7 +97,38 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Real-time auto-sync saat menerima event Order Status Change (1), Package Update (4), atau Cancellation (11)
+  let syncNote = `Webhook TikTok Shop diterima (type: ${eventType})`;
+  let itemsProcessed = 1;
   try {
+    const dataObj = (payload.data ?? {}) as Record<string, unknown>;
+    const orderId = dataObj.order_id ? String(dataObj.order_id).trim() : '';
+
+    if (
+      matchedStore &&
+      matchedStore.auto_sync_orders &&
+      matchedStore.status === 'connected' &&
+      orderId &&
+      [1, 4, 11].includes(eventType)
+    ) {
+      const fresh = await ensureFreshTikTokStore(supabase, matchedStore);
+      if (fresh.ok) {
+        const detailRes = await fetchTikTokOrderDetail({
+          store: fresh.store,
+          orderIds: [orderId],
+        });
+        if (detailRes.ok && detailRes.orders.length > 0) {
+          const upsertRes = await upsertTikTokOrdersIntoOpsHub(
+            supabase,
+            fresh.store,
+            detailRes.orders
+          );
+          itemsProcessed = Math.max(1, upsertRes.orders_upserted + upsertRes.shipments_upserted);
+          syncNote = `Webhook type ${eventType} order ${orderId}: ${upsertRes.orders_upserted} order & ${upsertRes.shipments_upserted} resi tersinkron real-time.`;
+        }
+      }
+    }
+
     await supabase.from('marketplace_sync_logs').insert({
       store_id: matchedStore?.id ?? null,
       store_name: matchedStore?.store_name ?? (shopId ? `TikTok #${shopId}` : 'TikTok Shop'),
@@ -76,8 +136,8 @@ export async function POST(req: NextRequest) {
       sync_type: 'webhook',
       direction: 'inbound',
       status: 'success',
-      items_processed: 1,
-      message: `Webhook TikTok Shop diterima (event type: ${eventType})`,
+      items_processed: itemsProcessed,
+      message: syncNote,
       payload,
     });
   } catch {

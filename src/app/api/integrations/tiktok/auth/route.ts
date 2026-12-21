@@ -28,6 +28,16 @@ export async function GET(req: NextRequest) {
   }
 
   const store = data as MarketplaceStoreRecord;
+  if (!store.partner_id) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          'Service ID TikTok Shop (mis. 7721148743085655860 dari Partner Center) wajib diisi pada menu Edit Toko untuk membuka OAuth.',
+      },
+      { status: 400 }
+    );
+  }
   if (!store.app_key || !store.app_secret) {
     return NextResponse.json(
       {
@@ -39,6 +49,7 @@ export async function GET(req: NextRequest) {
   }
 
   const authUrl = buildTikTokAuthUrl({
+    serviceId: store.partner_id,
     appKey: store.app_key,
     state: store.id,
   });

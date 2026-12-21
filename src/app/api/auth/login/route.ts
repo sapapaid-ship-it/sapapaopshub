@@ -122,9 +122,19 @@ export async function POST(req: NextRequest) {
     .maybeSingle();
 
   if (error) {
+    const rawMsg = String(error.message || '');
+    const isHibernating =
+      rawMsg.includes('526') ||
+      rawMsg.includes('hibernation-pool') ||
+      rawMsg.includes('<!DOCTYPE html>');
     return NextResponse.json(
-      { ok: false, error: `Koneksi Supabase bermasalah: ${error.message}` },
-      { status: 500 }
+      {
+        ok: false,
+        error: isHibernating
+          ? 'Database Supabase sedang mode pause/hibernasi (Error 526). Buka Supabase Dashboard lalu klik "Restore project" (±1 menit), kemudian login kembali.'
+          : `Koneksi Supabase bermasalah: ${rawMsg.slice(0, 200)}`,
+      },
+      { status: 503 }
     );
   }
 

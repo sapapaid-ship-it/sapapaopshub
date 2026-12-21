@@ -12,6 +12,10 @@ import {
   pushTikTokStockUpdate,
   SkuMappingRecord,
 } from '@/lib/marketplace-connectors';
+import {
+  ensureFreshTikTokStore,
+  syncTikTokOrdersForStore,
+} from '@/lib/tiktok-order-sync';
 
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('integrasi');
@@ -94,16 +98,55 @@ export async function POST(req: NextRequest) {
   const nowIso = new Date().toISOString();
 
   if (action === 'sync_orders') {
-    const summary: Array<{ store: string; status: string; note: string }> = [];
+    const summary: Array<{ store: string; status: string; note: string; imported?: number }> = [];
     for (const store of stores) {
       const hasLiveCreds =
         store.mode !== 'manual' &&
         store.status === 'connected' &&
-        Boolean(store.access_token && store.shop_id);
+        Boolean(store.access_token);
+
+      if (hasLiveCreds && store.channel === 'tiktok') {
+        const syncRes = await syncTikTokOrdersForStore(supabase, store, 7);
+        const status = syncRes.ok ? 'success' : 'failed';
+        const note = syncRes.ok
+          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut otomatis.`
+          : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'orders',
+          direction: 'inbound',
+          status,
+          items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
+          items_failed: syncRes.ok ? 0 : 1,
+          message: note,
+          payload: syncRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({
+          store: store.store_name,
+          status,
+          note,
+          imported: syncRes.orders_upserted,
+        });
+        continue;
+      }
 
       const note = hasLiveCreds
         ? `Koneksi API ${store.channel.toUpperCase()} (${store.mode}) aktif — siap menerima webhook & polling order.`
-        : `Mode ${store.mode.toUpperCase()} / belum OAuth — gunakan Mass Upload 10 PDF (/upload) hingga NIB & kredensial API aktif.`;
+        : `Mode ${store.mode.toUpperCase()} / belum OAuth — gunakan Mass Upload 10 PDF (/upload) hingga kredensial API aktif.`;
 
       await supabase
         .from('marketplace_stores')
@@ -137,14 +180,14 @@ export async function POST(req: NextRequest) {
     await logActivity(user, {
       module: 'integrasi',
       action: 'sync_orders',
-      summary: `Menjalankan pengecekan sync order untuk ${stores.length} toko`,
+      summary: `Menjalankan sync order omnichannel untuk ${stores.length} toko`,
     });
 
     return NextResponse.json({
       ok: true,
       action,
       summary,
-      message: `Sync order dicek untuk ${stores.length} toko.`,
+      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | '),
     });
   }
 
@@ -173,7 +216,12 @@ export async function POST(req: NextRequest) {
     note: string;
   }> = [];
 
-  for (const store of stores) {
+  for (const rawStore of stores) {
+    let store = rawStore;
+    if (store.channel === 'tiktok' && store.status === 'connected' && store.access_token) {
+      const fresh = await ensureFreshTikTokStore(supabase, store);
+      if (fresh.ok) store = fresh.store;
+    }
     const storeMappings = allMappings.filter(
       (m) => m.channel === store.channel && (!m.store_id || m.store_id === store.id)
     );

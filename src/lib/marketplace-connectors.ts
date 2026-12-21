@@ -279,13 +279,17 @@ export function getTikTokApiHost(mode: 'manual' | 'sandbox' | 'live'): string {
 }
 
 export function buildTikTokAuthUrl(params: {
-  appKey: string;
+  serviceId?: string | null;
+  appKey?: string | null;
   state: string;
 }): string {
-  const qs = new URLSearchParams({
-    app_key: params.appKey,
-    state: params.state,
-  });
+  const qs = new URLSearchParams();
+  if (params.serviceId && params.serviceId.trim()) {
+    qs.set('service_id', params.serviceId.trim());
+  } else if (params.appKey && params.appKey.trim()) {
+    qs.set('app_key', params.appKey.trim());
+  }
+  qs.set('state', params.state);
   return `https://services.tiktokshop.com/open/authorize?${qs.toString()}`;
 }
 
@@ -365,6 +369,254 @@ export async function exchangeTikTokAuthCode(params: {
     refresh_token_expire_in: Number(payload.data.refresh_token_expire_in || 0),
     seller_name: String(payload.data.seller_name || ''),
   };
+}
+
+/**
+ * Konversi field `*_expire_in` dari TikTok (bisa berupa Unix epoch detik > 1e9 atau durasi detik) ke ISO timestamp.
+ */
+export function parseTikTokExpireIso(rawExpire: number | undefined | null, fallbackSec = 7 * 24 * 3600): string {
+  const n = Number(rawExpire || 0);
+  if (n > 1_000_000_000) {
+    return new Date(n * 1000).toISOString();
+  }
+  if (n > 60) {
+    return new Date(Date.now() + n * 1000).toISOString();
+  }
+  return new Date(Date.now() + fallbackSec * 1000).toISOString();
+}
+
+/**
+ * Refresh access_token TikTok Shop (rotasi token otomatis sebelum kadaluarsa).
+ */
+export async function refreshTikTokAccessToken(params: {
+  appKey: string;
+  appSecret: string;
+  refreshToken: string;
+}): Promise<{
+  ok: boolean;
+  access_token?: string;
+  refresh_token?: string;
+  access_token_expire_in?: number;
+  refresh_token_expire_in?: number;
+  error?: string;
+}> {
+  const qs = new URLSearchParams({
+    app_key: params.appKey,
+    app_secret: params.appSecret,
+    refresh_token: params.refreshToken,
+    grant_type: 'refresh_token',
+  });
+  const res = await fetch(
+    `https://auth.tiktok-shops.com/api/v2/token/refresh?${qs.toString()}`,
+    { method: 'GET' }
+  );
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: Record<string, unknown>;
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0) || !payload.data) {
+    return {
+      ok: false,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    access_token: String(payload.data.access_token || ''),
+    refresh_token: String(payload.data.refresh_token || params.refreshToken),
+    access_token_expire_in: Number(payload.data.access_token_expire_in || 0),
+    refresh_token_expire_in: Number(payload.data.refresh_token_expire_in || 0),
+  };
+}
+
+export interface TikTokAuthorizedShop {
+  id: string;
+  name: string;
+  region: string;
+  cipher: string;
+  seller_type: string;
+}
+
+/**
+ * GET /authorization/202309/shops — ambil daftar toko terotorisasi beserta `shop_cipher` wajib untuk API v202309.
+ */
+export async function fetchTikTokAuthorizedShops(params: {
+  appKey: string;
+  appSecret: string;
+  accessToken: string;
+  mode: 'manual' | 'sandbox' | 'live';
+}): Promise<{ ok: boolean; shops: TikTokAuthorizedShop[]; error?: string }> {
+  const host = getTikTokApiHost(params.mode);
+  const apiPath = '/authorization/202309/shops';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: params.appKey,
+    timestamp,
+  };
+  const sign = signTikTokRequest({
+    appSecret: params.appSecret,
+    apiPath,
+    queryParams,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': params.accessToken,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { shops?: Array<Record<string, unknown>> };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      shops: [],
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  const shops: TikTokAuthorizedShop[] = (payload.data?.shops ?? []).map((s) => ({
+    id: String(s.id || s.shop_id || ''),
+    name: String(s.name || s.shop_name || ''),
+    region: String(s.region || 'ID'),
+    cipher: String(s.cipher || s.shop_cipher || ''),
+    seller_type: String(s.seller_type || 'LOCAL'),
+  }));
+  return { ok: true, shops };
+}
+
+/**
+ * POST /order/202309/orders/search — tarik daftar pesanan TikTok Shop + nomor resi + line_items.
+ */
+export async function fetchTikTokOrdersPage(params: {
+  store: MarketplaceStoreRecord;
+  createTimeGe?: number;
+  updateTimeGe?: number;
+  pageSize?: number;
+  pageToken?: string;
+}): Promise<{
+  ok: boolean;
+  orders: Array<Record<string, unknown>>;
+  nextPageToken?: string;
+  totalCount: number;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, orders: [], totalCount: 0, error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/order/202309/orders/search';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const bodyObj: Record<string, unknown> = {};
+  if (params.createTimeGe) bodyObj.create_time_ge = params.createTimeGe;
+  if (params.updateTimeGe) bodyObj.update_time_ge = params.updateTimeGe;
+  const rawBody = JSON.stringify(bodyObj);
+
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(100, Math.max(10, params.pageSize || 50))),
+    shop_cipher: store.shop_id,
+    sort_field: 'create_time',
+    sort_order: 'DESC',
+    timestamp,
+  };
+  if (params.pageToken) {
+    queryParams.page_token = params.pageToken;
+  }
+
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+    rawBody,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+    body: rawBody,
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      orders?: Array<Record<string, unknown>>;
+      next_page_token?: string;
+      total_count?: number;
+    };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      orders: [],
+      totalCount: 0,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    orders: payload.data?.orders ?? [],
+    nextPageToken: payload.data?.next_page_token || undefined,
+    totalCount: Number(payload.data?.total_count || 0),
+  };
+}
+
+/**
+ * GET /order/202309/orders?ids=... — tarik detail 1 atau lebih order berdasarkan order_id (untuk Webhook real-time!).
+ */
+export async function fetchTikTokOrderDetail(params: {
+  store: MarketplaceStoreRecord;
+  orderIds: string[];
+}): Promise<{ ok: boolean; orders: Array<Record<string, unknown>>; error?: string }> {
+  const { store, orderIds } = params;
+  const cleanIds = orderIds.map((x) => x.trim()).filter(Boolean).slice(0, 50);
+  if (cleanIds.length === 0) return { ok: true, orders: [] };
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, orders: [], error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/order/202309/orders';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    ids: cleanIds.join(','),
+    shop_cipher: store.shop_id,
+    timestamp,
+  };
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { orders?: Array<Record<string, unknown>> };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      orders: [],
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, orders: payload.data?.orders ?? [] };
 }
 
 export async function pushTikTokStockUpdate(params: {

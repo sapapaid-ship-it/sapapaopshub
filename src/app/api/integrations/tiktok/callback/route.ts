@@ -1,19 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
-import { exchangeTikTokAuthCode, MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
+import {
+  exchangeTikTokAuthCode,
+  fetchTikTokAuthorizedShops,
+  MarketplaceStoreRecord,
+  parseTikTokExpireIso,
+} from '@/lib/marketplace-connectors';
 
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;
 
-  const code = req.nextUrl.searchParams.get('code')?.trim();
-  const stateStoreId = req.nextUrl.searchParams.get('state')?.trim();
+  const code = (
+    req.nextUrl.searchParams.get('code') ||
+    req.nextUrl.searchParams.get('auth_code') ||
+    ''
+  ).trim();
+  const stateStoreId = req.nextUrl.searchParams.get('state')?.trim() || '';
   const redirectBase = `${req.nextUrl.origin}/integrasi`;
 
-  if (!code || !stateStoreId) {
+  if (!code) {
     return NextResponse.redirect(
-      `${redirectBase}?oauth=error&channel=tiktok&reason=${encodeURIComponent('Parameter OAuth code/state TikTok tidak lengkap.')}`
+      `${redirectBase}?oauth=error&channel=tiktok&reason=${encodeURIComponent('Parameter OAuth code TikTok tidak ditemukan.')}`
     );
   }
 
@@ -24,19 +33,32 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const { data } = await supabase
-    .from('marketplace_stores')
-    .select('*')
-    .eq('id', stateStoreId)
-    .single();
-
-  if (!data) {
-    return NextResponse.redirect(
-      `${redirectBase}?oauth=error&channel=tiktok&reason=${encodeURIComponent('Toko TikTok tidak ditemukan.')}`
-    );
+  let store: MarketplaceStoreRecord | null = null;
+  if (stateStoreId) {
+    const res = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('id', stateStoreId)
+      .maybeSingle();
+    store = (res.data as MarketplaceStoreRecord | null) ?? null;
+  } else {
+    // Fallback jika user membuka Authorization Link langsung dari TikTok Partner Center (tanpa parameter state)
+    const res = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'tiktok')
+      .not('app_key', 'is', null)
+      .not('app_secret', 'is', null)
+      .order('updated_at', { ascending: false })
+      .limit(1);
+    store = ((res.data ?? [])[0] as MarketplaceStoreRecord | undefined) ?? null;
   }
 
-  const store = data as MarketplaceStoreRecord;
+  if (!store) {
+    return NextResponse.redirect(
+      `${redirectBase}?oauth=error&channel=tiktok&reason=${encodeURIComponent('Toko TikTok belum terdaftar di menu Integrasi. Tambahkan toko + App Key & Secret terlebih dahulu.')}`
+    );
+  }
   if (!store.app_key || !store.app_secret) {
     return NextResponse.redirect(
       `${redirectBase}?oauth=error&channel=tiktok&reason=${encodeURIComponent('App Key / Secret TikTok belum diisi.')}`
@@ -65,20 +87,49 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const accessExpiry = tokenRes.access_token_expire_in
-    ? new Date(tokenRes.access_token_expire_in * 1000).toISOString()
-    : new Date(now.getTime() + 7 * 24 * 3600 * 1000).toISOString();
+  const accessExpiry = parseTikTokExpireIso(tokenRes.access_token_expire_in, 7 * 24 * 3600);
+  const refreshExpiry = tokenRes.refresh_token_expire_in
+    ? parseTikTokExpireIso(tokenRes.refresh_token_expire_in, 30 * 24 * 3600)
+    : null;
 
+  // Otomatis panggil /authorization/202309/shops untuk mengambil shop_cipher wajib API v202309
+  let resolvedShopCipher = store.shop_id || null;
+  let resolvedShopLabel = tokenRes.seller_name || store.store_name;
+  try {
+    const shopsRes = await fetchTikTokAuthorizedShops({
+      appKey: store.app_key,
+      appSecret: store.app_secret,
+      accessToken: tokenRes.access_token,
+      mode: store.mode === 'manual' ? 'live' : store.mode,
+    });
+    if (shopsRes.ok && shopsRes.shops.length > 0) {
+      const matched =
+        shopsRes.shops.find(
+          (s) => s.name.toLowerCase() === store.store_name.toLowerCase()
+        ) || shopsRes.shops[0];
+      if (matched.cipher) {
+        resolvedShopCipher = matched.cipher;
+        if (matched.name) resolvedShopLabel = matched.name;
+      }
+    }
+  } catch {
+    // Tetap simpan token meski fetch shop_cipher nanti diulang saat sync pertama
+  }
+
+  const nextMode = store.mode === 'manual' ? 'live' : store.mode;
   await supabase
     .from('marketplace_stores')
     .update({
+      shop_id: resolvedShopCipher,
+      mode: nextMode,
       access_token: tokenRes.access_token,
       refresh_token: tokenRes.refresh_token || null,
       token_expires_at: accessExpiry,
+      refresh_expires_at: refreshExpiry,
       status: 'connected',
       last_sync_at: now.toISOString(),
       last_sync_status: 'success',
-      last_sync_note: `OAuth TikTok Shop berhasil terhubung${tokenRes.seller_name ? ` (${tokenRes.seller_name})` : ''}.`,
+      last_sync_note: `OAuth TikTok Shop terhubung (${resolvedShopLabel}${resolvedShopCipher ? ' · shop_cipher aktif' : ''}).`,
       updated_at: now.toISOString(),
     })
     .eq('id', store.id);
@@ -91,8 +142,10 @@ export async function GET(req: NextRequest) {
     direction: 'inbound',
     status: 'success',
     items_processed: 1,
-    message: `Toko TikTok Shop "${store.store_name}" berhasil terhubung via OAuth.`,
+    message: `Toko TikTok Shop "${store.store_name}" berhasil terhubung via OAuth${resolvedShopCipher ? ` (shop_cipher: ${resolvedShopCipher.slice(0, 14)}...)` : ''}.`,
   });
 
-  return NextResponse.redirect(`${redirectBase}?oauth=success&channel=tiktok&store=${encodeURIComponent(store.store_name)}`);
+  return NextResponse.redirect(
+    `${redirectBase}?oauth=success&channel=tiktok&store=${encodeURIComponent(store.store_name)}`
+  );
 }
