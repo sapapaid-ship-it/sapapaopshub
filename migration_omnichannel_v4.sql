@@ -221,36 +221,79 @@ FROM (
 ) AS v(title, category, shortcut, channel_scope, body)
 WHERE NOT EXISTS (SELECT 1 FROM public.cs_quick_replies LIMIT 1);
 
--- Tambahkan izin modul omnichannel baru ke role bawaan jika tabel app_roles ada
+-- Tambahkan izin modul omnichannel baru ke role bawaan jika tabel app_roles ada (mendukung kolom `permissions` bertipe JSONB maupun TEXT[])
 DO $$
+DECLARE
+  perm_type TEXT;
 BEGIN
-  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'app_roles') THEN
+  SELECT data_type INTO perm_type
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'app_roles'
+    AND column_name = 'permissions';
+
+  IF perm_type = 'jsonb' THEN
     UPDATE public.app_roles
     SET permissions = (
-      SELECT ARRAY(
-        SELECT DISTINCT p
-        FROM unnest(permissions || ARRAY['integrasi', 'fulfillment', 'crm']::text[]) AS p
-      )
+      SELECT COALESCE(jsonb_agg(DISTINCT p), '[]'::jsonb)
+      FROM (
+        SELECT jsonb_array_elements_text(COALESCE(permissions, '[]'::jsonb)) AS p
+        UNION
+        SELECT unnest(ARRAY['integrasi', 'fulfillment', 'crm']::text[]) AS p
+      ) t
     )
     WHERE slug = 'owner';
 
     UPDATE public.app_roles
     SET permissions = (
-      SELECT ARRAY(
-        SELECT DISTINCT p
-        FROM unnest(permissions || ARRAY['fulfillment', 'integrasi']::text[]) AS p
-      )
+      SELECT COALESCE(jsonb_agg(DISTINCT p), '[]'::jsonb)
+      FROM (
+        SELECT jsonb_array_elements_text(COALESCE(permissions, '[]'::jsonb)) AS p
+        UNION
+        SELECT unnest(ARRAY['fulfillment', 'integrasi']::text[]) AS p
+      ) t
     )
     WHERE slug = 'admin_gudang';
 
     UPDATE public.app_roles
     SET permissions = (
-      SELECT ARRAY(
-        SELECT DISTINCT p
-        FROM unnest(permissions || ARRAY['crm']::text[]) AS p
-      )
+      SELECT COALESCE(jsonb_agg(DISTINCT p), '[]'::jsonb)
+      FROM (
+        SELECT jsonb_array_elements_text(COALESCE(permissions, '[]'::jsonb)) AS p
+        UNION
+        SELECT unnest(ARRAY['crm']::text[]) AS p
+      ) t
     )
     WHERE slug = 'admin_cs';
+  ELSIF perm_type = 'ARRAY' THEN
+    EXECUTE $q$
+      UPDATE public.app_roles
+      SET permissions = (
+        SELECT ARRAY(
+          SELECT DISTINCT p
+          FROM unnest(COALESCE(permissions, ARRAY[]::text[]) || ARRAY['integrasi', 'fulfillment', 'crm']::text[]) AS p
+        )
+      )
+      WHERE slug = 'owner';
+
+      UPDATE public.app_roles
+      SET permissions = (
+        SELECT ARRAY(
+          SELECT DISTINCT p
+          FROM unnest(COALESCE(permissions, ARRAY[]::text[]) || ARRAY['fulfillment', 'integrasi']::text[]) AS p
+        )
+      )
+      WHERE slug = 'admin_gudang';
+
+      UPDATE public.app_roles
+      SET permissions = (
+        SELECT ARRAY(
+          SELECT DISTINCT p
+          FROM unnest(COALESCE(permissions, ARRAY[]::text[]) || ARRAY['crm']::text[]) AS p
+        )
+      )
+      WHERE slug = 'admin_cs';
+    $q$;
   END IF;
 END $$;
 
