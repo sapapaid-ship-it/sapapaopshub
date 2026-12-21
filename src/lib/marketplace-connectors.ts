@@ -164,16 +164,130 @@ export function verifyShopeeWebhookSignature(params: {
     .update(`${params.webhookUrl}|${params.rawBody}`)
     .digest('hex');
   const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(params.receivedSignature.trim(), 'utf8');
+  const b = Buffer.from(params.receivedSignature.trim().toLowerCase(), 'utf8');
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
+}
+
+/**
+ * Verifikasi HMAC webhook Shopee terhadap beberapa variasi URL proxy/Vercel
+ * (mis. exact request URL maupun canonical https://host/pathname tanpa query/port internal).
+ */
+export function verifyShopeeWebhookSignatureCandidates(params: {
+  webhookUrls: string[];
+  rawBody: string;
+  partnerKey: string;
+  receivedSignature: string;
+}): boolean {
+  const uniqueUrls = Array.from(new Set(params.webhookUrls.map((u) => u.trim()).filter(Boolean)));
+  for (const webhookUrl of uniqueUrls) {
+    if (
+      verifyShopeeWebhookSignature({
+        webhookUrl,
+        rawBody: params.rawBody,
+        partnerKey: params.partnerKey,
+        receivedSignature: params.receivedSignature,
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Konversi `expire_in` (detik durasi) dari Shopee v2 menjadi ISO timestamp.
+ * Access token Shopee berlaku 4 jam (14400 detik); refresh token berlaku 30 hari.
+ */
+export function parseShopeeExpireIso(
+  rawExpireSec: number | undefined | null,
+  fallbackSec = 14400
+): string {
+  const n = Number(rawExpireSec || 0);
+  if (n > 1_000_000_000) {
+    return new Date(n * 1000).toISOString();
+  }
+  const secs = n > 60 ? n : fallbackSec;
+  return new Date(Date.now() + secs * 1000).toISOString();
 }
 
 export async function exchangeShopeeAuthCode(params: {
   partnerId: string;
   partnerKey: string;
   code: string;
+  shopId?: string | null;
+  mainAccountId?: string | null;
+  mode: 'manual' | 'sandbox' | 'live';
+}): Promise<{
+  ok: boolean;
+  access_token?: string;
+  refresh_token?: string;
+  expire_in?: number;
+  shop_id_list?: string[];
+  merchant_id_list?: string[];
+  error?: string;
+}> {
+  const host = getShopeeApiHost(params.mode);
+  const apiPath = '/api/v2/auth/token/get';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: params.partnerId,
+    partnerKey: params.partnerKey,
+    apiPath,
+    timestamp,
+  });
+
+  const body: Record<string, unknown> = {
+    code: params.code,
+    partner_id: Number(params.partnerId),
+  };
+  if (params.shopId && String(params.shopId).trim()) {
+    body.shop_id = Number(params.shopId);
+  } else if (params.mainAccountId && String(params.mainAccountId).trim()) {
+    body.main_account_id = Number(params.mainAccountId);
+  } else {
+    return { ok: false, error: 'shop_id atau main_account_id wajib tersedia untuk tukar token Shopee.' };
+  }
+
+  const url = `${host}${apiPath}?partner_id=${encodeURIComponent(params.partnerId)}&timestamp=${timestamp}&sign=${sign}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok || data.error) {
+    return {
+      ok: false,
+      error: String(data.message || data.error || `HTTP ${res.status}`),
+    };
+  }
+  const shopIdList = Array.isArray(data.shop_id_list)
+    ? (data.shop_id_list as unknown[]).map((x) => String(x)).filter(Boolean)
+    : params.shopId
+      ? [String(params.shopId)]
+      : [];
+  const merchantIdList = Array.isArray(data.merchant_id_list)
+    ? (data.merchant_id_list as unknown[]).map((x) => String(x)).filter(Boolean)
+    : [];
+  return {
+    ok: true,
+    access_token: String(data.access_token || ''),
+    refresh_token: String(data.refresh_token || ''),
+    expire_in: Number(data.expire_in || 14400),
+    shop_id_list: shopIdList,
+    merchant_id_list: merchantIdList,
+  };
+}
+
+/**
+ * POST /api/v2/auth/access_token/get — rotasi otomatis access_token (berlaku 4 jam) & refresh_token Shopee.
+ */
+export async function refreshShopeeAccessToken(params: {
+  partnerId: string;
+  partnerKey: string;
   shopId: string;
+  refreshToken: string;
   mode: 'manual' | 'sandbox' | 'live';
 }): Promise<{
   ok: boolean;
@@ -183,7 +297,7 @@ export async function exchangeShopeeAuthCode(params: {
   error?: string;
 }> {
   const host = getShopeeApiHost(params.mode);
-  const apiPath = '/api/v2/auth/token/get';
+  const apiPath = '/api/v2/auth/access_token/get';
   const timestamp = Math.floor(Date.now() / 1000);
   const sign = signShopeeRequest({
     partnerId: params.partnerId,
@@ -197,13 +311,13 @@ export async function exchangeShopeeAuthCode(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      code: params.code,
-      shop_id: Number(params.shopId),
+      refresh_token: params.refreshToken,
       partner_id: Number(params.partnerId),
+      shop_id: Number(params.shopId),
     }),
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok || data.error) {
+  if (!res.ok || data.error || !data.access_token) {
     return {
       ok: false,
       error: String(data.message || data.error || `HTTP ${res.status}`),
@@ -211,9 +325,257 @@ export async function exchangeShopeeAuthCode(params: {
   }
   return {
     ok: true,
-    access_token: String(data.access_token || ''),
-    refresh_token: String(data.refresh_token || ''),
+    access_token: String(data.access_token),
+    refresh_token: String(data.refresh_token || params.refreshToken),
     expire_in: Number(data.expire_in || 14400),
+  };
+}
+
+/**
+ * GET /api/v2/shop/get_shop_info — ambil nama resmi toko Shopee (membantu pemetaan multi-toko Sub-Account).
+ */
+export async function fetchShopeeShopInfo(params: {
+  partnerId: string;
+  partnerKey: string;
+  accessToken: string;
+  shopId: string;
+  mode: 'manual' | 'sandbox' | 'live';
+}): Promise<{ ok: boolean; shop_name?: string; region?: string; status?: string; error?: string }> {
+  const host = getShopeeApiHost(params.mode);
+  const apiPath = '/api/v2/shop/get_shop_info';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: params.partnerId,
+    partnerKey: params.partnerKey,
+    apiPath,
+    timestamp,
+    accessToken: params.accessToken,
+    shopId: params.shopId,
+  });
+  const qs = new URLSearchParams({
+    partner_id: params.partnerId,
+    timestamp: String(timestamp),
+    access_token: params.accessToken,
+    shop_id: params.shopId,
+    sign,
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok || data.error) {
+    return { ok: false, error: String(data.message || data.error || `HTTP ${res.status}`) };
+  }
+  return {
+    ok: true,
+    shop_name: String(data.shop_name || ''),
+    region: String(data.region || 'ID'),
+    status: String(data.status || 'NORMAL'),
+  };
+}
+
+/**
+ * GET /api/v2/order/get_order_list — tarik daftar order_sn dalam jendela waktu (maks. 15 hari per request).
+ */
+export async function fetchShopeeOrderListPage(params: {
+  store: MarketplaceStoreRecord;
+  timeFrom: number;
+  timeTo: number;
+  timeRangeField?: 'create_time' | 'update_time';
+  pageSize?: number;
+  cursor?: string;
+}): Promise<{
+  ok: boolean;
+  orderSnList: string[];
+  more: boolean;
+  nextCursor?: string;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      orderSnList: [],
+      more: false,
+      error: 'Kredensial OAuth Shopee belum lengkap.',
+    };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/order/get_order_list';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    time_range_field: params.timeRangeField || 'create_time',
+    time_from: String(Math.floor(params.timeFrom)),
+    time_to: String(Math.floor(params.timeTo)),
+    page_size: String(Math.min(100, Math.max(1, params.pageSize || 100))),
+  });
+  if (params.cursor) {
+    qs.set('cursor', params.cursor);
+  }
+
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      order_list?: Array<{ order_sn?: string }>;
+      more?: boolean;
+      next_cursor?: string;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      orderSnList: [],
+      more: false,
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  const orderSnList = (payload.response?.order_list ?? [])
+    .map((o) => String(o.order_sn || '').trim())
+    .filter(Boolean);
+  return {
+    ok: true,
+    orderSnList,
+    more: Boolean(payload.response?.more),
+    nextCursor: payload.response?.next_cursor || undefined,
+  };
+}
+
+const SHOPEE_ORDER_DETAIL_OPTIONAL_FIELDS = [
+  'buyer_username',
+  'recipient_address',
+  'item_list',
+  'package_list',
+  'shipping_carrier',
+  'payment_method',
+  'total_amount',
+  'note',
+  'message_to_seller',
+  'cancel_by',
+  'cancel_reason',
+  'cod',
+  'update_time',
+].join(',');
+
+/**
+ * GET /api/v2/order/get_order_detail — tarik detail lengkap hingga 50 order_sn per panggilan.
+ */
+export async function fetchShopeeOrderDetails(params: {
+  store: MarketplaceStoreRecord;
+  orderSnList: string[];
+}): Promise<{ ok: boolean; orders: Array<Record<string, unknown>>; error?: string }> {
+  const { store } = params;
+  const cleanSns = Array.from(
+    new Set(params.orderSnList.map((s) => s.trim()).filter(Boolean))
+  ).slice(0, 50);
+  if (cleanSns.length === 0) return { ok: true, orders: [] };
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, orders: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/order/get_order_detail';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    order_sn_list: cleanSns.join(','),
+    response_optional_fields: SHOPEE_ORDER_DETAIL_OPTIONAL_FIELDS,
+  });
+
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: { order_list?: Array<Record<string, unknown>> };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      orders: [],
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, orders: payload.response?.order_list ?? [] };
+}
+
+/**
+ * GET /api/v2/logistics/get_tracking_number — ambil nomor resi (AWB) aktual dari kurir Shopee.
+ */
+export async function fetchShopeeTrackingNumber(params: {
+  store: MarketplaceStoreRecord;
+  orderSn: string;
+  packageNumber?: string | null;
+}): Promise<{ ok: boolean; tracking_number: string; error?: string }> {
+  const { store, orderSn, packageNumber } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, tracking_number: '', error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/get_tracking_number';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    order_sn: orderSn.trim(),
+  });
+  if (packageNumber && packageNumber.trim()) {
+    qs.set('package_number', packageNumber.trim());
+  }
+
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: { tracking_number?: string };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      tracking_number: '',
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    tracking_number: String(payload.response?.tracking_number || '').trim(),
   };
 }
 

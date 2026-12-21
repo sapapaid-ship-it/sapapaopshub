@@ -16,6 +16,10 @@ import {
   ensureFreshTikTokStore,
   syncTikTokOrdersForStore,
 } from '@/lib/tiktok-order-sync';
+import {
+  ensureFreshShopeeStore,
+  syncShopeeOrdersForStore,
+} from '@/lib/shopee-order-sync';
 
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('integrasi');
@@ -104,6 +108,45 @@ export async function POST(req: NextRequest) {
         store.mode !== 'manual' &&
         store.status === 'connected' &&
         Boolean(store.access_token);
+
+      if (hasLiveCreds && store.channel === 'shopee') {
+        const syncRes = await syncShopeeOrdersForStore(supabase, store, 7);
+        const status = syncRes.ok ? 'success' : 'failed';
+        const note = syncRes.ok
+          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut otomatis.`
+          : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'orders',
+          direction: 'inbound',
+          status,
+          items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
+          items_failed: syncRes.ok ? 0 : 1,
+          message: note,
+          payload: syncRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({
+          store: store.store_name,
+          status,
+          note,
+          imported: syncRes.orders_upserted,
+        });
+        continue;
+      }
 
       if (hasLiveCreds && store.channel === 'tiktok') {
         const syncRes = await syncTikTokOrdersForStore(supabase, store, 7);
@@ -220,6 +263,9 @@ export async function POST(req: NextRequest) {
     let store = rawStore;
     if (store.channel === 'tiktok' && store.status === 'connected' && store.access_token) {
       const fresh = await ensureFreshTikTokStore(supabase, store);
+      if (fresh.ok) store = fresh.store;
+    } else if (store.channel === 'shopee' && store.status === 'connected' && store.access_token) {
+      const fresh = await ensureFreshShopeeStore(supabase, store);
       if (fresh.ok) store = fresh.store;
     }
     const storeMappings = allMappings.filter(

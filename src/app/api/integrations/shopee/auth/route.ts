@@ -39,17 +39,19 @@ export async function GET(req: NextRequest) {
   }
 
   const origin = req.nextUrl.origin;
+  const effectiveMode = store.mode === 'sandbox' ? 'sandbox' : 'live';
   const redirectUrl = `${origin}/api/integrations/shopee/callback?store_id=${encodeURIComponent(store.id)}`;
   const authUrl = buildShopeeAuthUrl({
     partnerId: store.partner_id,
     partnerKey: store.app_secret,
     redirectUrl,
-    mode: store.mode,
+    mode: effectiveMode,
   });
 
   return NextResponse.json({
     ok: true,
     auth_url: authUrl,
     redirect_url: redirectUrl,
+    mode: effectiveMode,
   });
 }
