@@ -3,6 +3,12 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import {
+  buildEstimatedOrderFeeBreakdown,
+  ChannelFeeSettingRow,
+  decodeOrderNotesWithFees,
+  OrderFeeBreakdown,
+} from '@/lib/marketplace-fees';
 
 export type SellerCenterStage =
   | 'semua'
@@ -103,12 +109,24 @@ export async function GET(req: NextRequest) {
       ok: true,
       orders: [],
       counts: { semua: 0, perlu_dikirim: 0, dikirim: 0, selesai: 0, retur: 0, dibatalkan: 0 },
-      summary: { total_omzet: 0, total_hpp: 0, est_profit: 0, total_qty: 0 },
+      summary: {
+        total_omzet: 0,
+        total_admin_fee: 0,
+        avg_fee_pct: 0,
+        total_net_settlement: 0,
+        total_hpp: 0,
+        total_ads: 0,
+        acos_pct: 0,
+        roas: 0,
+        est_profit: 0,
+        net_profit_after_ads: 0,
+        total_orders: 0,
+      },
       couriers: [],
       stores: [],
       total: 0,
       page: 1,
-      limit: 40,
+      limit: 30,
     });
   }
 
@@ -121,9 +139,15 @@ export async function GET(req: NextRequest) {
   const dateTo = (sp.get('date_to') || '').trim();
   const q = (sp.get('q') || '').trim().toLowerCase();
   const page = Math.max(1, Number(sp.get('page') || 1));
-  const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 40)));
+  const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 30)));
 
-  const [{ data: orders }, { data: shipments }, { data: returns }] = await Promise.all([
+  const [
+    { data: orders },
+    { data: shipments },
+    { data: returns },
+    { data: feeSettingsRaw },
+    { data: adsRows },
+  ] = await Promise.all([
     fetchAllRows<OrderDbRow>(
       (from, to) =>
         supabase
@@ -154,7 +178,18 @@ export async function GET(req: NextRequest) {
           .range(from, to),
       { pageSize: 1000, maxRows: 3000 }
     ),
+    supabase.from('marketplace_fee_settings').select('*'),
+    supabase
+      .from('ad_spends')
+      .select('ad_date, platform, spend_amount')
+      .order('ad_date', { ascending: false })
+      .limit(200),
   ]);
+
+  const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
+  for (const fs of (feeSettingsRaw ?? []) as ChannelFeeSettingRow[]) {
+    feeSettingByChannel.set(String(fs.channel).toLowerCase(), fs);
+  }
 
   const shipByOrderNo = new Map<string, ShipmentDbRow>();
   for (const s of shipments) {
@@ -170,7 +205,6 @@ export async function GET(req: NextRequest) {
   const couriersSet = new Set<string>();
   const storesSet = new Set<string>();
 
-  // Filter non-stage terlebih dahulu agar badge count per tab selalu akurat mengikuti filter channel/kurir/tanggal/cari
   const baseRows = orders
     .map((o) => {
       const ship = shipByOrderNo.get(o.order_no.trim());
@@ -178,13 +212,39 @@ export async function GET(req: NextRequest) {
         retByOrderNo.get(o.order_no.trim()) ||
         (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
       const computedStage = resolveStage(o, ship, ret);
+      const decoded = decodeOrderNotesWithFees(o.notes);
+      const cleanNote = decoded.cleanNote;
       const isCod =
-        String(o.notes || '').toUpperCase().includes('COD') &&
-        !String(o.notes || '').toUpperCase().includes('NON-COD');
+        cleanNote.toUpperCase().includes('COD') &&
+        !cleanNote.toUpperCase().includes('NON-COD');
       const courier = ship?.courier || 'Belum Ada Resi';
       if (ship?.courier) couriersSet.add(ship.courier);
       if (o.store_name) storesSet.add(o.store_name);
-      return { order: o, ship, ret, stage: computedStage, isCod, courier };
+
+      const gross = Number(o.gross_amount || 0);
+      const feeBreakdown: OrderFeeBreakdown =
+        decoded.breakdown ||
+        buildEstimatedOrderFeeBreakdown({
+          channel: o.channel,
+          sellerRevenue: gross,
+          feeSetting: feeSettingByChannel.get(o.channel.toLowerCase()) ?? null,
+        });
+
+      const effectiveFees = computedStage === 'dibatalkan' ? 0 : feeBreakdown.total_fees;
+      const effectiveNet = computedStage === 'dibatalkan' ? 0 : feeBreakdown.net_settlement;
+
+      return {
+        order: o,
+        cleanNote,
+        feeBreakdown,
+        effectiveFees,
+        effectiveNet,
+        ship,
+        ret,
+        stage: computedStage,
+        isCod,
+        courier,
+      };
     })
     .filter((row) => {
       if (channel !== 'all' && row.order.channel.toLowerCase() !== channel) return false;
@@ -200,7 +260,7 @@ export async function GET(req: NextRequest) {
           row.order.store_name || '',
           row.ship?.tracking_no || '',
           row.ship?.item_summary || '',
-          row.order.notes || '',
+          row.cleanNote,
         ]
           .join(' ')
           .toLowerCase();
@@ -225,18 +285,60 @@ export async function GET(req: NextRequest) {
     stage === 'semua' ? baseRows : baseRows.filter((r) => r.stage === stage);
 
   let totalOmzet = 0;
+  let totalAdminFee = 0;
+  let totalNetSettlement = 0;
   let totalHpp = 0;
+  let totalOrderGmvMaxAds = 0;
+  let minOrderDate = '';
+  let maxOrderDate = '';
+
   for (const r of stageFiltered) {
+    if (r.order.order_date) {
+      if (!minOrderDate || r.order.order_date < minOrderDate) minOrderDate = r.order.order_date;
+      if (!maxOrderDate || r.order.order_date > maxOrderDate) maxOrderDate = r.order.order_date;
+    }
     if (r.stage !== 'dibatalkan') {
       totalOmzet += Number(r.order.gross_amount || 0);
+      totalAdminFee += r.effectiveFees;
+      totalNetSettlement += r.effectiveNet;
       totalHpp += Number(r.order.total_hpp || 0);
+      totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
     }
   }
+
+  // Hitung Biaya Ads yang relevan dengan rentang tanggal & channel aktif
+  const effectiveFrom = dateFrom || minOrderDate;
+  const effectiveTo = dateTo || maxOrderDate;
+  let totalAdsFromTable = 0;
+  for (const a of (adsRows ?? []) as Array<{
+    ad_date?: string;
+    platform?: string;
+    spend_amount?: number;
+  }>) {
+    const dt = String(a.ad_date || '');
+    const plat = String(a.platform || '').toLowerCase();
+    if (effectiveFrom && dt < effectiveFrom) continue;
+    if (effectiveTo && dt > effectiveTo) continue;
+    if (channel === 'tiktok' && !plat.includes('tiktok')) continue;
+    if (channel === 'shopee' && !plat.includes('shopee')) continue;
+    if (channel === 'lazada' && !plat.includes('lazada')) continue;
+    if (channel === 'reseller') continue;
+    totalAdsFromTable += Number(a.spend_amount || 0);
+  }
+
+  // Anti double-counting: GMV Max Ads yang sudah dipotong di settlement order tidak boleh dipotong 2x
+  const totalAds = Math.max(totalAdsFromTable, totalOrderGmvMaxAds);
+  const extraAdsNotInOrderFees = Math.max(0, totalAds - totalOrderGmvMaxAds);
+  const avgFeePct =
+    totalOmzet > 0 ? Number(((totalAdminFee / totalOmzet) * 100).toFixed(2)) : 0;
+  const acosPct = totalOmzet > 0 ? Number(((totalAds / totalOmzet) * 100).toFixed(2)) : 0;
+  const roas = totalAds > 0 ? Number((totalOmzet / totalAds).toFixed(2)) : 0;
+  const estProfit = totalNetSettlement - totalHpp;
+  const netProfitAfterAds = estProfit - extraAdsNotInOrderFees;
 
   const startIdx = (page - 1) * limit;
   const pageSlice = stageFiltered.slice(startIdx, startIdx + limit);
 
-  // Tarik `order_items` khusus untuk halaman aktif (max 40–100 order) agar respons super cepat (<150ms)
   const pageOrderIds = pageSlice.map((r) => r.order.id);
   const itemsByOrderId = new Map<string, OrderItemDbRow[]>();
   if (pageOrderIds.length > 0) {
@@ -268,9 +370,13 @@ export async function GET(req: NextRequest) {
       stage: r.stage,
       is_cod: r.isCod,
       gross_amount: gross,
+      admin_fee: r.effectiveFees,
+      admin_fee_pct: r.stage === 'dibatalkan' ? 0 : r.feeBreakdown.total_fees_pct,
+      net_amount: r.effectiveNet,
       total_hpp: hpp,
-      est_profit: r.stage === 'dibatalkan' ? 0 : gross - hpp,
-      notes: r.order.notes,
+      est_profit: r.stage === 'dibatalkan' ? 0 : r.effectiveNet - hpp,
+      fee_breakdown: r.feeBreakdown,
+      notes: r.cleanNote,
       total_qty: totalQty || 1,
       items,
       shipment: r.ship
@@ -301,8 +407,15 @@ export async function GET(req: NextRequest) {
     counts,
     summary: {
       total_omzet: totalOmzet,
+      total_admin_fee: totalAdminFee,
+      avg_fee_pct: avgFeePct,
+      total_net_settlement: totalNetSettlement,
       total_hpp: totalHpp,
-      est_profit: totalOmzet - totalHpp,
+      total_ads: totalAds,
+      acos_pct: acosPct,
+      roas,
+      est_profit: estProfit,
+      net_profit_after_ads: netProfitAfterAds,
       total_orders: stageFiltered.length,
     },
     couriers: Array.from(couriersSet).sort(),
@@ -329,7 +442,10 @@ export async function PATCH(req: NextRequest) {
   const orderNo = String(body.order_no || '').trim();
   const target = body.target_stage;
   if (!orderNo || !target) {
-    return NextResponse.json({ ok: false, error: 'order_no dan target_stage wajib diisi.' }, { status: 400 });
+    return NextResponse.json(
+      { ok: false, error: 'order_no dan target_stage wajib diisi.' },
+      { status: 400 }
+    );
   }
 
   const deliveryMap: Record<

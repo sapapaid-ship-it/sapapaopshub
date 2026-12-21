@@ -6,6 +6,8 @@ import {
   fetchTikTokOrdersPage,
   fetchTikTokProductDetail,
   fetchTikTokProductsPage,
+  fetchTikTokStatements,
+  fetchTikTokStatementTransactions,
   MarketplaceStoreRecord,
   parseTikTokExpireIso,
   refreshTikTokAccessToken,
@@ -18,6 +20,13 @@ import {
   MasterVariantForResolver,
   resolveMarketplaceLineItem,
 } from './omnichannel-sku-resolver';
+import {
+  buildEstimatedOrderFeeBreakdown,
+  decodeOrderNotesWithFees,
+  encodeOrderNotesWithFees,
+  OrderFeeBreakdown,
+  parseTikTokFinanceTransaction,
+} from './marketplace-fees';
 
 export interface TikTokSyncSummary {
   ok: boolean;
@@ -157,9 +166,12 @@ interface PreparedTikTokOrder {
   customerName: string;
   customerPhone: string | null;
   orderNote: string;
+  encodedNoteWithFees: string;
   canonicalTracking: string;
   courier: string;
   grossAmount: number;
+  adminFee: number;
+  netAmount: number;
   totalHpp: number;
   itemSummary: string;
   items: Array<{
@@ -332,10 +344,33 @@ export async function upsertTikTokOrdersIntoOpsHub(
 
     const finalItems = Array.from(groupedItems.values());
     const payment = (raw.payment ?? {}) as Record<string, unknown>;
-    const grossFromPay = Number(payment.sub_total || payment.total_amount || 0);
+    const catalogPrice = Number(payment.original_total_product_price || 0);
+    const sellerDiscount = Number(payment.seller_discount || 0);
+    const platformDiscount = Number(payment.platform_discount || 0);
+    const buyerPaidProducts = Number(payment.sub_total || 0);
     const grossFromItems = finalItems.reduce((s, it) => s + it.unit_price * it.qty, 0);
-    const grossAmount = grossFromPay > 0 ? grossFromPay : grossFromItems;
+    // Pendapatan Kotor Seller aktual per pesanan = harga dibayar pembeli + subsidi voucher platform (setara catalog - seller_discount)
+    const sellerRevenue =
+      buyerPaidProducts > 0
+        ? Math.round(buyerPaidProducts + platformDiscount)
+        : catalogPrice > 0
+          ? Math.max(0, Math.round(catalogPrice - sellerDiscount))
+          : grossFromItems;
+    const grossAmount = sellerRevenue;
     const totalHpp = finalItems.reduce((s, it) => s + it.unit_hpp * it.qty, 0);
+
+    const estBreakdown = buildEstimatedOrderFeeBreakdown({
+      channel: 'tiktok',
+      sellerRevenue: grossAmount,
+      catalogPrice: catalogPrice || grossAmount,
+      sellerDiscount,
+      platformDiscount,
+      buyerPaid: buyerPaidProducts || grossAmount,
+    });
+    const adminFee = isCancelled ? 0 : estBreakdown.total_fees;
+    const netAmount = isCancelled ? 0 : estBreakdown.net_settlement;
+    const encodedNoteWithFees = encodeOrderNotesWithFees(orderNote, estBreakdown);
+
     const itemSummary = finalItems
       .map((it) => `${it.qty}x ${it.sku}`)
       .join(', ')
@@ -349,9 +384,12 @@ export async function upsertTikTokOrdersIntoOpsHub(
       customerName,
       customerPhone,
       orderNote,
+      encodedNoteWithFees,
       canonicalTracking,
       courier,
       grossAmount,
+      adminFee,
+      netAmount,
       totalHpp,
       itemSummary,
       items: finalItems,
@@ -375,21 +413,37 @@ export async function upsertTikTokOrdersIntoOpsHub(
   let shipmentsLinked = 0;
 
   // 2. BATCH SELECT existing orders (chunks of 200)
-  const existingOrderMap = new Map<string, { id: string; status: string }>();
+  const existingOrderMap = new Map<
+    string,
+    { id: string; status: string; admin_fee: number; notes: string | null }
+  >();
   const allOrderNos = preparedList.map((p) => p.orderNo);
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const chunk = allOrderNos.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('orders')
-      .select('id, order_no, status')
+      .select('id, order_no, status, admin_fee, notes')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
-      existingOrderMap.set(String(r.order_no), { id: String(r.id), status: String(r.status) });
+      existingOrderMap.set(String(r.order_no), {
+        id: String(r.id),
+        status: String(r.status),
+        admin_fee: Number(r.admin_fee || 0),
+        notes: r.notes ? String(r.notes) : null,
+      });
     }
   }
 
-  // 3. BATCH INSERT new orders + order_items, dan BATCH UPDATE cancelled orders
+  // 3. BATCH INSERT new orders + order_items, dan update order existing yang belum punya rincian biaya / berubah batal
   const newOrderPrepared = preparedList.filter((p) => !existingOrderMap.has(p.orderNo));
+  const existingFeeBackfillList = preparedList.filter((p) => {
+    const ex = existingOrderMap.get(p.orderNo);
+    if (!ex) return false;
+    const decoded = decodeOrderNotesWithFees(ex.notes);
+    // Jangan timpa order yang sudah punya settlement aktual dari Finance API!
+    if (decoded.breakdown?.source === 'actual_settlement') return false;
+    return !decoded.breakdown || ex.admin_fee === 0;
+  });
   const cancelOrderIds = preparedList
     .filter((p) => {
       const ex = existingOrderMap.get(p.orderNo);
@@ -408,11 +462,11 @@ export async function upsertTikTokOrdersIntoOpsHub(
       customer_phone: p.customerPhone,
       status: p.isCancelled ? 'cancelled' : 'completed',
       gross_amount: p.grossAmount,
-      admin_fee: 0,
-      net_amount: p.grossAmount,
+      admin_fee: p.adminFee,
+      net_amount: p.netAmount,
       total_hpp: p.totalHpp,
       store_name: store.store_name,
-      notes: p.orderNote,
+      notes: p.encodedNoteWithFees,
     }));
 
     const { data: insertedRows } = await supabase
@@ -444,11 +498,30 @@ export async function upsertTikTokOrdersIntoOpsHub(
     await supabase.from('order_items').insert(insertedItemsQueue.slice(i, i + 250));
   }
 
+  if (existingFeeBackfillList.length > 0) {
+    for (let i = 0; i < existingFeeBackfillList.length; i += 20) {
+      const batch = existingFeeBackfillList.slice(i, i + 20);
+      await Promise.all(
+        batch.map((p) =>
+          supabase
+            .from('orders')
+            .update({
+              gross_amount: p.grossAmount,
+              admin_fee: p.adminFee,
+              net_amount: p.netAmount,
+              notes: p.encodedNoteWithFees,
+            })
+            .eq('id', existingOrderMap.get(p.orderNo)!.id)
+        )
+      );
+    }
+  }
+
   if (cancelOrderIds.length > 0) {
     for (let i = 0; i < cancelOrderIds.length; i += 200) {
       await supabase
         .from('orders')
-        .update({ status: 'cancelled' })
+        .update({ status: 'cancelled', admin_fee: 0, net_amount: 0 })
         .in('id', cancelOrderIds.slice(i, i + 200));
     }
     ordersUpserted += cancelOrderIds.length;
@@ -584,12 +657,13 @@ export async function upsertTikTokOrdersIntoOpsHub(
 }
 
 /**
- * Tarik pesanan TikTok Shop (hingga 10 halaman / 500 pesanan dalam N hari terakhir) & simpan ke SAPAPA OPS HUB secara batch.
+ * Tarik pesanan TikTok Shop (hingga `maxPages` halaman x 100 pesanan dalam N hari terakhir) & simpan ke SAPAPA OPS HUB secara batch.
  */
 export async function syncTikTokOrdersForStore(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
-  lookbackDays = 7
+  lookbackDays = 7,
+  maxPages = 10
 ): Promise<TikTokSyncSummary> {
   const ready = await ensureFreshTikTokStore(supabase, store);
   if (!ready.ok) {
@@ -607,12 +681,13 @@ export async function syncTikTokOrdersForStore(
   const createTimeGe = Math.floor((Date.now() - Math.max(1, lookbackDays) * 24 * 3600 * 1000) / 1000);
   const allOrders: Array<Record<string, unknown>> = [];
   let pageToken: string | undefined;
+  const pageCap = Math.min(40, Math.max(1, maxPages));
 
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < pageCap; page++) {
     const res = await fetchTikTokOrdersPage({
       store: ready.store,
       createTimeGe,
-      pageSize: 50,
+      pageSize: 100,
       pageToken,
     });
     if (!res.ok) {
@@ -640,6 +715,7 @@ export interface TikTokStockPullSummary {
   skus_fetched: number;
   variants_matched: number;
   variants_updated: number;
+  prices_updated: number;
   mappings_linked: number;
   unmatched_skus: number;
   total_stock_synced: number;
@@ -686,6 +762,7 @@ export async function syncTikTokStockToOpsHub(
       skus_fetched: 0,
       variants_matched: 0,
       variants_updated: 0,
+      prices_updated: 0,
       mappings_linked: 0,
       unmatched_skus: 0,
       total_stock_synced: 0,
@@ -710,6 +787,7 @@ export async function syncTikTokStockToOpsHub(
         skus_fetched: 0,
         variants_matched: 0,
         variants_updated: 0,
+        prices_updated: 0,
         mappings_linked: 0,
         unmatched_skus: 0,
         total_stock_synced: 0,
@@ -731,6 +809,7 @@ export async function syncTikTokStockToOpsHub(
       skus_fetched: 0,
       variants_matched: 0,
       variants_updated: 0,
+      prices_updated: 0,
       mappings_linked: 0,
       unmatched_skus: 0,
       total_stock_synced: 0,
@@ -749,8 +828,10 @@ export async function syncTikTokStockToOpsHub(
   ]);
 
   const currentStockById = new Map<string, number>();
+  const currentPriceById = new Map<string, number>();
   for (const v of variantRows) {
     currentStockById.set(v.id, Number(v.stock_qty || 0));
+    currentPriceById.set(v.id, Number(v.harga_jual_tiktok || 0));
   }
 
   const mapByMasterSku = new Map<string, SkuMappingRecord>();
@@ -794,6 +875,7 @@ export async function syncTikTokStockToOpsHub(
       variantId: string;
       masterSku: string;
       qty: number;
+      livePrice: number;
       tiktokProductId: string;
       tiktokSkuId: string;
     }
@@ -818,6 +900,12 @@ export async function syncTikTokStockToOpsHub(
         0
       );
 
+      const priceObj = (sku.price ?? {}) as Record<string, unknown>;
+      const livePrice = Math.max(
+        0,
+        Math.round(Number(priceObj.sale_price || priceObj.tax_exclusive_price || 0))
+      );
+
       const [resolved] = resolveMarketplaceLineItem({
         sellerSku: sellerSku || title,
         skuName,
@@ -832,12 +920,12 @@ export async function syncTikTokStockToOpsHub(
       }
 
       const prev = resolvedStockByVariantId.get(resolved.variant_id);
-      // Bila ada 2 listing TikTok mengarah ke varian yang sama, pakai stok aktif lebih tinggi agar tidak menimpa jadi 0
       if (!prev || qty > prev.qty) {
         resolvedStockByVariantId.set(resolved.variant_id, {
           variantId: resolved.variant_id,
           masterSku: resolved.sku.toUpperCase(),
           qty,
+          livePrice: livePrice > 0 ? livePrice : prev?.livePrice || 0,
           tiktokProductId: productId,
           tiktokSkuId,
         });
@@ -845,8 +933,8 @@ export async function syncTikTokStockToOpsHub(
     }
   }
 
-  // 4. Batch update `product_variants.stock_qty` & tautkan `marketplace_item_id` / `marketplace_model_id` di `sku_mappings`
-  const stockUpdates: Array<{ variantId: string; qty: number }> = [];
+  // 4. Batch update `product_variants.stock_qty` & `harga_jual_tiktok` + tautkan `marketplace_item_id` / `marketplace_model_id`
+  const variantUpdates: Array<{ variantId: string; patch: Record<string, unknown>; stockChanged: boolean; priceChanged: boolean }> = [];
   const mappingUpdates: Array<{
     id: string;
     marketplace_item_id: string;
@@ -858,8 +946,14 @@ export async function syncTikTokStockToOpsHub(
   for (const entry of resolvedStockByVariantId.values()) {
     totalStockSynced += entry.qty;
     const prevQty = currentStockById.get(entry.variantId);
-    if (prevQty !== entry.qty) {
-      stockUpdates.push({ variantId: entry.variantId, qty: entry.qty });
+    const prevPrice = currentPriceById.get(entry.variantId) || 0;
+    const patch: Record<string, unknown> = {};
+    const stockChanged = prevQty !== entry.qty;
+    const priceChanged = entry.livePrice > 0 && prevPrice !== entry.livePrice;
+    if (stockChanged) patch.stock_qty = entry.qty;
+    if (priceChanged) patch.harga_jual_tiktok = entry.livePrice;
+    if (Object.keys(patch).length > 0) {
+      variantUpdates.push({ variantId: entry.variantId, patch, stockChanged, priceChanged });
     }
     const existingMap = mapByMasterSku.get(entry.masterSku);
     if (existingMap && entry.tiktokProductId && entry.tiktokSkuId) {
@@ -873,11 +967,11 @@ export async function syncTikTokStockToOpsHub(
   }
 
   const nowIso = new Date().toISOString();
-  for (let i = 0; i < stockUpdates.length; i += 25) {
-    const batch = stockUpdates.slice(i, i + 25);
+  for (let i = 0; i < variantUpdates.length; i += 25) {
+    const batch = variantUpdates.slice(i, i + 25);
     await Promise.all(
       batch.map((u) =>
-        supabase.from('product_variants').update({ stock_qty: u.qty }).eq('id', u.variantId)
+        supabase.from('product_variants').update(u.patch).eq('id', u.variantId)
       )
     );
   }
@@ -905,9 +999,204 @@ export async function syncTikTokStockToOpsHub(
     products_fetched: detailedProducts.length,
     skus_fetched: skusFetched,
     variants_matched: resolvedStockByVariantId.size,
-    variants_updated: stockUpdates.length,
+    variants_updated: variantUpdates.filter((u) => u.stockChanged).length,
+    prices_updated: variantUpdates.filter((u) => u.priceChanged).length,
     mappings_linked: mappingUpdates.length,
     unmatched_skus: unmatchedSkus,
     total_stock_synced: totalStockSynced,
+  };
+}
+
+export interface TikTokFinanceSyncSummary {
+  ok: boolean;
+  statements_checked: number;
+  transactions_scanned: number;
+  orders_settled_updated: number;
+  gmv_max_ads_synced_rp: number;
+  ad_spend_rows_upserted: number;
+  total_actual_fees_rp: number;
+  total_actual_revenue_rp: number;
+  avg_fee_pct: number;
+  error?: string;
+}
+
+/**
+ * Tarik rincian biaya settlement aktual TikTok Shop Finance v202501:
+ * - Memperbarui `orders.gross_amount`, `orders.admin_fee`, `orders.net_amount`, dan rincian biaya aktual (% & Rp)
+ *   per pesanan (Komisi Platform, Dinamis, Voucher Xtra, Proses Rp 1.250, GMV Max Ads, Affiliate, Ongkir).
+ * - Otomatis mencatat total harian **Biaya Ads GMV Max** ke tabel `ad_spends` secara idempoten (`settlement_batch_key`).
+ */
+export async function syncTikTokFinanceSettlements(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  statementLimit = 5
+): Promise<TikTokFinanceSyncSummary> {
+  const ready = await ensureFreshTikTokStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      statements_checked: 0,
+      transactions_scanned: 0,
+      orders_settled_updated: 0,
+      gmv_max_ads_synced_rp: 0,
+      ad_spend_rows_upserted: 0,
+      total_actual_fees_rp: 0,
+      total_actual_revenue_rp: 0,
+      avg_fee_pct: 0,
+      error: ready.error,
+    };
+  }
+
+  const stRes = await fetchTikTokStatements({
+    store: ready.store,
+    pageSize: Math.min(14, Math.max(1, statementLimit)),
+  });
+  if (!stRes.ok) {
+    return {
+      ok: false,
+      statements_checked: 0,
+      transactions_scanned: 0,
+      orders_settled_updated: 0,
+      gmv_max_ads_synced_rp: 0,
+      ad_spend_rows_upserted: 0,
+      total_actual_fees_rp: 0,
+      total_actual_revenue_rp: 0,
+      avg_fee_pct: 0,
+      error: stRes.error,
+    };
+  }
+
+  let transactionsScanned = 0;
+  let totalActualFees = 0;
+  let totalActualRevenue = 0;
+  let totalGmvMaxAds = 0;
+  let adSpendUpserted = 0;
+  const breakdownByOrderNo = new Map<string, OrderFeeBreakdown>();
+
+  for (const stmt of stRes.statements.slice(0, statementLimit)) {
+    const stmtId = String(stmt.id || '').trim();
+    if (!stmtId) continue;
+    const stmtDate = toWibDate(stmt.statement_time || stmt.payment_time);
+    let stmtGmvAds = 0;
+
+    let pageToken: string | undefined;
+    for (let page = 0; page < 6; page++) {
+      const txRes = await fetchTikTokStatementTransactions({
+        store: ready.store,
+        statementId: stmtId,
+        pageSize: 100,
+        pageToken,
+      });
+      if (!txRes.ok) break;
+      for (const tx of txRes.transactions) {
+        transactionsScanned += 1;
+        const oid = String(tx.order_id || '').trim();
+        const parsed = parseTikTokFinanceTransaction(tx);
+        if (!parsed) continue;
+        totalActualRevenue += parsed.seller_revenue;
+        totalActualFees += parsed.total_fees;
+        stmtGmvAds += parsed.gmv_max_ads_fee;
+        if (oid) {
+          breakdownByOrderNo.set(oid, parsed);
+        }
+      }
+      if (!txRes.nextPageToken || txRes.transactions.length === 0) break;
+      pageToken = txRes.nextPageToken;
+    }
+
+    // Otomatis catat Biaya Ads GMV Max statement harian ke `ad_spends` secara idempoten
+    if (stmtGmvAds > 0) {
+      totalGmvMaxAds += stmtGmvAds;
+      const batchKey = `tiktok_gmv_max_${stmtId}`;
+      const { data: existingAd } = await supabase
+        .from('ad_spends')
+        .select('id, spend_amount')
+        .eq('settlement_batch_key', batchKey)
+        .maybeSingle();
+
+      if (existingAd) {
+        if (Number(existingAd.spend_amount || 0) !== stmtGmvAds) {
+          await supabase
+            .from('ad_spends')
+            .update({ spend_amount: stmtGmvAds })
+            .eq('id', existingAd.id);
+          adSpendUpserted += 1;
+        }
+      } else {
+        const { error: adInsErr } = await supabase.from('ad_spends').insert({
+          ad_date: stmtDate,
+          platform: 'tiktok_ads',
+          store_name: ready.store.store_name,
+          campaign_name: `TikTok GMV Max Ads (Statement ${stmtDate})`,
+          spend_amount: stmtGmvAds,
+          settlement_batch_key: batchKey,
+          notes: `Auto-sync dari TikTok Finance API v202501 (Statement #${stmtId})`,
+        });
+        if (!adInsErr) adSpendUpserted += 1;
+      }
+    }
+  }
+
+  // Perbarui seluruh order yang ada di database `orders` dengan angka settlement 100% aktual
+  const matchedOrderNos = Array.from(breakdownByOrderNo.keys());
+  let ordersUpdated = 0;
+  for (let i = 0; i < matchedOrderNos.length; i += 200) {
+    const slice = matchedOrderNos.slice(i, i + 200);
+    const { data: existingOrders } = await supabase
+      .from('orders')
+      .select('id, order_no, notes')
+      .in('order_no', slice);
+
+    const patches = (existingOrders ?? []).map((ord) => {
+      const b = breakdownByOrderNo.get(String(ord.order_no))!;
+      const prev = decodeOrderNotesWithFees(ord.notes);
+      const merged: OrderFeeBreakdown = {
+        ...b,
+        platform_discount: prev.breakdown?.platform_discount || b.platform_discount,
+        buyer_paid: prev.breakdown?.buyer_paid || b.buyer_paid,
+      };
+      return {
+        id: String(ord.id),
+        gross_amount: merged.seller_revenue,
+        admin_fee: merged.total_fees,
+        net_amount: merged.net_settlement,
+        notes: encodeOrderNotesWithFees(prev.cleanNote || 'API TikTok Shop', merged),
+      };
+    });
+
+    for (let j = 0; j < patches.length; j += 20) {
+      const batch = patches.slice(j, j + 20);
+      await Promise.all(
+        batch.map((p) =>
+          supabase
+            .from('orders')
+            .update({
+              gross_amount: p.gross_amount,
+              admin_fee: p.admin_fee,
+              net_amount: p.net_amount,
+              notes: p.notes,
+            })
+            .eq('id', p.id)
+        )
+      );
+      ordersUpdated += batch.length;
+    }
+  }
+
+  const avgFeePct =
+    totalActualRevenue > 0
+      ? Number(((totalActualFees / totalActualRevenue) * 100).toFixed(2))
+      : 0;
+
+  return {
+    ok: true,
+    statements_checked: Math.min(statementLimit, stRes.statements.length),
+    transactions_scanned: transactionsScanned,
+    orders_settled_updated: ordersUpdated,
+    gmv_max_ads_synced_rp: totalGmvMaxAds,
+    ad_spend_rows_upserted: adSpendUpserted,
+    total_actual_fees_rp: totalActualFees,
+    total_actual_revenue_rp: totalActualRevenue,
+    avg_fee_pct: avgFeePct,
   };
 }

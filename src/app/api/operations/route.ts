@@ -11,6 +11,15 @@ import {
 } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { ReturnStatus } from '@/lib/types';
+import {
+  decodeOfflineOrderMeta,
+  encodeOfflineOrderNotes,
+  formatSequentialInvoiceNo,
+  OfflineOrderMeta,
+  OfflineSaleMode,
+  resolveResellerUnitPrice,
+  stripOfflineOrderMeta,
+} from '@/lib/offline-invoice';
 
 export async function GET() {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'operasional');
@@ -69,9 +78,11 @@ export async function GET() {
         id,
         order_no,
         order_date,
+        store_name,
         customer_name,
         customer_phone,
         gross_amount,
+        total_hpp,
         notes,
         created_at,
         order_items (
@@ -79,6 +90,7 @@ export async function GET() {
           product_name,
           qty,
           unit_price,
+          unit_hpp,
           subtotal,
           product_variants ( color, size )
         )
@@ -88,7 +100,7 @@ export async function GET() {
       .neq('status', 'cancelled')
       .order('order_date', { ascending: false })
       .order('created_at', { ascending: false })
-      .limit(60),
+      .limit(1000),
   ]);
 
   const rawResOrders = (resOrdersRes.data ?? []) as Array<Record<string, unknown>>;
@@ -98,26 +110,32 @@ export async function GET() {
 
   const paidByOrderNo = new Map<string, number>();
   if (resOrderNos.length > 0) {
-    const { data: resCf } = await supabase
-      .from('cashflow')
-      .select('reference_id, amount')
-      .eq('channel', 'reseller')
-      .eq('flow_type', 'in')
-      .in('reference_id', resOrderNos);
-    for (const c of (resCf ?? []) as Array<{ reference_id?: string; amount?: number }>) {
-      const ref = String(c.reference_id || '');
-      if (!ref) continue;
-      paidByOrderNo.set(ref, (paidByOrderNo.get(ref) || 0) + Number(c.amount || 0));
+    // Chunk query cashflow agar aman meskipun order_no > 200 baris
+    const chunkSize = 150;
+    for (let i = 0; i < resOrderNos.length; i += chunkSize) {
+      const slice = resOrderNos.slice(i, i + chunkSize);
+      const { data: resCf } = await supabase
+        .from('cashflow')
+        .select('reference_id, amount')
+        .eq('channel', 'reseller')
+        .eq('flow_type', 'in')
+        .in('reference_id', slice);
+      for (const c of (resCf ?? []) as Array<{ reference_id?: string; amount?: number }>) {
+        const ref = String(c.reference_id || '');
+        if (!ref) continue;
+        paidByOrderNo.set(ref, (paidByOrderNo.get(ref) || 0) + Number(c.amount || 0));
+      }
     }
   }
 
   const resellerOrders = rawResOrders.map((o) => {
     const orderNo = String(o.order_no || '');
     const totalAmount = Number(o.gross_amount || 0);
-    const notes = String(o.notes || '');
+    const rawNotes = String(o.notes || '');
+    const storeName = String(o.store_name || '');
     const cashPaid = paidByOrderNo.get(orderNo) ?? 0;
     const isMarkedUnpaid =
-      notes.includes('TEMPO') || notes.includes('DP Rp') || notes.includes('Belum Bayar');
+      rawNotes.includes('TEMPO') || rawNotes.includes('DP Rp') || rawNotes.includes('Belum Bayar');
     const paidAmount =
       cashPaid > 0
         ? Math.min(totalAmount, cashPaid)
@@ -140,21 +158,35 @@ export async function GET() {
         size: String(pv?.size || 'All Size'),
         qty: Number(it.qty || 0),
         unit_price: Number(it.unit_price || 0),
+        unit_hpp: isOwner ? Number(it.unit_hpp || 0) : 0,
         subtotal: Number(it.subtotal || 0),
       };
     });
+
+    const itemsSubFallback = items.reduce((s, it) => s + it.subtotal, 0) || totalAmount;
+    const meta = decodeOfflineOrderMeta(rawNotes, storeName, orderNo, itemsSubFallback);
+    const totalHppVal = isOwner ? Number(o.total_hpp || 0) : 0;
+    const revenueExShip = Math.max(0, totalAmount - meta.ship);
+    const estProfit = isOwner ? revenueExShip - totalHppVal : 0;
 
     return {
       id: String(o.id),
       order_no: orderNo,
       order_date: String(o.order_date || ''),
-      customer_name: String(o.customer_name || 'Reseller'),
+      sale_mode: meta.mode,
+      customer_name: String(o.customer_name || (meta.mode === 'offline' ? 'Pembeli Offline' : 'Reseller')),
       customer_phone: String(o.customer_phone || ''),
+      subtotal_items: meta.sub || itemsSubFallback,
+      discount_amount: meta.disc,
+      shipping_fee: meta.ship,
       total_amount: totalAmount,
+      total_hpp: totalHppVal,
+      est_profit: estProfit,
       paid_amount: paidAmount,
       remaining_amount: remainingAmount,
       payment_status: paymentStatus,
-      notes,
+      payment_method: meta.pm,
+      notes: stripOfflineOrderMeta(rawNotes),
       items,
     };
   });
@@ -223,13 +255,20 @@ export async function POST(req: NextRequest) {
       invoice:
         type === 'reseller_order'
           ? {
-              order_no: `RSL-DEMO-${Date.now().toString().slice(-4)}`,
+              order_no: `${String(body.sale_mode || '') === 'offline' ? 'INV-OFF' : 'INV-RSL'}-${getTodayDateWIB().replace(/-/g, '')}-001`,
               order_date: getTodayDateWIB(),
-              customer_name: String(body.customer_name || 'Reseller'),
+              sale_mode: String(body.sale_mode || '') === 'offline' ? 'offline' : 'reseller',
+              customer_name: String(body.customer_name || 'Pembeli Offline'),
               customer_phone: String(body.customer_phone || ''),
+              subtotal_items: Number(body.paid_amount || 0),
+              discount_amount: Number(body.discount_amount || 0),
+              shipping_fee: Number(body.shipping_fee || 0),
               payment_status: String(body.payment_status || 'lunas'),
+              payment_method: String(body.payment_method || 'Tunai'),
               paid_amount: Number(body.paid_amount || 0),
               total_amount: Number(body.paid_amount || 0),
+              total_hpp: 0,
+              est_profit: 0,
               remaining_amount: 0,
               notes: String(body.notes || ''),
               items: [],
@@ -238,8 +277,12 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // 1. Order Reseller Multi-SKU (kompatibel juga dengan single variant_id lama)
+  // 1. Pembelian Offline & Order Reseller Multi-SKU (Auto Harga Reseller + Auto Invoice)
   if (type === 'reseller_order') {
+    const saleMode: OfflineSaleMode =
+      String(body.sale_mode || 'reseller').toLowerCase() === 'offline'
+        ? 'offline'
+        : 'reseller';
     const rawItems = Array.isArray(body.items)
       ? (body.items as Array<{
           variant_id?: string;
@@ -263,31 +306,40 @@ export async function POST(req: NextRequest) {
         qty: Math.max(1, Math.round(Number(it.qty || 1))),
         unit_price:
           it.unit_price !== undefined && Number.isFinite(Number(it.unit_price))
-            ? Math.max(0, Number(it.unit_price))
+            ? Math.max(0, Math.round(Number(it.unit_price)))
             : undefined,
       }))
       .filter((it) => Boolean(it.variant_id));
 
     if (validItems.length === 0) {
       return NextResponse.json(
-        { ok: false, error: 'Pilih minimal 1 SKU produk untuk order reseller.' },
+        { ok: false, error: 'Pilih minimal 1 SKU produk untuk transaksi.' },
         { status: 400 }
       );
     }
 
-    const customerName = String(body.customer_name || 'Reseller').trim();
+    const customerName = String(
+      body.customer_name || (saleMode === 'offline' ? 'Pembeli Offline' : 'Reseller')
+    ).trim();
     const customerPhone = String(body.customer_phone || '').trim();
     const paymentStatus = (['lunas', 'dp', 'tempo'].includes(
       String(body.payment_status || 'lunas')
     )
       ? String(body.payment_status || 'lunas')
       : 'lunas') as 'lunas' | 'dp' | 'tempo';
+    const paymentMethod = String(
+      body.payment_method || (paymentStatus === 'tempo' ? 'Tempo' : 'Tunai')
+    ).trim();
+    const requestedDate = String(body.order_date || '').trim();
+    const orderDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
+      ? requestedDate
+      : getTodayDateWIB();
 
-    // Ambil seluruh varian yang dipesan dalam 1 query
+    // Ambil seluruh varian yang dipesan dalam 1 query (termasuk harga_fix sebagai fallback harga_reseller)
     const uniqVarIds = Array.from(new Set(validItems.map((it) => it.variant_id)));
     const { data: varRows, error: vErr } = await supabase
       .from('product_variants')
-      .select('id, sku, color, size, hpp, harga_reseller, stock_qty, products(name)')
+      .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
       .in('id', uniqVarIds);
 
     if (vErr || !varRows || varRows.length === 0) {
@@ -317,10 +369,20 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const todayStr = getTodayDateWIB();
-    const orderNo = `RSL-${todayStr.replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
+    // Auto-generate nomor invoice berurutan per hari: INV-OFF-YYYYMMDD-001 / INV-RSL-YYYYMMDD-001
+    const dateCompact = orderDate.replace(/-/g, '');
+    const invPrefix =
+      saleMode === 'offline' ? `INV-OFF-${dateCompact}-` : `INV-RSL-${dateCompact}-`;
+    const { data: existingTodayOrders } = await supabase
+      .from('orders')
+      .select('order_no')
+      .like('order_no', `${invPrefix}%`);
+    const existingNos = ((existingTodayOrders ?? []) as Array<{ order_no?: string }>)
+      .map((r) => String(r.order_no || ''))
+      .filter(Boolean);
+    const orderNo = formatSequentialInvoiceNo(saleMode, orderDate, existingNos);
 
-    let totalGross = 0;
+    let itemsSubtotal = 0;
     let totalHpp = 0;
     let totalPcs = 0;
     const invoiceItems: Array<{
@@ -339,10 +401,12 @@ export async function POST(req: NextRequest) {
       const v = varMap.get(it.variant_id)!;
       const prod = v.products as unknown as { name?: string } | null;
       const unitPrice =
-        it.unit_price !== undefined ? it.unit_price : Number(v.harga_reseller || 0);
+        it.unit_price !== undefined
+          ? it.unit_price
+          : resolveResellerUnitPrice(Number(v.harga_reseller || 0), Number(v.harga_fix || 0));
       const unitHpp = Number(v.hpp || 0);
       const sub = unitPrice * it.qty;
-      totalGross += sub;
+      itemsSubtotal += sub;
       totalHpp += unitHpp * it.qty;
       totalPcs += it.qty;
       invoiceItems.push({
@@ -358,29 +422,47 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const discountAmount = Math.min(
+      itemsSubtotal,
+      Math.max(0, Math.round(Number(body.discount_amount || 0)))
+    );
+    const shippingFee = Math.max(0, Math.round(Number(body.shipping_fee || 0)));
+    const totalGross = Math.max(0, itemsSubtotal - discountAmount + shippingFee);
+
     const paidAmount =
       paymentStatus === 'lunas'
         ? totalGross
         : paymentStatus === 'tempo'
           ? 0
-          : Math.min(totalGross, Math.max(0, Number(body.paid_amount || 0)));
+          : Math.min(totalGross, Math.max(0, Math.round(Number(body.paid_amount || 0))));
     const remainingAmount = Math.max(0, totalGross - paidAmount);
     const payLabel =
       paymentStatus === 'lunas'
-        ? 'LUNAS'
+        ? `LUNAS (${paymentMethod})`
         : paymentStatus === 'dp'
-          ? `DP Rp${paidAmount.toLocaleString('id-ID')} (Sisa Rp${remainingAmount.toLocaleString('id-ID')})`
+          ? `DP Rp${paidAmount.toLocaleString('id-ID')} via ${paymentMethod} (Sisa Rp${remainingAmount.toLocaleString('id-ID')})`
           : `TEMPO (Belum Bayar Rp${remainingAmount.toLocaleString('id-ID')})`;
-    const cleanNotes = [String(body.notes || '').trim(), `Pembayaran: ${payLabel}`]
-      .filter(Boolean)
-      .join(' | ');
+
+    const meta: OfflineOrderMeta = {
+      v: 1,
+      mode: saleMode,
+      sub: itemsSubtotal,
+      disc: discountAmount,
+      ship: shippingFee,
+      pm: paymentMethod,
+    };
+    const userNoteRaw = String(body.notes || '').trim();
+    const encodedNotes = encodeOfflineOrderNotes(userNoteRaw, payLabel, meta);
+    const storeLabel = saleMode === 'offline' ? 'Pembelian Offline' : 'Reseller SAPAPA';
+    const cfCategory = saleMode === 'offline' ? 'Penjualan Offline' : 'Penjualan Reseller';
 
     const { data: order, error: oErr } = await supabase
       .from('orders')
       .insert({
         order_no: orderNo,
         channel: 'reseller',
-        order_date: todayStr,
+        store_name: storeLabel,
+        order_date: orderDate,
         customer_name: customerName,
         customer_phone: customerPhone || null,
         status: 'completed',
@@ -388,14 +470,14 @@ export async function POST(req: NextRequest) {
         admin_fee: 0,
         net_amount: totalGross,
         total_hpp: totalHpp,
-        notes: cleanNotes,
+        notes: encodedNotes,
       })
       .select('id')
       .single();
 
     if (oErr || !order) {
       return NextResponse.json(
-        { ok: false, error: oErr?.message || 'Gagal simpan order.' },
+        { ok: false, error: oErr?.message || 'Gagal simpan transaksi.' },
         { status: 500 }
       );
     }
@@ -420,18 +502,18 @@ export async function POST(req: NextRequest) {
           qty_change: -it.qty,
           reference_type: 'order',
           reference_id: orderNo,
-          notes: `Order reseller ${orderNo} (${customerName})`,
+          notes: `${storeLabel} ${orderNo} (${customerName})`,
           created_by: auth.user.full_name || auth.user.username,
         }))
       ),
       paidAmount > 0
         ? supabase.from('cashflow').insert({
-            flow_date: todayStr,
+            flow_date: orderDate,
             flow_type: 'in',
-            category: 'Penjualan Reseller',
+            category: cfCategory,
             channel: 'reseller',
             amount: paidAmount,
-            description: `${paymentStatus === 'lunas' ? 'Pelunasan' : 'DP'} Order Reseller ${orderNo} (${customerName}, ${totalPcs} pcs)`,
+            description: `${paymentStatus === 'lunas' ? 'Pelunasan' : 'DP'} ${storeLabel} ${orderNo} (${customerName}, ${totalPcs} pcs — ${paymentMethod})`,
             reference_id: orderNo,
           })
         : Promise.resolve({ error: null }),
@@ -440,38 +522,61 @@ export async function POST(req: NextRequest) {
     const writeErr = itemsRes.error || mvRes.error || cfRes.error;
     if (writeErr) {
       return NextResponse.json(
-        { ok: false, error: `Sebagian data order reseller gagal tersimpan: ${writeErr.message}` },
+        { ok: false, error: `Sebagian data transaksi gagal tersimpan: ${writeErr.message}` },
         { status: 500 }
       );
     }
 
     await logActivity(auth.user, {
       module: 'produk',
-      action: 'reseller_order',
+      action: saleMode === 'offline' ? 'offline_order' : 'reseller_order',
       target_id: orderNo,
-      summary: `Order Reseller ${orderNo} (${customerName}) — ${invoiceItems.length} SKU, ${totalPcs} pcs, total Rp ${totalGross.toLocaleString('id-ID')} (${paymentStatus.toUpperCase()})`,
-      metadata: { order_no: orderNo, total_pcs: totalPcs, total_gross: totalGross, payment_status: paymentStatus },
+      summary: `${storeLabel} ${orderNo} (${customerName}) — ${invoiceItems.length} SKU, ${totalPcs} pcs, total Rp ${totalGross.toLocaleString('id-ID')} (${paymentStatus.toUpperCase()})`,
+      metadata: {
+        order_no: orderNo,
+        sale_mode: saleMode,
+        total_pcs: totalPcs,
+        total_gross: totalGross,
+        discount_amount: discountAmount,
+        shipping_fee: shippingFee,
+        payment_status: paymentStatus,
+        payment_method: paymentMethod,
+      },
     });
+
+    const isOwner = role === 'owner';
+    const estProfit = isOwner ? Math.max(0, totalGross - shippingFee) - totalHpp : 0;
 
     return NextResponse.json({
       ok: true,
-      message: `Order reseller ${orderNo} (${invoiceItems.length} SKU, ${totalPcs} pcs) tersimpan & stok terpotong.`,
+      message: `${storeLabel} ${orderNo} (${invoiceItems.length} SKU, ${totalPcs} pcs) tersimpan & stok terpotong.`,
       invoice: {
+        id: String(order.id),
         order_no: orderNo,
-        order_date: todayStr,
+        order_date: orderDate,
+        sale_mode: saleMode,
         customer_name: customerName,
         customer_phone: customerPhone,
-        payment_status: paymentStatus,
-        paid_amount: paidAmount,
+        subtotal_items: itemsSubtotal,
+        discount_amount: discountAmount,
+        shipping_fee: shippingFee,
         total_amount: totalGross,
+        total_hpp: isOwner ? totalHpp : 0,
+        est_profit: estProfit,
+        payment_status: paymentStatus,
+        payment_method: paymentMethod,
+        paid_amount: paidAmount,
         remaining_amount: remainingAmount,
-        notes: String(body.notes || ''),
-        items: invoiceItems,
+        notes: userNoteRaw,
+        items: invoiceItems.map((it) => ({
+          ...it,
+          unit_hpp: isOwner ? it.unit_hpp : 0,
+        })),
       },
     });
   }
 
-  // 1b. Pelunasan / Cicilan Piutang Order Reseller (DP / Tempo)
+  // 1b. Pelunasan / Cicilan Piutang Order Offline / Reseller (DP / Tempo)
   if (type === 'settle_reseller_payment') {
     const orderId = String(body.order_id || '').trim();
     const payNow = Math.round(Number(body.amount || 0));
@@ -485,14 +590,14 @@ export async function POST(req: NextRequest) {
 
     const { data: ord, error: ordErr } = await supabase
       .from('orders')
-      .select('id, order_no, customer_name, gross_amount, notes')
+      .select('id, order_no, store_name, customer_name, gross_amount, notes')
       .eq('id', orderId)
       .eq('channel', 'reseller')
       .single();
 
     if (ordErr || !ord) {
       return NextResponse.json(
-        { ok: false, error: 'Order reseller tidak ditemukan.' },
+        { ok: false, error: 'Order offline/reseller tidak ditemukan.' },
         { status: 404 }
       );
     }
@@ -517,18 +622,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const existingMeta = decodeOfflineOrderMeta(
+      ord.notes,
+      ord.store_name,
+      ord.order_no,
+      totalGross
+    );
     const appliedPay = Math.min(payNow, currentRemaining);
     const newPaid = alreadyPaid + appliedPay;
     const newRemaining = Math.max(0, totalGross - newPaid);
     const todayStr = getTodayDateWIB();
+    const cfCategory =
+      existingMeta.mode === 'offline' ? 'Penjualan Offline' : 'Penjualan Reseller';
+    const labelMode =
+      existingMeta.mode === 'offline' ? 'Pembelian Offline' : 'Order Reseller';
 
     const { error: cfErr } = await supabase.from('cashflow').insert({
       flow_date: todayStr,
       flow_type: 'in',
-      category: 'Penjualan Reseller',
+      category: cfCategory,
       channel: 'reseller',
       amount: appliedPay,
-      description: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} Order Reseller ${ord.order_no} (${ord.customer_name})${payNote ? ` — ${payNote}` : ''}`,
+      description: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} ${labelMode} ${ord.order_no} (${ord.customer_name})${payNote ? ` — ${payNote}` : ''}`,
       reference_id: ord.order_no,
     });
 
@@ -536,17 +651,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: cfErr.message }, { status: 500 });
     }
 
-    const baseNote = String(ord.notes || '')
-      .replace(/\|\s*Pembayaran:.*$/i, '')
-      .replace(/^Pembayaran:.*$/i, '')
-      .trim();
+    const cleanUserNote = stripOfflineOrderMeta(ord.notes);
     const newStatusLabel =
       newRemaining === 0
         ? `LUNAS (${todayStr})`
         : `DP Rp${newPaid.toLocaleString('id-ID')} (Sisa Rp${newRemaining.toLocaleString('id-ID')})`;
-    const updatedNotes = [baseNote, `Pembayaran: ${newStatusLabel}`]
-      .filter(Boolean)
-      .join(' | ');
+    const updatedNotes = encodeOfflineOrderNotes(cleanUserNote, newStatusLabel, existingMeta);
 
     await supabase
       .from('orders')
@@ -557,7 +667,7 @@ export async function POST(req: NextRequest) {
       module: 'keuangan',
       action: 'settle_reseller_payment',
       target_id: ord.order_no,
-      summary: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} Reseller ${ord.order_no} (${ord.customer_name}) Rp ${appliedPay.toLocaleString('id-ID')} — Sisa Rp ${newRemaining.toLocaleString('id-ID')}`,
+      summary: `${newRemaining === 0 ? 'Pelunasan' : 'Cicilan'} ${labelMode} ${ord.order_no} (${ord.customer_name}) Rp ${appliedPay.toLocaleString('id-ID')} — Sisa Rp ${newRemaining.toLocaleString('id-ID')}`,
       metadata: { order_no: ord.order_no, paid_now: appliedPay, remaining: newRemaining },
     });
 

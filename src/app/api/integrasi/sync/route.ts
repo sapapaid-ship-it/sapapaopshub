@@ -14,6 +14,7 @@ import {
 } from '@/lib/marketplace-connectors';
 import {
   ensureFreshTikTokStore,
+  syncTikTokFinanceSettlements,
   syncTikTokOrdersForStore,
   syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
@@ -69,15 +70,17 @@ export async function POST(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
-    action?: 'push_stock' | 'sync_orders' | 'pull_stock';
+    action?: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance';
     store_id?: string;
   };
-  const action: 'push_stock' | 'sync_orders' | 'pull_stock' =
+  const action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' =
     body.action === 'sync_orders'
       ? 'sync_orders'
       : body.action === 'pull_stock'
         ? 'pull_stock'
-        : 'push_stock';
+        : body.action === 'sync_finance'
+          ? 'sync_finance'
+          : 'push_stock';
   const targetStoreId = body.store_id ? String(body.store_id).trim() : null;
 
   let storeQuery = supabase.from('marketplace_stores').select('*');
@@ -158,9 +161,14 @@ export async function POST(req: NextRequest) {
 
       if (hasLiveCreds && store.channel === 'tiktok') {
         const syncRes = await syncTikTokOrdersForStore(supabase, store, 7);
+        const finRes = syncRes.ok ? await syncTikTokFinanceSettlements(supabase, store, 3) : null;
         const status = syncRes.ok ? 'success' : 'failed';
+        const finSuffix =
+          finRes && finRes.ok
+            ? ` · Finance: ${finRes.orders_settled_updated} settlement aktual (rata-rata potongan ${finRes.avg_fee_pct}%, GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')}).`
+            : '';
         const note = syncRes.ok
-          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut otomatis.`
+          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${finSuffix}`
           : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
 
         await supabase
@@ -254,7 +262,7 @@ export async function POST(req: NextRequest) {
         const pullRes = await syncTikTokStockToOpsHub(supabase, store);
         const status = pullRes.ok ? 'success' : 'failed';
         const note = pullRes.ok
-          ? `Tarik stok TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok diperbarui, ${pullRes.mappings_linked} SKU ID ditautkan, total ${pullRes.total_stock_synced.toLocaleString('id-ID')} pcs).`
+          ? `Tarik stok & harga live TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok & ${pullRes.prices_updated} harga jual diperbarui, ${pullRes.mappings_linked} SKU ID ditautkan).`
           : `Tarik stok TikTok gagal: ${pullRes.error || 'Error API'}`;
 
         await supabase
@@ -295,6 +303,69 @@ export async function POST(req: NextRequest) {
       module: 'integrasi',
       action: 'pull_stock',
       summary: `Menarik stok live marketplace ke Master Katalog untuk ${stores.length} toko`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      action,
+      summary,
+      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | '),
+    });
+  }
+
+  if (action === 'sync_finance') {
+    const summary: Array<{ store: string; status: string; note: string }> = [];
+    for (const store of stores) {
+      const hasLiveCreds =
+        store.mode !== 'manual' &&
+        store.status === 'connected' &&
+        Boolean(store.access_token);
+
+      if (hasLiveCreds && store.channel === 'tiktok') {
+        const finRes = await syncTikTokFinanceSettlements(supabase, store, 5);
+        const status = finRes.ok ? 'success' : 'failed';
+        const note = finRes.ok
+          ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.`
+          : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'settlement',
+          direction: 'inbound',
+          status,
+          items_processed: finRes.orders_settled_updated + finRes.ad_spend_rows_upserted,
+          items_failed: finRes.ok ? 0 : 1,
+          message: note,
+          payload: finRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
+      summary.push({
+        store: store.store_name,
+        status: 'queued',
+        note: 'Sync Finance aktual saat ini aktif untuk TikTok Shop OAuth Live.',
+      });
+    }
+
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'sync_finance',
+      summary: `Menarik settlement biaya & GMV Max Ads dari marketplace untuk ${stores.length} toko`,
     });
 
     return NextResponse.json({

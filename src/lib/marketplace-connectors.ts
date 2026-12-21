@@ -1107,6 +1107,133 @@ export async function fetchTikTokProductDetail(params: {
   return { ok: true, product: payload.data };
 }
 
+/**
+ * GET /finance/202309/statements — tarik daftar statement pencairan TikTok Shop terbaru (termasuk total fee & settlement).
+ */
+export async function fetchTikTokStatements(params: {
+  store: MarketplaceStoreRecord;
+  pageSize?: number;
+  pageToken?: string;
+}): Promise<{
+  ok: boolean;
+  statements: Array<Record<string, unknown>>;
+  nextPageToken?: string;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, statements: [], error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/finance/202309/statements';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(100, Math.max(1, params.pageSize || 10))),
+    shop_cipher: store.shop_id,
+    sort_field: 'statement_time',
+    sort_order: 'DESC',
+    timestamp,
+  };
+  if (params.pageToken) queryParams.page_token = params.pageToken;
+
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { statements?: Array<Record<string, unknown>>; next_page_token?: string };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return { ok: false, statements: [], error: String(payload.message || `HTTP ${res.status}`) };
+  }
+  return {
+    ok: true,
+    statements: payload.data?.statements ?? [],
+    nextPageToken: payload.data?.next_page_token || undefined,
+  };
+}
+
+/**
+ * GET /finance/202501/statements/{statement_id}/statement_transactions — tarik rincian biaya aktual per order
+ * (Komisi Platform, Dinamis, Voucher Xtra, Proses Rp 1.250, GMV Max Ads, Affiliate, & Ongkir).
+ */
+export async function fetchTikTokStatementTransactions(params: {
+  store: MarketplaceStoreRecord;
+  statementId: string;
+  pageSize?: number;
+  pageToken?: string;
+}): Promise<{
+  ok: boolean;
+  transactions: Array<Record<string, unknown>>;
+  nextPageToken?: string;
+  totalCount: number;
+  error?: string;
+}> {
+  const { store, statementId } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      transactions: [],
+      totalCount: 0,
+      error: 'Kredensial / shop_cipher TikTok belum lengkap.',
+    };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/finance/202501/statements/${encodeURIComponent(statementId)}/statement_transactions`;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(100, Math.max(10, params.pageSize || 100))),
+    shop_cipher: store.shop_id,
+    sort_field: 'order_create_time',
+    sort_order: 'DESC',
+    timestamp,
+  };
+  if (params.pageToken) queryParams.page_token = params.pageToken;
+
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      transactions?: Array<Record<string, unknown>>;
+      statement_transactions?: Array<Record<string, unknown>>;
+      next_page_token?: string;
+      total_count?: number;
+    };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      transactions: [],
+      totalCount: 0,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    transactions: payload.data?.transactions ?? payload.data?.statement_transactions ?? [],
+    nextPageToken: payload.data?.next_page_token || undefined,
+    totalCount: Number(payload.data?.total_count || 0),
+  };
+}
+
 export async function pushTikTokStockUpdate(params: {
   store: MarketplaceStoreRecord;
   productId: string;

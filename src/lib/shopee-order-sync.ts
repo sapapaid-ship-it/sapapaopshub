@@ -18,6 +18,10 @@ import {
   OmnichannelSkuIndex,
   resolveMarketplaceLineItem,
 } from './omnichannel-sku-resolver';
+import {
+  buildEstimatedOrderFeeBreakdown,
+  encodeOrderNotesWithFees,
+} from './marketplace-fees';
 
 export interface ShopeeSyncSummary {
   ok: boolean;
@@ -437,20 +441,26 @@ export async function upsertShopeeOrdersIntoOpsHub(
   const insertedItemsQueue: Array<Record<string, unknown>> = [];
   for (let i = 0; i < newOrderList.length; i += 100) {
     const slice = newOrderList.slice(i, i + 100);
-    const payloadRows = slice.map((n) => ({
-      order_no: n.orderNo,
-      channel: 'shopee',
-      order_date: n.orderDate,
-      customer_name: n.customerName,
-      customer_phone: n.customerPhone,
-      status: n.isCancelled ? 'cancelled' : 'completed',
-      gross_amount: n.grossAmount,
-      admin_fee: 0,
-      net_amount: n.grossAmount,
-      total_hpp: n.totalHpp,
-      store_name: store.store_name,
-      notes: n.orderNote,
-    }));
+    const payloadRows = slice.map((n) => {
+      const est = buildEstimatedOrderFeeBreakdown({
+        channel: 'shopee',
+        sellerRevenue: n.grossAmount,
+      });
+      return {
+        order_no: n.orderNo,
+        channel: 'shopee',
+        order_date: n.orderDate,
+        customer_name: n.customerName,
+        customer_phone: n.customerPhone,
+        status: n.isCancelled ? 'cancelled' : 'completed',
+        gross_amount: n.grossAmount,
+        admin_fee: n.isCancelled ? 0 : est.total_fees,
+        net_amount: n.isCancelled ? 0 : est.net_settlement,
+        total_hpp: n.totalHpp,
+        store_name: store.store_name,
+        notes: encodeOrderNotesWithFees(n.orderNote, est),
+      };
+    });
 
     const { data: insertedRows } = await supabase
       .from('orders')

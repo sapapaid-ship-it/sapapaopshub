@@ -1,0 +1,434 @@
+export interface FeeLineItem {
+  key: string;
+  label: string;
+  amount: number; // positif = potongan biaya (Rp)
+  pct: number; // persen terhadap seller_revenue
+  category: 'admin' | 'program' | 'ads' | 'affiliate' | 'shipping' | 'fixed';
+}
+
+export interface OrderFeeBreakdown {
+  source: 'actual_settlement' | 'estimated';
+  catalog_price: number;
+  seller_discount: number;
+  platform_discount: number;
+  buyer_paid: number;
+  seller_revenue: number;
+  platform_commission: number;
+  dynamic_commission: number;
+  program_cashback_fee: number;
+  shipping_program_fee: number;
+  fixed_process_fee: number;
+  affiliate_commission: number;
+  gmv_max_ads_fee: number;
+  other_fee: number;
+  total_fees: number;
+  total_fees_pct: number;
+  net_settlement: number;
+  items: FeeLineItem[];
+}
+
+export interface ChannelFeeSettingRow {
+  channel: string;
+  admin_fee_pct: number;
+  extra_program_fee_pct: number;
+  fixed_fee_per_order: number;
+  ops_packing_cost?: number;
+}
+
+const FEE_MARKER = '||FEE:';
+
+function roundPct(amount: number, base: number): number {
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  return Number(((Math.abs(amount) / base) * 100).toFixed(2));
+}
+
+function buildLineItems(b: {
+  seller_revenue: number;
+  platform_commission: number;
+  dynamic_commission: number;
+  program_cashback_fee: number;
+  shipping_program_fee: number;
+  fixed_process_fee: number;
+  affiliate_commission: number;
+  gmv_max_ads_fee: number;
+  other_fee: number;
+}): FeeLineItem[] {
+  const rows: Array<{
+    key: string;
+    label: string;
+    amount: number;
+    category: FeeLineItem['category'];
+  }> = [
+    {
+      key: 'platform_commission',
+      label: 'Komisi Platform (Admin)',
+      amount: Math.round(Math.abs(b.platform_commission)),
+      category: 'admin',
+    },
+    {
+      key: 'dynamic_commission',
+      label: 'Komisi Dinamis / Layanan',
+      amount: Math.round(Math.abs(b.dynamic_commission)),
+      category: 'program',
+    },
+    {
+      key: 'program_cashback_fee',
+      label: 'Biaya Program Voucher/Cashback',
+      amount: Math.round(Math.abs(b.program_cashback_fee)),
+      category: 'program',
+    },
+    {
+      key: 'shipping_program_fee',
+      label: 'Program Gratis Ongkir Xtra',
+      amount: Math.round(Math.abs(b.shipping_program_fee)),
+      category: 'shipping',
+    },
+    {
+      key: 'fixed_process_fee',
+      label: 'Biaya Proses Pesanan',
+      amount: Math.round(Math.abs(b.fixed_process_fee)),
+      category: 'fixed',
+    },
+    {
+      key: 'gmv_max_ads_fee',
+      label: 'Biaya Ads (GMV Max)',
+      amount: Math.round(Math.abs(b.gmv_max_ads_fee)),
+      category: 'ads',
+    },
+    {
+      key: 'affiliate_commission',
+      label: 'Komisi Affiliate',
+      amount: Math.round(Math.abs(b.affiliate_commission)),
+      category: 'affiliate',
+    },
+    {
+      key: 'other_fee',
+      label: 'Biaya Layanan Lainnya',
+      amount: Math.round(Math.abs(b.other_fee)),
+      category: 'program',
+    },
+  ];
+
+  return rows
+    .filter((r) => r.amount > 0)
+    .map((r) => ({
+      ...r,
+      pct: roundPct(r.amount, b.seller_revenue),
+    }));
+}
+
+/**
+ * Konversi 1 transaksi settlement aktual TikTok Shop Finance v202501 (`statement_transactions`)
+ * menjadi rincian biaya 100% valid (Rp + % terhadap omzet seller).
+ */
+export function parseTikTokFinanceTransaction(
+  tx: Record<string, unknown>,
+  prevBreakdown?: OrderFeeBreakdown | null
+): OrderFeeBreakdown | null {
+  const revenue = Math.round(Number(tx.revenue_amount || 0));
+  if (revenue <= 0) return null;
+
+  const feeObj = ((tx.fee_tax_breakdown as Record<string, unknown> | undefined)?.fee ??
+    {}) as Record<string, unknown>;
+  const absFee = (key: string) => Math.round(Math.abs(Number(feeObj[key] || 0)));
+
+  const platformCommission = absFee('platform_commission_amount') + absFee('referral_fee_amount');
+  const dynamicCommission =
+    absFee('dynamic_commission_amount') +
+    absFee('mall_service_fee_amount') +
+    absFee('platform_special_service_fee_amount') +
+    absFee('seller_growth_fee_amount');
+  const programCashbackFee =
+    absFee('bonus_cashback_service_fee_amount') +
+    absFee('cofunded_promotion_service_fee_amount') +
+    absFee('flash_sales_service_fee_amount') +
+    absFee('live_specials_fee_amount') +
+    absFee('sfp_service_fee_amount') +
+    absFee('sfp_plus_service_fee_amount') +
+    absFee('gmv_max_coupon_fee') +
+    absFee('campaign_resource_fee') +
+    absFee('brand_campaign_fee');
+  const fixedProcessFee =
+    absFee('vn_fix_infrastructure_fee') +
+    absFee('fee_per_item_sold_amount') +
+    absFee('small_order_fee_amount') +
+    absFee('dt_handling_fee_amount');
+  const gmvMaxAdsFee =
+    absFee('gmv_max_ad_fee_amount') +
+    absFee('ai_business_autopilot_marketing_cost') +
+    absFee('cps_shop_ads_commission_tax_amount');
+  const affiliateCommission =
+    absFee('affiliate_commission_amount') +
+    absFee('affiliate_ads_commission_amount') +
+    absFee('affiliate_partner_commission_amount') +
+    absFee('external_affiliate_marketing_fee_amount') +
+    absFee('auto_post_shoppable_video_commission_fee') +
+    absFee('cofunded_creator_bonus_amount');
+  const shippingProgramFee = Math.round(Math.abs(Number(tx.shipping_cost_amount || 0)));
+
+  const totalFeeTaxAbs = Math.round(Math.abs(Number(tx.fee_tax_amount || 0)));
+  const accountedFeeTax =
+    platformCommission +
+    dynamicCommission +
+    programCashbackFee +
+    fixedProcessFee +
+    gmvMaxAdsFee +
+    affiliateCommission;
+  const otherFee = Math.max(0, totalFeeTaxAbs - accountedFeeTax);
+
+  const settlementRaw = Number(tx.settlement_amount || 0);
+  const totalFees = totalFeeTaxAbs + shippingProgramFee;
+  const netSettlement =
+    settlementRaw > 0 ? Math.round(settlementRaw) : Math.max(0, revenue - totalFees);
+
+  const revBreakdown = (tx.revenue_breakdown ?? {}) as Record<string, unknown>;
+  const catalogPrice =
+    Math.round(Number(revBreakdown.subtotal_before_discount_amount || 0)) ||
+    prevBreakdown?.catalog_price ||
+    revenue;
+  const sellerDiscount =
+    Math.round(Math.abs(Number(revBreakdown.seller_discount_amount || 0))) ||
+    prevBreakdown?.seller_discount ||
+    Math.max(0, catalogPrice - revenue);
+  const platformDiscount = prevBreakdown?.platform_discount || 0;
+  const buyerPaid = prevBreakdown?.buyer_paid || Math.max(0, revenue - platformDiscount);
+
+  const items = buildLineItems({
+    seller_revenue: revenue,
+    platform_commission: platformCommission,
+    dynamic_commission: dynamicCommission,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    affiliate_commission: affiliateCommission,
+    gmv_max_ads_fee: gmvMaxAdsFee,
+    other_fee: otherFee,
+  });
+
+  return {
+    source: 'actual_settlement',
+    catalog_price: catalogPrice,
+    seller_discount: sellerDiscount,
+    platform_discount: platformDiscount,
+    buyer_paid: buyerPaid,
+    seller_revenue: revenue,
+    platform_commission: platformCommission,
+    dynamic_commission: dynamicCommission,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    affiliate_commission: affiliateCommission,
+    gmv_max_ads_fee: gmvMaxAdsFee,
+    other_fee: otherFee,
+    total_fees: totalFees,
+    total_fees_pct: roundPct(totalFees, revenue),
+    net_settlement: netSettlement,
+    items,
+  };
+}
+
+/**
+ * Hitung estimasi rincian biaya Seller Center untuk pesanan yang belum cair (Perlu Dikirim / Dikirim)
+ * memakai profil persentase aktual SAPAPA (TikTok Indonesia / Shopee Indonesia / Lazada).
+ */
+export function buildEstimatedOrderFeeBreakdown(params: {
+  channel: string;
+  sellerRevenue: number;
+  catalogPrice?: number;
+  sellerDiscount?: number;
+  platformDiscount?: number;
+  buyerPaid?: number;
+  feeSetting?: ChannelFeeSettingRow | null;
+}): OrderFeeBreakdown {
+  const ch = String(params.channel || 'tiktok').toLowerCase();
+  const revenue = Math.max(0, Math.round(Number(params.sellerRevenue || 0)));
+  const catalogPrice = Math.max(revenue, Math.round(Number(params.catalogPrice || revenue)));
+  const sellerDiscount = Math.max(0, Math.round(Number(params.sellerDiscount || catalogPrice - revenue)));
+  const platformDiscount = Math.max(0, Math.round(Number(params.platformDiscount || 0)));
+  const buyerPaid = Math.max(
+    0,
+    Math.round(Number(params.buyerPaid ?? Math.max(0, revenue - platformDiscount)))
+  );
+
+  if (ch === 'reseller' || revenue <= 0) {
+    return {
+      source: 'actual_settlement',
+      catalog_price: catalogPrice,
+      seller_discount: sellerDiscount,
+      platform_discount: 0,
+      buyer_paid: revenue,
+      seller_revenue: revenue,
+      platform_commission: 0,
+      dynamic_commission: 0,
+      program_cashback_fee: 0,
+      shipping_program_fee: 0,
+      fixed_process_fee: 0,
+      affiliate_commission: 0,
+      gmv_max_ads_fee: 0,
+      other_fee: 0,
+      total_fees: 0,
+      total_fees_pct: 0,
+      net_settlement: revenue,
+      items: [],
+    };
+  }
+
+  let platformCommission = 0;
+  let dynamicCommission = 0;
+  let programCashbackFee = 0;
+  let shippingProgramFee = 0;
+  let fixedProcessFee = 1250;
+
+  if (ch === 'tiktok') {
+    // Rasio aktual terkalibrasi dari TikTok Shop Settlement SAPAPA Indonesia:
+    // Komisi Platform 5.0% + Komisi Dinamis 8.0% + Program Cashback/Voucher Xtra 4.0% + Ongkir Xtra 4.8% + Proses Rp 1.250
+    platformCommission = Math.round(revenue * 0.05);
+    dynamicCommission = Math.round(revenue * 0.08);
+    programCashbackFee = Math.round(revenue * 0.04);
+    shippingProgramFee = Math.round(revenue * 0.048);
+    fixedProcessFee = 1250;
+  } else {
+    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 8);
+    const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? 6);
+    fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
+    platformCommission = Math.round((revenue * adminPct) / 100);
+    programCashbackFee = Math.round((revenue * programPct) / 100);
+  }
+
+  const totalFees =
+    platformCommission +
+    dynamicCommission +
+    programCashbackFee +
+    shippingProgramFee +
+    fixedProcessFee;
+  const netSettlement = Math.max(0, revenue - totalFees);
+
+  const items = buildLineItems({
+    seller_revenue: revenue,
+    platform_commission: platformCommission,
+    dynamic_commission: dynamicCommission,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    affiliate_commission: 0,
+    gmv_max_ads_fee: 0,
+    other_fee: 0,
+  });
+
+  return {
+    source: 'estimated',
+    catalog_price: catalogPrice,
+    seller_discount: sellerDiscount,
+    platform_discount: platformDiscount,
+    buyer_paid: buyerPaid,
+    seller_revenue: revenue,
+    platform_commission: platformCommission,
+    dynamic_commission: dynamicCommission,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    affiliate_commission: 0,
+    gmv_max_ads_fee: 0,
+    other_fee: 0,
+    total_fees: totalFees,
+    total_fees_pct: roundPct(totalFees, revenue),
+    net_settlement: netSettlement,
+    items,
+  };
+}
+
+/**
+ * Simpan ringkasan rincian biaya di kolom `orders.notes` secara aman (tanpa memerlukan migrasi kolom baru).
+ */
+export function encodeOrderNotesWithFees(
+  humanNote: string | null | undefined,
+  breakdown: OrderFeeBreakdown
+): string {
+  const clean = stripFeeMarkerFromNotes(humanNote);
+  const compact = {
+    s: breakdown.source === 'actual_settlement' ? 'a' : 'e',
+    cp: breakdown.catalog_price,
+    sd: breakdown.seller_discount,
+    pd: breakdown.platform_discount,
+    bp: breakdown.buyer_paid,
+    sr: breakdown.seller_revenue,
+    pc: breakdown.platform_commission,
+    dc: breakdown.dynamic_commission,
+    pf: breakdown.program_cashback_fee,
+    sf: breakdown.shipping_program_fee,
+    fx: breakdown.fixed_process_fee,
+    af: breakdown.affiliate_commission,
+    ad: breakdown.gmv_max_ads_fee,
+    ot: breakdown.other_fee,
+    tf: breakdown.total_fees,
+    ns: breakdown.net_settlement,
+  };
+  return clean ? `${clean} ${FEE_MARKER}${JSON.stringify(compact)}` : `${FEE_MARKER}${JSON.stringify(compact)}`;
+}
+
+export function stripFeeMarkerFromNotes(rawNotes: string | null | undefined): string {
+  const str = String(rawNotes || '');
+  const idx = str.indexOf(FEE_MARKER);
+  return (idx >= 0 ? str.slice(0, idx) : str).trim();
+}
+
+export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
+  cleanNote: string;
+  breakdown: OrderFeeBreakdown | null;
+} {
+  const str = String(rawNotes || '');
+  const idx = str.indexOf(FEE_MARKER);
+  if (idx < 0) return { cleanNote: str.trim(), breakdown: null };
+  const cleanNote = str.slice(0, idx).trim();
+  const jsonPart = str.slice(idx + FEE_MARKER.length).trim();
+  try {
+    const c = JSON.parse(jsonPart) as Record<string, unknown>;
+    const sr = Number(c.sr || 0);
+    const pc = Number(c.pc || 0);
+    const dc = Number(c.dc || 0);
+    const pf = Number(c.pf || 0);
+    const sf = Number(c.sf || 0);
+    const fx = Number(c.fx || 0);
+    const af = Number(c.af || 0);
+    const ad = Number(c.ad || 0);
+    const ot = Number(c.ot || 0);
+    const tf = Number(c.tf || pc + dc + pf + sf + fx + af + ad + ot);
+    const ns = Number(c.ns ?? Math.max(0, sr - tf));
+    const items = buildLineItems({
+      seller_revenue: sr,
+      platform_commission: pc,
+      dynamic_commission: dc,
+      program_cashback_fee: pf,
+      shipping_program_fee: sf,
+      fixed_process_fee: fx,
+      affiliate_commission: af,
+      gmv_max_ads_fee: ad,
+      other_fee: ot,
+    });
+    return {
+      cleanNote,
+      breakdown: {
+        source: c.s === 'a' ? 'actual_settlement' : 'estimated',
+        catalog_price: Number(c.cp || sr),
+        seller_discount: Number(c.sd || 0),
+        platform_discount: Number(c.pd || 0),
+        buyer_paid: Number(c.bp || sr),
+        seller_revenue: sr,
+        platform_commission: pc,
+        dynamic_commission: dc,
+        program_cashback_fee: pf,
+        shipping_program_fee: sf,
+        fixed_process_fee: fx,
+        affiliate_commission: af,
+        gmv_max_ads_fee: ad,
+        other_fee: ot,
+        total_fees: tf,
+        total_fees_pct: roundPct(tf, sr),
+        net_settlement: ns,
+        items,
+      },
+    };
+  } catch {
+    return { cleanNote, breakdown: null };
+  }
+}
