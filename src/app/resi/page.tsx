@@ -44,6 +44,7 @@ import {
 import TablePagination from '@/components/TablePagination';
 import PaketHarianRekapPanel from '@/components/sheets/PaketHarianRekapPanel';
 import ReturanValidPanel from '@/components/sheets/ReturanValidPanel';
+import StasiunScannerKantor from '@/components/sheets/StasiunScannerKantor';
 import {
   ArrivalStatus,
   Channel,
@@ -232,7 +233,7 @@ interface ReturnScanLogItem {
 }
 
 export default function ResiPage() {
-  const [tab, setTab] = useState<'shipments' | 'returns' | 'paket_harian' | 'returan_valid'>('shipments');
+  const [tab, setTab] = useState<'scanner' | 'shipments' | 'returns' | 'paket_harian' | 'returan_valid'>('scanner');
   const [shipments, setShipments] = useState<ShipmentRow[]>([]);
   const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [summary, setSummary] = useState<ResiSummary | null>(null);
@@ -1843,6 +1844,20 @@ export default function ResiPage() {
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         <button
           onClick={() => {
+            setTab('scanner');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            tab === 'scanner'
+              ? 'bg-[#141413] text-white shadow-xs'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Zap className="w-4 h-4" />
+          Stasiun Scanner Kantor (Keluar &amp; Masuk)
+        </button>
+        <button
+          onClick={() => {
             setTab('shipments');
             setFeedback(null);
           }}
@@ -1916,6 +1931,17 @@ export default function ResiPage() {
           )}
           <span>{feedback.text}</span>
         </div>
+      )}
+
+      {/* TAB 0: STASIUN SCANNER KANTOR 1-LAYAR (KELUAR + RETUR RTS + PENGEMBALIAN PEMBELI) */}
+      {tab === 'scanner' && (
+        <StasiunScannerKantor
+          shipments={shipments}
+          returns={returns}
+          operatorName={scannedBy}
+          canWrite={canWriteResi}
+          onSyncBackground={() => loadResi(false)}
+        />
       )}
 
       {/* TAB 1: RESI TERKIRIM */}

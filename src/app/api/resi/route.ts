@@ -1183,7 +1183,7 @@ export async function POST(req: NextRequest) {
     const trackingList = Array.from(
       new Set(
         rawList
-          .map((x) => String(x || '').trim().toUpperCase())
+          .map((x) => canonicalizeTrackingForCourier(String(x || '').trim().toUpperCase()))
           .filter(Boolean)
       )
     );
@@ -1197,6 +1197,17 @@ export async function POST(req: NextRequest) {
 
     const receivedBy = String(body.received_by || auth.user.full_name || 'Admin Gudang');
     const defaultChannel = String(body.channel || 'shopee');
+    const overrideCourier =
+      body.courier && String(body.courier).trim() !== 'auto'
+        ? String(body.courier).trim()
+        : '';
+    const incomingKindRaw = String(body.incoming_kind || '').trim().toLowerCase();
+    const incomingKind: 'failed_delivery' | 'customer_return' | 'unmatched_scan' =
+      incomingKindRaw === 'failed_delivery'
+        ? 'failed_delivery'
+        : incomingKindRaw === 'customer_return'
+          ? 'customer_return'
+          : 'unmatched_scan';
     const unboxingNote = body.unboxing_note ? String(body.unboxing_note).trim() : null;
     const nowIso = new Date().toISOString();
     const todayCompact = getTodayDateWIB().replace(/-/g, '');
@@ -1306,14 +1317,20 @@ export async function POST(req: NextRequest) {
         });
       } else {
         const matchedShp = shipmentByTrack.get(tn);
-        const courier = matchedShp?.courier
-          ? String(matchedShp.courier)
-          : detectCourier(tn);
+        const courier =
+          overrideCourier ||
+          (matchedShp?.courier ? String(matchedShp.courier) : detectCourier(tn));
         const channel = matchedShp?.channel ? String(matchedShp.channel) : defaultChannel;
         const orderNo = matchedShp?.order_no
           ? String(matchedShp.order_no)
           : `SCAN-${tn.slice(-8)}`;
         const retNo = `RET-SCAN-${todayCompact}-${Math.floor(1000 + Math.random() * 9000)}-${idx + 1}`;
+        const kindLabelText =
+          incomingKind === 'failed_delivery'
+            ? 'Retur Gagal Kirim (RTS)'
+            : incomingKind === 'customer_return'
+              ? 'Pengembalian Pembeli'
+              : 'Scan Fisik Harian Kantor';
 
         newUnmatchedRows.push({
           return_no: retNo,
@@ -1323,14 +1340,20 @@ export async function POST(req: NextRequest) {
           sku: 'MENUNGGU-DATA-MP',
           item_summary: matchedShp?.item_summary ? String(matchedShp.item_summary) : null,
           qty: 1,
-          reason: 'Scan fisik harian kantor (menunggu data mingguan marketplace)',
+          reason: `${kindLabelText} — scan fisik kantor (menunggu data mingguan marketplace)`,
           refund_amount: 0,
           compensation_amount: 0,
           status: 'pending',
-          return_kind: 'unmatched_scan',
+          return_kind: incomingKind,
           source_format: 'office_daily_scan',
-          marketplace_status: 'Menunggu Upload Mingguan Marketplace',
-          original_tracking_no: matchedShp ? tn : null,
+          marketplace_status:
+            incomingKind === 'customer_return'
+              ? 'Pengembalian Diterima Kantor (Tunggu Upload MP)'
+              : incomingKind === 'failed_delivery'
+                ? 'RTS Diterima Kantor (Tunggu Upload MP)'
+                : 'Menunggu Upload Mingguan Marketplace',
+          original_tracking_no:
+            matchedShp || incomingKind === 'failed_delivery' ? tn : null,
           return_tracking_no: tn,
           courier,
           arrival_status: 'sudah_datang',
@@ -1340,7 +1363,7 @@ export async function POST(req: NextRequest) {
           office_scanned_at: nowIso,
           unboxing_note: unboxingNote,
           notes:
-            'Paket retur/gagal kirim discan fisik harian di kantor sebelum data mingguan marketplace diupload. Akan otomatis tersinkron saat file mingguan diupload.',
+            `${kindLabelText} discan fisik harian di kantor sebelum data mingguan marketplace diupload. Otomatis tersinkron saat file mingguan diupload.`,
         });
 
         if (matchedShp) {
@@ -1356,10 +1379,10 @@ export async function POST(req: NextRequest) {
           status: 'recorded_unmatched',
           return_no: retNo,
           order_no: orderNo,
-          return_kind: 'unmatched_scan',
+          return_kind: incomingKind,
           message: matchedShp
-            ? `TERCATAT SCAN KANTOR! Resi ${tn} (Order ${orderNo}) diterima & otomatis rekonsiliasi saat file mingguan diupload.`
-            : `TERCATAT SCAN KANTOR! Resi ${tn} disimpan sebagai Scan Harian (menunggu file mingguan marketplace).`,
+            ? `TERCATAT ${kindLabelText.toUpperCase()}! Resi ${tn} (Order ${orderNo}) diterima di kantor.`
+            : `TERCATAT ${kindLabelText.toUpperCase()}! Resi ${tn} (${courier}) diterima di kantor.`,
         });
       }
     }
