@@ -12,6 +12,11 @@ import {
   SkuMappingComponent,
   SkuMappingRecord,
 } from '@/lib/marketplace-connectors';
+import {
+  buildOmnichannelSkuIndex,
+  MasterVariantForResolver,
+  resolveMarketplaceLineItem,
+} from '@/lib/omnichannel-sku-resolver';
 
 const VALID_CHANNELS: OmnichannelChannel[] = ['shopee', 'tiktok', 'lazada', 'tokopedia'];
 
@@ -248,6 +253,158 @@ export async function POST(req: NextRequest) {
       inserted,
       skipped: variantRows.length - inserted,
       message: `${inserted} SKU berhasil dipetakan otomatis (${variantRows.length - inserted} sudah ada).`,
+    });
+  }
+
+  // Mode Backfill / Hitung Ulang HPP Order Marketplace yang masih total_hpp = 0 atau variant_id kosong
+  if (body.action === 'recalculate_hpp') {
+    const channelRaw = String(body.channel || 'all').toLowerCase();
+    const channelFilter: 'tiktok' | 'shopee' | 'all' =
+      channelRaw === 'tiktok' || channelRaw === 'shopee' ? channelRaw : 'all';
+
+    const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+      fetchAllRows<MasterVariantForResolver>((from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_jual_shopee, harga_fix, products(name)')
+          .range(from, to)
+      ),
+      supabase.from('sku_mappings').select('*'),
+    ]);
+
+    const tiktokIndex = buildOmnichannelSkuIndex(
+      variantRows,
+      ((mapRows ?? []) as SkuMappingRecord[]).filter((m) => m.channel === 'tiktok'),
+      null
+    );
+    const shopeeIndex = buildOmnichannelSkuIndex(
+      variantRows,
+      ((mapRows ?? []) as SkuMappingRecord[]).filter((m) => m.channel === 'shopee'),
+      null
+    );
+
+    const targetChannels = channelFilter === 'all' ? ['tiktok', 'shopee'] : [channelFilter];
+    const { data: zeroOrders } = await fetchAllRows<{
+      id: string;
+      channel: string;
+      total_hpp: number;
+    }>((from, to) =>
+      supabase
+        .from('orders')
+        .select('id, channel, total_hpp')
+        .in('channel', targetChannels)
+        .eq('total_hpp', 0)
+        .order('created_at', { ascending: false })
+        .range(from, to)
+    );
+
+    const ordersToCheck = zeroOrders.slice(0, 1500);
+    if (ordersToCheck.length === 0) {
+      return NextResponse.json({
+        ok: true,
+        orders_updated: 0,
+        items_updated: 0,
+        message: 'Semua order marketplace sudah memiliki HPP terisi.',
+      });
+    }
+
+    const orderChannelMap = new Map<string, 'tiktok' | 'shopee'>();
+    for (const o of ordersToCheck) {
+      orderChannelMap.set(o.id, o.channel === 'shopee' ? 'shopee' : 'tiktok');
+    }
+
+    const allItems: Array<{
+      id: string;
+      order_id: string;
+      sku: string;
+      product_name: string | null;
+      qty: number;
+      variant_id: string | null;
+      unit_hpp: number;
+    }> = [];
+    const orderIds = ordersToCheck.map((o) => o.id);
+    for (let i = 0; i < orderIds.length; i += 100) {
+      const { data: itemChunk } = await supabase
+        .from('order_items')
+        .select('id, order_id, sku, product_name, qty, variant_id, unit_hpp')
+        .in('order_id', orderIds.slice(i, i + 100));
+      if (itemChunk) allItems.push(...itemChunk);
+    }
+
+    const itemUpdates: Array<{ id: string; variant_id: string | null; sku: string; unit_hpp: number }> = [];
+    const orderHppAccum = new Map<string, number>();
+
+    for (const it of allItems) {
+      const ch = orderChannelMap.get(it.order_id) || 'tiktok';
+      const idx = ch === 'shopee' ? shopeeIndex : tiktokIndex;
+
+      let nextVariantId = it.variant_id;
+      let nextSku = it.sku;
+      let nextHpp = Number(it.unit_hpp || 0);
+
+      if (!nextVariantId || nextHpp <= 0) {
+        const tailMatch = String(it.product_name || '').match(/\s-\s([^-]+)$/);
+        const skuName = tailMatch ? tailMatch[1].trim() : '';
+        const titleHead = tailMatch
+          ? String(it.product_name).slice(0, tailMatch.index).trim()
+          : String(it.product_name || '');
+        const [resolved] = resolveMarketplaceLineItem({
+          sellerSku: it.sku,
+          skuName,
+          productTitle: titleHead,
+          channel: ch,
+          index: idx,
+        });
+        if (resolved && resolved.variant_id) {
+          nextVariantId = resolved.variant_id;
+          nextSku = resolved.sku;
+          nextHpp = resolved.unit_hpp;
+          itemUpdates.push({
+            id: it.id,
+            variant_id: nextVariantId,
+            sku: nextSku,
+            unit_hpp: nextHpp,
+          });
+        }
+      }
+
+      const prevSum = orderHppAccum.get(it.order_id) || 0;
+      orderHppAccum.set(it.order_id, prevSum + nextHpp * Math.max(1, Number(it.qty || 1)));
+    }
+
+    for (let i = 0; i < itemUpdates.length; i += 25) {
+      const batch = itemUpdates.slice(i, i + 25);
+      await Promise.all(
+        batch.map((u) =>
+          supabase
+            .from('order_items')
+            .update({ variant_id: u.variant_id, sku: u.sku, unit_hpp: u.unit_hpp })
+            .eq('id', u.id)
+        )
+      );
+    }
+
+    const orderUpdates = Array.from(orderHppAccum.entries()).filter(([, hpp]) => hpp > 0);
+    for (let i = 0; i < orderUpdates.length; i += 25) {
+      const batch = orderUpdates.slice(i, i + 25);
+      await Promise.all(
+        batch.map(([oid, totalHpp]) =>
+          supabase.from('orders').update({ total_hpp: totalHpp }).eq('id', oid)
+        )
+      );
+    }
+
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'recalculate_hpp',
+      summary: `Hitung ulang HPP otomatis: ${orderUpdates.length} order & ${itemUpdates.length} item tertaut ke Master Katalog`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      orders_updated: orderUpdates.length,
+      items_updated: itemUpdates.length,
+      message: `HPP otomatis diperbarui untuk ${orderUpdates.length} order (${itemUpdates.length} item SKU tertaut ke Master Katalog).`,
     });
   }
 

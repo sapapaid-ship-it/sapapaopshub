@@ -399,6 +399,27 @@ export default function IntegrasiPage() {
     }
   }
 
+  async function handleRecalculateHpp() {
+    setSyncing(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/integrasi/sku-mappings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'recalculate_hpp', channel: 'all' }),
+      });
+      const json = await res.json();
+      if (!json.ok) {
+        setFeedback({ type: 'error', text: json.error || 'Hitung ulang HPP gagal.' });
+      } else {
+        setFeedback({ type: 'success', text: json.message });
+        await loadAll();
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }
+
   async function handleSaveMapping(e: React.FormEvent) {
     e.preventDefault();
     setSavingMap(true);
@@ -1171,6 +1192,15 @@ export default function IntegrasiPage() {
                 className="px-3 py-2 rounded-xl border border-[#E6E3DC] bg-white text-xs font-semibold text-[#141413] hover:bg-[#F4F2ED]"
               >
                 Auto-Map Katalog → TikTok
+              </button>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleRecalculateHpp}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Hitung Ulang HPP Order
               </button>
               <button
                 type="button"

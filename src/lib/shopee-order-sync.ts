@@ -12,6 +12,12 @@ import {
 } from './marketplace-connectors';
 import { fetchAllRows } from './supabase-paginate';
 import { canonicalizeTrackingForCourier, expandSicepatTrackingVariants } from './tracking-utils';
+import {
+  buildOmnichannelSkuIndex,
+  MasterVariantForResolver,
+  OmnichannelSkuIndex,
+  resolveMarketplaceLineItem,
+} from './omnichannel-sku-resolver';
 
 export interface ShopeeSyncSummary {
   ok: boolean;
@@ -23,9 +29,11 @@ export interface ShopeeSyncSummary {
   error?: string;
 }
 
-export interface VariantLookupRow {
+export interface VariantLookupRow extends MasterVariantForResolver {
   id: string;
   sku: string;
+  color?: string | null;
+  size?: string | null;
   hpp: number;
   harga_jual_shopee?: number | null;
   harga_fix: number;
@@ -74,8 +82,15 @@ export function normalizeShopeeOrderPayload(params: {
   variantById: Map<string, VariantLookupRow>;
   variantBySku: Map<string, VariantLookupRow>;
   mappingBySku: Map<string, SkuMappingRecord>;
+  skuIndex?: OmnichannelSkuIndex;
 }): NormalizedShopeeOrder | null {
   const { rawOrder, variantById, variantBySku, mappingBySku } = params;
+  const resolvedIndex =
+    params.skuIndex ||
+    buildOmnichannelSkuIndex(
+      Array.from(variantById.values()),
+      Array.from(mappingBySku.values())
+    );
   const orderNo = String(rawOrder.order_sn || '').trim();
   if (!orderNo) return null;
 
@@ -155,60 +170,41 @@ export function normalizeShopeeOrderPayload(params: {
   for (const li of rawItems) {
     const modelSku = String(li.model_sku || '').trim();
     const itemSku = String(li.item_sku || '').trim();
-    const fallbackName = String(li.model_name || li.item_name || 'UNKNOWN').trim();
-    const sellerSkuRaw = (modelSku || itemSku || fallbackName).toUpperCase();
+    const modelName = String(li.model_name || '').trim();
+    const itemName = String(li.item_name || '').trim();
+    const sellerSkuRaw = (modelSku || itemSku || modelName || itemName || 'UNKNOWN').toUpperCase();
 
     const liQty = Math.max(1, Number(li.model_quantity_purchased ?? li.quantity ?? 1));
     const liPrice = Number(li.model_discounted_price ?? li.model_original_price ?? 0);
-    const liName = [String(li.item_name || '').trim(), String(li.model_name || '').trim()]
-      .filter(Boolean)
-      .join(' - ');
+    const liDisplayName = [itemName, modelName].filter(Boolean).join(' - ');
 
-    const mapped = mappingBySku.get(sellerSkuRaw);
-    if (mapped && Array.isArray(mapped.components) && mapped.components.length > 0) {
-      const compCount = mapped.components.length;
-      for (const comp of mapped.components) {
-        const v = variantById.get(comp.variant_id) || variantBySku.get(comp.sku.toUpperCase());
-        const skuKey = (v?.sku || comp.sku).toUpperCase();
-        const prodObj = v?.products
-          ? Array.isArray(v.products)
-            ? v.products[0]
-            : v.products
-          : null;
-        const addQty = liQty * Math.max(1, Number(comp.qty || 1));
-        const prev = groupedItems.get(skuKey);
-        if (prev) {
-          prev.qty += addQty;
-        } else {
-          groupedItems.set(skuKey, {
-            variant_id: v?.id ?? null,
-            sku: skuKey,
-            product_name: prodObj?.name || comp.product_name || liName || skuKey,
-            qty: addQty,
-            unit_price: compCount === 1 ? liPrice : Math.round(liPrice / compCount),
-            unit_hpp: Number(v?.hpp || 0),
-          });
-        }
-      }
-    } else {
-      const v = variantBySku.get(sellerSkuRaw);
-      const skuKey = (v?.sku || sellerSkuRaw).toUpperCase();
-      const prodObj = v?.products
-        ? Array.isArray(v.products)
-          ? v.products[0]
-          : v.products
-        : null;
+    const resolved = resolveMarketplaceLineItem({
+      sellerSku: sellerSkuRaw,
+      skuName: modelName,
+      productTitle: itemName,
+      channel: 'shopee',
+      index: resolvedIndex,
+    });
+    const compCount = Math.max(1, resolved.length);
+
+    for (const comp of resolved) {
+      const skuKey = comp.sku.toUpperCase();
+      const addQty = liQty * comp.qty_multiplier;
+      const unitPrice =
+        compCount === 1
+          ? liPrice || comp.fallback_price
+          : Math.round((liPrice || comp.fallback_price) / compCount);
       const prev = groupedItems.get(skuKey);
       if (prev) {
-        prev.qty += liQty;
+        prev.qty += addQty;
       } else {
         groupedItems.set(skuKey, {
-          variant_id: v?.id ?? null,
+          variant_id: comp.variant_id,
           sku: skuKey,
-          product_name: prodObj?.name || liName || skuKey,
-          qty: liQty,
-          unit_price: liPrice || Number(v?.harga_jual_shopee || v?.harga_fix || 0),
-          unit_hpp: Number(v?.hpp || 0),
+          product_name: comp.product_name || liDisplayName || skuKey,
+          qty: addQty,
+          unit_price: unitPrice,
+          unit_hpp: comp.unit_hpp,
         });
       }
     }
@@ -346,7 +342,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
     fetchAllRows<VariantLookupRow>((from, to) =>
       supabase
         .from('product_variants')
-        .select('id, sku, hpp, harga_jual_shopee, harga_fix, products(name)')
+        .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, products(name)')
         .range(from, to)
     ),
     supabase.from('sku_mappings').select('*').eq('channel', 'shopee'),
@@ -366,6 +362,12 @@ export async function upsertShopeeOrdersIntoOpsHub(
     }
   }
 
+  const skuIndex = buildOmnichannelSkuIndex(
+    variantRows,
+    (mapRows ?? []) as SkuMappingRecord[],
+    store.id
+  );
+
   const normalizedByOrderNo = new Map<string, NormalizedShopeeOrder>();
   let skipped = 0;
 
@@ -377,6 +379,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
       variantById,
       variantBySku,
       mappingBySku,
+      skuIndex,
     });
     if (!norm) {
       skipped += 1;
