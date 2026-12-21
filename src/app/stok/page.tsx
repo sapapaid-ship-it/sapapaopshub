@@ -22,6 +22,8 @@ import { getClientCache, setClientCache } from '@/lib/client-cache';
 import TablePagination from '@/components/TablePagination';
 import SmartRestockTab from '@/components/SmartRestockTab';
 import StockOpnameTab from '@/components/StockOpnameTab';
+import StockPeriodRekapPanel from '@/components/sheets/StockPeriodRekapPanel';
+import RestockMultiStorPanel from '@/components/sheets/RestockMultiStorPanel';
 import {
   InventoryMovementRow,
   ProductVariantWithProduct,
@@ -38,7 +40,7 @@ type StockSortKey =
   | 'stock_qty';
 
 export default function StokPage() {
-  const [activeTab, setActiveTab] = useState<'list' | 'restock' | 'opname'>('list');
+  const [activeTab, setActiveTab] = useState<'list' | 'restock' | 'opname' | 'rekap_periode' | 'multi_stor'>('list');
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [movements, setMovements] = useState<InventoryMovementRow[]>([]);
   const [role, setRole] = useState<UserRole>('admin_cs');
@@ -378,6 +380,30 @@ export default function StokPage() {
             <ClipboardCheck className="w-4 h-4" />
             Stock Opname Gudang
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('rekap_periode')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'rekap_periode'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            Rekap Mutasi Periode
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('multi_stor')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+              activeTab === 'multi_stor'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <ArrowDownToLine className="w-4 h-4" />
+            Barang Masuk (Stor 1–4)
+          </button>
         </div>
       )}
 
@@ -389,6 +415,10 @@ export default function StokPage() {
           isOwner={isOwner}
           onStockUpdated={loadStock}
         />
+      ) : activeTab === 'rekap_periode' ? (
+        <StockPeriodRekapPanel />
+      ) : activeTab === 'multi_stor' && canEditStock ? (
+        <RestockMultiStorPanel variants={variants} onSaved={loadStock} />
       ) : (
         <div className="space-y-6">
 

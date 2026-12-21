@@ -50,7 +50,7 @@ function cleanGluedTracking(raw: string): string {
     .replace(/[^A-Z0-9]/g, '');
   // Buang kata layanan yang menempel tanpa spasi di ujung hasil ekstraksi teks PDF
   // (untuk prefix numerik seperti JY/GTL/00/CM boleh buang COD/EZ/REG/STD; untuk SPXID/SHPE jaga agar kode valid tidak terpotong)
-  if (/^(?:JY|JP|JX|JT|JD|JO|JS|JB|GTL|TG|TKP|CM|JN|TL|TJ|00|1000)/.test(s)) {
+  if (/^(?:JY|JP|JX|JT|JD|JO|JS|JB|JZ|GTL|TG|TKP|CM|JN|TL|TJ|NJ|00|1000)/.test(s)) {
     s = s.replace(
       /(?:NONCOD|COD|CASHLESS|REGULER|STANDARD|STD|HEMAT|KARGO|SICEPAT|SHOPEE|TIKTOK|EXPRESS|EZ)$/i,
       ''
@@ -81,7 +81,7 @@ function isLikelyFalsePositiveTracking(code: string): boolean {
   // Bukan kode order Shopee 14 karakter (23-29 + YYMM + 8 alnum)
   if (
     /^2[3-9]\d{4}[A-Z0-9]{8}$/.test(code) &&
-    !/^(?:SPX|SHP|ID2|GTL|JY|JP|JX|JT|JD|JO|JS|JB|CM|JN|TL|TJ|NL|NV|LX|LZ|1000|00)/.test(code)
+    !/^(?:SPX|SHP|ID2|GTL|JY|JP|JX|JT|JD|JO|JS|JB|JZ|CM|JN|TL|TJ|NL|NV|NJ|LX|LZ|1000|00)/.test(code)
   ) {
     return true;
   }
@@ -229,7 +229,7 @@ export function extractAllShopeeOrderIdsWithPos(rawText: string): PositionedToke
     const clean = val.trim().toUpperCase();
     if (!clean || clean.length < 12 || clean.length > 18) return;
     // Pastikan bukan resi kurir
-    if (/^(?:SPX|SHPE|GTL|JY|JP|JX|JT|JD|CM|JN|TL|NLID|NVID|LXAD|00\d{10}|1000\d{10})/.test(clean)) {
+    if (/^(?:SPX|SHPE|GTL|JY|JP|JX|JT|JD|JZ|CM|JN|TL|NLID|NVID|NJVTT|LXAD|00\d{10}|1000\d{10})/.test(clean)) {
       return;
     }
     if (seen.has(clean)) return;

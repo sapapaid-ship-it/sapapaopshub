@@ -17,7 +17,7 @@ function getDaysAgoWIB(todayStr: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-const DEFAULT_STORES = ['SAPAPA', 'By.Fanna', 'your.outwear'];
+const DEFAULT_STORES = ['SAPAPA.ID', 'By.Fanna', 'Fanna.Official', 'TikTok SAPAPA', 'Lazada Fanna'];
 
 export interface ProductSalesVariantRow {
   sku: string;

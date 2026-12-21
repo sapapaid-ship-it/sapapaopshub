@@ -9,6 +9,9 @@ export const COURIER_LIST = [
   'Lazada Logistics (LEX)',
   'AnterAja',
   'ID Express',
+  'Cargo',
+  'Wahana',
+  'Instant',
   'Lainnya',
 ] as const;
 
@@ -18,17 +21,13 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   const code = trackingNo.trim().toUpperCase();
   if (!code) return 'Lainnya';
 
-  // SPX Express (forward SPXID... & Shopee SPX return ID26...A)
-  if (
-    code.startsWith('SPXID') ||
-    code.startsWith('SPX') ||
-    /^ID\d{10,}[A-Z]$/.test(code)
-  ) {
+  // SPX Express (SPXID... & SPX...)
+  if (code.startsWith('SPXID') || code.startsWith('SPX')) {
     return 'SPX Express';
   }
 
-  // Shopee Pos Reguler Cashless (SHPE...)
-  if (code.startsWith('SHPE')) {
+  // Shopee Pos Reguler Cashless (SHPE...) & Pos Aja (5707... 12 digit)
+  if (code.startsWith('SHPE') || /^57\d{10}$/.test(code)) {
     return 'Pos Indonesia';
   }
 
@@ -37,7 +36,7 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'GTL (GoTo Logistics)';
   }
 
-  // J&T Express (JP, JX, JD, JT, JY, JO, JS, JB)
+  // J&T Express (JP, JX, JD, JT, JY, JO, JS, JB, JZ)
   if (
     code.startsWith('JP') ||
     code.startsWith('JX') ||
@@ -46,13 +45,14 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     code.startsWith('JY') ||
     code.startsWith('JO') ||
     code.startsWith('JS') ||
-    code.startsWith('JB')
+    code.startsWith('JB') ||
+    code.startsWith('JZ')
   ) {
     return 'J&T Express';
   }
 
-  // Ninja Xpress
-  if (code.startsWith('NLID') || code.startsWith('NV')) {
+  // Ninja Xpress (NLID, NV, NJ / NJVTT TikTok Shop)
+  if (code.startsWith('NLID') || code.startsWith('NV') || code.startsWith('NJ')) {
     return 'Ninja Xpress';
   }
 
@@ -66,13 +66,13 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'AnterAja';
   }
 
-  // ID Express
+  // ID Express (termasuk ID26... baik berakhiran huruf maupun angka)
   if (code.startsWith('ID')) {
     return 'ID Express';
   }
 
-  // SiCepat: 00* (11-13 digit angka)
-  if (/^00\d{9,11}$/.test(code)) {
+  // SiCepat: 00* (11-13 digit) atau 10 digit Excel/Sheets tanpa leading 00 (69xxxxxxxx / 29xxxxxxxx)
+  if (/^00\d{9,11}$/.test(code) || /^(?:29|69)\d{8}$/.test(code)) {
     return 'SiCepat';
   }
 
@@ -87,7 +87,49 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'JNE';
   }
 
+  // Shopee / Grab / GoSend Instant (18-20 digit diawali 333...)
+  if (/^333\d{15,17}$/.test(code)) {
+    return 'Instant';
+  }
+
   return 'Lainnya';
+}
+
+export const TOTAL_PAKET_COURIER_COLUMNS = [
+  { key: 'spx', label: 'Shopee Express' },
+  { key: 'jnt', label: 'JNT' },
+  { key: 'ninja', label: 'Ninja' },
+  { key: 'jne', label: 'JNE' },
+  { key: 'pos', label: 'Pos Aja' },
+  { key: 'lazada', label: 'Lazada' },
+  { key: 'cargo', label: 'Cargo' },
+  { key: 'wahana', label: 'Wahana' },
+  { key: 'gtl', label: 'GTL' },
+  { key: 'sicepat_anteraja', label: 'AntarAja / SiCepat' },
+  { key: 'instant', label: 'Instant' },
+  { key: 'lainnya', label: 'Lainnya / ID Express' },
+] as const;
+
+export type TotalPaketCourierKey = (typeof TOTAL_PAKET_COURIER_COLUMNS)[number]['key'];
+
+export function mapCourierToTotalPaketBucket(courier: string): TotalPaketCourierKey {
+  const c = String(courier || '').trim().toLowerCase();
+  if (c.includes('spx') || c.includes('shopee')) return 'spx';
+  if (c.includes('j&t') || c.includes('jnt') || c.includes('jet')) return 'jnt';
+  if (c.includes('ninja')) return 'ninja';
+  if (c.includes('jne')) return 'jne';
+  if (c.includes('pos')) return 'pos';
+  if (c.includes('lazada') || c.includes('lex')) return 'lazada';
+  if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr')) return 'cargo';
+  if (c.includes('wahana')) return 'wahana';
+  if (c.includes('gtl') || c.includes('goto')) return 'gtl';
+  if (c.includes('sicepat') || c.includes('anter') || c.includes('antar')) {
+    return 'sicepat_anteraja';
+  }
+  if (c.includes('instant') || c.includes('gosend') || c.includes('grab') || c.includes('sameday')) {
+    return 'instant';
+  }
+  return 'lainnya';
 }
 
 export function getCourierTrackingUrl(courier: string, trackingNo: string): string {

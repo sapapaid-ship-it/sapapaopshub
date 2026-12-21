@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import { parseIdNumber } from '@/lib/number-parser';
 import TablePagination from '@/components/TablePagination';
+import SalesMatrixGilfanPanel from '@/components/sheets/SalesMatrixGilfanPanel';
 import {
   Calculator,
   Plus,
@@ -88,7 +89,7 @@ interface InlineEditDraft {
 type BulkAdjustMode = 'set' | 'delta_rp' | 'delta_pct';
 
 export default function ProdukMarginPage() {
-  const [activeTab, setActiveTab] = useState<'master' | 'sales'>('master');
+  const [activeTab, setActiveTab] = useState<'master' | 'sales' | 'matrix_gilfan'>('master');
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [feeSettings, setFeeSettings] = useState<Record<Channel, MarketplaceFeeSetting>>(
     DEFAULT_MARKETPLACE_FEES
@@ -941,10 +942,27 @@ export default function ProdukMarginPage() {
           <BarChart3 className="w-4 h-4" />
           Data Penjualan Berdasarkan Produk
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('matrix_gilfan');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            activeTab === 'matrix_gilfan'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Table2 className="w-4 h-4" />
+          Matriks M1–M4, Harga Fix &amp; DATA Gilfan
+        </button>
       </div>
 
       {activeTab === 'sales' ? (
         <ProductSalesTab />
+      ) : activeTab === 'matrix_gilfan' ? (
+        <SalesMatrixGilfanPanel />
       ) : (
         <div className="space-y-6">
 

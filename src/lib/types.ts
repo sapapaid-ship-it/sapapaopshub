@@ -1,7 +1,7 @@
 export type Channel = 'shopee' | 'tiktok' | 'lazada' | 'reseller';
 export type ReturnStatus = 'pending' | 'valid_restock' | 'valid_damaged' | 'rejected';
 export type ArrivalStatus = 'belum_datang' | 'sudah_datang' | 'tidak_datang_klaim';
-export type ReturnKind = 'failed_delivery' | 'customer_return' | 'unmatched_scan';
+export type ReturnKind = 'failed_delivery' | 'customer_return' | 'refund_only' | 'unmatched_scan';
 export type ReturnSourceFormat =
   | 'shopee_failed'
   | 'shopee_return'

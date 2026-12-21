@@ -102,18 +102,25 @@ export default function OperasionalPage() {
   const [retQty, setRetQty] = useState('1');
   const [retReason, setRetReason] = useState('');
 
-  // Host state (sederhana: jam streaming & jumlah konten diupload hari ini)
+  // Host state (jam streaming, jumlah konten & link konten Data Host SAPAPA)
   const [hostName, setHostName] = useState('');
   const [hostHandle, setHostHandle] = useState('');
   const [hostHours, setHostHours] = useState('2');
   const [hostContentCount, setHostContentCount] = useState('3');
+  const [hostTikTokFree, setHostTikTokFree] = useState('');
+  const [hostTikTokStory, setHostTikTokStory] = useState('');
+  const [hostShopeeFree, setHostShopeeFree] = useState('');
+  const [hostShopeeStory, setHostShopeeStory] = useState('');
+  const [hostDriveUrl, setHostDriveUrl] = useState('');
   const [hostNotes, setHostNotes] = useState('');
 
-  // Cashflow state
+  // Cashflow state (termasuk Bukti Transfer & Nama Karyawan Kasbon)
   const [cfType, setCfType] = useState<'in' | 'out'>('in');
   const [cfCategory, setCfCategory] = useState('Pencairan Marketplace');
   const [cfChannel, setCfChannel] = useState('shopee');
   const [cfAmount, setCfAmount] = useState('');
+  const [cfProofUrl, setCfProofUrl] = useState('');
+  const [cfEmployee, setCfEmployee] = useState('');
   const [cfDesc, setCfDesc] = useState('');
 
   async function loadOps() {
@@ -1072,6 +1079,16 @@ export default function OperasionalPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              const linkParts = [
+                hostTikTokFree.trim() ? `TT-Free: ${hostTikTokFree.trim()}` : '',
+                hostTikTokStory.trim() ? `TT-Story: ${hostTikTokStory.trim()}` : '',
+                hostShopeeFree.trim() ? `SHP-Free: ${hostShopeeFree.trim()}` : '',
+                hostShopeeStory.trim() ? `SHP-Story: ${hostShopeeStory.trim()}` : '',
+                hostDriveUrl.trim() ? `Drive: ${hostDriveUrl.trim()}` : '',
+                hostNotes.trim(),
+              ]
+                .filter(Boolean)
+                .join(' | ');
               submitAction(
                 {
                   type: 'create_host',
@@ -1081,11 +1098,16 @@ export default function OperasionalPage() {
                   session_date: getTodayDateWIB(),
                   session_hours: Number(hostHours || 0),
                   content_uploaded_count: Number(hostContentCount || 0),
-                  notes: hostNotes,
+                  notes: linkParts,
                 },
                 () => {
                   setHostName('');
                   setHostHandle('');
+                  setHostTikTokFree('');
+                  setHostTikTokStory('');
+                  setHostShopeeFree('');
+                  setHostShopeeStory('');
+                  setHostDriveUrl('');
                   setHostNotes('');
                 }
               );
@@ -1093,7 +1115,7 @@ export default function OperasionalPage() {
             className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-4"
           >
             <h2 className="text-base font-bold text-slate-900">
-              Catat Aktivitas Harian Host (Streaming &amp; Upload Konten)
+              Catat Aktivitas Harian Host (Streaming &amp; Link Konten Data Host)
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <div>
@@ -1104,7 +1126,7 @@ export default function OperasionalPage() {
                   required
                   value={hostName}
                   onChange={(e) => setHostName(e.target.value)}
-                  placeholder="Nama Host"
+                  placeholder="Mis. Dinda"
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
                 />
               </div>
@@ -1156,6 +1178,38 @@ export default function OperasionalPage() {
                 />
               </div>
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2 border-t border-slate-100">
+              <input
+                value={hostTikTokFree}
+                onChange={(e) => setHostTikTokFree(e.target.value)}
+                placeholder="Link TikTok Free (vt.tiktok.com/...)"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+              <input
+                value={hostTikTokStory}
+                onChange={(e) => setHostTikTokStory(e.target.value)}
+                placeholder="Link TikTok Story Telling"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+              <input
+                value={hostShopeeFree}
+                onChange={(e) => setHostShopeeFree(e.target.value)}
+                placeholder="Link Shopee Video Free"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+              <input
+                value={hostShopeeStory}
+                onChange={(e) => setHostShopeeStory(e.target.value)}
+                placeholder="Link Shopee Story Telling"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+              <input
+                value={hostDriveUrl}
+                onChange={(e) => setHostDriveUrl(e.target.value)}
+                placeholder="Link Folder/File Drive"
+                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
             <button
               type="submit"
               className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
@@ -1192,8 +1246,31 @@ export default function OperasionalPage() {
                       <td className="px-4 py-3 text-right font-bold text-emerald-600">
                         {h.content_uploaded_count ?? 0} konten
                       </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {h.notes || '-'}
+                      <td className="px-4 py-3 text-slate-600 text-xs">
+                        {h.notes ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {h.notes.split(' | ').map((part, pIdx) => {
+                              const urlMatch = part.match(/(https?:\/\/\S+)/i);
+                              if (urlMatch) {
+                                const label = part.replace(urlMatch[1], '').replace(/:?\s*$/, '') || 'Buka Link';
+                                return (
+                                  <a
+                                    key={pIdx}
+                                    href={urlMatch[1]}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold hover:bg-indigo-100"
+                                  >
+                                    {label}
+                                  </a>
+                                );
+                              }
+                              return <span key={pIdx}>{part}</span>;
+                            })}
+                          </div>
+                        ) : (
+                          '-'
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -1237,6 +1314,13 @@ export default function OperasionalPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              const composedDesc = [
+                cfEmployee.trim() ? `Karyawan: ${cfEmployee.trim()}` : '',
+                cfDesc.trim(),
+                cfProofUrl.trim() ? `Bukti: ${cfProofUrl.trim()}` : '',
+              ]
+                .filter(Boolean)
+                .join(' | ');
               submitAction(
                 {
                   type: 'create_cashflow',
@@ -1245,20 +1329,43 @@ export default function OperasionalPage() {
                   category: cfCategory,
                   channel: cfChannel,
                   amount: Number(cfAmount),
-                  description: cfDesc,
+                  description: composedDesc,
                 },
                 () => {
                   setCfAmount('');
                   setCfDesc('');
+                  setCfProofUrl('');
+                  setCfEmployee('');
                 }
               );
             }}
             className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-4"
           >
-            <h2 className="text-base font-bold text-slate-900">
-              Catat Transaksi Kas Masuk / Keluar
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Catat Transaksi Kas Masuk / Keluar (Bukti Transfer &amp; Kasbon)
+              </h2>
+              <div className="flex flex-wrap gap-1.5">
+                {['Operasional', 'Bahan', 'Kasbon', 'Transport', 'Konsumsi', 'Pencairan Marketplace'].map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => {
+                      setCfCategory(cat);
+                      setCfType(cat === 'Pencairan Marketplace' ? 'in' : 'out');
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                      cfCategory === cat
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <select
                 value={cfType}
                 onChange={(e) => setCfType(e.target.value as 'in' | 'out')}
@@ -1271,7 +1378,7 @@ export default function OperasionalPage() {
                 required
                 value={cfCategory}
                 onChange={(e) => setCfCategory(e.target.value)}
-                placeholder="Kategori"
+                placeholder="Kategori (Kasbon / Bahan / Operasional)"
                 className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
               />
               <select
@@ -1294,9 +1401,21 @@ export default function OperasionalPage() {
                 className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
               />
               <input
+                value={cfEmployee}
+                onChange={(e) => setCfEmployee(e.target.value)}
+                placeholder="Nama Karyawan (khusus Kasbon / Bonus)"
+                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+              <input
                 value={cfDesc}
                 onChange={(e) => setCfDesc(e.target.value)}
-                placeholder="Keterangan"
+                placeholder="Keterangan transaksi"
+                className="px-3 py-2 rounded-xl border border-slate-200 text-sm lg:col-span-2"
+              />
+              <input
+                value={cfProofUrl}
+                onChange={(e) => setCfProofUrl(e.target.value)}
+                placeholder="Link Bukti Transfer (Drive / URL)"
                 className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
               />
             </div>
@@ -1307,6 +1426,57 @@ export default function OperasionalPage() {
               Simpan Transaksi Kas
             </button>
           </form>
+
+          {/* Ringkasan Saldo Kasbon Karyawan (Auto-Aggregated) */}
+          {(() => {
+            const kasbonMap = new Map<string, { name: string; totalOut: number; totalIn: number }>();
+            for (const c of cashflow) {
+              const txt = `${c.category || ''} ${c.description || ''}`;
+              if (!/kasbon/i.test(txt)) continue;
+              const empMatch = String(c.description || '').match(/Karyawan:\s*([^|]+)/i);
+              const fallbackName = String(c.description || '')
+                .replace(/kasbon/gi, '')
+                .replace(/Bukti:\s*https?:\/\/\S+/gi, '')
+                .replace(/\|/g, '')
+                .trim();
+              const name = (empMatch?.[1] || fallbackName || 'Karyawan').trim();
+              const key = name.toLowerCase();
+              const prev = kasbonMap.get(key) || { name, totalOut: 0, totalIn: 0 };
+              if (c.flow_type === 'out') prev.totalOut += Number(c.amount || 0);
+              else prev.totalIn += Number(c.amount || 0);
+              kasbonMap.set(key, prev);
+            }
+            const kasbonList = Array.from(kasbonMap.values());
+            if (kasbonList.length === 0) return null;
+            return (
+              <div className="bg-amber-50/70 rounded-2xl border border-amber-200 p-4 space-y-2.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-amber-900">
+                  Ringkasan Saldo Kasbon Karyawan (Potong Payroll)
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  {kasbonList.map((k) => {
+                    const sisa = Math.max(0, k.totalOut - k.totalIn);
+                    return (
+                      <div
+                        key={k.name}
+                        className="bg-white rounded-xl border border-amber-200 p-3 flex items-center justify-between"
+                      >
+                        <div>
+                          <p className="text-xs font-bold text-slate-900">{k.name}</p>
+                          <p className="text-[10px] text-slate-500">
+                            Pinjam {formatRupiah(k.totalOut)} · Lunas {formatRupiah(k.totalIn)}
+                          </p>
+                        </div>
+                        <span className="font-mono text-xs font-bold text-rose-700">
+                          {formatRupiah(sisa)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
@@ -1344,8 +1514,29 @@ export default function OperasionalPage() {
                       <td className="px-4 py-3 uppercase text-xs text-slate-500">
                         {c.channel}
                       </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        {c.description || '-'}
+                      <td className="px-4 py-3 text-slate-600 text-xs">
+                        {(() => {
+                          const desc = String(c.description || '');
+                          const proofMatch = desc.match(/(https?:\/\/\S+)/i);
+                          const cleanText = proofMatch
+                            ? desc.replace(/\|?\s*Bukti:\s*https?:\/\/\S+/i, '').replace(proofMatch[1], '').trim()
+                            : desc;
+                          return (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span>{cleanText || '-'}</span>
+                              {proofMatch && (
+                                <a
+                                  href={proofMatch[1]}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold hover:bg-emerald-100"
+                                >
+                                  Lihat Bukti TF
+                                </a>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td
                         className={`px-4 py-3 text-right font-bold ${

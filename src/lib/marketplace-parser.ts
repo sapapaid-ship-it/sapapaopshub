@@ -809,14 +809,16 @@ export function parseMarketplaceReturnsFile(
       const retTrack = cleanTrackingOrId(pickCol(raw, ['No. Resi Pengembalian Barang'])).toUpperCase();
       const origTrack = cleanTrackingOrId(pickCol(raw, ['No. Resi Pengiriman Terusan'])).toUpperCase();
 
-      // Lewati Pengembalian Dana Saja (tanpa pengiriman fisik) atau permintaan yang dibatalkan tanpa resi retur
+      // Lewati permintaan yang dibatalkan tanpa pengiriman balik; TETAP simpan "Dana Saja" (Refund Only) agar banding & kompensasi terpantau!
       const isRefundOnly = solusi.toLowerCase().includes('dana saja');
       const isCancelled = statusPembatalan.toLowerCase().includes('dibatalkan');
-      if (isRefundOnly || (isCancelled && !statusPengembalian)) {
+      if (isCancelled && !statusPengembalian && !retTrack) {
         skippedNonPhysical += 1;
         continue;
       }
-      if (!retTrack) {
+      const effectiveRetTrack =
+        retTrack || (isRefundOnly ? `REFUND-ONLY-${retNo || orderNo}` : '');
+      if (!effectiveRetTrack) {
         skippedNoTracking += 1;
         continue;
       }
@@ -837,22 +839,26 @@ export function parseMarketplaceReturnsFile(
       const compAmount = parseReturnCurrency(pickCol(raw, ['Jumlah Kompensasi']));
       const alasan = cleanCellString(pickCol(raw, ['Alasan Pengembalian']));
       const catatan = cleanCellString(pickCol(raw, ['Catatan Pengembalian Barang']));
-      const reason = [alasan, catatan].filter(Boolean).join(' — ') || 'Pengembalian Pembeli Shopee';
+      const reason =
+        [isRefundOnly ? '[Dana Saja]' : '', alasan, catatan].filter(Boolean).join(' — ') ||
+        (isRefundOnly ? 'Pengembalian Dana Saja Shopee' : 'Pengembalian Pembeli Shopee');
       const buyer = cleanCellString(pickCol(raw, ['Username (Pembeli)']));
-      const courier = normalizeReturnCourier(
-        pickCol(raw, ['Pilihan Jasa Kirim Pengembalian Barang']),
-        retTrack
-      );
+      const courier = isRefundOnly
+        ? 'Lainnya'
+        : normalizeReturnCourier(
+            pickCol(raw, ['Pilihan Jasa Kirim Pengembalian Barang']),
+            effectiveRetTrack
+          );
 
       upsertParcel(
-        retTrack,
+        effectiveRetTrack,
         {
-          return_tracking_no: retTrack,
+          return_tracking_no: effectiveRetTrack,
           original_tracking_no: origTrack || undefined,
           marketplace_return_no: retNo || undefined,
           order_no: orderNo || retNo,
           channel: 'shopee',
-          return_kind: 'customer_return',
+          return_kind: isRefundOnly ? 'refund_only' : 'customer_return',
           source_format: 'shopee_return',
           courier,
           sku,
@@ -860,7 +866,7 @@ export function parseMarketplaceReturnsFile(
           reason,
           refund_amount: refundAmount,
           compensation_amount: compAmount || undefined,
-          marketplace_status: statusPengembalian || statusPembatalan || 'Pengembalian Shopee',
+          marketplace_status: statusPengembalian || statusPembatalan || (isRefundOnly ? 'Dana Saja' : 'Pengembalian Shopee'),
           marketplace_sub_status: statusPembatalan || undefined,
           buyer_username: buyer || undefined,
         },
@@ -880,14 +886,16 @@ export function parseMarketplaceReturnsFile(
       const returnSubStatus = cleanCellString(pickCol(raw, ['Return Sub Status']));
       const retTrack = cleanTrackingOrId(pickCol(raw, ['Return Logistics Tracking ID'])).toUpperCase();
 
-      const isRefundOnly = returnType.toLowerCase().includes('refund only');
+      const isRefundOnly = returnType.toLowerCase().includes('refund only') || returnType.toLowerCase().includes('dana saja');
       const isCanceled = returnSubStatus.toLowerCase().includes('canceled') ||
         returnSubStatus.toLowerCase().includes('cancelled');
-      if (isRefundOnly || isCanceled) {
+      if (isCanceled && !retTrack) {
         skippedNonPhysical += 1;
         continue;
       }
-      if (!retTrack) {
+      const effectiveRetTrack =
+        retTrack || (isRefundOnly ? `REFUND-ONLY-${retOrderId || orderNo}` : '');
+      if (!effectiveRetTrack) {
         skippedNoTracking += 1;
         continue;
       }
@@ -912,20 +920,24 @@ export function parseMarketplaceReturnsFile(
       const disputeStatus = cleanCellString(pickCol(raw, ['Dispute Status']));
       const subParts = [returnSubStatus, disputeStatus, appealStatus, compStatus].filter(Boolean);
       const reason =
-        [cleanCellString(pickCol(raw, ['Return Reason'])), cleanCellString(pickCol(raw, ['Buyer Note']))]
+        [
+          isRefundOnly ? '[Dana Saja]' : '',
+          cleanCellString(pickCol(raw, ['Return Reason'])),
+          cleanCellString(pickCol(raw, ['Buyer Note'])),
+        ]
           .filter(Boolean)
-          .join(' — ') || 'Pengembalian Pembeli TikTok';
+          .join(' — ') || (isRefundOnly ? 'Dana Saja TikTok' : 'Pengembalian Pembeli TikTok');
       const buyer = cleanCellString(pickCol(raw, ['Buyer Username']));
-      const courier = detectCourier(retTrack);
+      const courier = isRefundOnly ? 'Lainnya' : detectCourier(effectiveRetTrack);
 
       upsertParcel(
-        retTrack,
+        effectiveRetTrack,
         {
-          return_tracking_no: retTrack,
+          return_tracking_no: effectiveRetTrack,
           marketplace_return_no: retOrderId || undefined,
           order_no: orderNo || retOrderId,
           channel: 'tiktok',
-          return_kind: 'customer_return',
+          return_kind: isRefundOnly ? 'refund_only' : 'customer_return',
           source_format: 'tiktok_return',
           courier,
           sku,
@@ -933,7 +945,7 @@ export function parseMarketplaceReturnsFile(
           reason,
           refund_amount: refundAmount,
           compensation_amount: compAmount || undefined,
-          marketplace_status: returnStatus || 'Return TikTok',
+          marketplace_status: returnStatus || (isRefundOnly ? 'Dana Saja' : 'Return TikTok'),
           marketplace_sub_status: subParts.join(' | ') || undefined,
           buyer_username: buyer || undefined,
         },

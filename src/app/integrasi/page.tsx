@@ -20,6 +20,7 @@ import {
   Power,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
+import CatalogFuzzyAuditPanel from '@/components/sheets/CatalogFuzzyAuditPanel';
 
 interface StoreItem {
   id: string;
@@ -117,7 +118,7 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 export default function IntegrasiPage() {
-  const [tab, setTab] = useState<'stores' | 'mappings' | 'matrix' | 'logs'>('stores');
+  const [tab, setTab] = useState<'stores' | 'mappings' | 'matrix' | 'logs' | 'audit'>('stores');
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [migrationRequired, setMigrationRequired] = useState(false);
@@ -628,6 +629,7 @@ export default function IntegrasiPage() {
           { id: 'stores', label: `Toko & OAuth (${stores.length})`, icon: Plug },
           { id: 'mappings', label: `SKU Mapping & Bundling (${mappings.length})`, icon: Link2 },
           { id: 'matrix', label: 'Matrix Stok Anti-Oversell', icon: ShieldCheck },
+          { id: 'audit', label: 'Audit Katalog & Lengkapi SKU', icon: Sparkles },
           { id: 'logs', label: `Log Sync & Webhook (${logs.length})`, icon: Activity },
         ].map((t) => {
           const Icon = t.icon;
@@ -1633,6 +1635,11 @@ export default function IntegrasiPage() {
             )}
           </div>
         </div>
+      )}
+
+      {/* TAB 4.5: AUDIT STOK & HARGA MARKETPLACE + WIZARD FUZZY LENGKAPI SKU */}
+      {tab === 'audit' && (
+        <CatalogFuzzyAuditPanel variants={variants} onMappingSaved={loadAll} />
       )}
 
       {/* TAB 4: SYNC & WEBHOOK LOGS */}

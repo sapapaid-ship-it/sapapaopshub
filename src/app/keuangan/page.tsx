@@ -13,6 +13,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
+import NetMarginStoresPanel from '@/components/sheets/NetMarginStoresPanel';
 import {
   BalanceSheetGroup,
   BalanceSheetItem,
@@ -30,7 +31,7 @@ const GROUP_LABELS: Record<BalanceSheetGroup, string> = {
 };
 
 export default function KeuanganPage() {
-  const [tab, setTab] = useState<'laba_rugi' | 'neraca'>('laba_rugi');
+  const [tab, setTab] = useState<'laba_rugi' | 'neraca' | 'net_margin'>('laba_rugi');
   const [month, setMonth] = useState(getTodayDateWIB().slice(0, 7));
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -308,6 +309,17 @@ export default function KeuanganPage() {
         >
           <Scale className="w-4 h-4" />
           Neraca (Balance Sheet)
+        </button>
+        <button
+          onClick={() => setTab('net_margin')}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            tab === 'net_margin'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <FileText className="w-4 h-4" />
+          Net Margin 5 Toko &amp; ACOS
         </button>
       </div>
 
@@ -839,6 +851,9 @@ export default function KeuanganPage() {
           </form>
         </div>
       )}
+
+      {/* TAB 3: NET MARGIN 5 TOKO & ACOS */}
+      {tab === 'net_margin' && <NetMarginStoresPanel />}
     </div>
   );
 }

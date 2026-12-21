@@ -1488,7 +1488,11 @@ export async function POST(req: NextRequest) {
       reason: String(body.reason || ''),
       status: 'pending',
       return_kind:
-        body.return_kind === 'failed_delivery' ? 'failed_delivery' : 'customer_return',
+        body.return_kind === 'failed_delivery'
+          ? 'failed_delivery'
+          : body.return_kind === 'refund_only'
+            ? 'refund_only'
+            : 'customer_return',
       source_format: 'manual',
       original_tracking_no: originalTrackingNo,
       return_tracking_no: returnTrackingNo,
@@ -1683,7 +1687,11 @@ export async function POST(req: NextRequest) {
           : detectCourier(retTrack || origTrack);
       const skuUpper = String(item.sku || 'UNKNOWN').trim().toUpperCase() || 'UNKNOWN';
       const returnKind =
-        item.return_kind === 'failed_delivery' ? 'failed_delivery' : 'customer_return';
+        item.return_kind === 'failed_delivery'
+          ? 'failed_delivery'
+          : item.return_kind === 'refund_only'
+            ? 'refund_only'
+            : 'customer_return';
       const sourceFormat = String(item.source_format || 'manual');
       const marketplaceStatus = item.marketplace_status
         ? String(item.marketplace_status).trim()

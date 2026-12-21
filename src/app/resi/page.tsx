@@ -42,6 +42,8 @@ import {
   setClientCache,
 } from '@/lib/client-cache';
 import TablePagination from '@/components/TablePagination';
+import PaketHarianRekapPanel from '@/components/sheets/PaketHarianRekapPanel';
+import ReturanValidPanel from '@/components/sheets/ReturanValidPanel';
 import {
   ArrivalStatus,
   Channel,
@@ -230,7 +232,7 @@ interface ReturnScanLogItem {
 }
 
 export default function ResiPage() {
-  const [tab, setTab] = useState<'shipments' | 'returns'>('shipments');
+  const [tab, setTab] = useState<'shipments' | 'returns' | 'paket_harian' | 'returan_valid'>('shipments');
   const [shipments, setShipments] = useState<ShipmentRow[]>([]);
   const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [summary, setSummary] = useState<ResiSummary | null>(null);
@@ -1866,6 +1868,34 @@ export default function ResiPage() {
         >
           <PackageCheck className="w-4 h-4" />
           Cek Kedatangan Resi Retur
+        </button>
+        <button
+          onClick={() => {
+            setTab('paket_harian');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            tab === 'paket_harian'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Layers className="w-4 h-4" />
+          Data Total Paket &amp; Dashboard
+        </button>
+        <button
+          onClick={() => {
+            setTab('returan_valid');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            tab === 'returan_valid'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <ShieldCheck className="w-4 h-4" />
+          Returan Valid &amp; Rekap SKU
         </button>
       </div>
 
@@ -4017,6 +4047,23 @@ export default function ResiPage() {
             </div>
           </form>
         </div>
+      )}
+
+      {/* TAB 3: DATA TOTAL PAKET & DASHBOARD PAKET */}
+      {tab === 'paket_harian' && (
+        <PaketHarianRekapPanel
+          canWrite={canWriteResi}
+          onImportedShipments={() => loadResi(false)}
+        />
+      )}
+
+      {/* TAB 4: RETURAN VALID CROSS-MATCH & MATRIKS RETUR SKU (M1-M4) */}
+      {tab === 'returan_valid' && (
+        <ReturanValidPanel
+          returns={returns}
+          canWrite={canWriteResi}
+          onRefresh={() => loadResi(false)}
+        />
       )}
     </div>
   );

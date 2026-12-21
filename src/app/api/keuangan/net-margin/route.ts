@@ -1,0 +1,326 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requireRole } from '@/lib/auth';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getTodayDateWIB } from '@/lib/format';
+
+export const maxDuration = 60;
+
+const CANONICAL_STORES: Array<{ key: string; label: string; channel: string }> = [
+  { key: 'shopee|sapapa.id', label: 'Shopee SAPAPA.ID', channel: 'shopee' },
+  { key: 'shopee|by.fanna', label: 'Shopee By.Fanna', channel: 'shopee' },
+  { key: 'shopee|fanna.official', label: 'Shopee Fanna.Official', channel: 'shopee' },
+  { key: 'tiktok|sapapa', label: 'TikTok SAPAPA', channel: 'tiktok' },
+  { key: 'lazada|fanna', label: 'Lazada Fanna', channel: 'lazada' },
+];
+
+function normalizeStoreKey(channel: string, storeName: string | null | undefined): {
+  key: string;
+  label: string;
+  channel: string;
+} {
+  const ch = String(channel || 'shopee').trim().toLowerCase();
+  const raw = String(storeName || '').trim();
+  const low = raw.toLowerCase();
+
+  if (ch === 'shopee') {
+    if (low.includes('by.fanna') || low.includes('by fanna')) {
+      return CANONICAL_STORES[1];
+    }
+    if (low.includes('fanna.official') || low.includes('fanna official')) {
+      return CANONICAL_STORES[2];
+    }
+    if (!low || low === 'sapapa' || low.includes('sapapa.id')) {
+      return CANONICAL_STORES[0];
+    }
+    return { key: `shopee|${low}`, label: `Shopee ${raw}`, channel: 'shopee' };
+  }
+  if (ch === 'tiktok') {
+    if (!low || low.includes('sapapa')) return CANONICAL_STORES[3];
+    return { key: `tiktok|${low}`, label: `TikTok ${raw}`, channel: 'tiktok' };
+  }
+  if (ch === 'lazada') {
+    if (!low || low.includes('fanna') || low.includes('sapapa')) return CANONICAL_STORES[4];
+    return { key: `lazada|${low}`, label: `Lazada ${raw}`, channel: 'lazada' };
+  }
+  return { key: `${ch}|${low || 'reseller'}`, label: raw || 'Reseller / Lainnya', channel: ch };
+}
+
+export async function GET(req: NextRequest) {
+  const auth = await requireRole(['owner', 'admin_keuangan'], 'keuangan');
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const today = getTodayDateWIB();
+  const sp = req.nextUrl.searchParams;
+  const month = /^\d{4}-\d{2}$/.test(sp.get('month') || '')
+    ? (sp.get('month') as string)
+    : today.slice(0, 7);
+  const [y, m] = month.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const startDate = `${month}-01`;
+  const endDate = `${month}-${String(lastDay).padStart(2, '0')}`;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      month,
+      stores: [],
+      opex: { gaji: 0, host_live: 0, packaging: 0, sewa: 0, lain_lain: 0, total: 0 },
+      summary: {
+        omzet_kotor: 0,
+        potongan_marketplace: 0,
+        refund_retur: 0,
+        hpp: 0,
+        biaya_iklan: 0,
+        laba_bersih_marketplace: 0,
+        net_margin_pct: 0,
+        paket_batal: 0,
+        nilai_paket_batal: 0,
+        laba_bersih_setelah_opex: 0,
+        net_margin_akhir_pct: 0,
+      },
+    });
+  }
+
+  const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+    fetchAllRows<{
+      channel: string;
+      store_name: string | null;
+      status: string;
+      gross_amount: number;
+      admin_fee: number;
+      net_amount: number;
+      total_hpp: number;
+    }>(
+      (from, to) =>
+        supabase
+          .from('orders')
+          .select('channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp')
+          .gte('order_date', startDate)
+          .lte('order_date', endDate)
+          .range(from, to),
+      { pageSize: 1000, maxRows: 25000 }
+    ),
+    fetchAllRows<{
+      channel: string;
+      refund_amount: number;
+      compensation_amount?: number | null;
+      status: string;
+    }>(
+      (from, to) =>
+        supabase
+          .from('returns')
+          .select('channel, refund_amount, compensation_amount, status')
+          .gte('created_at', `${startDate}T00:00:00+07:00`)
+          .lte('created_at', `${endDate}T23:59:59+07:00`)
+          .neq('status', 'rejected')
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<{
+      platform: string;
+      store_name?: string | null;
+      spend_amount: number;
+    }>(
+      (from, to) =>
+        supabase
+          .from('ad_spends')
+          .select('platform, store_name, spend_amount')
+          .gte('ad_date', startDate)
+          .lte('ad_date', endDate)
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<{
+      base_fee: number;
+      commission_amount: number;
+    }>(
+      (from, to) =>
+        supabase
+          .from('hosts_affiliates')
+          .select('base_fee, commission_amount')
+          .gte('session_date', startDate)
+          .lte('session_date', endDate)
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000 }
+    ),
+    fetchAllRows<{
+      category: string;
+      description: string | null;
+      amount: number;
+    }>(
+      (from, to) =>
+        supabase
+          .from('cashflow')
+          .select('category, description, amount')
+          .eq('flow_type', 'out')
+          .gte('flow_date', startDate)
+          .lte('flow_date', endDate)
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+  ]);
+
+  interface StoreMarginRow {
+    key: string;
+    store_label: string;
+    channel: string;
+    order_count: number;
+    cancelled_count: number;
+    cancelled_value: number;
+    cancel_rate_pct: number;
+    omzet_kotor: number;
+    potongan_marketplace: number;
+    refund_retur: number;
+    pendapatan_bersih: number;
+    hpp: number;
+    laba_kotor: number;
+    biaya_iklan: number;
+    acos_pct: number;
+    roas: number;
+    laba_bersih: number;
+    net_margin_pct: number;
+  }
+
+  const map = new Map<string, StoreMarginRow>();
+  for (const s of CANONICAL_STORES) {
+    map.set(s.key, {
+      key: s.key,
+      store_label: s.label,
+      channel: s.channel,
+      order_count: 0,
+      cancelled_count: 0,
+      cancelled_value: 0,
+      cancel_rate_pct: 0,
+      omzet_kotor: 0,
+      potongan_marketplace: 0,
+      refund_retur: 0,
+      pendapatan_bersih: 0,
+      hpp: 0,
+      laba_kotor: 0,
+      biaya_iklan: 0,
+      acos_pct: 0,
+      roas: 0,
+      laba_bersih: 0,
+      net_margin_pct: 0,
+    });
+  }
+
+  const ensureRow = (channel: string, storeName: string | null | undefined) => {
+    const norm = normalizeStoreKey(channel, storeName);
+    let r = map.get(norm.key);
+    if (!r) {
+      r = {
+        key: norm.key,
+        store_label: norm.label,
+        channel: norm.channel,
+        order_count: 0,
+        cancelled_count: 0,
+        cancelled_value: 0,
+        cancel_rate_pct: 0,
+        omzet_kotor: 0,
+        potongan_marketplace: 0,
+        refund_retur: 0,
+        pendapatan_bersih: 0,
+        hpp: 0,
+        laba_kotor: 0,
+        biaya_iklan: 0,
+        acos_pct: 0,
+        roas: 0,
+        laba_bersih: 0,
+        net_margin_pct: 0,
+      };
+      map.set(norm.key, r);
+    }
+    return r;
+  };
+
+  for (const o of ordersRes.data ?? []) {
+    const row = ensureRow(o.channel, o.store_name);
+    const gross = Number(o.gross_amount || 0);
+    if (String(o.status || '').toLowerCase() === 'cancelled') {
+      row.cancelled_count += 1;
+      row.cancelled_value += gross;
+      continue;
+    }
+    row.order_count += 1;
+    row.omzet_kotor += gross;
+    row.potongan_marketplace += Number(o.admin_fee || 0);
+    row.hpp += Number(o.total_hpp || 0);
+  }
+
+  for (const r of retRes.data ?? []) {
+    const ch = String(r.channel || 'shopee').toLowerCase();
+    const row = ensureRow(ch, '');
+    const netRefund = Math.max(0, Number(r.refund_amount || 0) - Number(r.compensation_amount || 0));
+    row.refund_retur += netRefund;
+  }
+
+  for (const a of adsRes.data ?? []) {
+    const plat = String(a.platform || '').toLowerCase();
+    const ch = plat.includes('tiktok') ? 'tiktok' : plat.includes('shopee') ? 'shopee' : 'shopee';
+    const row = ensureRow(ch, a.store_name);
+    row.biaya_iklan += Number(a.spend_amount || 0);
+  }
+
+  const stores = Array.from(map.values()).map((r) => {
+    const totalAttempt = r.order_count + r.cancelled_count;
+    r.cancel_rate_pct = totalAttempt > 0 ? Number(((r.cancelled_count / totalAttempt) * 100).toFixed(1)) : 0;
+    r.pendapatan_bersih = r.omzet_kotor - r.potongan_marketplace - r.refund_retur;
+    r.laba_kotor = r.pendapatan_bersih - r.hpp;
+    r.laba_bersih = r.laba_kotor - r.biaya_iklan;
+    r.net_margin_pct = r.omzet_kotor > 0 ? Number(((r.laba_bersih / r.omzet_kotor) * 100).toFixed(1)) : 0;
+    r.acos_pct = r.omzet_kotor > 0 ? Number(((r.biaya_iklan / r.omzet_kotor) * 100).toFixed(1)) : 0;
+    r.roas = r.biaya_iklan > 0 ? Number((r.omzet_kotor / r.biaya_iklan).toFixed(2)) : 0;
+    return r;
+  });
+
+  // Breakdown Opex di Luar Marketplace (Gaji, Host Live, Packaging, Sewa, Lain-lain)
+  const opex = { gaji: 0, host_live: 0, packaging: 0, sewa: 0, lain_lain: 0, total: 0 };
+  for (const h of hostRes.data ?? []) {
+    opex.host_live += Number(h.base_fee || 0) + Number(h.commission_amount || 0);
+  }
+  for (const c of cfRes.data ?? []) {
+    const text = `${c.category || ''} ${c.description || ''}`.toLowerCase();
+    const amt = Number(c.amount || 0);
+    if (/gaji|payroll|bonus|karyawan|kasbon/.test(text)) opex.gaji += amt;
+    else if (/host|live|affiliate/.test(text)) opex.host_live += amt;
+    else if (/pack|plastik|lakban|polymailer|label|bubble/.test(text)) opex.packaging += amt;
+    else if (/sewa|listrik|wifi|internet|gudang|kantor/.test(text)) opex.sewa += amt;
+    else opex.lain_lain += amt;
+  }
+  opex.total = opex.gaji + opex.host_live + opex.packaging + opex.sewa + opex.lain_lain;
+
+  const omzetKotor = stores.reduce((s, r) => s + r.omzet_kotor, 0);
+  const potonganMarketplace = stores.reduce((s, r) => s + r.potongan_marketplace, 0);
+  const refundRetur = stores.reduce((s, r) => s + r.refund_retur, 0);
+  const hppTotal = stores.reduce((s, r) => s + r.hpp, 0);
+  const biayaIklan = stores.reduce((s, r) => s + r.biaya_iklan, 0);
+  const labaBersihMarketplace = stores.reduce((s, r) => s + r.laba_bersih, 0);
+  const paketBatal = stores.reduce((s, r) => s + r.cancelled_count, 0);
+  const nilaiPaketBatal = stores.reduce((s, r) => s + r.cancelled_value, 0);
+  const labaSetelahOpex = labaBersihMarketplace - opex.total;
+
+  return NextResponse.json({
+    ok: true,
+    is_demo: false,
+    month,
+    stores,
+    opex,
+    summary: {
+      omzet_kotor: omzetKotor,
+      potongan_marketplace: potonganMarketplace,
+      refund_retur: refundRetur,
+      hpp: hppTotal,
+      biaya_iklan: biayaIklan,
+      laba_bersih_marketplace: labaBersihMarketplace,
+      net_margin_pct: omzetKotor > 0 ? Number(((labaBersihMarketplace / omzetKotor) * 100).toFixed(1)) : 0,
+      paket_batal: paketBatal,
+      nilai_paket_batal: nilaiPaketBatal,
+      laba_bersih_setelah_opex: labaSetelahOpex,
+      net_margin_akhir_pct: omzetKotor > 0 ? Number(((labaSetelahOpex / omzetKotor) * 100).toFixed(1)) : 0,
+    },
+  });
+}
