@@ -45,6 +45,7 @@ export interface NormalizedShopeeOrder {
   shopeeStatus: string;
   isCancelled: boolean;
   isReturnRequested: boolean;
+  targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
   customerName: string;
   customerPhone: string | null;
@@ -100,6 +101,14 @@ export function normalizeShopeeOrderPayload(params: {
 
   const isCancelled = shopeeStatus === 'CANCELLED' || shopeeStatus === 'IN_CANCEL';
   const isReturnRequested = shopeeStatus === 'TO_RETURN';
+  const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled' =
+    isCancelled
+      ? 'cancelled'
+      : shopeeStatus === 'COMPLETED'
+        ? 'delivered'
+        : shopeeStatus === 'SHIPPED' || shopeeStatus === 'TO_CONFIRM_RECEIVE'
+          ? 'shipped'
+          : 'pending_scan';
   const orderDate = toWibDate(rawOrder.create_time);
 
   const recipient = (rawOrder.recipient_address ?? {}) as Record<string, unknown>;
@@ -225,6 +234,7 @@ export function normalizeShopeeOrderPayload(params: {
     shopeeStatus,
     isCancelled,
     isReturnRequested,
+    targetDeliveryStatus,
     orderDate,
     customerName,
     customerPhone,
@@ -554,7 +564,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
         order_no: norm.orderNo,
         channel: 'shopee',
         courier: norm.courier,
-        delivery_status: norm.isCancelled ? 'cancelled' : 'pending_scan',
+        delivery_status: norm.targetDeliveryStatus,
         shipped_at: nowIso,
         scanned_by: 'api_shopee',
         store_name: store.store_name,
@@ -579,8 +589,22 @@ export async function upsertShopeeOrdersIntoOpsHub(
       ) {
         shipPatch.order_note = norm.orderNote;
       }
-      if (norm.isCancelled && existingShip.delivery_status === 'pending_scan') {
+      if (
+        norm.targetDeliveryStatus === 'cancelled' &&
+        existingShip.delivery_status === 'pending_scan'
+      ) {
         shipPatch.delivery_status = 'cancelled';
+      } else if (
+        norm.targetDeliveryStatus === 'delivered' &&
+        (existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped')
+      ) {
+        shipPatch.delivery_status = 'delivered';
+      } else if (
+        norm.targetDeliveryStatus === 'shipped' &&
+        existingShip.delivery_status === 'pending_scan'
+      ) {
+        shipPatch.delivery_status = 'shipped';
       }
       if (Object.keys(shipPatch).length > 0) {
         patchTasks.push({ id: existingShip.id, patch: shipPatch });

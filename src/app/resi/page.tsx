@@ -25,6 +25,7 @@ import {
   VolumeX,
   Trash2,
   ShieldCheck,
+  ShoppingBag,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import {
@@ -45,6 +46,7 @@ import TablePagination from '@/components/TablePagination';
 import PaketHarianRekapPanel from '@/components/sheets/PaketHarianRekapPanel';
 import ReturanValidPanel from '@/components/sheets/ReturanValidPanel';
 import StasiunScannerKantor from '@/components/sheets/StasiunScannerKantor';
+import DaftarPesananSellerCenter from '@/components/orders/DaftarPesananSellerCenter';
 import {
   ArrivalStatus,
   Channel,
@@ -233,7 +235,9 @@ interface ReturnScanLogItem {
 }
 
 export default function ResiPage() {
-  const [tab, setTab] = useState<'scanner' | 'shipments' | 'returns' | 'paket_harian' | 'returan_valid'>('scanner');
+  const [tab, setTab] = useState<
+    'orders' | 'scanner' | 'shipments' | 'returns' | 'paket_harian' | 'returan_valid'
+  >('orders');
   const [shipments, setShipments] = useState<ShipmentRow[]>([]);
   const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [summary, setSummary] = useState<ResiSummary | null>(null);
@@ -1844,12 +1848,26 @@ export default function ResiPage() {
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         <button
           onClick={() => {
+            setTab('orders');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-all ${
+            tab === 'orders'
+              ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/20'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <ShoppingBag className="w-4 h-4" />
+          Daftar Pesanan (Seller Center)
+        </button>
+        <button
+          onClick={() => {
             setTab('scanner');
             setFeedback(null);
           }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-all ${
             tab === 'scanner'
-              ? 'bg-[#141413] text-white shadow-xs'
+              ? 'bg-slate-900 text-white shadow-sm'
               : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
           }`}
         >
@@ -1933,7 +1951,15 @@ export default function ResiPage() {
         </div>
       )}
 
-      {/* TAB 0: STASIUN SCANNER KANTOR 1-LAYAR (KELUAR + RETUR RTS + PENGEMBALIAN PEMBELI) */}
+      {/* TAB 0: DAFTAR PESANAN ALA SELLER CENTER (PERLU DIKIRIM / DIKIRIM / SELESAI / RETUR / BATAL) */}
+      {tab === 'orders' && (
+        <DaftarPesananSellerCenter
+          canWrite={canWriteResi}
+          onOpenScanner={() => setTab('scanner')}
+        />
+      )}
+
+      {/* TAB 1: STASIUN SCANNER KANTOR 1-LAYAR (KELUAR + RETUR RTS + PENGEMBALIAN PEMBELI) */}
       {tab === 'scanner' && (
         <StasiunScannerKantor
           shipments={shipments}

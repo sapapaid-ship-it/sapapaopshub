@@ -1,4 +1,12 @@
+import { timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
+
+function safeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 export function verifyBotApiKey(req: NextRequest): NextResponse | null {
   const expectedSecret = process.env.BOT_API_SECRET;
@@ -14,7 +22,7 @@ export function verifyBotApiKey(req: NextRequest): NextResponse | null {
     );
   }
 
-  if (!providedKey || providedKey !== expectedSecret) {
+  if (!providedKey || !safeStringEqual(providedKey, expectedSecret)) {
     return NextResponse.json(
       {
         ok: false,

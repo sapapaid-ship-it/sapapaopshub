@@ -175,28 +175,28 @@ function getRoleBadgeStyle(role: string, label?: string) {
   if (role === 'owner') {
     return {
       label: label || 'Owner',
-      darkCls: 'bg-white/15 text-white border border-white/15',
-      lightCls: 'bg-neutral-900 text-white',
+      darkCls: 'bg-indigo-500/20 text-indigo-200 border border-indigo-400/30',
+      lightCls: 'bg-indigo-600 text-white shadow-xs',
     };
   }
   if (role === 'admin_gudang') {
     return {
       label: label || 'Admin Gudang',
-      darkCls: 'bg-amber-400/15 text-amber-200 border border-amber-400/20',
+      darkCls: 'bg-amber-400/15 text-amber-200 border border-amber-400/25',
       lightCls: 'bg-amber-50 text-amber-800 border border-amber-200',
     };
   }
   if (role === 'admin_cs') {
     return {
       label: label || 'Admin CS',
-      darkCls: 'bg-emerald-400/15 text-emerald-200 border border-emerald-400/20',
+      darkCls: 'bg-emerald-400/15 text-emerald-200 border border-emerald-400/25',
       lightCls: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
     };
   }
   return {
     label: label || role.replace(/_/g, ' '),
-    darkCls: 'bg-indigo-400/20 text-indigo-200 border border-indigo-400/25',
-    lightCls: 'bg-indigo-50 text-indigo-800 border border-indigo-200',
+    darkCls: 'bg-sky-400/20 text-sky-200 border border-sky-400/25',
+    lightCls: 'bg-sky-50 text-sky-800 border border-sky-200',
   };
 }
 
@@ -268,19 +268,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     .toUpperCase();
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[#FAF9F7] text-[#141413]">
+    <div className="min-h-screen flex flex-col md:flex-row bg-[#F8FAFC] text-slate-900">
       {/* Skip to Main Content — Web Interface Guidelines Accessibility */}
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[#141413] focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-indigo-600 focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
       >
         Langsung ke konten utama
       </a>
 
-      {/* Sidebar Desktop — Tailored Obsidian Atelier Rail */}
+      {/* Sidebar Desktop — Modern Midnight Seller Center Rail */}
       <aside
         aria-label="Navigasi utama"
-        className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#121211] text-white border-r border-white/[0.08] print:hidden"
+        className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#0B1120] bg-[radial-gradient(ellipse_at_top_left,_rgba(79,70,229,0.22),_transparent_55%)] text-white border-r border-slate-800/80 print:hidden"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center gap-3">
           <img
@@ -288,14 +288,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             alt="SAPAPA OPS HUB"
             width={36}
             height={36}
-            className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-white/15"
+            className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-indigo-400/30 shadow-sm"
           />
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-white truncate" translate="no">
               SAPAPA OPS HUB
             </div>
-            <p className="text-[11px] text-neutral-400 truncate">
-              Omnichannel &amp; Seller Ops
+            <p className="text-[11px] text-slate-400 truncate">
+              Omnichannel Seller Center
             </p>
           </div>
         </div>
@@ -306,7 +306,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             if (items.length === 0) return null;
             return (
               <div key={section} className="space-y-1">
-                <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.08em] text-neutral-500">
+                <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.09em] text-slate-500">
                   {section}
                 </p>
                 {items.map((item) => {
@@ -317,25 +317,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                       key={item.href}
                       href={item.href}
                       aria-current={active ? 'page' : undefined}
-                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
+                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 ${
                         active
-                          ? 'bg-[#FAF9F7] text-[#121211] font-semibold'
-                          : 'text-neutral-300 font-medium hover:bg-white/[0.07] hover:text-white'
+                          ? 'bg-indigo-600 text-white font-semibold shadow-sm shadow-indigo-600/30'
+                          : 'text-slate-300 font-medium hover:bg-white/[0.06] hover:text-white'
                       }`}
                     >
                       <Icon
                         aria-hidden="true"
                         className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
                           active
-                            ? 'text-[#121211]'
-                            : 'text-neutral-400 group-hover:text-neutral-200'
+                            ? 'text-white'
+                            : 'text-slate-400 group-hover:text-indigo-300'
                         }`}
                       />
                       <span className="truncate flex-1">{item.label}</span>
                       {active && (
                         <span
                           aria-hidden="true"
-                          className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0"
+                          className="w-1.5 h-1.5 rounded-full bg-indigo-200 shrink-0"
                         />
                       )}
                     </Link>
@@ -348,9 +348,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
         <div className="p-3.5 border-t border-white/[0.08]">
           {user && (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.05] border border-white/[0.06]">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/[0.05] border border-white/[0.08]">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-[#FAF9F7] text-[#121211] text-xs font-bold flex items-center justify-center shrink-0">
+                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white text-xs font-bold flex items-center justify-center shrink-0 shadow-xs">
                   {initials}
                 </div>
                 <div className="min-w-0">
@@ -371,7 +371,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 onClick={handleLogout}
                 title="Keluar dari akun"
                 aria-label="Keluar dari akun"
-                className="p-2 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
               >
                 <LogOut className="w-4 h-4" aria-hidden="true" />
               </button>
@@ -380,21 +380,21 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
-      {/* Header Mobile — Obsidian Atelier */}
-      <header className="md:hidden sticky top-0 z-30 bg-[#121211] text-white px-4 py-3 flex items-center justify-between border-b border-white/10 print:hidden">
+      {/* Header Mobile — Midnight Seller Center */}
+      <header className="md:hidden sticky top-0 z-30 bg-[#0B1120] text-white px-4 py-3 flex items-center justify-between border-b border-slate-800 print:hidden">
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/icon.svg"
             alt="SAPAPA OPS HUB"
             width={32}
             height={32}
-            className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-white/15"
+            className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-indigo-400/30"
           />
           <div className="min-w-0">
             <span className="font-bold text-sm block leading-tight truncate" translate="no">
               SAPAPA OPS HUB
             </span>
-            <span className="text-[11px] text-neutral-400 block leading-tight truncate">
+            <span className="text-[11px] text-slate-400 block leading-tight truncate">
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}
             </span>
           </div>
@@ -404,7 +404,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
             aria-label="Buka pencarian cepat"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-neutral-100 hover:bg-white/20 transition-colors duration-150"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-100 hover:bg-white/20 transition-colors duration-150"
           >
             <Search className="w-3.5 h-3.5" aria-hidden="true" />
             Cari
@@ -414,7 +414,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={handleLogout}
               aria-label="Keluar dari akun"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-neutral-200 hover:bg-white/15 transition-colors duration-150"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-200 hover:bg-white/15 transition-colors duration-150"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               Keluar
@@ -423,11 +423,11 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Content Area + Sticky Warm-White Topbar */}
+      {/* Content Area + Frosted Slate-White Topbar */}
       <div className="flex-1 md:pl-64 flex flex-col min-w-0 print:pl-0">
-        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-[#FAF9F7]/90 backdrop-blur-md border-b border-[#E6E3DC] px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
+        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-white/85 backdrop-blur-md border-b border-slate-200/80 px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
           <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
-            <span className="font-medium text-slate-400 shrink-0" translate="no">
+            <span className="font-semibold text-indigo-600 shrink-0" translate="no">
               Seller Center
             </span>
             <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
@@ -435,7 +435,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               {activeItem?.section || 'Utama'}
             </span>
             <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
-            <span className="font-semibold text-[#141413] truncate">
+            <span className="font-bold text-slate-900 truncate">
               {activeItem?.label || 'Beranda'}
             </span>
           </div>
@@ -444,17 +444,17 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
-              className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 border border-[#E6E3DC] text-xs text-slate-500 hover:text-slate-800 transition-colors duration-150"
+              className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs text-slate-500 hover:text-slate-800 transition-colors duration-150"
               title="Pencarian cepat lintas menu (Ctrl+K)"
             >
               <Search className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
               <span>Cari resi, order, SKU, PO…</span>
-              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-[#F4F2ED] border border-[#E6E3DC] rounded text-slate-600">
+              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-white border border-slate-200 rounded text-slate-600">
                 Ctrl&nbsp;K
               </kbd>
             </button>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/80 text-[11px] font-semibold text-emerald-800">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" aria-hidden="true" />
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-700">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
               Toko Aktif
             </span>
             {todayLabel && (
@@ -501,10 +501,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* Bottom Nav Mobile — Warm Crisp White + Safe Area */}
+      {/* Bottom Nav Mobile — Crisp White + Indigo Active Indicator */}
       <nav
         aria-label="Navigasi bawah mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E6E3DC] flex overflow-x-auto pb-safe print:hidden"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 flex overflow-x-auto pb-safe print:hidden"
       >
         {visibleNav.map((item) => {
           const Icon = item.icon;
@@ -516,7 +516,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               aria-current={active ? 'page' : undefined}
               className={`flex-1 min-w-[66px] min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
                 active
-                  ? 'text-[#141413] font-bold border-t-2 border-[#141413]'
+                  ? 'text-indigo-600 font-bold border-t-2 border-indigo-600'
                   : 'text-slate-400 font-medium hover:text-slate-700'
               }`}
             >

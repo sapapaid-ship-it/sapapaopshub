@@ -152,6 +152,7 @@ export async function ensureFreshTikTokStore(
 interface PreparedTikTokOrder {
   orderNo: string;
   isCancelled: boolean;
+  targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
   customerName: string;
   customerPhone: string | null;
@@ -229,6 +230,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
 
     const isCancelled = ttStatus === 'CANCELLED';
+    const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled' =
+      isCancelled
+        ? 'cancelled'
+        : ttStatus === 'COMPLETED' || ttStatus === 'DELIVERED'
+          ? 'delivered'
+          : ttStatus === 'IN_TRANSIT'
+            ? 'shipped'
+            : 'pending_scan';
     const orderDate = toWibDate(raw.create_time);
     const recipient = (raw.recipient_address ?? {}) as Record<string, unknown>;
     const customerName = String(
@@ -335,6 +344,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     preparedByOrderNo.set(orderNo, {
       orderNo,
       isCancelled,
+      targetDeliveryStatus,
       orderDate,
       customerName,
       customerPhone,
@@ -502,7 +512,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         order_no: p.orderNo,
         channel: 'tiktok',
         courier: p.courier,
-        delivery_status: p.isCancelled ? 'cancelled' : 'pending_scan',
+        delivery_status: p.targetDeliveryStatus,
         shipped_at: nowIso,
         scanned_by: 'api_tiktok',
         store_name: store.store_name,
@@ -521,8 +531,23 @@ export async function upsertTikTokOrdersIntoOpsHub(
       if (store.store_name && existingShip.store_name !== store.store_name) {
         shipPatch.store_name = store.store_name;
       }
-      if (p.isCancelled && existingShip.delivery_status === 'pending_scan') {
+      // Promosikan status pengiriman dari marketplace tanpa pernah menimpa `delivered` atau `returned`
+      if (
+        p.targetDeliveryStatus === 'cancelled' &&
+        existingShip.delivery_status === 'pending_scan'
+      ) {
         shipPatch.delivery_status = 'cancelled';
+      } else if (
+        p.targetDeliveryStatus === 'delivered' &&
+        (existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped')
+      ) {
+        shipPatch.delivery_status = 'delivered';
+      } else if (
+        p.targetDeliveryStatus === 'shipped' &&
+        existingShip.delivery_status === 'pending_scan'
+      ) {
+        shipPatch.delivery_status = 'shipped';
       }
       if (Object.keys(shipPatch).length > 0) {
         patchTasks.push({ id: existingShip.id, patch: shipPatch });

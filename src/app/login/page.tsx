@@ -54,17 +54,17 @@ export default function LoginPage() {
   }
 
   return (
-    <main className="min-h-screen bg-[#FAF9F7] flex items-center justify-center p-4 sm:p-6">
-      <div className="w-full max-w-md bg-white rounded-2xl p-7 sm:p-8 border border-[#E6E3DC] space-y-6">
+    <main className="min-h-screen bg-gradient-to-br from-slate-50 via-indigo-50/40 to-slate-100 flex items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-md bg-white rounded-3xl p-7 sm:p-8 border border-slate-200/90 shadow-xl shadow-slate-900/5 space-y-6">
         <div className="text-center space-y-2.5">
           <img
             src="/icon.svg"
             alt="SAPAPA OPS HUB"
             width={56}
             height={56}
-            className="w-14 h-14 rounded-2xl mx-auto shadow-xs"
+            className="w-14 h-14 rounded-2xl mx-auto shadow-md shadow-indigo-600/15 ring-1 ring-slate-200"
           />
-          <h1 className="text-2xl font-bold tracking-tight text-[#141413]" translate="no">
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900" translate="no">
             SAPAPA OPS HUB
           </h1>
           <p className="text-sm text-slate-500">
@@ -106,7 +106,7 @@ export default function LoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="Masukkan username (mis. owner)…"
-                className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-[#E6E3DC] bg-[#FAF9F7]/40 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] transition-colors duration-150"
+                className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50/60 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 transition-colors duration-150"
               />
             </div>
           </div>
@@ -133,7 +133,7 @@ export default function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Masukkan password…"
-                className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-[#E6E3DC] bg-[#FAF9F7]/40 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#141413] transition-colors duration-150"
+                className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 bg-slate-50/60 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 transition-colors duration-150"
               />
               <button
                 type="button"
@@ -153,7 +153,7 @@ export default function LoginPage() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-2.5 rounded-xl text-sm font-semibold bg-[#141413] text-white hover:bg-[#292826] disabled:opacity-60 inline-flex items-center justify-center gap-2 transition-colors duration-150"
+            className="w-full py-2.5 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm shadow-indigo-600/20 disabled:opacity-60 inline-flex items-center justify-center gap-2 transition-all duration-150"
           >
             {loading && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
             <span>{loading ? 'Memproses…' : 'Masuk ke Seller Center'}</span>
