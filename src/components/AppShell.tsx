@@ -15,7 +15,6 @@ import {
   LogOut,
   Landmark,
   Camera,
-  Store,
   ChevronRight,
   Scale,
   Factory,
@@ -284,15 +283,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#121211] text-white border-r border-white/[0.08] print:hidden"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-[#FAF9F7] text-[#121211] flex items-center justify-center shrink-0 ring-1 ring-white/20">
-            <Store className="w-[18px] h-[18px]" aria-hidden="true" />
-          </div>
+          <img
+            src="/icon.svg"
+            alt="SAPAPA OPS HUB"
+            width={36}
+            height={36}
+            className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-white/15"
+          />
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-white truncate" translate="no">
-              SAPAPA Seller Center
+              SAPAPA OPS HUB
             </div>
             <p className="text-[11px] text-neutral-400 truncate">
-              Fashion Multi-Channel Ops
+              Omnichannel &amp; Seller Ops
             </p>
           </div>
         </div>
@@ -380,12 +383,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       {/* Header Mobile — Obsidian Atelier */}
       <header className="md:hidden sticky top-0 z-30 bg-[#121211] text-white px-4 py-3 flex items-center justify-between border-b border-white/10 print:hidden">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-[#FAF9F7] text-[#121211] flex items-center justify-center shrink-0">
-            <Store className="w-4 h-4" aria-hidden="true" />
-          </div>
+          <img
+            src="/icon.svg"
+            alt="SAPAPA OPS HUB"
+            width={32}
+            height={32}
+            className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-white/15"
+          />
           <div className="min-w-0">
             <span className="font-bold text-sm block leading-tight truncate" translate="no">
-              SAPAPA Seller Center
+              SAPAPA OPS HUB
             </span>
             <span className="text-[11px] text-neutral-400 block leading-tight truncate">
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}

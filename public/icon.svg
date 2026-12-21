@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#111214"/>
-  <rect x="36" y="36" width="440" height="440" rx="88" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="8"/>
-  <text x="256" y="292" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="220" font-weight="900" fill="#ffffff" letter-spacing="-8">S</text>
-  <text x="256" y="392" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="52" font-weight="700" fill="#a3a3a3" letter-spacing="14">SAPAPA</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" fill="none">
+  <rect x="8" y="8" width="224" height="224" rx="52" fill="#141413"/>
+  <path d="M120 26L200 72V168L120 214L40 168V72L120 26Z" stroke="#FFFFFF" stroke-width="11" stroke-linejoin="round"/>
+  <path d="M154 88C154 76 142 68 120 68C98 68 86 76 86 90C86 105 99 111 122 117C145 123 158 130 158 148C158 164 143 174 120 174C96 174 84 164 84 150" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+  <circle cx="120" cy="26" r="10" fill="#10B981"/>
+  <circle cx="200" cy="168" r="10" fill="#10B981"/>
+  <circle cx="40" cy="168" r="10" fill="#10B981"/>
 </svg>

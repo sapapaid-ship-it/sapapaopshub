@@ -25,19 +25,20 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: 'SAPAPA Seller Center — Operasional Toko Fashion',
+  title: 'SAPAPA OPS HUB — Omnichannel & Operasional Toko Fashion',
   description:
-    'Seller Center operasional toko fashion multi-channel (Shopee, TikTok Shop, Lazada, Reseller) tanpa API key marketplace.',
+    'Pusat operasional omnichannel SAPAPA.ID (Shopee, TikTok Shop, Lazada, Reseller), gudang WMS, resi, stok & keuangan.',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
-    title: 'SAPAPA Ops',
+    title: 'SAPAPA Ops Hub',
   },
   icons: {
     icon: [
       { url: '/icon.svg', type: 'image/svg+xml' },
       { url: '/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/icon-512.png', sizes: '512x512', type: 'image/png' },
     ],
     apple: [{ url: '/icon-192.png', sizes: '192x192', type: 'image/png' }],
   },

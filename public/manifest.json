@@ -1,13 +1,13 @@
 {
-  "name": "SAPAPA Seller Center — Operasional Toko",
-  "short_name": "SAPAPA Ops",
-  "description": "Seller Center operasional toko fashion multi-channel SAPAPA (Shopee, TikTok Shop, Lazada, Reseller).",
+  "name": "SAPAPA OPS HUB — Omnichannel & Seller Ops",
+  "short_name": "SAPAPA Ops Hub",
+  "description": "Pusat operasional omnichannel toko fashion SAPAPA.ID (Shopee, TikTok Shop, Lazada, Reseller).",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#f6f6f7",
-  "theme_color": "#111214",
+  "background_color": "#FAF9F7",
+  "theme_color": "#121211",
   "lang": "id",
   "icons": [
     {

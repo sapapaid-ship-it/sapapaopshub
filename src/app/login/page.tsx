@@ -3,7 +3,6 @@
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Store,
   Lock,
   User,
   AlertCircle,
@@ -58,14 +57,18 @@ export default function LoginPage() {
     <main className="min-h-screen bg-[#FAF9F7] flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-md bg-white rounded-2xl p-7 sm:p-8 border border-[#E6E3DC] space-y-6">
         <div className="text-center space-y-2.5">
-          <div className="w-12 h-12 rounded-2xl bg-[#121211] text-[#FAF9F7] flex items-center justify-center mx-auto">
-            <Store className="w-6 h-6" aria-hidden="true" />
-          </div>
+          <img
+            src="/icon.svg"
+            alt="SAPAPA OPS HUB"
+            width={56}
+            height={56}
+            className="w-14 h-14 rounded-2xl mx-auto shadow-xs"
+          />
           <h1 className="text-2xl font-bold tracking-tight text-[#141413]" translate="no">
-            SAPAPA Seller Center
+            SAPAPA OPS HUB
           </h1>
           <p className="text-sm text-slate-500">
-            Masuk untuk mengelola operasional toko fashion multi-channel
+            Masuk untuk mengelola operasional omnichannel &amp; gudang SAPAPA.ID
           </p>
         </div>
 
