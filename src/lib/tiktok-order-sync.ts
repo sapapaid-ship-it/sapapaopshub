@@ -4,6 +4,8 @@ import { getTodayDateWIB } from './format';
 import {
   fetchTikTokAuthorizedShops,
   fetchTikTokOrdersPage,
+  fetchTikTokProductDetail,
+  fetchTikTokProductsPage,
   MarketplaceStoreRecord,
   parseTikTokExpireIso,
   refreshTikTokAccessToken,
@@ -605,4 +607,282 @@ export async function syncTikTokOrdersForStore(
   }
 
   return upsertTikTokOrdersIntoOpsHub(supabase, ready.store, allOrders);
+}
+
+export interface TikTokStockPullSummary {
+  ok: boolean;
+  products_fetched: number;
+  skus_fetched: number;
+  variants_matched: number;
+  variants_updated: number;
+  mappings_linked: number;
+  unmatched_skus: number;
+  total_stock_synced: number;
+  error?: string;
+}
+
+function extractTikTokSkuColorSize(salesAttrs: unknown): string {
+  if (!Array.isArray(salesAttrs) || salesAttrs.length === 0) return '';
+  let colorVal = '';
+  let sizeVal = '';
+  const leftovers: string[] = [];
+
+  for (const attr of salesAttrs as Array<Record<string, unknown>>) {
+    const name = String(attr.name || '').toLowerCase();
+    const val = String(attr.value_name || '').trim();
+    if (!val) continue;
+    if (/warna|color|colour|motif/.test(name) && !colorVal) {
+      colorVal = val;
+    } else if (/ukuran|size/.test(name) && !sizeVal) {
+      sizeVal = val;
+    } else {
+      leftovers.push(val);
+    }
+  }
+  if (!colorVal && leftovers.length > 0) colorVal = leftovers.shift() || '';
+  if (!sizeVal && leftovers.length > 0) sizeVal = leftovers.shift() || '';
+  return [colorVal, sizeVal].filter(Boolean).join(', ');
+}
+
+/**
+ * Tarik jumlah stok live seluruh produk aktif TikTok Shop (`ACTIVATE`) lalu sinkronkan ke
+ * `product_variants.stock_qty` di Master Katalog SAPAPA OPS HUB + isi `marketplace_item_id` & `marketplace_model_id`
+ * pada `sku_mappings` agar siap untuk Push Stok 2 arah.
+ */
+export async function syncTikTokStockToOpsHub(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord
+): Promise<TikTokStockPullSummary> {
+  const ready = await ensureFreshTikTokStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      products_fetched: 0,
+      skus_fetched: 0,
+      variants_matched: 0,
+      variants_updated: 0,
+      mappings_linked: 0,
+      unmatched_skus: 0,
+      total_stock_synced: 0,
+      error: ready.error,
+    };
+  }
+
+  // 1. Kumpulkan semua ID produk aktif di TikTok Shop
+  const productIds: string[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const res = await fetchTikTokProductsPage({
+      store: ready.store,
+      status: 'ACTIVATE',
+      pageSize: 100,
+      pageToken,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        products_fetched: productIds.length,
+        skus_fetched: 0,
+        variants_matched: 0,
+        variants_updated: 0,
+        mappings_linked: 0,
+        unmatched_skus: 0,
+        total_stock_synced: 0,
+        error: res.error,
+      };
+    }
+    for (const p of res.products) {
+      const pid = String(p.id || '').trim();
+      if (pid) productIds.push(pid);
+    }
+    if (!res.nextPageToken || res.products.length === 0) break;
+    pageToken = res.nextPageToken;
+  }
+
+  if (productIds.length === 0) {
+    return {
+      ok: true,
+      products_fetched: 0,
+      skus_fetched: 0,
+      variants_matched: 0,
+      variants_updated: 0,
+      mappings_linked: 0,
+      unmatched_skus: 0,
+      total_stock_synced: 0,
+    };
+  }
+
+  // 2. Muat Master Katalog & SKU Mapping sekali saja sambil menarik detail produk TikTok paralel (batch 12)
+  const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+    fetchAllRows<MasterVariantForResolver & { stock_qty?: number }>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, stock_qty, hpp, harga_jual_tiktok, harga_fix, products(name)')
+        .range(from, to)
+    ),
+    supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+  ]);
+
+  const currentStockById = new Map<string, number>();
+  for (const v of variantRows) {
+    currentStockById.set(v.id, Number(v.stock_qty || 0));
+  }
+
+  const mapByMasterSku = new Map<string, SkuMappingRecord>();
+  for (const m of (mapRows ?? []) as SkuMappingRecord[]) {
+    if (!m.store_id || m.store_id === ready.store.id) {
+      mapByMasterSku.set(m.marketplace_sku.trim().toUpperCase(), m);
+    }
+  }
+
+  const skuIndex = buildOmnichannelSkuIndex(
+    variantRows,
+    (mapRows ?? []) as SkuMappingRecord[],
+    ready.store.id
+  );
+
+  const detailedProducts: Array<Record<string, unknown>> = [];
+  const CONCURRENCY = 12;
+  for (let i = 0; i < productIds.length; i += CONCURRENCY) {
+    const batch = productIds.slice(i, i + CONCURRENCY);
+    const settled = await Promise.all(
+      batch.map(async (pid) => {
+        try {
+          const det = await fetchTikTokProductDetail({ store: ready.store, productId: pid });
+          return det.ok && det.product ? det.product : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of settled) {
+      if (item) detailedProducts.push(item);
+    }
+  }
+
+  // 3. Petakan setiap SKU TikTok (seller_sku + Warna + Ukuran + Judul) -> varian Master Katalog
+  let skusFetched = 0;
+  let unmatchedSkus = 0;
+  const resolvedStockByVariantId = new Map<
+    string,
+    {
+      variantId: string;
+      masterSku: string;
+      qty: number;
+      tiktokProductId: string;
+      tiktokSkuId: string;
+    }
+  >();
+
+  for (const prod of detailedProducts) {
+    const productId = String(prod.id || '').trim();
+    const title = String(prod.title || '').trim();
+    const skus = Array.isArray(prod.skus) ? (prod.skus as Array<Record<string, unknown>>) : [];
+
+    for (const sku of skus) {
+      skusFetched += 1;
+      const tiktokSkuId = String(sku.id || '').trim();
+      const sellerSku = String(sku.seller_sku || '').trim();
+      const skuName = extractTikTokSkuColorSize(sku.sales_attributes);
+
+      const invList = Array.isArray(sku.inventory)
+        ? (sku.inventory as Array<Record<string, unknown>>)
+        : [];
+      const qty = invList.reduce(
+        (sum, inv) => sum + Math.max(0, Math.floor(Number(inv.quantity || 0))),
+        0
+      );
+
+      const [resolved] = resolveMarketplaceLineItem({
+        sellerSku: sellerSku || title,
+        skuName,
+        productTitle: title,
+        channel: 'tiktok',
+        index: skuIndex,
+      });
+
+      if (!resolved || !resolved.variant_id) {
+        unmatchedSkus += 1;
+        continue;
+      }
+
+      const prev = resolvedStockByVariantId.get(resolved.variant_id);
+      // Bila ada 2 listing TikTok mengarah ke varian yang sama, pakai stok aktif lebih tinggi agar tidak menimpa jadi 0
+      if (!prev || qty > prev.qty) {
+        resolvedStockByVariantId.set(resolved.variant_id, {
+          variantId: resolved.variant_id,
+          masterSku: resolved.sku.toUpperCase(),
+          qty,
+          tiktokProductId: productId,
+          tiktokSkuId,
+        });
+      }
+    }
+  }
+
+  // 4. Batch update `product_variants.stock_qty` & tautkan `marketplace_item_id` / `marketplace_model_id` di `sku_mappings`
+  const stockUpdates: Array<{ variantId: string; qty: number }> = [];
+  const mappingUpdates: Array<{
+    id: string;
+    marketplace_item_id: string;
+    marketplace_model_id: string;
+    last_pushed_stock: number;
+  }> = [];
+  let totalStockSynced = 0;
+
+  for (const entry of resolvedStockByVariantId.values()) {
+    totalStockSynced += entry.qty;
+    const prevQty = currentStockById.get(entry.variantId);
+    if (prevQty !== entry.qty) {
+      stockUpdates.push({ variantId: entry.variantId, qty: entry.qty });
+    }
+    const existingMap = mapByMasterSku.get(entry.masterSku);
+    if (existingMap && entry.tiktokProductId && entry.tiktokSkuId) {
+      mappingUpdates.push({
+        id: existingMap.id,
+        marketplace_item_id: entry.tiktokProductId,
+        marketplace_model_id: entry.tiktokSkuId,
+        last_pushed_stock: entry.qty,
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  for (let i = 0; i < stockUpdates.length; i += 25) {
+    const batch = stockUpdates.slice(i, i + 25);
+    await Promise.all(
+      batch.map((u) =>
+        supabase.from('product_variants').update({ stock_qty: u.qty }).eq('id', u.variantId)
+      )
+    );
+  }
+
+  for (let i = 0; i < mappingUpdates.length; i += 25) {
+    const batch = mappingUpdates.slice(i, i + 25);
+    await Promise.all(
+      batch.map((m) =>
+        supabase
+          .from('sku_mappings')
+          .update({
+            marketplace_item_id: m.marketplace_item_id,
+            marketplace_model_id: m.marketplace_model_id,
+            last_pushed_stock: m.last_pushed_stock,
+            last_pushed_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', m.id)
+      )
+    );
+  }
+
+  return {
+    ok: true,
+    products_fetched: detailedProducts.length,
+    skus_fetched: skusFetched,
+    variants_matched: resolvedStockByVariantId.size,
+    variants_updated: stockUpdates.length,
+    mappings_linked: mappingUpdates.length,
+    unmatched_skus: unmatchedSkus,
+    total_stock_synced: totalStockSynced,
+  };
 }

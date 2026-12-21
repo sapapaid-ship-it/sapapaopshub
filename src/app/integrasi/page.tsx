@@ -351,7 +351,10 @@ export default function IntegrasiPage() {
     }
   }
 
-  async function handleTriggerSync(action: 'push_stock' | 'sync_orders', storeId?: string) {
+  async function handleTriggerSync(
+    action: 'push_stock' | 'sync_orders' | 'pull_stock',
+    storeId?: string
+  ) {
     setSyncing(true);
     setFeedback(null);
     try {
@@ -1068,6 +1071,17 @@ export default function IntegrasiPage() {
                         <Activity className="w-3 h-3" />
                         Tarik Order
                       </button>
+                      {st.channel === 'tiktok' && (
+                        <button
+                          type="button"
+                          disabled={syncing}
+                          onClick={() => handleTriggerSync('pull_stock', st.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50 text-[11px] font-semibold text-sky-800 hover:bg-sky-100"
+                        >
+                          <Package className="w-3 h-3" />
+                          Tarik Stok TikTok
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={syncing}

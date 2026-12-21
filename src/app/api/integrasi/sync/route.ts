@@ -15,6 +15,7 @@ import {
 import {
   ensureFreshTikTokStore,
   syncTikTokOrdersForStore,
+  syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
 import {
   ensureFreshShopeeStore,
@@ -68,10 +69,15 @@ export async function POST(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
-    action?: 'push_stock' | 'sync_orders';
+    action?: 'push_stock' | 'sync_orders' | 'pull_stock';
     store_id?: string;
   };
-  const action = body.action === 'sync_orders' ? 'sync_orders' : 'push_stock';
+  const action: 'push_stock' | 'sync_orders' | 'pull_stock' =
+    body.action === 'sync_orders'
+      ? 'sync_orders'
+      : body.action === 'pull_stock'
+        ? 'pull_stock'
+        : 'push_stock';
   const targetStoreId = body.store_id ? String(body.store_id).trim() : null;
 
   let storeQuery = supabase.from('marketplace_stores').select('*');
@@ -226,6 +232,69 @@ export async function POST(req: NextRequest) {
       module: 'integrasi',
       action: 'sync_orders',
       summary: `Menjalankan sync order omnichannel untuk ${stores.length} toko`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      action,
+      summary,
+      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | '),
+    });
+  }
+
+  if (action === 'pull_stock') {
+    const summary: Array<{ store: string; status: string; note: string }> = [];
+    for (const store of stores) {
+      const hasLiveCreds =
+        store.mode !== 'manual' &&
+        store.status === 'connected' &&
+        Boolean(store.access_token);
+
+      if (hasLiveCreds && store.channel === 'tiktok') {
+        const pullRes = await syncTikTokStockToOpsHub(supabase, store);
+        const status = pullRes.ok ? 'success' : 'failed';
+        const note = pullRes.ok
+          ? `Tarik stok TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok diperbarui, ${pullRes.mappings_linked} SKU ID ditautkan, total ${pullRes.total_stock_synced.toLocaleString('id-ID')} pcs).`
+          : `Tarik stok TikTok gagal: ${pullRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'stock_push',
+          direction: 'inbound',
+          status,
+          items_processed: pullRes.variants_updated,
+          items_failed: pullRes.ok ? 0 : 1,
+          message: note,
+          payload: pullRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
+      summary.push({
+        store: store.store_name,
+        status: 'queued',
+        note: `Tarik stok live saat ini aktif untuk TikTok Shop OAuth Live.`,
+      });
+    }
+
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'pull_stock',
+      summary: `Menarik stok live marketplace ke Master Katalog untuk ${stores.length} toko`,
     });
 
     return NextResponse.json({

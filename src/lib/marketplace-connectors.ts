@@ -981,6 +981,132 @@ export async function fetchTikTokOrderDetail(params: {
   return { ok: true, orders: payload.data?.orders ?? [] };
 }
 
+/**
+ * POST /product/202309/products/search — tarik daftar produk aktif TikTok Shop (ID, judul, daftar SKU & stok).
+ */
+export async function fetchTikTokProductsPage(params: {
+  store: MarketplaceStoreRecord;
+  status?: 'ACTIVATE' | 'SELLER_DEACTIVATED' | 'ALL';
+  pageSize?: number;
+  pageToken?: string;
+}): Promise<{
+  ok: boolean;
+  products: Array<Record<string, unknown>>;
+  nextPageToken?: string;
+  totalCount: number;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      products: [],
+      totalCount: 0,
+      error: 'Kredensial / shop_cipher TikTok belum lengkap.',
+    };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/product/202309/products/search';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const bodyObj: Record<string, unknown> = {};
+  if (params.status && params.status !== 'ALL') {
+    bodyObj.status = params.status;
+  }
+  const rawBody = JSON.stringify(bodyObj);
+
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(100, Math.max(10, params.pageSize || 100))),
+    shop_cipher: store.shop_id,
+    timestamp,
+  };
+  if (params.pageToken) {
+    queryParams.page_token = params.pageToken;
+  }
+
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+    rawBody,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+    body: rawBody,
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      products?: Array<Record<string, unknown>>;
+      next_page_token?: string;
+      total_count?: number;
+    };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      products: [],
+      totalCount: 0,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    products: payload.data?.products ?? [],
+    nextPageToken: payload.data?.next_page_token || undefined,
+    totalCount: Number(payload.data?.total_count || 0),
+  };
+}
+
+/**
+ * GET /product/202309/products/{product_id} — tarik detail lengkap SKU (sales_attributes Warna/Ukuran + inventory).
+ */
+export async function fetchTikTokProductDetail(params: {
+  store: MarketplaceStoreRecord;
+  productId: string;
+}): Promise<{ ok: boolean; product?: Record<string, unknown>; error?: string }> {
+  const { store, productId } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/product/202309/products/${encodeURIComponent(productId)}`;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    shop_cipher: store.shop_id,
+    timestamp,
+  };
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'GET',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: Record<string, unknown>;
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0) || !payload.data) {
+    return { ok: false, error: String(payload.message || `HTTP ${res.status}`) };
+  }
+  return { ok: true, product: payload.data };
+}
+
 export async function pushTikTokStockUpdate(params: {
   store: MarketplaceStoreRecord;
   productId: string;
