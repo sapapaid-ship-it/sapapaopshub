@@ -42,7 +42,7 @@ export async function GET(req: NextRequest) {
     let q = supabase
       .from('shipments')
       .select(
-        'id, tracking_no, order_no, channel, courier, store_name, customer_name, item_summary, shipped_at, scanned_by, delivery_status'
+        'id, tracking_no, order_no, channel, courier, store_name, item_summary, shipped_at, scanned_by, delivery_status'
       )
       .in('delivery_status', ['shipped', 'delivered'])
       .gte('shipped_at', startIso)
@@ -58,6 +58,26 @@ export async function GET(req: NextRequest) {
 
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  }
+
+  // Hydrate customer_name dari tabel orders secara aman (kolom customer_name ada di orders, bukan shipments)
+  const orderNos = Array.from(
+    new Set(rows.map((r) => String(r.order_no || '').trim()).filter(Boolean))
+  );
+  const custByOrderNo = new Map<string, string>();
+  for (let i = 0; i < orderNos.length; i += 200) {
+    const { data: ordRows } = await supabase
+      .from('orders')
+      .select('order_no, customer_name')
+      .in('order_no', orderNos.slice(i, i + 200));
+    for (const o of (ordRows ?? []) as Array<{ order_no?: string; customer_name?: string | null }>) {
+      if (o.order_no && o.customer_name) custByOrderNo.set(o.order_no, o.customer_name);
+    }
+  }
+  for (const r of rows) {
+    if (r.order_no) {
+      r.customer_name = custByOrderNo.get(r.order_no) || null;
+    }
   }
 
   const byCourier = new Map<

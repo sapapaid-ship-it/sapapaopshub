@@ -280,16 +280,20 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   let fixedProcessFee = 1250;
 
   if (ch === 'tiktok') {
-    // Rasio aktual terkalibrasi dari TikTok Shop Settlement SAPAPA Indonesia:
-    // Komisi Platform 5.0% + Komisi Dinamis 8.0% + Program Cashback/Voucher Xtra 4.0% + Ongkir Xtra 4.8% + Proses Rp 1.250
-    platformCommission = Math.round(revenue * 0.05);
-    dynamicCommission = Math.round(revenue * 0.08);
-    programCashbackFee = Math.round(revenue * 0.04);
-    shippingProgramFee = Math.round(revenue * 0.048);
-    fixedProcessFee = 1250;
+    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program + Rp 1.250)
+    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 5.0);
+    const extraPct = Number(params.feeSetting?.extra_program_fee_pct ?? 13.5);
+    fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
+    platformCommission = Math.round((revenue * adminPct) / 100);
+    // Pecah Program XTRA secara proporsional sesuai struktur aktual TikTok Indonesia:
+    // Dinamis (~59.3%), Voucher/Cashback (~29.6%), Gratis Ongkir Xtra (~11.1%)
+    const totalExtraRp = Math.round((revenue * extraPct) / 100);
+    dynamicCommission = Math.round(totalExtraRp * 0.5926);
+    programCashbackFee = Math.round(totalExtraRp * 0.2963);
+    shippingProgramFee = Math.max(0, totalExtraRp - dynamicCommission - programCashbackFee);
   } else {
-    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 8);
-    const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? 6);
+    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? (ch === 'shopee' ? 8.0 : 7.0));
+    const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? (ch === 'shopee' ? 8.5 : 6.0));
     fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
     platformCommission = Math.round((revenue * adminPct) / 100);
     programCashbackFee = Math.round((revenue * programPct) / 100);

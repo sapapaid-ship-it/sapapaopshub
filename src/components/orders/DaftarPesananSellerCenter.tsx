@@ -23,11 +23,16 @@ import {
   Percent,
   Megaphone,
   BadgeCheck,
+  AlertTriangle,
+  ShieldAlert,
+  UserCheck,
+  Navigation,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { getCourierTrackingUrl } from '@/lib/courier-detector';
 import { escapeHtml } from '@/lib/number-parser';
 import type { OrderFeeBreakdown } from '@/lib/marketplace-fees';
+import type { BuyerRiskAssessment } from '@/lib/buyer-risk';
 import TablePagination from '@/components/TablePagination';
 
 type StageKey =
@@ -66,6 +71,13 @@ interface SellerOrderCard {
   net_amount: number;
   total_hpp: number;
   est_profit: number;
+  ads_cost: number;
+  ads_source: 'actual' | 'allocated' | 'none';
+  ads_pct: number;
+  net_profit_after_ads: number;
+  margin_after_ads_pct: number;
+  days_in_transit: number;
+  buyer_risk: BuyerRiskAssessment;
   fee_breakdown: OrderFeeBreakdown;
   notes: string | null;
   total_qty: number;
@@ -81,10 +93,37 @@ interface SellerOrderCard {
   } | null;
   return_info: {
     id: string;
+    return_no: string;
     reason: string | null;
     return_status: string | null;
+    return_kind: string | null;
+    marketplace_status: string | null;
+    return_tracking_no: string | null;
     arrival_status: string | null;
+    office_scanned: boolean;
+    refund_amount: number;
   } | null;
+}
+
+interface PendingPhysicalReturnRow {
+  id: string;
+  return_no: string;
+  order_no: string;
+  channel: string;
+  sku: string;
+  qty: number;
+  item_summary: string;
+  buyer_username: string;
+  original_tracking_no: string | null;
+  return_tracking_no: string | null;
+  courier: string;
+  reason: string;
+  return_kind: string;
+  marketplace_status: string;
+  arrival_status: string;
+  office_scanned: boolean;
+  refund_amount: number;
+  created_at: string;
 }
 
 interface SellerCenterResponse {
@@ -102,8 +141,48 @@ interface SellerCenterResponse {
     roas: number;
     est_profit: number;
     net_profit_after_ads: number;
+    margin_after_ads_pct: number;
     total_orders: number;
   };
+  in_transit_summary?: {
+    perlu_dikirim: {
+      count: number;
+      total_pcs: number;
+      omzet: number;
+      est_net_cair: number;
+      est_profit_after_ads: number;
+      cod_count: number;
+      cod_omzet: number;
+      non_cod_count: number;
+      non_cod_omzet: number;
+    };
+    dikirim: {
+      count: number;
+      total_pcs: number;
+      omzet: number;
+      est_net_cair: number;
+      est_profit_after_ads: number;
+      cod_count: number;
+      cod_omzet: number;
+      non_cod_count: number;
+      non_cod_omzet: number;
+      age_0_2d: number;
+      age_3_5d: number;
+      age_over_5d: number;
+      by_courier: Array<{ courier: string; count: number; omzet: number; pcs: number }>;
+    };
+    total_berlangsung_omzet: number;
+    total_berlangsung_cair: number;
+  };
+  return_validation_summary?: {
+    total_returns: number;
+    need_physical_scan: number;
+    scanned_need_restock: number;
+    validated_restock: number;
+    rts_cancelled_count: number;
+    total_refund_at_risk: number;
+  };
+  pending_physical_returns?: PendingPhysicalReturnRow[];
   couriers: string[];
   stores: string[];
   total: number;
@@ -204,9 +283,11 @@ const FEE_CAT_PILL: Record<string, string> = {
 export default function DaftarPesananSellerCenter({
   canWrite,
   onOpenScanner,
+  onOpenReturns,
 }: {
   canWrite: boolean;
   onOpenScanner?: () => void;
+  onOpenReturns?: () => void;
 }) {
   const [stage, setStage] = useState<StageKey>('semua');
   const [channel, setChannel] = useState<string>('all');
@@ -220,7 +301,7 @@ export default function DaftarPesananSellerCenter({
 
   const [data, setData] = useState<SellerCenterResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [syncingAction, setSyncingAction] = useState<'orders' | 'finance' | null>(null);
+  const [syncingAction, setSyncingAction] = useState<'orders' | 'finance' | 'returns' | null>(null);
   const [updatingOrder, setUpdatingOrder] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -271,15 +352,20 @@ export default function DaftarPesananSellerCenter({
     }
   }
 
-  async function handleSyncApi(kind: 'orders' | 'finance') {
+  async function handleSyncApi(kind: 'orders' | 'finance' | 'returns') {
     setSyncingAction(kind);
     setToast(null);
     try {
+      const actionMap = {
+        orders: 'sync_orders',
+        finance: 'sync_finance',
+        returns: 'sync_returns',
+      } as const;
       const res = await fetch('/api/integrasi/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: kind === 'orders' ? 'sync_orders' : 'sync_finance',
+          action: actionMap[kind],
         }),
       });
       const json = await res.json();
@@ -468,13 +554,16 @@ export default function DaftarPesananSellerCenter({
       Biaya_Program_Rp: o.fee_breakdown.program_cashback_fee,
       Program_Ongkir_Rp: o.fee_breakdown.shipping_program_fee,
       Biaya_Proses_Rp: o.fee_breakdown.fixed_process_fee,
-      Biaya_Ads_GMVMax_Rp: o.fee_breakdown.gmv_max_ads_fee,
+      Biaya_Ads_PerPesanan_Rp: o.ads_cost,
+      Sumber_Ads: o.ads_source,
       Komisi_Affiliate_Rp: o.fee_breakdown.affiliate_commission,
       Total_Potongan_Rp: o.admin_fee,
       Potongan_Persen: o.admin_fee_pct,
       Dana_Cair_Rp: o.net_amount,
       HPP_Rp: o.total_hpp,
-      Laba_Bersih_Rp: o.est_profit,
+      Laba_Setelah_Ads_Rp: o.net_profit_after_ads,
+      Margin_Setelah_Ads_Persen: o.margin_after_ads_pct,
+      Risiko_Pembeli: o.buyer_risk?.label || 'Normal',
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
@@ -525,6 +614,7 @@ export default function DaftarPesananSellerCenter({
     roas: 0,
     est_profit: 0,
     net_profit_after_ads: 0,
+    margin_after_ads_pct: 0,
     total_orders: 0,
   };
   const selectedOrdersOnPage = (data?.orders ?? []).filter((o) =>
@@ -609,10 +699,213 @@ export default function DaftarPesananSellerCenter({
             {formatRupiah(summary.net_profit_after_ads)}
           </p>
           <p className="mt-0.5 text-[11px] text-indigo-100 font-medium">
-            Dana Cair − HPP − Ads
+            Margin Riil: {summary.margin_after_ads_pct ?? 0}% (Cair − HPP − Ads)
           </p>
         </div>
       </div>
+
+      {/* PANEL MONITORING RINCI: OMZET DI PERJALANAN & VALIDASI FISIK RETUR/GAGAL */}
+      {data?.in_transit_summary && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
+          {/* Omzet Sedang di Perjalanan (Dikirim) */}
+          <div className="xl:col-span-5 bg-white rounded-2xl border border-sky-200/90 p-4 shadow-xs space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-sky-700">
+                  <Navigation className="w-3.5 h-3.5" />
+                  Omzet Sedang di Perjalanan (Dikirim)
+                </div>
+                <p className="mt-1 text-2xl font-black text-slate-900 tabular-nums">
+                  {formatRupiah(data.in_transit_summary.dikirim.omzet)}
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  <strong>{data.in_transit_summary.dikirim.count.toLocaleString('id-ID')} paket</strong>{' '}
+                  ({data.in_transit_summary.dikirim.total_pcs.toLocaleString('id-ID')} pcs) • Est. Cair{' '}
+                  <strong className="text-indigo-700">
+                    {formatRupiah(data.in_transit_summary.dikirim.est_net_cair)}
+                  </strong>{' '}
+                  • Est. Laba{' '}
+                  <strong className="text-emerald-700">
+                    {formatRupiah(data.in_transit_summary.dikirim.est_profit_after_ads)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStage('dikirim');
+                  setPage(1);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 text-[11px] font-bold shrink-0"
+              >
+                Lihat Paket
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-[11px] pt-2 border-t border-slate-100">
+              <div className="p-2 rounded-xl bg-amber-50/70 border border-amber-200/70">
+                <span className="text-amber-800 font-bold block">COD di Jalan</span>
+                <span className="font-black text-slate-900 text-xs tabular-nums">
+                  {formatRupiah(data.in_transit_summary.dikirim.cod_omzet)}
+                </span>
+                <span className="text-[10px] text-amber-800 block">
+                  {data.in_transit_summary.dikirim.cod_count} paket (pantau gagal kirim)
+                </span>
+              </div>
+              <div className="p-2 rounded-xl bg-indigo-50/70 border border-indigo-200/70">
+                <span className="text-indigo-800 font-bold block">Non-COD di Jalan</span>
+                <span className="font-black text-slate-900 text-xs tabular-nums">
+                  {formatRupiah(data.in_transit_summary.dikirim.non_cod_omzet)}
+                </span>
+                <span className="text-[10px] text-indigo-700 block">
+                  {data.in_transit_summary.dikirim.non_cod_count} paket (sudah lunas)
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-semibold">
+              <span className="text-slate-500">Usia di Jalan:</span>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                0–2 hr: {data.in_transit_summary.dikirim.age_0_2d}
+              </span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                3–5 hr: {data.in_transit_summary.dikirim.age_3_5d}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full border ${
+                  data.in_transit_summary.dikirim.age_over_5d > 0
+                    ? 'bg-rose-100 text-rose-800 border-rose-300 font-bold'
+                    : 'bg-slate-50 text-slate-500 border-slate-200'
+                }`}
+              >
+                &gt;5 hr Rawan: {data.in_transit_summary.dikirim.age_over_5d}
+              </span>
+            </div>
+          </div>
+
+          {/* Omzet Perlu Dikirim + Breakdown Per Ekspedisi */}
+          <div className="xl:col-span-4 bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-amber-700">
+                  <Clock className="w-3.5 h-3.5" />
+                  Siap Kirim (Perlu Dikirim)
+                </div>
+                <p className="mt-1 text-xl font-black text-slate-900 tabular-nums">
+                  {formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)}
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  <strong>{data.in_transit_summary.perlu_dikirim.count} paket</strong> (
+                  {data.in_transit_summary.perlu_dikirim.total_pcs} pcs) • Total Berlangsung:{' '}
+                  <strong className="text-indigo-700">
+                    {formatRupiah(data.in_transit_summary.total_berlangsung_omzet)}
+                  </strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStage('perlu_dikirim');
+                  setPage(1);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-bold shrink-0"
+              >
+                Proses
+              </button>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100 space-y-1.5">
+              <div className="text-[10.5px] font-bold uppercase text-slate-400">
+                Omzet di Jalan Per Ekspedisi (Klik Filter)
+              </div>
+              {data.in_transit_summary.dikirim.by_courier.length === 0 ? (
+                <p className="text-xs text-slate-400">Belum ada paket sedang dikirim.</p>
+              ) : (
+                <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+                  {data.in_transit_summary.dikirim.by_courier.slice(0, 5).map((c) => (
+                    <button
+                      key={c.courier}
+                      type="button"
+                      onClick={() => {
+                        setStage('dikirim');
+                        setCourier(c.courier);
+                        setPage(1);
+                      }}
+                      className="w-full flex items-center justify-between text-xs px-2 py-1 rounded-lg hover:bg-slate-50 transition-colors"
+                    >
+                      <span className="font-semibold text-slate-700 truncate">
+                        {c.courier}{' '}
+                        <span className="text-[10px] text-slate-400">({c.count} pkt)</span>
+                      </span>
+                      <span className="font-bold text-slate-900 tabular-nums">
+                        {formatRupiah(c.omzet)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Alert Validasi Fisik Retur / Batal / Gagal Kirim */}
+          <div className="xl:col-span-3 bg-gradient-to-br from-orange-50 to-rose-50/70 rounded-2xl border border-orange-200 p-4 shadow-xs flex flex-col justify-between gap-3">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-orange-800">
+                <RotateCcw className="w-3.5 h-3.5" />
+                Validasi Fisik Retur &amp; Gagal
+              </div>
+              <p className="mt-1 text-2xl font-black text-rose-700 tabular-nums">
+                {data.return_validation_summary?.need_physical_scan ?? 0}{' '}
+                <span className="text-xs font-bold text-rose-700">paket belum scan</span>
+              </p>
+              <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-700">
+                <div>
+                  • Total Retur/RTS Tercatat:{' '}
+                  <strong>{data.return_validation_summary?.total_returns ?? 0}</strong> (
+                  {data.return_validation_summary?.rts_cancelled_count ?? 0} Batal/RTS)
+                </div>
+                <div>
+                  • Sudah Scan (Siap Restock):{' '}
+                  <strong className="text-indigo-700">
+                    {data.return_validation_summary?.scanned_need_restock ?? 0}
+                  </strong>{' '}
+                  • Restock Selesai:{' '}
+                  <strong className="text-emerald-700">
+                    {data.return_validation_summary?.validated_restock ?? 0}
+                  </strong>
+                </div>
+                <div>
+                  • Nilai Barang Retur Pending:{' '}
+                  <strong className="text-rose-700">
+                    {formatRupiah(data.return_validation_summary?.total_refund_at_risk ?? 0)}
+                  </strong>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleSyncApi('returns')}
+                disabled={syncingAction !== null}
+                className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-bold disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
+                {syncingAction === 'returns' ? 'Sync...' : 'Sync Retur'}
+              </button>
+              {onOpenReturns && (
+                <button
+                  type="button"
+                  onClick={onOpenReturns}
+                  className="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
+                >
+                  <ScanBarcode className="w-3 h-3" />
+                  Validasi Fisik
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Tab Status Horizontal ala Seller Center */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
@@ -726,6 +1019,16 @@ export default function DaftarPesananSellerCenter({
                 <Percent className={`w-3.5 h-3.5 ${syncingAction === 'finance' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'finance' ? 'Sync Biaya…' : 'Sync Biaya & Ads'}
               </button>
+              <button
+                type="button"
+                onClick={() => handleSyncApi('returns')}
+                disabled={syncingAction !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-800 text-xs font-semibold disabled:opacity-60"
+                title="Tarik paket Retur, Refund & Gagal Kirim/Batal untuk validasi fisik kantor"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
+                {syncingAction === 'returns' ? 'Sync Retur…' : 'Sync Retur & Gagal'}
+              </button>
               {onOpenScanner && (
                 <button
                   type="button"
@@ -812,6 +1115,70 @@ export default function DaftarPesananSellerCenter({
             </button>
           </div>
         )}
+
+        {/* Daftar Antrean Paket Retur / Batal / Gagal Kirim Menunggu Validasi Fisik (tampil di tab Retur & Dibatalkan) */}
+        {(stage === 'retur' || stage === 'dibatalkan') &&
+          (data?.pending_physical_returns?.length ?? 0) > 0 && (
+            <div className="mx-4 mt-4 rounded-2xl border border-orange-200 bg-orange-50/70 overflow-hidden">
+              <div className="px-4 py-3 bg-orange-100/70 border-b border-orange-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-orange-700 shrink-0" />
+                  <span className="text-xs font-bold text-orange-950">
+                    Antrean Paket Retur &amp; Batal/Gagal Kirim Menunggu Validasi Scan Fisik Kantor (
+                    {data?.return_validation_summary?.need_physical_scan ?? 0} paket)
+                  </span>
+                </div>
+                {onOpenReturns && (
+                  <button
+                    type="button"
+                    onClick={onOpenReturns}
+                    className="px-3 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-bold"
+                  >
+                    Buka Menu Validasi Fisik &amp; Restock →
+                  </button>
+                )}
+              </div>
+              <div className="max-h-72 overflow-y-auto divide-y divide-orange-200/60 bg-white">
+                {(data?.pending_physical_returns ?? []).slice(0, 20).map((ret) => (
+                  <div
+                    key={ret.id}
+                    className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs hover:bg-orange-50/40"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
+                            ret.return_kind === 'batal_gagal_kirim'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-orange-100 text-orange-800'
+                          }`}
+                        >
+                          {ret.return_kind === 'batal_gagal_kirim' ? 'BATAL / RTS' : 'RETUR PEMBELI'}
+                        </span>
+                        <span className="font-mono font-bold text-slate-900">#{ret.order_no}</span>
+                        <span className="text-slate-400">•</span>
+                        <span className="font-semibold text-slate-700">{ret.buyer_username}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-bold">
+                          Belum Scan Fisik
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600">
+                        <strong>{ret.item_summary}</strong> • Alasan: {ret.reason}
+                      </div>
+                    </div>
+                    <div className="sm:text-right shrink-0 space-y-0.5">
+                      <div className="font-mono text-[11px] font-bold text-indigo-700">
+                        {ret.courier}: {ret.return_tracking_no || ret.original_tracking_no || 'Menunggu Resi Retur'}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Nilai: <strong className="text-rose-700">{formatRupiah(ret.refund_amount)}</strong>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
         {/* Daftar Kartu Pesanan */}
         <div className="p-4 space-y-3">
@@ -913,8 +1280,60 @@ export default function DaftarPesananSellerCenter({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <span className="text-slate-600 font-medium">{ord.customer_name}</span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-slate-700 font-semibold">{ord.customer_name}</span>
+                      {ord.buyer_risk?.risk_level === 'blacklisted' && (
+                        <span
+                          title={ord.buyer_risk.blacklist_reason || 'Blacklist COD'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold"
+                        >
+                          <ShieldAlert className="w-3 h-3" />
+                          BLACKLIST COD
+                        </span>
+                      )}
+                      {ord.buyer_risk?.risk_level === 'high' && (
+                        <span
+                          title={
+                            ord.buyer_risk.recent_return_reasons.length > 0
+                              ? `Riwayat retur: ${ord.buyer_risk.recent_return_reasons.join('; ')}`
+                              : 'Pembeli sering retur/batal di toko'
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold"
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          {ord.buyer_risk.label} ({ord.buyer_risk.return_cancel_rate_pct}%)
+                        </span>
+                      )}
+                      {ord.buyer_risk?.risk_level === 'medium' && (
+                        <span
+                          title={ord.buyer_risk.recent_return_reasons.join('; ') || 'Pernah retur/batal'}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold"
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          {ord.buyer_risk.label}
+                        </span>
+                      )}
+                      {ord.buyer_risk?.risk_level === 'loyal' && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold">
+                          <UserCheck className="w-3 h-3" />
+                          {ord.buyer_risk.label}
+                        </span>
+                      )}
+                      {(ord.stage === 'dikirim' || ord.stage === 'perlu_dikirim') && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            ord.days_in_transit > 5
+                              ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                              : ord.days_in_transit >= 3
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : 'bg-sky-50 text-sky-700'
+                          }`}
+                        >
+                          {ord.days_in_transit === 0
+                            ? 'Hari ini'
+                            : `${ord.days_in_transit} hr ${ord.stage === 'dikirim' ? 'di jalan' : 'tunggu'}`}
+                        </span>
+                      )}
                       <span
                         className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${stPill.cls}`}
                       >
@@ -1023,10 +1442,30 @@ export default function DaftarPesananSellerCenter({
                           Resi belum terbit / menunggu atur pengiriman.
                         </p>
                       )}
-                      {ord.return_info?.reason && (
-                        <p className="text-[11px] text-orange-700 font-medium">
-                          Retur: {ord.return_info.reason}
-                        </p>
+                      {ord.return_info && (
+                        <div className="pt-1 space-y-1">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                              ord.return_info.office_scanned
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                            }`}
+                          >
+                            {ord.return_info.office_scanned
+                              ? '✓ Sudah Scan Fisik Kantor'
+                              : '⚠ Perlu Validasi Fisik (Belum Scan)'}
+                          </span>
+                          {ord.return_info.return_tracking_no && (
+                            <p className="text-[10.5px] font-mono text-indigo-700 font-semibold">
+                              Resi Retur: {ord.return_info.return_tracking_no}
+                            </p>
+                          )}
+                          {ord.return_info.reason && (
+                            <p className="text-[11px] text-orange-700 font-medium">
+                              Alasan: {ord.return_info.reason}
+                            </p>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -1049,6 +1488,18 @@ export default function DaftarPesananSellerCenter({
                             </span>
                           </div>
                         )}
+                        {ord.stage !== 'dibatalkan' && ord.stage !== 'retur' && ord.ads_cost > 0 && (
+                          <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px]">
+                            <span className="text-fuchsia-700">
+                              {ord.ads_source === 'actual'
+                                ? `Ads GMV Max (${ord.ads_pct}%):`
+                                : `Alokasi Ads (${ord.ads_pct}%):`}
+                            </span>
+                            <span className="font-semibold text-fuchsia-700">
+                              -{formatRupiah(ord.ads_cost)}
+                            </span>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between lg:justify-end gap-2 text-xs pt-0.5 border-t border-slate-100">
                           <span className="text-slate-600 font-medium">Dana Cair:</span>
                           <span className="font-bold text-indigo-700">
@@ -1057,17 +1508,17 @@ export default function DaftarPesananSellerCenter({
                         </div>
                         <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px]">
                           <span className="text-slate-500">
-                            HPP {formatRupiah(ord.total_hpp)} · Laba:
+                            HPP {formatRupiah(ord.total_hpp)} · Margin:
                           </span>
                           <span
-                            className={
-                              ord.est_profit >= 0
-                                ? 'text-emerald-600 font-bold'
-                                : 'text-rose-600 font-bold'
-                            }
+                            className={`px-1.5 py-0.5 rounded-md font-extrabold ${
+                              ord.net_profit_after_ads >= 0
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                            }`}
                           >
-                            {ord.est_profit >= 0 ? '+' : ''}
-                            {formatRupiah(ord.est_profit)}
+                            {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                            {formatRupiah(ord.net_profit_after_ads)} ({ord.margin_after_ads_pct}%)
                           </span>
                         </div>
                       </div>

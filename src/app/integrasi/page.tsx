@@ -352,7 +352,7 @@ export default function IntegrasiPage() {
   }
 
   async function handleTriggerSync(
-    action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance',
+    action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns',
     storeId?: string
   ) {
     setSyncing(true);
@@ -1090,6 +1090,15 @@ export default function IntegrasiPage() {
                           >
                             <Sparkles className="w-3 h-3" />
                             Biaya &amp; Ads Live
+                          </button>
+                          <button
+                            type="button"
+                            disabled={syncing}
+                            onClick={() => handleTriggerSync('sync_returns', st.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-orange-200 bg-orange-50 text-[11px] font-semibold text-orange-800 hover:bg-orange-100"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            Retur &amp; Gagal
                           </button>
                         </>
                       )}

@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
     let q = supabase
       .from('shipments')
       .select(
-        'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, created_at, store_name, customer_name, item_summary, order_note'
+        'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, created_at, store_name, item_summary, order_note'
       )
       .order('created_at', { ascending: true })
       .range(from, to);
@@ -90,16 +90,18 @@ export async function GET(req: NextRequest) {
   const uniqueOrderNos = Array.from(new Set(orderNos));
   const orderIdByNo = new Map<string, string>();
   const orderNoById = new Map<string, string>();
+  const customerNameByOrderNo = new Map<string, string>();
 
   for (let i = 0; i < uniqueOrderNos.length; i += 200) {
     const chunk = uniqueOrderNos.slice(i, i + 200);
     const { data: ordRows } = await supabase
       .from('orders')
-      .select('id, order_no')
+      .select('id, order_no, customer_name')
       .in('order_no', chunk);
-    for (const o of (ordRows ?? []) as Array<{ id: string; order_no: string }>) {
+    for (const o of (ordRows ?? []) as Array<{ id: string; order_no: string; customer_name?: string | null }>) {
       orderIdByNo.set(o.order_no, o.id);
       orderNoById.set(o.id, o.order_no);
+      if (o.customer_name) customerNameByOrderNo.set(o.order_no, o.customer_name);
     }
   }
 
@@ -218,7 +220,7 @@ export async function GET(req: NextRequest) {
           channel: s.channel,
           store_name: s.store_name || null,
           courier: s.courier,
-          customer_name: s.customer_name || null,
+          customer_name: (s.order_no ? customerNameByOrderNo.get(s.order_no) : null) || s.customer_name || null,
           item_summary: s.item_summary || null,
           age_hours: ageHours,
           severity: ageHours >= 24 ? 'critical' : 'warning',

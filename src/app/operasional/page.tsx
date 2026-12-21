@@ -3,7 +3,6 @@
 import { useEffect, useState } from 'react';
 import {
   ShoppingCart,
-  RotateCcw,
   Users,
   Wallet,
   CheckCircle2,
@@ -13,8 +12,6 @@ import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
   CashflowRow,
   HostAffiliateRow,
-  ReturnRow,
-  ReturnStatus,
   UserRole,
 } from '@/lib/types';
 import { OfflineOrderRecord } from '@/lib/offline-invoice';
@@ -22,12 +19,11 @@ import OfflineResellerSuite, {
   OfflineVariantOption,
 } from '@/components/operasional/OfflineResellerSuite';
 
-type TabKey = 'reseller' | 'retur' | 'host' | 'keuangan';
+type TabKey = 'reseller' | 'host' | 'keuangan';
 
 export default function OperasionalPage() {
   const [tab, setTab] = useState<TabKey>('reseller');
   const [variants, setVariants] = useState<OfflineVariantOption[]>([]);
-  const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [hosts, setHosts] = useState<HostAffiliateRow[]>([]);
   const [cashflow, setCashflow] = useState<CashflowRow[]>([]);
   const [resellerOrders, setResellerOrders] = useState<OfflineOrderRecord[]>([]);
@@ -35,13 +31,6 @@ export default function OperasionalPage() {
   const [canManageAll, setCanManageAll] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  // Return state
-  const [retOrderNo, setRetOrderNo] = useState('');
-  const [retChannel, setRetChannel] = useState('shopee');
-  const [retSku, setRetSku] = useState('');
-  const [retQty, setRetQty] = useState('1');
-  const [retReason, setRetReason] = useState('');
 
   // Host state (jam streaming, jumlah konten & link konten Data Host SAPAPA)
   const [hostName, setHostName] = useState('');
@@ -77,7 +66,6 @@ export default function OperasionalPage() {
             : json.role === 'owner'
         );
         setVariants(json.variants ?? []);
-        setReturns(json.returns ?? []);
         setHosts(json.hosts ?? []);
         setCashflow(json.cashflow ?? []);
         setResellerOrders(json.reseller_orders ?? []);
@@ -112,32 +100,6 @@ export default function OperasionalPage() {
     }
   }
 
-  const [validatingReturnId, setValidatingReturnId] = useState<string | null>(null);
-
-  async function handleValidateReturn(returnId: string, status: ReturnStatus) {
-    if (validatingReturnId === returnId) return;
-    setValidatingReturnId(returnId);
-    setFeedback(null);
-    try {
-      const res = await fetch('/api/operations', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ return_id: returnId, status }),
-      });
-      const json = await res.json();
-      if (json.ok) {
-        setFeedback({ type: 'success', text: json.message });
-        loadOps();
-      } else {
-        setFeedback({ type: 'error', text: json.error || 'Gagal memvalidasi retur.' });
-      }
-    } catch {
-      setFeedback({ type: 'error', text: 'Gagal menghubungi server saat memvalidasi retur.' });
-    } finally {
-      setValidatingReturnId(null);
-    }
-  }
-
   const totalCashIn = cashflow
     .filter((c) => c.flow_type === 'in')
     .reduce((s, c) => s + Number(c.amount), 0);
@@ -149,10 +111,10 @@ export default function OperasionalPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-slate-900">
-          Operasional: POS Offline, Reseller, Retur, Host &amp; Keuangan
+          Operasional: POS Offline, Reseller, Host &amp; Keuangan
         </h1>
         <p className="text-sm text-slate-500">
-          Pembelian offline &amp; order reseller (harga reseller otomatis, auto-invoice, rekap mingguan/bulanan &amp; print nota), validasi retur, host live, dan kas.{isDemo && ' (Mode Demo)'}
+          Pembelian offline &amp; order reseller (harga reseller otomatis, auto-invoice, rekap mingguan/bulanan &amp; print nota), host live, dan kas. (Validasi paket retur &amp; gagal kirim kini terpusat otomatis di menu Pesanan &amp; Resi).{isDemo && ' (Mode Demo)'}
         </p>
       </div>
 
@@ -162,7 +124,6 @@ export default function OperasionalPage() {
           { key: 'reseller', label: 'POS Offline & Reseller (Invoice & Rekap)', icon: ShoppingCart },
           ...(canManageAll || role === 'owner'
             ? [
-                { key: 'retur', label: 'Retur Valid', icon: RotateCcw },
                 { key: 'host', label: 'Data Host & Affiliate', icon: Users },
                 { key: 'keuangan', label: 'Kas Masuk / Keluar', icon: Wallet },
               ]
@@ -218,173 +179,7 @@ export default function OperasionalPage() {
         />
       )}
 
-      {/* TAB 2: RETUR VALID */}
-      {tab === 'retur' && (
-        <div className="space-y-6">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              submitAction(
-                {
-                  type: 'create_return',
-                  order_no: retOrderNo,
-                  channel: retChannel,
-                  sku: retSku,
-                  qty: Number(retQty),
-                  reason: retReason,
-                },
-                () => {
-                  setRetOrderNo('');
-                  setRetSku('');
-                  setRetReason('');
-                }
-              );
-            }}
-            className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-4"
-          >
-            <h2 className="text-base font-bold text-slate-900">
-              Catat Paket Retur Masuk
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
-              <input
-                required
-                value={retOrderNo}
-                onChange={(e) => setRetOrderNo(e.target.value)}
-                placeholder="No. Pesanan"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <select
-                value={retChannel}
-                onChange={(e) => setRetChannel(e.target.value)}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-              >
-                <option value="shopee">Shopee</option>
-                <option value="tiktok">TikTok Shop</option>
-                <option value="lazada">Lazada</option>
-                <option value="reseller">Reseller</option>
-              </select>
-              <input
-                required
-                value={retSku}
-                onChange={(e) => setRetSku(e.target.value.toUpperCase())}
-                placeholder="SKU (misal KML-SG-L)"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono uppercase"
-              />
-              <input
-                type="number"
-                min={1}
-                value={retQty}
-                onChange={(e) => setRetQty(e.target.value)}
-                placeholder="Qty"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-              <input
-                value={retReason}
-                onChange={(e) => setRetReason(e.target.value)}
-                placeholder="Alasan retur"
-                className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
-            >
-              Tambah ke Antrean Validasi
-            </button>
-          </form>
-
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200">
-              <h3 className="text-base font-bold text-slate-900">
-                Daftar Retur & Validasi Gudang
-              </h3>
-              <p className="text-xs text-slate-500">
-                Klik &quot;Valid Restock&quot; jika barang masih bagus — stok otomatis
-                kembali ke gudang.
-              </p>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50 text-slate-600 text-xs uppercase">
-                  <tr>
-                    <th className="px-4 py-3">No. Retur / Order</th>
-                    <th className="px-4 py-3">Channel</th>
-                    <th className="px-4 py-3">SKU</th>
-                    <th className="px-4 py-3">Qty</th>
-                    <th className="px-4 py-3">Alasan</th>
-                    <th className="px-4 py-3">Status</th>
-                    <th className="px-4 py-3 text-right">Aksi Validasi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {returns.map((r) => (
-                    <tr key={r.id} className="hover:bg-slate-50">
-                      <td className="px-4 py-3">
-                        <div className="font-mono text-xs font-semibold">
-                          {r.return_no}
-                        </div>
-                        <div className="text-xs text-slate-500">{r.order_no}</div>
-                      </td>
-                      <td className="px-4 py-3 uppercase text-xs font-semibold">
-                        {r.channel}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs">{r.sku}</td>
-                      <td className="px-4 py-3">{r.qty}</td>
-                      <td className="px-4 py-3 text-slate-600">{r.reason || '-'}</td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                            r.status === 'valid_restock'
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : r.status === 'pending'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-rose-100 text-rose-700'
-                          }`}
-                        >
-                          {r.status}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
-                        {r.status === 'pending' && (
-                          <>
-                            <button
-                              disabled={validatingReturnId === r.id}
-                              onClick={() =>
-                                handleValidateReturn(r.id, 'valid_restock')
-                              }
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
-                            >
-                              {validatingReturnId === r.id ? 'Proses...' : 'Valid Restock'}
-                            </button>
-                            <button
-                              disabled={validatingReturnId === r.id}
-                              onClick={() =>
-                                handleValidateReturn(r.id, 'valid_damaged')
-                              }
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-50"
-                            >
-                              Rusak
-                            </button>
-                            <button
-                              disabled={validatingReturnId === r.id}
-                              onClick={() => handleValidateReturn(r.id, 'rejected')}
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-200 text-slate-700 hover:bg-slate-300 disabled:opacity-50"
-                            >
-                              Tolak
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: HOST (RINGKAS: JAM STREAMING & JUMLAH KONTEN HARIAN) */}
+      {/* TAB 2: HOST (RINGKAS: JAM STREAMING & JUMLAH KONTEN HARIAN) */}
       {tab === 'host' && (
         <div className="space-y-6">
           {/* Ringkasan Hari Ini */}

@@ -1406,12 +1406,11 @@ export default function UploadExcelPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">
-            Upload Data (Excel / Sheet / PDF &amp; Foto AI Agent)
+            Import Excel (Shopee/Manual) &amp; Foto Nota AI OCR
           </h1>
           <p className="text-sm text-slate-500">
-            Upload data Barang Keluar Marketplace, Barang Keluar Reseller, atau
-            Barang Masuk Konveksi via Excel/CSV/Sheet maupun Foto Nota/Buku Catatan
-            yang langsung dibaca &amp; dicocokkan SKU oleh AI Agent.
+            Khusus import Excel sementara (Shopee / Lazada sebelum API aktif) dan scan Foto Nota
+            Konveksi/Restock dengan AI Agent.
           </p>
         </div>
 
@@ -1436,6 +1435,24 @@ export default function UploadExcelPage() {
           )}
           {soundMuted ? 'Suara Peringatan: Bisu' : 'Suara Peringatan: Aktif'}
         </button>
+      </div>
+
+      {/* Info: TikTok Shop sudah API Live — tidak perlu upload PDF resi manual lagi */}
+      <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-emerald-950">
+        <div>
+          <strong>TikTok Shop Sudah Terintegrasi API Live (OAuth):</strong> Pesanan, resi, harga
+          jual, biaya admin, GMV Max Ads, dan paket retur TikTok kini masuk otomatis —{' '}
+          <strong>tidak perlu upload PDF resi manual TikTok lagi</strong> agar data tidak duplikat.
+          Gunakan halaman ini khusus untuk <strong>Excel Shopee sementara</strong> atau{' '}
+          <strong>Foto Buku Catatan Restock (AI OCR)</strong>.
+        </div>
+        <Link
+          href="/resi"
+          className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
+        >
+          Buka Pesanan Live
+          <ExternalLink className="w-3.5 h-3.5" />
+        </Link>
       </div>
 
       {/* Pilihan Jenis Data & Mode Upload */}

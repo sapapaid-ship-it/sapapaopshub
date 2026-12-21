@@ -16,6 +16,7 @@ import {
   ensureFreshTikTokStore,
   syncTikTokFinanceSettlements,
   syncTikTokOrdersForStore,
+  syncTikTokReturnsAndFailedPackages,
   syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
 import {
@@ -70,17 +71,19 @@ export async function POST(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
-    action?: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance';
+    action?: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns';
     store_id?: string;
   };
-  const action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' =
+  const action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns' =
     body.action === 'sync_orders'
       ? 'sync_orders'
       : body.action === 'pull_stock'
         ? 'pull_stock'
         : body.action === 'sync_finance'
           ? 'sync_finance'
-          : 'push_stock';
+          : body.action === 'sync_returns'
+            ? 'sync_returns'
+            : 'push_stock';
   const targetStoreId = body.store_id ? String(body.store_id).trim() : null;
 
   let storeQuery = supabase.from('marketplace_stores').select('*');
@@ -161,14 +164,23 @@ export async function POST(req: NextRequest) {
 
       if (hasLiveCreds && store.channel === 'tiktok') {
         const syncRes = await syncTikTokOrdersForStore(supabase, store, 7);
-        const finRes = syncRes.ok ? await syncTikTokFinanceSettlements(supabase, store, 3) : null;
+        const [finRes, retRes] = syncRes.ok
+          ? await Promise.all([
+              syncTikTokFinanceSettlements(supabase, store, 3),
+              syncTikTokReturnsAndFailedPackages(supabase, store, 14),
+            ])
+          : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
         const finSuffix =
           finRes && finRes.ok
-            ? ` · Finance: ${finRes.orders_settled_updated} settlement aktual (rata-rata potongan ${finRes.avg_fee_pct}%, GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')}).`
+            ? ` · Finance: ${finRes.orders_settled_updated} settlement aktual (${finRes.avg_fee_pct}%, GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')})`
+            : '';
+        const retSuffix =
+          retRes && retRes.ok
+            ? ` · Retur/Gagal: ${retRes.returns_inserted + retRes.rts_cancelled_inserted} baru (${retRes.pending_physical_validation} menunggu validasi fisik).`
             : '';
         const note = syncRes.ok
-          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${finSuffix}`
+          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${finSuffix}${retSuffix}`
           : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
 
         await supabase
@@ -366,6 +378,69 @@ export async function POST(req: NextRequest) {
       module: 'integrasi',
       action: 'sync_finance',
       summary: `Menarik settlement biaya & GMV Max Ads dari marketplace untuk ${stores.length} toko`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      action,
+      summary,
+      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | '),
+    });
+  }
+
+  if (action === 'sync_returns') {
+    const summary: Array<{ store: string; status: string; note: string }> = [];
+    for (const store of stores) {
+      const hasLiveCreds =
+        store.mode !== 'manual' &&
+        store.status === 'connected' &&
+        Boolean(store.access_token);
+
+      if (hasLiveCreds && store.channel === 'tiktok') {
+        const retRes = await syncTikTokReturnsAndFailedPackages(supabase, store, 30);
+        const status = retRes.ok ? 'success' : 'failed';
+        const note = retRes.ok
+          ? `Sync Retur & Gagal Kirim TikTok (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
+          : `Sync Retur TikTok gagal: ${retRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'orders',
+          direction: 'inbound',
+          status,
+          items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
+          items_failed: retRes.ok ? 0 : 1,
+          message: note,
+          payload: retRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
+      summary.push({
+        store: store.store_name,
+        status: 'queued',
+        note: 'Auto-sync Retur & Gagal Kirim saat ini aktif untuk TikTok Shop OAuth Live.',
+      });
+    }
+
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'sync_returns',
+      summary: `Menarik data paket Retur, Batal & Gagal Kirim untuk ${stores.length} toko`,
     });
 
     return NextResponse.json({

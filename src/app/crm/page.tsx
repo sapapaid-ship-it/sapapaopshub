@@ -24,8 +24,18 @@ interface CustomerItem {
   phone: string | null;
   channels: string[];
   total_orders: number;
+  completed_orders?: number;
+  cancelled_orders?: number;
+  cod_orders?: number;
   total_spent: number;
   total_returns: number;
+  rts_count?: number;
+  unscanned_returns?: number;
+  refund_total?: number;
+  return_cancel_rate_pct?: number;
+  risk_level?: 'blacklisted' | 'high' | 'medium' | 'loyal' | 'normal';
+  risk_label?: string;
+  recent_return_reasons?: string[];
   last_order_date: string | null;
   is_vip: boolean;
   is_cod_blacklist: boolean;
@@ -82,8 +92,11 @@ export default function CrmPage() {
     vip_count: 0,
     blacklist_count: 0,
     high_return_risk: 0,
+    medium_return_risk: 0,
   });
-  const [custFilter, setCustFilter] = useState<'all' | 'repeat' | 'vip' | 'blacklist'>('all');
+  const [custFilter, setCustFilter] = useState<
+    'all' | 'return_risk' | 'repeat' | 'vip' | 'blacklist'
+  >('all');
   const [custSearch, setCustSearch] = useState('');
   const [custPage, setCustPage] = useState(1);
   const [custPageSize, setCustPageSize] = useState(50);
@@ -145,6 +158,7 @@ export default function CrmPage() {
           vip_count: 0,
           blacklist_count: 0,
           high_return_risk: 0,
+          medium_return_risk: 0,
         });
       }
       if (csRes.ok) {
@@ -317,6 +331,16 @@ export default function CrmPage() {
   const filteredCustomers = useMemo(() => {
     const q = custSearch.trim().toLowerCase();
     return customers.filter((c) => {
+      if (
+        custFilter === 'return_risk' &&
+        c.risk_level !== 'high' &&
+        c.risk_level !== 'medium' &&
+        c.risk_level !== 'blacklisted' &&
+        c.total_returns === 0 &&
+        (c.cancelled_orders || 0) === 0
+      ) {
+        return false;
+      }
       if (custFilter === 'repeat' && c.total_orders < 2) return false;
       if (custFilter === 'vip' && !c.is_vip) return false;
       if (custFilter === 'blacklist' && !c.is_cod_blacklist) return false;
@@ -324,6 +348,8 @@ export default function CrmPage() {
       return (
         c.customer_name.toLowerCase().includes(q) ||
         (c.phone || '').toLowerCase().includes(q) ||
+        (c.risk_label || '').toLowerCase().includes(q) ||
+        (c.recent_return_reasons || []).some((r) => r.toLowerCase().includes(q)) ||
         c.channels.some((ch) => ch.toLowerCase().includes(q))
       );
     });
@@ -412,28 +438,47 @@ export default function CrmPage() {
       )}
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <div className="bg-white rounded-2xl border border-[#E6E3DC] p-4">
-          <p className="text-[11px] font-semibold uppercase text-[#6B675E]">Total Pelanggan</p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-[#141413]">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase text-slate-500">Total Pelanggan</p>
+          <p className="mt-1 text-2xl font-black tabular-nums text-slate-900">
             {summary.total_customers}
           </p>
         </div>
-        <div className="bg-white rounded-2xl border border-[#E6E3DC] p-4">
-          <p className="text-[11px] font-semibold uppercase text-[#6B675E]">Repeat Buyer (&ge;2×)</p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-emerald-700">
+        <div
+          onClick={() => {
+            setCustFilter('return_risk');
+            setCustPage(1);
+          }}
+          className="bg-rose-50/70 rounded-2xl border border-rose-200 p-4 shadow-xs cursor-pointer hover:border-rose-400 transition-colors"
+          title="Klik untuk melihat pembeli yang pernah / sering retur & batal"
+        >
+          <p className="text-[11px] font-bold uppercase text-rose-800 flex items-center gap-1">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            Indikasi Sering Retur
+          </p>
+          <p className="mt-1 text-2xl font-black tabular-nums text-rose-700">
+            {summary.high_return_risk}{' '}
+            <span className="text-xs font-bold text-amber-700">
+              (+{summary.medium_return_risk} waspada)
+            </span>
+          </p>
+        </div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase text-slate-500">Repeat Buyer (&ge;2×)</p>
+          <p className="mt-1 text-2xl font-black tabular-nums text-emerald-700">
             {summary.repeat_buyers}
           </p>
         </div>
-        <div className="bg-white rounded-2xl border border-[#E6E3DC] p-4">
-          <p className="text-[11px] font-semibold uppercase text-[#6B675E]">Pelanggan VIP</p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-amber-700">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase text-slate-500">Pelanggan VIP</p>
+          <p className="mt-1 text-2xl font-black tabular-nums text-amber-700">
             {summary.vip_count}
           </p>
         </div>
-        <div className="bg-white rounded-2xl border border-[#E6E3DC] p-4">
-          <p className="text-[11px] font-semibold uppercase text-[#6B675E]">Blacklist COD</p>
-          <p className="mt-1 text-2xl font-bold tabular-nums text-rose-700">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
+          <p className="text-[11px] font-bold uppercase text-slate-500">Blacklist COD</p>
+          <p className="mt-1 text-2xl font-black tabular-nums text-rose-700">
             {summary.blacklist_count}
           </p>
         </div>
@@ -482,6 +527,10 @@ export default function CrmPage() {
               />
               {[
                 { id: 'all', label: 'Semua' },
+                {
+                  id: 'return_risk',
+                  label: `Indikasi Retur/Batal (${summary.high_return_risk + summary.medium_return_risk})`,
+                },
                 { id: 'repeat', label: 'Repeat Buyer' },
                 { id: 'vip', label: 'VIP' },
                 { id: 'blacklist', label: 'Blacklist COD' },
@@ -493,10 +542,14 @@ export default function CrmPage() {
                     setCustFilter(f.id as typeof custFilter);
                     setCustPage(1);
                   }}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
                     custFilter === f.id
-                      ? 'bg-[#141413] text-white border-[#141413]'
-                      : 'bg-white text-[#524F48] border-[#E6E3DC]'
+                      ? f.id === 'return_risk'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-indigo-600 text-white border-indigo-600'
+                      : f.id === 'return_risk'
+                        ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                   }`}
                 >
                   {f.label}
@@ -591,8 +644,8 @@ export default function CrmPage() {
                     <th className="py-3 px-3">Channel</th>
                     <th className="py-3 px-3 text-right">Order</th>
                     <th className="py-3 px-3 text-right">Total Belanja</th>
-                    <th className="py-3 px-3 text-right">Retur</th>
-                    <th className="py-3 px-3">Status</th>
+                    <th className="py-3 px-3 text-right">Retur / Batal</th>
+                    <th className="py-3 px-3">Indikasi Risiko &amp; Status</th>
                     <th className="py-3 px-4 text-right">Tindakan</th>
                   </tr>
                 </thead>
@@ -632,28 +685,55 @@ export default function CrmPage() {
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           {formatRupiah(c.total_spent)}
                         </td>
-                        <td
-                          className={`py-3 px-3 text-right font-mono tabular-nums font-bold ${
-                            c.total_returns > 0 ? 'text-rose-700' : 'text-[#6B675E]'
-                          }`}
-                        >
-                          {c.total_returns}
+                        <td className="py-3 px-3 text-right font-mono tabular-nums">
+                          <span
+                            className={`font-bold block ${
+                              c.total_returns > 0 ? 'text-rose-700' : 'text-slate-500'
+                            }`}
+                          >
+                            {c.total_returns} Retur
+                            {(c.cancelled_orders || 0) > 0 ? ` · ${c.cancelled_orders} Batal` : ''}
+                          </span>
+                          {(c.return_cancel_rate_pct || 0) > 0 && (
+                            <span className="text-[10px] font-bold text-rose-600">
+                              Rasio {c.return_cancel_rate_pct}%
+                            </span>
+                          )}
                         </td>
-                        <td className="py-3 px-3 space-x-1">
-                          {c.is_cod_blacklist && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold">
-                              <ShieldAlert className="w-3 h-3" /> Blacklist COD
-                            </span>
-                          )}
-                          {c.is_vip && (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
-                              <Crown className="w-3 h-3" /> VIP
-                            </span>
-                          )}
-                          {!c.is_cod_blacklist && !c.is_vip && c.total_orders >= 2 && (
-                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold">
-                              Repeat
-                            </span>
+                        <td className="py-3 px-3 space-y-1">
+                          <div className="flex flex-wrap gap-1">
+                            {c.is_cod_blacklist && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold">
+                                <ShieldAlert className="w-3 h-3" /> Blacklist COD
+                              </span>
+                            )}
+                            {!c.is_cod_blacklist && c.risk_level === 'high' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-bold">
+                                <AlertTriangle className="w-3 h-3" /> {c.risk_label || 'Risiko Tinggi'}
+                              </span>
+                            )}
+                            {!c.is_cod_blacklist && c.risk_level === 'medium' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold">
+                                <AlertTriangle className="w-3 h-3" /> {c.risk_label || 'Waspada Retur'}
+                              </span>
+                            )}
+                            {c.is_vip && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                                <Crown className="w-3 h-3" /> VIP
+                              </span>
+                            )}
+                            {!c.is_cod_blacklist &&
+                              !c.is_vip &&
+                              c.risk_level === 'loyal' && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                                  {c.risk_label || 'Repeat Loyal'}
+                                </span>
+                              )}
+                          </div>
+                          {c.recent_return_reasons && c.recent_return_reasons.length > 0 && (
+                            <p className="text-[10.5px] text-rose-700 line-clamp-1">
+                              Alasan: {c.recent_return_reasons.join('; ')}
+                            </p>
                           )}
                         </td>
                         <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">

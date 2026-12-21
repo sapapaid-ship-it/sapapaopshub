@@ -4,10 +4,7 @@ import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
 import { isMissingTableError } from '@/lib/marketplace-connectors';
-
-function normalizeCustomerKey(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, ' ');
-}
+import { isPlaceholderBuyer, normalizeBuyerName } from '@/lib/buyer-risk';
 
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('fulfillment');
@@ -147,8 +144,8 @@ export async function GET(req: NextRequest) {
     past_returns: 0,
   };
 
-  if (customerName && !customerName.toLowerCase().startsWith('customer ')) {
-    const key = normalizeCustomerKey(customerName);
+  if (customerName && !isPlaceholderBuyer(customerName)) {
+    const key = normalizeBuyerName(customerName);
     const { data: profile } = await supabase
       .from('customer_profiles')
       .select('is_cod_blacklist, is_vip, blacklist_reason')

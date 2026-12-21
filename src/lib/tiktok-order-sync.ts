@@ -3,9 +3,11 @@ import { detectCourier } from './courier-detector';
 import { getTodayDateWIB } from './format';
 import {
   fetchTikTokAuthorizedShops,
+  fetchTikTokOrderDetail,
   fetchTikTokOrdersPage,
   fetchTikTokProductDetail,
   fetchTikTokProductsPage,
+  fetchTikTokReturnsPage,
   fetchTikTokStatements,
   fetchTikTokStatementTransactions,
   MarketplaceStoreRecord,
@@ -22,6 +24,7 @@ import {
 } from './omnichannel-sku-resolver';
 import {
   buildEstimatedOrderFeeBreakdown,
+  ChannelFeeSettingRow,
   decodeOrderNotesWithFees,
   encodeOrderNotesWithFees,
   OrderFeeBreakdown,
@@ -207,8 +210,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
     };
   }
 
-  // Muat master product_variants (lengkap color + size) & sku_mappings sekali saja
-  const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+  // Muat master product_variants (lengkap color + size), sku_mappings & tarif biaya marketplace toko sekali saja
+  const [{ data: variantRows }, { data: mapRows }, { data: feeSettingRow }] = await Promise.all([
     fetchAllRows<MasterVariantForResolver>((from, to) =>
       supabase
         .from('product_variants')
@@ -216,7 +219,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
         .range(from, to)
     ),
     supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+    supabase.from('marketplace_fee_settings').select('*').eq('channel', 'tiktok').maybeSingle(),
   ]);
+  const tiktokFeeSetting = (feeSettingRow ?? null) as ChannelFeeSettingRow | null;
 
   const skuIndex = buildOmnichannelSkuIndex(
     variantRows,
@@ -366,6 +371,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
       sellerDiscount,
       platformDiscount,
       buyerPaid: buyerPaidProducts || grossAmount,
+      feeSetting: tiktokFeeSetting,
     });
     const adminFee = isCancelled ? 0 : estBreakdown.total_fees;
     const netAmount = isCancelled ? 0 : estBreakdown.net_settlement;
@@ -1198,5 +1204,470 @@ export async function syncTikTokFinanceSettlements(
     total_actual_fees_rp: totalActualFees,
     total_actual_revenue_rp: totalActualRevenue,
     avg_fee_pct: avgFeePct,
+  };
+}
+
+export interface TikTokReturnSyncSummary {
+  ok: boolean;
+  returns_fetched: number;
+  returns_inserted: number;
+  returns_updated: number;
+  rts_cancelled_inserted: number;
+  pending_physical_validation: number;
+  error?: string;
+}
+
+/**
+ * Sinkronisasi otomatis seluruh paket Retur/Refund TikTok (`POST /return_refund/202309/returns/search`)
+ * DAN paket Dibatalkan / Gagal Kirim COD yang sudah memiliki resi (`shipments.delivery_status = 'cancelled'`)
+ * ke tabel `returns` agar langsung terlihat di Seller Center & Stasiun Validasi Fisik Kantor (`office_scanned = false`).
+ * Tidak pernah menimpa `office_scanned = true`, `arrival_status = 'sudah_datang'`, atau `status = 'valid_restock'`.
+ */
+export async function syncTikTokReturnsAndFailedPackages(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  lookbackDays = 30
+): Promise<TikTokReturnSyncSummary> {
+  const ready = await ensureFreshTikTokStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      returns_fetched: 0,
+      returns_inserted: 0,
+      returns_updated: 0,
+      rts_cancelled_inserted: 0,
+      pending_physical_validation: 0,
+      error: ready.error,
+    };
+  }
+
+  // 1. Tarik seluruh pengajuan Retur/Refund TikTok 30 hari terakhir (maks 6 halaman = 300 retur)
+  const createTimeGe = Math.floor((Date.now() - Math.max(1, lookbackDays) * 86400 * 1000) / 1000);
+  const rawReturns: Array<Record<string, unknown>> = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 6; page++) {
+    const res = await fetchTikTokReturnsPage({
+      store: ready.store,
+      createTimeGe,
+      pageSize: 50,
+      pageToken,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        returns_fetched: rawReturns.length,
+        returns_inserted: 0,
+        returns_updated: 0,
+        rts_cancelled_inserted: 0,
+        pending_physical_validation: 0,
+        error: res.error,
+      };
+    }
+    rawReturns.push(...res.returns);
+    if (!res.nextPageToken || res.returns.length === 0) break;
+    pageToken = res.nextPageToken;
+  }
+
+  // 2. Muat master SKU, existing orders, shipments, & returns untuk pencocokan & anti-duplikat
+  const [
+    { data: variantRows },
+    { data: mapRows },
+    { data: existingReturns },
+    { data: cancelledShipRows },
+  ] = await Promise.all([
+    fetchAllRows<MasterVariantForResolver>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, products(name)')
+        .range(from, to)
+    ),
+    supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+    fetchAllRows<{
+      id: string;
+      return_no: string;
+      order_no: string;
+      return_tracking_no: string | null;
+      status: string;
+      arrival_status: string;
+      office_scanned: boolean;
+      buyer_username: string | null;
+    }>((from, to) =>
+      supabase
+        .from('returns')
+        .select('id, return_no, order_no, return_tracking_no, status, arrival_status, office_scanned, buyer_username')
+        .eq('channel', 'tiktok')
+        .range(from, to)
+    ),
+    fetchAllRows<{
+      id: string;
+      order_no: string | null;
+      tracking_no: string;
+      courier: string | null;
+      item_summary: string | null;
+      order_note: string | null;
+    }>((from, to) =>
+      supabase
+        .from('shipments')
+        .select('id, order_no, tracking_no, courier, item_summary, order_note')
+        .eq('channel', 'tiktok')
+        .eq('delivery_status', 'cancelled')
+        .range(from, to)
+    ),
+  ]);
+
+  const skuIndex = buildOmnichannelSkuIndex(
+    variantRows,
+    (mapRows ?? []) as SkuMappingRecord[],
+    ready.store.id
+  );
+
+  const existingByReturnNo = new Map(existingReturns.map((r) => [String(r.return_no), r]));
+  const existingByOrderNo = new Map(existingReturns.map((r) => [String(r.order_no), r]));
+  const usedReturnTrackings = new Set(
+    existingReturns.map((r) => String(r.return_tracking_no || '').trim().toUpperCase()).filter(Boolean)
+  );
+
+  // Kumpulkan semua order_id dari API Retur & Cancelled Shipments agar bisa cocokkan nama pembeli & resi awal
+  const orderIdsToLookup = Array.from(
+    new Set([
+      ...rawReturns.map((r) => String(r.order_id || '').trim()),
+      ...cancelledShipRows.map((s) => String(s.order_no || '').trim()),
+    ].filter(Boolean))
+  );
+
+  const orderInfoMap = new Map<
+    string,
+    { id: string; customer_name: string | null; gross_amount: number }
+  >();
+  const shipByOrderMap = new Map<string, { id: string; tracking_no: string; courier: string }>();
+  const itemByOrderMap = new Map<
+    string,
+    { variant_id: string | null; sku: string; qty: number; product_name: string | null }
+  >();
+
+  for (let i = 0; i < orderIdsToLookup.length; i += 200) {
+    const slice = orderIdsToLookup.slice(i, i + 200);
+    const [{ data: ordRows }, { data: shpRows }] = await Promise.all([
+      supabase
+        .from('orders')
+        .select('id, order_no, customer_name, gross_amount')
+        .in('order_no', slice),
+      supabase
+        .from('shipments')
+        .select('id, order_no, tracking_no, courier')
+        .in('order_no', slice),
+    ]);
+    const foundOrdIds: string[] = [];
+    for (const o of ordRows ?? []) {
+      orderInfoMap.set(String(o.order_no), {
+        id: String(o.id),
+        customer_name: o.customer_name ? String(o.customer_name) : null,
+        gross_amount: Number(o.gross_amount || 0),
+      });
+      foundOrdIds.push(String(o.id));
+    }
+    for (const s of shpRows ?? []) {
+      if (s.order_no) {
+        shipByOrderMap.set(String(s.order_no), {
+          id: String(s.id),
+          tracking_no: String(s.tracking_no || ''),
+          courier: String(s.courier || 'Kurir'),
+        });
+      }
+    }
+    if (foundOrdIds.length > 0) {
+      const { data: oiRows } = await supabase
+        .from('order_items')
+        .select('order_id, variant_id, sku, qty, product_name')
+        .in('order_id', foundOrdIds);
+      const idToOrderNo = new Map(
+        (ordRows ?? []).map((o) => [String(o.id), String(o.order_no)])
+      );
+      for (const oi of oiRows ?? []) {
+        const ono = idToOrderNo.get(String(oi.order_id));
+        if (ono && !itemByOrderMap.has(ono)) {
+          itemByOrderMap.set(ono, {
+            variant_id: oi.variant_id ? String(oi.variant_id) : null,
+            sku: String(oi.sku || 'UNKNOWN'),
+            qty: Math.max(1, Number(oi.qty || 1)),
+            product_name: oi.product_name ? String(oi.product_name) : null,
+          });
+        }
+      }
+    }
+  }
+
+  // Ambil nama pembeli & resi asli langsung dari TikTok Order Detail untuk retur yang order-nya lebih lama dari 7 hari
+  const missingBuyerOrderIds = Array.from(
+    new Set(
+      rawReturns
+        .map((r) => String(r.order_id || '').trim())
+        .filter((oid) => oid && !orderInfoMap.has(oid))
+    )
+  ).slice(0, 200);
+
+  const ttDetailByOrderId = new Map<
+    string,
+    { buyer_name: string | null; tracking_no: string | null; courier: string | null }
+  >();
+  for (let i = 0; i < missingBuyerOrderIds.length; i += 50) {
+    const chunk = missingBuyerOrderIds.slice(i, i + 50);
+    const det = await fetchTikTokOrderDetail({ store: ready.store, orderIds: chunk });
+    if (!det.ok) continue;
+    for (const o of det.orders) {
+      const oid = String(o.id || o.order_id || '').trim();
+      if (!oid) continue;
+      const rec = (o.recipient_address ?? {}) as Record<string, unknown>;
+      const buyerName = String(rec.name || o.buyer_username || '').trim() || null;
+      const tracking = String(o.tracking_number || '').trim() || null;
+      const provider = String(o.shipping_provider || '').trim() || null;
+      ttDetailByOrderId.set(oid, {
+        buyer_name: buyerName,
+        tracking_no: tracking,
+        courier: tracking ? detectCourier(tracking) : provider || null,
+      });
+    }
+  }
+
+  let returnsInserted = 0;
+  let returnsUpdated = 0;
+  const newReturnPayloads: Array<Record<string, unknown>> = [];
+  const updateTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const shipmentToMarkReturnedIds = new Set<string>();
+
+  for (const r of rawReturns) {
+    const returnId = String(r.return_id || '').trim();
+    const orderId = String(r.order_id || '').trim();
+    if (!returnId || !orderId) continue;
+
+    const returnNo = `TT-RET-${returnId}`;
+    const returnType = String(r.return_type || 'RETURN_AND_REFUND').toUpperCase();
+    const returnStatus = String(r.return_status || 'PENDING').toUpperCase();
+    const reasonText = String(r.return_reason_text || r.return_reason || 'Pengajuan Retur TikTok').trim();
+    const rawRetTracking = String(r.return_tracking_number || '').trim();
+    const providerName = String(r.return_provider_name || '').trim();
+    const refundObj = (r.refund_amount ?? {}) as Record<string, unknown>;
+    const refundAmount = Math.round(Number(refundObj.refund_total || refundObj.refund_subtotal || 0));
+
+    const lineItems = Array.isArray(r.return_line_items)
+      ? (r.return_line_items as Array<Record<string, unknown>>)
+      : [];
+    const firstLine = lineItems[0] ?? {};
+    const sellerSku = String(firstLine.seller_sku || '').trim();
+    const skuName = String(firstLine.sku_name || '').trim();
+    const prodName = String(firstLine.product_name || '').trim();
+    const [resolved] = resolveMarketplaceLineItem({
+      sellerSku: sellerSku || prodName,
+      skuName,
+      productTitle: prodName,
+      channel: 'tiktok',
+      index: skuIndex,
+    });
+
+    const ordInfo = orderInfoMap.get(orderId);
+    const shipInfo = shipByOrderMap.get(orderId);
+    const ttDet = ttDetailByOrderId.get(orderId);
+    const fallbackItem = itemByOrderMap.get(orderId);
+
+    const buyerUsername =
+      ordInfo?.customer_name || ttDet?.buyer_name || null;
+    const origTracking = shipInfo?.tracking_no || ttDet?.tracking_no || null;
+    const courier =
+      (rawRetTracking ? detectCourier(rawRetTracking) : '') ||
+      providerName ||
+      shipInfo?.courier ||
+      ttDet?.courier ||
+      (origTracking ? detectCourier(origTracking) : 'Lainnya');
+    const canonicalRetTracking = rawRetTracking
+      ? canonicalizeTrackingForCourier(rawRetTracking)
+      : null;
+
+    const sku = resolved?.sku || fallbackItem?.sku || sellerSku || 'UNKNOWN';
+    const variantId = resolved?.variant_id || fallbackItem?.variant_id || null;
+    const qty = Math.max(1, lineItems.length || fallbackItem?.qty || 1);
+    const itemSummary = lineItems.length > 0
+      ? lineItems
+          .map((li) => `${String(li.seller_sku || li.product_name || 'Item')} (${String(li.sku_name || '-')})`)
+          .join(', ')
+          .slice(0, 220)
+      : `${qty}x ${sku}`;
+    const returnKind =
+      returnType === 'REFUND' ? 'refund_tanpa_kembali' : 'retur_pembeli';
+
+    if (shipInfo?.id) {
+      shipmentToMarkReturnedIds.add(shipInfo.id);
+    }
+
+    const existing = existingByReturnNo.get(returnNo) || existingByOrderNo.get(orderId);
+    if (existing) {
+      const patch: Record<string, unknown> = {
+        marketplace_return_no: returnId,
+        marketplace_status: returnStatus,
+        marketplace_sub_status: returnType,
+        refund_amount: refundAmount,
+        item_summary: itemSummary,
+        courier,
+      };
+      if (buyerUsername && !existing.buyer_username) {
+        patch.buyer_username = buyerUsername;
+      }
+      if (
+        canonicalRetTracking &&
+        !existing.return_tracking_no &&
+        !usedReturnTrackings.has(canonicalRetTracking.toUpperCase())
+      ) {
+        patch.return_tracking_no = canonicalRetTracking;
+        usedReturnTrackings.add(canonicalRetTracking.toUpperCase());
+      }
+      updateTasks.push({ id: existing.id, patch });
+    } else {
+      let safeRetTracking: string | null = null;
+      if (canonicalRetTracking && !usedReturnTrackings.has(canonicalRetTracking.toUpperCase())) {
+        safeRetTracking = canonicalRetTracking;
+        usedReturnTrackings.add(canonicalRetTracking.toUpperCase());
+      }
+      newReturnPayloads.push({
+        return_no: returnNo,
+        order_id: ordInfo?.id || null,
+        order_no: orderId,
+        channel: 'tiktok',
+        variant_id: variantId,
+        sku,
+        qty,
+        reason: reasonText,
+        status: 'pending',
+        refund_amount: refundAmount,
+        original_tracking_no: origTracking,
+        return_tracking_no: safeRetTracking,
+        courier,
+        arrival_status: 'belum_datang',
+        office_scanned: false,
+        return_kind: returnKind,
+        marketplace_return_no: returnId,
+        marketplace_status: returnStatus,
+        marketplace_sub_status: returnType,
+        item_summary: itemSummary,
+        buyer_username: buyerUsername,
+        source_format: 'api_tiktok_return',
+        notes: `Auto-sync API TikTok Retur (${returnType} • ${returnStatus}) — Perlu validasi scan fisik kantor.`,
+      });
+      existingByReturnNo.set(returnNo, {
+        id: 'new',
+        return_no: returnNo,
+        order_no: orderId,
+        return_tracking_no: safeRetTracking,
+        status: 'pending',
+        arrival_status: 'belum_datang',
+        office_scanned: false,
+        buyer_username: buyerUsername,
+      });
+      existingByOrderNo.set(orderId, existingByReturnNo.get(returnNo)!);
+    }
+  }
+
+  // 3. Sinkronkan juga paket Dibatalkan / Gagal Kirim yang SUDAH memiliki resi kurir (`RTS`) agar wajib dicek fisiknya!
+  let rtsCancelledInserted = 0;
+  const rtsPayloads: Array<Record<string, unknown>> = [];
+  for (const s of cancelledShipRows) {
+    const orderNo = String(s.order_no || '').trim();
+    const tracking = String(s.tracking_no || '').trim();
+    if (!orderNo || !tracking) continue;
+    if (existingByOrderNo.has(orderNo)) continue;
+    const returnNo = `TT-RTS-${orderNo}`;
+    if (existingByReturnNo.has(returnNo)) continue;
+
+    const ordInfo = orderInfoMap.get(orderNo);
+    const itInfo = itemByOrderMap.get(orderNo);
+    const isCod = String(s.order_note || '').toUpperCase().includes('COD') &&
+      !String(s.order_note || '').toUpperCase().includes('NON-COD');
+
+    rtsPayloads.push({
+      return_no: returnNo,
+      order_id: ordInfo?.id || null,
+      order_no: orderNo,
+      channel: 'tiktok',
+      variant_id: itInfo?.variant_id || null,
+      sku: itInfo?.sku || 'UNKNOWN',
+      qty: itInfo?.qty || 1,
+      reason: isCod
+        ? 'Paket COD Dibatalkan / Gagal Kirim (RTS) — Cek Fisik Barang di Gudang'
+        : 'Pesanan Dibatalkan Setelah Resi Terbit — Cek Fisik Paket di Gudang',
+      status: 'pending',
+      refund_amount: ordInfo?.gross_amount || 0,
+      original_tracking_no: tracking,
+      return_tracking_no: null,
+      courier: s.courier || detectCourier(tracking),
+      arrival_status: 'belum_datang',
+      office_scanned: false,
+      return_kind: 'batal_gagal_kirim',
+      marketplace_return_no: orderNo,
+      marketplace_status: 'CANCELLED_WITH_TRACKING',
+      marketplace_sub_status: isCod ? 'COD_CANCELLED_RTS' : 'CANCELLED_AFTER_AWB',
+      item_summary: s.item_summary || `${itInfo?.qty || 1}x ${itInfo?.sku || 'Item'}`,
+      buyer_username: ordInfo?.customer_name || null,
+      source_format: 'api_tiktok_rts',
+      notes: 'Auto-sync paket batal/gagal kirim yang sudah terbit resi — wajib scan/cek fisik kantor.',
+    });
+    existingByOrderNo.set(orderNo, {
+      id: 'new_rts',
+      return_no: returnNo,
+      order_no: orderNo,
+      return_tracking_no: null,
+      status: 'pending',
+      arrival_status: 'belum_datang',
+      office_scanned: false,
+      buyer_username: ordInfo?.customer_name || null,
+    });
+  }
+
+  for (let i = 0; i < newReturnPayloads.length; i += 50) {
+    const slice = newReturnPayloads.slice(i, i + 50);
+    const { data: ins } = await supabase
+      .from('returns')
+      .upsert(slice, { onConflict: 'return_no', ignoreDuplicates: true })
+      .select('id');
+    returnsInserted += (ins ?? []).length;
+  }
+
+  for (let i = 0; i < rtsPayloads.length; i += 50) {
+    const slice = rtsPayloads.slice(i, i + 50);
+    const { data: ins } = await supabase
+      .from('returns')
+      .upsert(slice, { onConflict: 'return_no', ignoreDuplicates: true })
+      .select('id');
+    rtsCancelledInserted += (ins ?? []).length;
+  }
+
+  for (let i = 0; i < updateTasks.length; i += 20) {
+    const batch = updateTasks.slice(i, i + 20);
+    await Promise.all(
+      batch.map((t) => supabase.from('returns').update(t.patch).eq('id', t.id))
+    );
+    returnsUpdated += batch.length;
+  }
+
+  const shipReturnIds = Array.from(shipmentToMarkReturnedIds);
+  for (let i = 0; i < shipReturnIds.length; i += 100) {
+    await supabase
+      .from('shipments')
+      .update({ delivery_status: 'returned' })
+      .in('id', shipReturnIds.slice(i, i + 100))
+      .neq('delivery_status', 'returned');
+  }
+
+  const { count: pendingPhysical } = await supabase
+    .from('returns')
+    .select('id', { count: 'exact', head: true })
+    .eq('channel', 'tiktok')
+    .eq('status', 'pending')
+    .or('office_scanned.eq.false,arrival_status.eq.belum_datang');
+
+  return {
+    ok: true,
+    returns_fetched: rawReturns.length,
+    returns_inserted: returnsInserted,
+    returns_updated: returnsUpdated,
+    rts_cancelled_inserted: rtsCancelledInserted,
+    pending_physical_validation: pendingPhysical ?? 0,
   };
 }

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   Megaphone,
   Settings2,
@@ -9,6 +10,10 @@ import {
   AlertCircle,
   Save,
   KeyRound,
+  RefreshCw,
+  Sparkles,
+  ExternalLink,
+  Percent,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -42,8 +47,51 @@ export default function BiayaPage() {
   const [monthSummary, setMonthSummary] = useState({
     total_ads: 0,
     omzet_kotor: 0,
+    total_marketplace_fees: 0,
+    total_hpp: 0,
     roas: 0,
+    acos_pct: 0,
+    order_count: 0,
+    avg_ads_per_order: 0,
+    net_profit_after_ads: 0,
+    margin_after_ads_pct: 0,
   });
+  const [actualTelemetry, setActualTelemetry] = useState<{
+    settled_count: number;
+    total_revenue: number;
+    platform_commission_pct: number;
+    dynamic_commission_pct: number;
+    program_cashback_pct: number;
+    shipping_program_pct: number;
+    other_pct: number;
+    avg_fixed_fee: number;
+    gmv_max_ads_pct: number;
+    affiliate_pct: number;
+    non_ads_marketplace_pct: number;
+    recommended_admin_pct: number;
+    recommended_program_pct: number;
+    total_all_fees_pct: number;
+  } | null>(null);
+  const [orderMarginPreview, setOrderMarginPreview] = useState<
+    Array<{
+      order_no: string;
+      order_date: string;
+      channel: string;
+      customer_name: string;
+      gross_amount: number;
+      total_hpp: number;
+      marketplace_fee: number;
+      marketplace_fee_pct: number;
+      fee_source: 'actual_settlement' | 'estimated';
+      ads_cost: number;
+      ads_source: 'actual' | 'allocated' | 'none';
+      ads_pct: number;
+      net_settlement: number;
+      net_profit_after_ads: number;
+      margin_after_ads_pct: number;
+    }>
+  >([]);
+  const [syncingAds, setSyncingAds] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -69,7 +117,9 @@ export default function BiayaPage() {
         setIsDemo(Boolean(json.is_demo));
         setAdSpends(json.ad_spends ?? []);
         setFeeSettings(json.fee_settings ?? []);
-        if (json.month_summary) setMonthSummary(json.month_summary);
+        if (json.month_summary) setMonthSummary((prev) => ({ ...prev, ...json.month_summary }));
+        setActualTelemetry(json.actual_tiktok_telemetry ?? null);
+        setOrderMarginPreview(json.order_margin_preview ?? []);
       }
     } catch (err) {
       console.error(err);
@@ -227,6 +277,41 @@ export default function BiayaPage() {
     }
   }
 
+  async function handleSyncLiveAdsAndFees() {
+    setSyncingAds(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/integrasi/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_finance' }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message || 'Biaya Ads & potongan aktual TikTok berhasil disinkronkan!' });
+        await loadBiaya();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal sinkronisasi biaya live.' });
+      }
+    } finally {
+      setSyncingAds(false);
+    }
+  }
+
+  async function handleApplyActualTiktokFee() {
+    if (!actualTelemetry) return;
+    const currentTt = feeSettings.find((f) => f.channel === 'tiktok');
+    const updated: MarketplaceFeeSetting = {
+      id: currentTt?.id ?? 'tiktok',
+      channel: 'tiktok',
+      admin_fee_pct: actualTelemetry.recommended_admin_pct,
+      extra_program_fee_pct: actualTelemetry.recommended_program_pct,
+      fixed_fee_per_order: actualTelemetry.avg_fixed_fee || 1250,
+      ops_packing_cost: currentTt?.ops_packing_cost ?? 0,
+    };
+    await handleSaveFee(updated);
+  }
+
   const filteredAds = adSpends.filter((a) => {
     if (filterDate && a.ad_date !== filterDate) return false;
     if (filterPlatform !== 'all' && a.platform !== filterPlatform) return false;
@@ -309,36 +394,179 @@ export default function BiayaPage() {
         </div>
       )}
 
-      {/* TAB 1: CATAT BIAYA ADS */}
+      {/* TAB 1: CATAT BIAYA ADS & MARGIN PER PESANAN */}
       {tab === 'ads' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl p-4">
+            <div className="text-xs sm:text-sm text-indigo-950">
+              <strong>Auto-Sync Biaya Ads GMV Max &amp; Margin Per Pesanan:</strong> Biaya iklan
+              GMV Max TikTok ditarik otomatis dari settlement harian dan langsung dialokasikan ke
+              setiap pesanan untuk menghitung <strong>Laba &amp; Margin Bersih Riil (%)</strong>.
+            </div>
+            <button
+              type="button"
+              onClick={handleSyncLiveAdsAndFees}
+              disabled={syncingAds}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingAds ? 'animate-spin' : ''}`} />
+              {syncingAds ? 'Menarik Ads Live...' : 'Sync Biaya & Ads Live'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <span className="text-xs font-semibold uppercase text-slate-500">
+              <span className="text-[11px] font-bold uppercase text-slate-500">
                 Total Biaya Ads Bulan Ini
               </span>
-              <p className="mt-1 text-2xl font-bold text-rose-600">
+              <p className="mt-1 text-xl font-black text-rose-600">
                 {formatRupiah(monthSummary.total_ads)}
               </p>
-            </div>
-            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <span className="text-xs font-semibold uppercase text-slate-500">
-                Omzet Kotor Bulan Ini
-              </span>
-              <p className="mt-1 text-2xl font-bold text-slate-900">
-                {formatRupiah(monthSummary.omzet_kotor)}
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                ACOS: <strong>{monthSummary.acos_pct}%</strong>
               </p>
             </div>
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
-              <span className="text-xs font-semibold uppercase text-slate-500 flex items-center gap-1">
-                <TrendingUp className="w-4 h-4 text-emerald-600" />
+              <span className="text-[11px] font-bold uppercase text-slate-500">
+                Omzet Kotor Bulan Ini
+              </span>
+              <p className="mt-1 text-xl font-black text-slate-900">
+                {formatRupiah(monthSummary.omzet_kotor)}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {monthSummary.order_count.toLocaleString('id-ID')} pesanan aktif
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+              <span className="text-[11px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
                 ROAS Bulan Ini
               </span>
-              <p className="mt-1 text-2xl font-bold text-emerald-600">
+              <p className="mt-1 text-xl font-black text-emerald-600">
                 {monthSummary.roas}x
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Omzet / Total Ads
+              </p>
+            </div>
+            <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+              <span className="text-[11px] font-bold uppercase text-slate-500 flex items-center gap-1">
+                <Percent className="w-3.5 h-3.5 text-fuchsia-600" />
+                Rata-rata Ads / Pesanan
+              </span>
+              <p className="mt-1 text-xl font-black text-fuchsia-700">
+                {formatRupiah(monthSummary.avg_ads_per_order)}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Beban iklan per order
+              </p>
+            </div>
+            <div className="bg-emerald-50/70 rounded-2xl p-4 border border-emerald-200 shadow-xs">
+              <span className="text-[11px] font-bold uppercase text-emerald-800">
+                Laba &amp; Margin Setelah Ads
+              </span>
+              <p
+                className={`mt-1 text-xl font-black ${
+                  monthSummary.net_profit_after_ads >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                {formatRupiah(monthSummary.net_profit_after_ads)}
+              </p>
+              <p className="text-[11px] font-bold text-emerald-800 mt-0.5">
+                Margin Riil: {monthSummary.margin_after_ads_pct}%
               </p>
             </div>
           </div>
+
+          {/* Preview Biaya Ads & Margin Bersih Per Pesanan */}
+          {orderMarginPreview.length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Cek Biaya Ads &amp; Margin Bersih Per Pesanan (25 Pesanan Terbaru)
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Menampilkan potongan marketplace, HPP, <strong>Biaya Ads per pesanan</strong>{' '}
+                    (Aktual GMV Max / Alokasi ACOS Harian), serta <strong>Margin Bersih (Rp &amp; %)</strong>.
+                  </p>
+                </div>
+                <Link
+                  href="/resi"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 shrink-0"
+                >
+                  Lihat Semua di Seller Center
+                  <ExternalLink className="w-3 h-3" />
+                </Link>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-500 uppercase text-[10px]">
+                    <tr>
+                      <th className="px-3.5 py-2.5">No. Pesanan &amp; Tgl</th>
+                      <th className="px-3.5 py-2.5 text-right">Harga Jual</th>
+                      <th className="px-3.5 py-2.5 text-right">Potongan MP</th>
+                      <th className="px-3.5 py-2.5 text-right">Biaya Ads</th>
+                      <th className="px-3.5 py-2.5 text-right">HPP</th>
+                      <th className="px-3.5 py-2.5 text-right">Margin Bersih (Setelah Ads)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {orderMarginPreview.map((ord) => (
+                      <tr key={ord.order_no} className="hover:bg-slate-50/70">
+                        <td className="px-3.5 py-2.5">
+                          <span className="font-mono font-bold text-slate-900 block">
+                            #{ord.order_no}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {ord.order_date} • {ord.channel.toUpperCase()} • {ord.customer_name}
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-bold text-slate-900">
+                          {formatRupiah(ord.gross_amount)}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right">
+                          <span className="font-semibold text-amber-700 block">
+                            -{formatRupiah(ord.marketplace_fee)}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {ord.marketplace_fee_pct}% ({ord.fee_source === 'actual_settlement' ? 'Aktual' : 'Est.'})
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right">
+                          <span className="font-semibold text-fuchsia-700 block">
+                            {ord.ads_cost > 0 ? `-${formatRupiah(ord.ads_cost)}` : 'Rp 0'}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {ord.ads_source === 'actual'
+                              ? `GMV Max Aktual (${ord.ads_pct}%)`
+                              : ord.ads_source === 'allocated'
+                                ? `Alokasi ACOS (${ord.ads_pct}%)`
+                                : 'Tanpa Ads'}
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right text-slate-600">
+                          {formatRupiah(ord.total_hpp)}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg font-extrabold ${
+                              ord.net_profit_after_ads >= 0
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                            }`}
+                          >
+                            {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                            {formatRupiah(ord.net_profit_after_ads)} ({ord.margin_after_ads_pct}%)
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           <form
             onSubmit={handleAddAdSpend}
@@ -486,10 +714,55 @@ export default function BiayaPage() {
       {/* TAB 2: PENGATURAN BIAYA MARKETPLACE */}
       {tab === 'fees' && (
         <div className="space-y-4">
+          {actualTelemetry && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  Tarif Aktual Toko TikTok Shop (Dari {actualTelemetry.settled_count} Pesanan Settlement Resmi)
+                </div>
+                <div className="flex flex-wrap gap-2 text-xs text-emerald-900">
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    Komisi Platform: <strong>{actualTelemetry.platform_commission_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    Komisi Dinamis: <strong>{actualTelemetry.dynamic_commission_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    Voucher/Cashback Xtra: <strong>{actualTelemetry.program_cashback_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    Ongkir Xtra (avg): <strong>{actualTelemetry.shipping_program_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    Biaya Proses: <strong>{formatRupiah(actualTelemetry.avg_fixed_fee)}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-fuchsia-50 border border-fuchsia-200 text-fuchsia-800 font-semibold">
+                    + Variabel GMV Max Ads {actualTelemetry.gmv_max_ads_pct}% &amp; Affiliate {actualTelemetry.affiliate_pct}%
+                  </span>
+                </div>
+                <p className="text-[11px] text-emerald-800">
+                  Tarif rekomendasi non-ads: Admin <strong>{actualTelemetry.recommended_admin_pct}%</strong> + Program{' '}
+                  <strong>{actualTelemetry.recommended_program_pct}%</strong> ={' '}
+                  <strong>{actualTelemetry.non_ads_marketplace_pct}% + {formatRupiah(actualTelemetry.avg_fixed_fee)}/order</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleApplyActualTiktokFee}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs shrink-0"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                Terapkan Tarif Aktual TikTok
+              </button>
+            </div>
+          )}
+
           <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 text-sm text-indigo-900">
-            Pengaturan di bawah digunakan otomatis oleh <strong>Kalkulator Margin</strong>{' '}
-            di halaman Produk &amp; oleh fitur <strong>Upload Excel</strong> apabila file
-            export marketplace tidak menyertakan kolom biaya admin.
+            Pengaturan di bawah digunakan otomatis oleh <strong>Daftar Pesanan Seller Center</strong>{' '}
+            (untuk pesanan yang belum cair), <strong>Kalkulator Margin Produk</strong>, serta{' '}
+            <strong>Upload Excel</strong>. Saat settlement resmi masuk, angka otomatis diganti
+            dengan potongan 100% aktual dari marketplace.
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

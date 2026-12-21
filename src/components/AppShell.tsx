@@ -67,8 +67,8 @@ const NAV_ITEMS: NavItem[] = [
   {
     permKey: 'upload',
     href: '/upload',
-    label: 'Upload Data',
-    shortLabel: 'Upload',
+    label: 'Import Excel & Foto OCR',
+    shortLabel: 'Import',
     section: 'Pesanan & Pengiriman',
     icon: FileSpreadsheet,
   },
@@ -131,7 +131,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     permKey: 'rekonsiliasi',
     href: '/rekonsiliasi',
-    label: 'Rekonsiliasi Mingguan',
+    label: 'Rekonsiliasi Shopee/Manual',
     shortLabel: 'Rekon',
     section: 'Keuangan & Admin',
     icon: Scale,

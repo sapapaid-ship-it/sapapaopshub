@@ -4,24 +4,13 @@ import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { isMissingTableError } from '@/lib/marketplace-connectors';
-
-function normalizeCustomerKey(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function isPlaceholderCustomer(name: string): boolean {
-  const n = name.trim().toLowerCase();
-  return (
-    !n ||
-    n === '-' ||
-    n === 'customer' ||
-    n === 'customer shopee' ||
-    n === 'customer tiktok' ||
-    n === 'customer tiktok shop' ||
-    n === 'pembeli' ||
-    n === 'unknown'
-  );
-}
+import {
+  buildBuyerIdentityKey,
+  BuyerRiskLevel,
+  classifyBuyerRisk,
+  normalizeBuyerName,
+  normalizeBuyerPhone,
+} from '@/lib/buyer-risk';
 
 export async function GET() {
   const { errorResponse } = await requirePermission('crm');
@@ -32,45 +21,112 @@ export async function GET() {
     return NextResponse.json({
       ok: true,
       customers: [],
-      summary: { total_customers: 0, repeat_buyers: 0, vip_count: 0, blacklist_count: 0, high_return_risk: 0 },
+      summary: {
+        total_customers: 0,
+        repeat_buyers: 0,
+        vip_count: 0,
+        blacklist_count: 0,
+        high_return_risk: 0,
+        medium_return_risk: 0,
+      },
       migration_required: false,
     });
   }
 
-  // 1. Agregasi seluruh pesanan nyata dari orders
-  const { data: orderRows } = await fetchAllRows<{
-    customer_name: string | null;
-    customer_phone?: string | null;
-    channel: string;
-    gross_amount: number;
-    order_date: string;
-    status: string;
-  }>((from, to) =>
-    supabase
-      .from('orders')
-      .select('customer_name, customer_phone, channel, gross_amount, order_date, status')
-      .order('order_date', { ascending: false })
-      .range(from, to)
-  );
+  // 1. Agregasi seluruh pesanan nyata dari orders + returns
+  const [{ data: orderRows }, { data: returnRows }] = await Promise.all([
+    fetchAllRows<{
+      order_no: string;
+      customer_name: string | null;
+      customer_phone?: string | null;
+      channel: string;
+      gross_amount: number;
+      order_date: string;
+      status: string;
+      notes?: string | null;
+    }>((from, to) =>
+      supabase
+        .from('orders')
+        .select('order_no, customer_name, customer_phone, channel, gross_amount, order_date, status, notes')
+        .order('order_date', { ascending: false })
+        .range(from, to)
+    ),
+    fetchAllRows<{
+      buyer_username?: string | null;
+      return_kind?: string | null;
+      order_no?: string | null;
+      reason?: string | null;
+      refund_amount?: number | null;
+      status?: string | null;
+      arrival_status?: string | null;
+      office_scanned?: boolean | null;
+    }>((from, to) =>
+      supabase
+        .from('returns')
+        .select('buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+        .range(from, to)
+    ),
+  ]);
 
-  // 2. Hitung riwayat retur per pembeli dari returns
-  const { data: returnRows } = await fetchAllRows<{
-    buyer_username?: string | null;
-    return_kind?: string | null;
-    order_no?: string | null;
-  }>((from, to) =>
-    supabase
-      .from('returns')
-      .select('buyer_username, return_kind, order_no')
-      .range(from, to)
-  );
+  const orderLookupByNo = new Map<string, { customer_name: string; phone: string | null }>();
+  for (const o of orderRows) {
+    orderLookupByNo.set(String(o.order_no || '').trim(), {
+      customer_name: String(o.customer_name || '').trim(),
+      phone: o.customer_phone ? String(o.customer_phone).trim() : null,
+    });
+  }
 
-  const returnCountByKey = new Map<string, number>();
+  // 2. Hitung riwayat retur per pembeli (cocokkan via buyer_username DAN via order_no -> orders.customer_name!)
+  const returnInfoByKey = new Map<
+    string,
+    {
+      count: number;
+      rts_count: number;
+      refund_total: number;
+      reasons: string[];
+      unscanned_count: number;
+    }
+  >();
+  const addReturnForKey = (
+    key: string,
+    r: {
+      return_kind?: string | null;
+      reason?: string | null;
+      refund_amount?: number | null;
+      status?: string | null;
+      arrival_status?: string | null;
+      office_scanned?: boolean | null;
+    }
+  ) => {
+    const cur = returnInfoByKey.get(key) || {
+      count: 0,
+      rts_count: 0,
+      refund_total: 0,
+      reasons: [],
+      unscanned_count: 0,
+    };
+    cur.count += 1;
+    if (r.return_kind === 'batal_gagal_kirim') cur.rts_count += 1;
+    cur.refund_total += Number(r.refund_amount || 0);
+    if (r.reason && cur.reasons.length < 3 && !cur.reasons.includes(r.reason)) {
+      cur.reasons.push(r.reason);
+    }
+    const isScanned = Boolean(r.office_scanned) || r.arrival_status === 'sudah_datang';
+    if (r.status === 'pending' && !isScanned) cur.unscanned_count += 1;
+    returnInfoByKey.set(key, cur);
+  };
+
+  const returnOnlyBuyers = new Map<string, { name: string; phone: string | null }>();
   for (const r of returnRows) {
-    const raw = String(r.buyer_username || '').trim();
-    if (!raw || isPlaceholderCustomer(raw)) continue;
-    const key = normalizeCustomerKey(raw);
-    returnCountByKey.set(key, (returnCountByKey.get(key) || 0) + 1);
+    const fromOrder = r.order_no ? orderLookupByNo.get(String(r.order_no).trim()) : undefined;
+    const rawName = String(r.buyer_username || fromOrder?.customer_name || '').trim();
+    const rawPhone = fromOrder?.phone || null;
+    const key = buildBuyerIdentityKey(rawName, rawPhone);
+    if (!key) continue;
+    addReturnForKey(key, r);
+    if (!returnOnlyBuyers.has(key)) {
+      returnOnlyBuyers.set(key, { name: rawName, phone: rawPhone });
+    }
   }
 
   // 3. Ambil profil CRM tersimpan (VIP, COD Blacklist, tags, catatan)
@@ -111,19 +167,26 @@ export async function GET() {
       tags: string[];
       notes: string | null;
     }>) {
-      profileMap.set(p.customer_key, p);
+      profileMap.set(normalizeBuyerName(p.customer_key), p);
     }
   }
 
-  // 4. Gabungkan agregasi orders + returns + customer_profiles
+  // 4. Gabungkan agregasi orders + returns + customer_profiles (mendukung pencocokan nomor WA)
   interface CustomerAgg {
     customer_key: string;
     customer_name: string;
     phone: string | null;
     channels: Set<string>;
     total_orders: number;
+    completed_orders: number;
+    cancelled_orders: number;
+    cod_orders: number;
     total_spent: number;
     total_returns: number;
+    rts_count: number;
+    unscanned_returns: number;
+    refund_total: number;
+    recent_return_reasons: string[];
     last_order_date: string | null;
     is_vip: boolean;
     is_cod_blacklist: boolean;
@@ -133,17 +196,35 @@ export async function GET() {
   }
 
   const aggMap = new Map<string, CustomerAgg>();
+  const keyByPhone = new Map<string, string>();
 
   for (const o of orderRows) {
     const rawName = String(o.customer_name || '').trim();
-    if (isPlaceholderCustomer(rawName)) continue;
-    const key = normalizeCustomerKey(rawName);
-    const prof = profileMap.get(key);
-    const existing = aggMap.get(key);
+    const idKey = buildBuyerIdentityKey(rawName, o.customer_phone);
+    if (!idKey) continue;
+    const nameKey = normalizeBuyerName(rawName);
+    const phoneNorm = normalizeBuyerPhone(o.customer_phone);
+    const existingPhoneKey = phoneNorm ? keyByPhone.get(phoneNorm) : undefined;
+    const key = existingPhoneKey || idKey;
+    if (phoneNorm && !keyByPhone.has(phoneNorm)) keyByPhone.set(phoneNorm, key);
 
+    const prof = profileMap.get(key) || profileMap.get(nameKey);
+    const retInfo = returnInfoByKey.get(key) || returnInfoByKey.get(idKey);
+    const isCancelled = String(o.status || '').toLowerCase() === 'cancelled';
+    const isCod =
+      String(o.notes || '').toUpperCase().includes('COD') &&
+      !String(o.notes || '').toUpperCase().includes('NON-COD');
+
+    const existing = aggMap.get(key);
     if (existing) {
       existing.total_orders += 1;
-      existing.total_spent += Number(o.gross_amount || 0);
+      if (isCancelled) {
+        existing.cancelled_orders += 1;
+      } else {
+        existing.completed_orders += 1;
+        existing.total_spent += Number(o.gross_amount || 0);
+      }
+      if (isCod) existing.cod_orders += 1;
       existing.channels.add(o.channel);
       if (!existing.phone && o.customer_phone) existing.phone = o.customer_phone;
       if (!existing.last_order_date || (o.order_date && o.order_date > existing.last_order_date)) {
@@ -156,8 +237,15 @@ export async function GET() {
         phone: prof?.phone || o.customer_phone || null,
         channels: new Set([o.channel]),
         total_orders: 1,
-        total_spent: Number(o.gross_amount || 0),
-        total_returns: returnCountByKey.get(key) || 0,
+        completed_orders: isCancelled ? 0 : 1,
+        cancelled_orders: isCancelled ? 1 : 0,
+        cod_orders: isCod ? 1 : 0,
+        total_spent: isCancelled ? 0 : Number(o.gross_amount || 0),
+        total_returns: retInfo?.count || 0,
+        rts_count: retInfo?.rts_count || 0,
+        unscanned_returns: retInfo?.unscanned_count || 0,
+        refund_total: retInfo?.refund_total || 0,
+        recent_return_reasons: retInfo?.reasons || [],
         last_order_date: o.order_date || null,
         is_vip: Boolean(prof?.is_vip),
         is_cod_blacklist: Boolean(prof?.is_cod_blacklist),
@@ -168,17 +256,54 @@ export async function GET() {
     }
   }
 
-  // Masukkan juga profil yang dibuat manual (misal langsung blacklist) walau belum ada di orders
+  // Masukkan pembeli yang muncul di tabel returns (misal order retur > 7 hari) agar tetap terdeteksi di Cek Pembeli!
+  for (const [key, buyerMeta] of returnOnlyBuyers.entries()) {
+    if (aggMap.has(key)) continue;
+    const retInfo = returnInfoByKey.get(key)!;
+    const prof = profileMap.get(key) || profileMap.get(normalizeBuyerName(buyerMeta.name));
+    aggMap.set(key, {
+      customer_key: key,
+      customer_name: prof?.customer_name || buyerMeta.name,
+      phone: prof?.phone || buyerMeta.phone,
+      channels: new Set(['tiktok']),
+      total_orders: retInfo.count,
+      completed_orders: 0,
+      cancelled_orders: retInfo.rts_count,
+      cod_orders: 0,
+      total_spent: 0,
+      total_returns: retInfo.count,
+      rts_count: retInfo.rts_count,
+      unscanned_returns: retInfo.unscanned_count,
+      refund_total: retInfo.refund_total,
+      recent_return_reasons: retInfo.reasons,
+      last_order_date: null,
+      is_vip: Boolean(prof?.is_vip),
+      is_cod_blacklist: Boolean(prof?.is_cod_blacklist),
+      blacklist_reason: prof?.blacklist_reason || null,
+      tags: prof?.tags || [],
+      notes: prof?.notes || null,
+    });
+  }
+
+  // Masukkan profil yang dibuat manual (misal langsung blacklist)
   for (const [key, prof] of profileMap.entries()) {
     if (!aggMap.has(key)) {
+      const retInfo = returnInfoByKey.get(key);
       aggMap.set(key, {
         customer_key: key,
         customer_name: prof.customer_name,
         phone: prof.phone,
         channels: new Set(),
         total_orders: 0,
+        completed_orders: 0,
+        cancelled_orders: 0,
+        cod_orders: 0,
         total_spent: 0,
-        total_returns: returnCountByKey.get(key) || 0,
+        total_returns: retInfo?.count || 0,
+        rts_count: retInfo?.rts_count || 0,
+        unscanned_returns: retInfo?.unscanned_count || 0,
+        refund_total: retInfo?.refund_total || 0,
+        recent_return_reasons: retInfo?.reasons || [],
         last_order_date: null,
         is_vip: prof.is_vip,
         is_cod_blacklist: prof.is_cod_blacklist,
@@ -189,25 +314,56 @@ export async function GET() {
     }
   }
 
+  const riskSortRank: Record<BuyerRiskLevel, number> = {
+    blacklisted: 0,
+    high: 1,
+    medium: 2,
+    loyal: 3,
+    normal: 4,
+  };
+
   const customers = Array.from(aggMap.values())
-    .map((c) => ({
-      customer_key: c.customer_key,
-      customer_name: c.customer_name,
-      phone: c.phone,
-      channels: Array.from(c.channels),
-      total_orders: c.total_orders,
-      total_spent: Math.round(c.total_spent),
-      total_returns: c.total_returns,
-      last_order_date: c.last_order_date,
-      is_vip: c.is_vip,
-      is_cod_blacklist: c.is_cod_blacklist,
-      blacklist_reason: c.blacklist_reason,
-      tags: c.tags,
-      notes: c.notes,
-    }))
+    .map((c) => {
+      const risk = classifyBuyerRisk({
+        total_orders: c.total_orders,
+        completed_orders: c.completed_orders,
+        return_count: c.total_returns,
+        cancel_count: c.cancelled_orders,
+        is_cod_blacklist: c.is_cod_blacklist,
+        blacklist_reason: c.blacklist_reason,
+        recent_return_reasons: c.recent_return_reasons,
+      });
+      return {
+        customer_key: c.customer_key,
+        customer_name: c.customer_name,
+        phone: c.phone,
+        channels: Array.from(c.channels),
+        total_orders: c.total_orders,
+        completed_orders: c.completed_orders,
+        cancelled_orders: c.cancelled_orders,
+        cod_orders: c.cod_orders,
+        total_spent: Math.round(c.total_spent),
+        total_returns: c.total_returns,
+        rts_count: c.rts_count,
+        unscanned_returns: c.unscanned_returns,
+        refund_total: Math.round(c.refund_total),
+        return_cancel_rate_pct: risk.return_cancel_rate_pct,
+        risk_level: risk.risk_level,
+        risk_label: risk.label,
+        recent_return_reasons: risk.recent_return_reasons,
+        last_order_date: c.last_order_date,
+        is_vip: c.is_vip,
+        is_cod_blacklist: c.is_cod_blacklist,
+        blacklist_reason: c.blacklist_reason,
+        tags: c.tags,
+        notes: c.notes,
+      };
+    })
     .sort((a, b) => {
-      if (a.is_cod_blacklist !== b.is_cod_blacklist) return a.is_cod_blacklist ? -1 : 1;
-      if (a.is_vip !== b.is_vip) return a.is_vip ? -1 : 1;
+      if (riskSortRank[a.risk_level] !== riskSortRank[b.risk_level]) {
+        return riskSortRank[a.risk_level] - riskSortRank[b.risk_level];
+      }
+      if (b.total_returns !== a.total_returns) return b.total_returns - a.total_returns;
       if (b.total_orders !== a.total_orders) return b.total_orders - a.total_orders;
       return b.total_spent - a.total_spent;
     });
@@ -220,7 +376,10 @@ export async function GET() {
       repeat_buyers: customers.filter((c) => c.total_orders >= 2).length,
       vip_count: customers.filter((c) => c.is_vip).length,
       blacklist_count: customers.filter((c) => c.is_cod_blacklist).length,
-      high_return_risk: customers.filter((c) => c.total_returns >= 2).length,
+      high_return_risk: customers.filter(
+        (c) => c.risk_level === 'high' || c.risk_level === 'blacklisted'
+      ).length,
+      medium_return_risk: customers.filter((c) => c.risk_level === 'medium').length,
     },
     migration_required: migrationRequired,
   });
@@ -251,7 +410,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Nama pelanggan wajib diisi.' }, { status: 400 });
   }
 
-  const key = normalizeCustomerKey(name);
+  const key = normalizeBuyerName(name);
   const payload = {
     customer_key: key,
     customer_name: name,
@@ -262,7 +421,6 @@ export async function POST(req: NextRequest) {
     blacklist_reason: body.blacklist_reason ? String(body.blacklist_reason).trim() : null,
     tags: Array.isArray(body.tags) ? body.tags : [],
     notes: body.notes ? String(body.notes).trim() : null,
-    updated_by: user.full_name || user.username,
     updated_at: new Date().toISOString(),
   };
 
@@ -278,7 +436,7 @@ export async function POST(req: NextRequest) {
         {
           ok: false,
           migration_required: true,
-          error: 'Tabel customer_profiles belum dibuat. Jalankan migration_omnichannel_v4.sql di Supabase.',
+          error: 'Tabel CRM belum dibuat. Jalankan migration_omnichannel_v4.sql terlebih dahulu.',
         },
         { status: 503 }
       );
@@ -288,9 +446,9 @@ export async function POST(req: NextRequest) {
 
   await logActivity(user, {
     module: 'crm',
-    action: payload.is_cod_blacklist ? 'blacklist_customer' : 'update_customer',
+    action: payload.is_cod_blacklist ? 'blacklist_customer' : 'upsert_customer_profile',
     target_id: key,
-    summary: `Memperbarui profil CRM "${name}" (VIP: ${payload.is_vip ? 'Ya' : 'Tidak'}, Blacklist COD: ${payload.is_cod_blacklist ? 'Ya' : 'Tidak'})`,
+    summary: `${payload.is_cod_blacklist ? 'Blacklist COD' : payload.is_vip ? 'Tandai VIP' : 'Update profil'} pelanggan ${name}`,
   });
 
   return NextResponse.json({ ok: true, profile: data });

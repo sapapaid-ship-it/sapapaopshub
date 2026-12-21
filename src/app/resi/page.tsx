@@ -1956,6 +1956,7 @@ export default function ResiPage() {
         <DaftarPesananSellerCenter
           canWrite={canWriteResi}
           onOpenScanner={() => setTab('scanner')}
+          onOpenReturns={() => setTab('returns')}
         />
       )}
 

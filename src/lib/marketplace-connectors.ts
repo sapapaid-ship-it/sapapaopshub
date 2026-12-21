@@ -1293,6 +1293,87 @@ export async function pushTikTokStockUpdate(params: {
 }
 
 /**
+ * POST /return_refund/202309/returns/search — tarik daftar pengembalian/retur/refund TikTok Shop.
+ */
+export async function fetchTikTokReturnsPage(params: {
+  store: MarketplaceStoreRecord;
+  createTimeGe?: number;
+  pageSize?: number;
+  pageToken?: string;
+}): Promise<{
+  ok: boolean;
+  returns: Array<Record<string, unknown>>;
+  nextPageToken?: string;
+  totalCount: number;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      returns: [],
+      totalCount: 0,
+      error: 'Kredensial / shop_cipher TikTok belum lengkap.',
+    };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/return_refund/202309/returns/search';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const bodyObj: Record<string, unknown> = {};
+  if (params.createTimeGe) bodyObj.create_time_ge = params.createTimeGe;
+  const rawBody = JSON.stringify(bodyObj);
+
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(50, Math.max(10, params.pageSize || 50))),
+    shop_cipher: store.shop_id,
+    timestamp,
+  };
+  if (params.pageToken) {
+    queryParams.page_token = params.pageToken;
+  }
+
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+    rawBody,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-tts-access-token': store.access_token,
+    },
+    body: rawBody,
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      return_orders?: Array<Record<string, unknown>>;
+      next_page_token?: string;
+      total_count?: number;
+    };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      returns: [],
+      totalCount: 0,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    returns: payload.data?.return_orders ?? [],
+    nextPageToken: payload.data?.next_page_token || undefined,
+    totalCount: Number(payload.data?.total_count || 0),
+  };
+}
+
+/**
  * Helper aman deteksi error tabel Supabase belum dibuat (`42P01` / `PGRST205`).
  */
 export function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
