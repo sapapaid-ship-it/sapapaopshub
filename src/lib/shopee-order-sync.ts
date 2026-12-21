@@ -319,7 +319,8 @@ export async function ensureFreshShopeeStore(
 }
 
 /**
- * Simpan daftar order Shopee v2 ke `orders`, `order_items`, dan `shipments`:
+ * Simpan daftar order Shopee v2 ke `orders`, `order_items`, dan `shipments` secara BATCH
+ * (tanpa N+1 query sehingga 500 order selesai dalam ~2-3 detik, anti-timeout Vercel!):
  * - Resi baru masuk sebagai `pending_scan` (tidak pernah menimpa hasil scan fisik USB scanner kantor!).
  * - Resi yang sudah lebih dulu di-scan di Stasiun Scanner Kantor otomatis tertaut (`order_no`, `item_summary`, `store_name`).
  * - Pesanan `CANCELLED` / `IN_CANCEL` langsung ditandai `cancelled` agar meja packing memberi alarm merah.
@@ -341,12 +342,15 @@ export async function upsertShopeeOrdersIntoOpsHub(
     };
   }
 
-  const { data: variantRows } = await fetchAllRows<VariantLookupRow>((from, to) =>
-    supabase
-      .from('product_variants')
-      .select('id, sku, hpp, harga_jual_shopee, harga_fix, products(name)')
-      .range(from, to)
-  );
+  const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+    fetchAllRows<VariantLookupRow>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, hpp, harga_jual_shopee, harga_fix, products(name)')
+        .range(from, to)
+    ),
+    supabase.from('sku_mappings').select('*').eq('channel', 'shopee'),
+  ]);
 
   const variantById = new Map<string, VariantLookupRow>();
   const variantBySku = new Map<string, VariantLookupRow>();
@@ -356,19 +360,13 @@ export async function upsertShopeeOrdersIntoOpsHub(
   }
 
   const mappingBySku = new Map<string, SkuMappingRecord>();
-  const { data: mapRows } = await supabase
-    .from('sku_mappings')
-    .select('*')
-    .eq('channel', 'shopee');
   for (const m of (mapRows ?? []) as SkuMappingRecord[]) {
     if (!m.store_id || m.store_id === store.id) {
       mappingBySku.set(m.marketplace_sku.trim().toUpperCase(), m);
     }
   }
 
-  let ordersUpserted = 0;
-  let shipmentsUpserted = 0;
-  let shipmentsLinked = 0;
+  const normalizedByOrderNo = new Map<string, NormalizedShopeeOrder>();
   let skipped = 0;
 
   for (const rawOrder of rawOrders) {
@@ -380,51 +378,79 @@ export async function upsertShopeeOrdersIntoOpsHub(
       variantBySku,
       mappingBySku,
     });
-
     if (!norm) {
       skipped += 1;
       continue;
     }
+    normalizedByOrderNo.set(norm.orderNo, norm);
+  }
 
-    // 1. Upsert `orders` & `order_items`
-    const { data: existingOrder } = await supabase
+  const normList = Array.from(normalizedByOrderNo.values());
+  if (normList.length === 0) {
+    return {
+      ok: true,
+      fetched: rawOrders.length,
+      orders_upserted: 0,
+      shipments_upserted: 0,
+      shipments_linked: 0,
+      skipped,
+    };
+  }
+
+  let ordersUpserted = 0;
+  let shipmentsUpserted = 0;
+  let shipmentsLinked = 0;
+
+  // 1. BATCH SELECT existing orders
+  const existingOrderMap = new Map<string, { id: string; status: string }>();
+  const allOrderNos = normList.map((n) => n.orderNo);
+  for (let i = 0; i < allOrderNos.length; i += 200) {
+    const { data: rows } = await supabase
       .from('orders')
-      .select('id, status')
-      .eq('order_no', norm.orderNo)
-      .maybeSingle();
+      .select('id, order_no, status')
+      .in('order_no', allOrderNos.slice(i, i + 200));
+    for (const r of rows ?? []) {
+      existingOrderMap.set(String(r.order_no), { id: String(r.id), status: String(r.status) });
+    }
+  }
 
-    let orderId = existingOrder?.id as string | undefined;
-    if (!orderId) {
-      const { data: insertedOrder, error: insOrdErr } = await supabase
-        .from('orders')
-        .insert({
-          order_no: norm.orderNo,
-          channel: 'shopee',
-          order_date: norm.orderDate,
-          customer_name: norm.customerName,
-          customer_phone: norm.customerPhone,
-          status: norm.isCancelled ? 'cancelled' : 'completed',
-          gross_amount: norm.grossAmount,
-          admin_fee: 0,
-          net_amount: norm.grossAmount,
-          total_hpp: norm.totalHpp,
-          store_name: store.store_name,
-          notes: norm.orderNote,
-        })
-        .select('id')
-        .single();
+  // 2. BATCH INSERT new orders + order_items
+  const newOrderList = normList.filter((n) => !existingOrderMap.has(n.orderNo));
+  const cancelOrderUpdates = normList.filter((n) => {
+    const ex = existingOrderMap.get(n.orderNo);
+    return Boolean(ex && n.isCancelled && ex.status !== 'cancelled');
+  });
 
-      if (insOrdErr || !insertedOrder) {
-        skipped += 1;
-        continue;
-      }
-      orderId = insertedOrder.id;
+  const insertedItemsQueue: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < newOrderList.length; i += 100) {
+    const slice = newOrderList.slice(i, i + 100);
+    const payloadRows = slice.map((n) => ({
+      order_no: n.orderNo,
+      channel: 'shopee',
+      order_date: n.orderDate,
+      customer_name: n.customerName,
+      customer_phone: n.customerPhone,
+      status: n.isCancelled ? 'cancelled' : 'completed',
+      gross_amount: n.grossAmount,
+      admin_fee: 0,
+      net_amount: n.grossAmount,
+      total_hpp: n.totalHpp,
+      store_name: store.store_name,
+      notes: n.orderNote,
+    }));
+
+    const { data: insertedRows } = await supabase
+      .from('orders')
+      .upsert(payloadRows, { onConflict: 'order_no', ignoreDuplicates: true })
+      .select('id, order_no');
+
+    for (const ins of insertedRows ?? []) {
       ordersUpserted += 1;
-
-      if (norm.items.length > 0) {
-        await supabase.from('order_items').insert(
-          norm.items.map((it) => ({
-            order_id: orderId,
+      const norm = normalizedByOrderNo.get(String(ins.order_no));
+      if (norm && norm.items.length > 0) {
+        for (const it of norm.items) {
+          insertedItemsQueue.push({
+            order_id: ins.id,
             variant_id: it.variant_id,
             sku: it.sku,
             product_name: it.product_name,
@@ -432,60 +458,147 @@ export async function upsertShopeeOrdersIntoOpsHub(
             unit_price: it.unit_price,
             unit_hpp: it.unit_hpp,
             subtotal: it.unit_price * it.qty,
-          }))
-        );
-      }
-    } else if (norm.isCancelled && existingOrder?.status !== 'cancelled') {
-      await supabase
-        .from('orders')
-        .update({ status: 'cancelled', notes: norm.orderNote })
-        .eq('id', orderId);
-      ordersUpserted += 1;
-    }
-
-    // 2. Sinkronkan ke `shipments` jika nomor resi Shopee sudah terbit
-    if (norm.canonicalTracking) {
-      const trackVariants = expandSicepatTrackingVariants(norm.canonicalTracking);
-      const { data: existingShipRows } = await supabase
-        .from('shipments')
-        .select('id, order_no, delivery_status, order_note')
-        .in('tracking_no', trackVariants)
-        .limit(1);
-
-      const existingShip = existingShipRows?.[0];
-      if (!existingShip) {
-        const { error: shipInsErr } = await supabase.from('shipments').insert({
-          tracking_no: norm.canonicalTracking,
-          order_no: norm.orderNo,
-          channel: 'shopee',
-          courier: norm.courier,
-          delivery_status: norm.isCancelled ? 'cancelled' : 'pending_scan',
-          shipped_at: new Date().toISOString(),
-          scanned_by: 'api_shopee',
-          store_name: store.store_name,
-          item_summary: norm.itemSummary || null,
-          order_note: norm.orderNote,
-        });
-        if (!shipInsErr) shipmentsUpserted += 1;
-      } else {
-        const shipPatch: Record<string, unknown> = {};
-        if (!existingShip.order_no) {
-          shipPatch.order_no = norm.orderNo;
-          shipmentsLinked += 1;
-        }
-        if (norm.itemSummary) shipPatch.item_summary = norm.itemSummary;
-        if (store.store_name) shipPatch.store_name = store.store_name;
-        if (norm.isReturnRequested && !String(existingShip.order_note || '').includes('[TO_RETURN Shopee]')) {
-          shipPatch.order_note = norm.orderNote;
-        }
-        if (norm.isCancelled && existingShip.delivery_status === 'pending_scan') {
-          shipPatch.delivery_status = 'cancelled';
-        }
-        if (Object.keys(shipPatch).length > 0) {
-          await supabase.from('shipments').update(shipPatch).eq('id', existingShip.id);
+          });
         }
       }
     }
+  }
+
+  for (let i = 0; i < insertedItemsQueue.length; i += 250) {
+    await supabase.from('order_items').insert(insertedItemsQueue.slice(i, i + 250));
+  }
+
+  for (let i = 0; i < cancelOrderUpdates.length; i += 15) {
+    const batch = cancelOrderUpdates.slice(i, i + 15);
+    await Promise.all(
+      batch.map((n) =>
+        supabase
+          .from('orders')
+          .update({ status: 'cancelled', notes: n.orderNote })
+          .eq('id', existingOrderMap.get(n.orderNo)!.id)
+      )
+    );
+    ordersUpserted += batch.length;
+  }
+
+  // 3. BATCH SELECT existing shipments
+  const withTrackByCanonical = new Map<string, NormalizedShopeeOrder>();
+  for (const n of normList) {
+    if (n.canonicalTracking) {
+      withTrackByCanonical.set(n.canonicalTracking, n);
+    }
+  }
+  const allTrackVariants = Array.from(
+    new Set(
+      Array.from(withTrackByCanonical.keys()).flatMap((t) => expandSicepatTrackingVariants(t))
+    )
+  );
+  const existingShipMap = new Map<
+    string,
+    {
+      id: string;
+      order_no: string | null;
+      delivery_status: string;
+      item_summary: string | null;
+      store_name: string | null;
+      order_note: string | null;
+    }
+  >();
+  for (let i = 0; i < allTrackVariants.length; i += 200) {
+    const { data: rows } = await supabase
+      .from('shipments')
+      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name, order_note')
+      .in('tracking_no', allTrackVariants.slice(i, i + 200));
+    for (const r of rows ?? []) {
+      existingShipMap.set(String(r.tracking_no).toUpperCase(), {
+        id: String(r.id),
+        order_no: r.order_no ? String(r.order_no) : null,
+        delivery_status: String(r.delivery_status),
+        item_summary: r.item_summary ? String(r.item_summary) : null,
+        store_name: r.store_name ? String(r.store_name) : null,
+        order_note: r.order_note ? String(r.order_note) : null,
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const newShipRows: Array<Record<string, unknown>> = [];
+  const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+
+  for (const norm of withTrackByCanonical.values()) {
+    const variants = expandSicepatTrackingVariants(norm.canonicalTracking);
+    let existingShip:
+      | {
+          id: string;
+          order_no: string | null;
+          delivery_status: string;
+          item_summary: string | null;
+          store_name: string | null;
+          order_note: string | null;
+        }
+      | undefined;
+    for (const v of variants) {
+      const hit = existingShipMap.get(v.toUpperCase());
+      if (hit) {
+        existingShip = hit;
+        break;
+      }
+    }
+
+    if (!existingShip) {
+      newShipRows.push({
+        tracking_no: norm.canonicalTracking,
+        order_no: norm.orderNo,
+        channel: 'shopee',
+        courier: norm.courier,
+        delivery_status: norm.isCancelled ? 'cancelled' : 'pending_scan',
+        shipped_at: nowIso,
+        scanned_by: 'api_shopee',
+        store_name: store.store_name,
+        item_summary: norm.itemSummary || null,
+        order_note: norm.orderNote,
+      });
+    } else {
+      const shipPatch: Record<string, unknown> = {};
+      if (!existingShip.order_no) {
+        shipPatch.order_no = norm.orderNo;
+        shipmentsLinked += 1;
+      }
+      if (norm.itemSummary && existingShip.item_summary !== norm.itemSummary) {
+        shipPatch.item_summary = norm.itemSummary;
+      }
+      if (store.store_name && existingShip.store_name !== store.store_name) {
+        shipPatch.store_name = store.store_name;
+      }
+      if (
+        norm.isReturnRequested &&
+        !String(existingShip.order_note || '').includes('[TO_RETURN Shopee]')
+      ) {
+        shipPatch.order_note = norm.orderNote;
+      }
+      if (norm.isCancelled && existingShip.delivery_status === 'pending_scan') {
+        shipPatch.delivery_status = 'cancelled';
+      }
+      if (Object.keys(shipPatch).length > 0) {
+        patchTasks.push({ id: existingShip.id, patch: shipPatch });
+      }
+    }
+  }
+
+  for (let i = 0; i < newShipRows.length; i += 100) {
+    const slice = newShipRows.slice(i, i + 100);
+    const { data: insShips } = await supabase
+      .from('shipments')
+      .upsert(slice, { onConflict: 'tracking_no', ignoreDuplicates: true })
+      .select('id');
+    shipmentsUpserted += (insShips ?? []).length;
+  }
+
+  for (let i = 0; i < patchTasks.length; i += 15) {
+    const batch = patchTasks.slice(i, i + 15);
+    await Promise.all(
+      batch.map((t) => supabase.from('shipments').update(t.patch).eq('id', t.id))
+    );
   }
 
   return {

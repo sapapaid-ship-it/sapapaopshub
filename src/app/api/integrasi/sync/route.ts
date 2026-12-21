@@ -21,6 +21,8 @@ import {
   syncShopeeOrdersForStore,
 } from '@/lib/shopee-order-sync';
 
+export const maxDuration = 60;
+
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;

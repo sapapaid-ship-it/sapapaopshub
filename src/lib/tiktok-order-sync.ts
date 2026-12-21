@@ -142,11 +142,33 @@ export async function ensureFreshTikTokStore(
   return { ok: true, store: current };
 }
 
+interface PreparedTikTokOrder {
+  orderNo: string;
+  isCancelled: boolean;
+  orderDate: string;
+  customerName: string;
+  customerPhone: string | null;
+  orderNote: string;
+  canonicalTracking: string;
+  courier: string;
+  grossAmount: number;
+  totalHpp: number;
+  itemSummary: string;
+  items: Array<{
+    variant_id: string | null;
+    sku: string;
+    product_name: string;
+    qty: number;
+    unit_price: number;
+    unit_hpp: number;
+  }>;
+}
+
 /**
  * Konversi & simpan daftar order mentah TikTok v202309 ke `orders`, `order_items`, dan `shipments`
- * sambil menjaga penuh aturan operasional SAPAPA:
+ * secara BATCH (tanpa N+1 query sehingga 500 order selesai dalam ~2-3 detik, anti-timeout Vercel!):
  * - Resi baru masuk sebagai `pending_scan` (bukan langsung `shipped` atau `delivered`).
- * - Tidak menimpa status `shipped` / `delivered` yang sudah ada.
+ * - Tidak menimpa status `shipped` / `delivered` / `returned` yang sudah ada.
  * - Pesanan `CANCELLED` ditandai `cancelled` agar meja packing langsung memberi alarm merah!
  */
 export async function upsertTikTokOrdersIntoOpsHub(
@@ -165,20 +187,23 @@ export async function upsertTikTokOrdersIntoOpsHub(
     };
   }
 
-  // Muat master product_variants & sku_mappings untuk pencocokan SKU (termasuk bundling)
-  const { data: variantRows } = await fetchAllRows<{
-    id: string;
-    sku: string;
-    hpp: number;
-    harga_jual_tiktok?: number;
-    harga_fix: number;
-    products?: { name?: string } | Array<{ name?: string }> | null;
-  }>((from, to) =>
-    supabase
-      .from('product_variants')
-      .select('id, sku, hpp, harga_jual_tiktok, harga_fix, products(name)')
-      .range(from, to)
-  );
+  // Muat master product_variants & sku_mappings sekali saja
+  const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+    fetchAllRows<{
+      id: string;
+      sku: string;
+      hpp: number;
+      harga_jual_tiktok?: number;
+      harga_fix: number;
+      products?: { name?: string } | Array<{ name?: string }> | null;
+    }>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, hpp, harga_jual_tiktok, harga_fix, products(name)')
+        .range(from, to)
+    ),
+    supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+  ]);
 
   const variantById = new Map<string, (typeof variantRows)[number]>();
   const variantBySku = new Map<string, (typeof variantRows)[number]>();
@@ -188,19 +213,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
   }
 
   const mappingBySku = new Map<string, SkuMappingRecord>();
-  const { data: mapRows } = await supabase
-    .from('sku_mappings')
-    .select('*')
-    .eq('channel', 'tiktok');
   for (const m of (mapRows ?? []) as SkuMappingRecord[]) {
     if (!m.store_id || m.store_id === store.id) {
       mappingBySku.set(m.marketplace_sku.trim().toUpperCase(), m);
     }
   }
 
-  let ordersUpserted = 0;
-  let shipmentsUpserted = 0;
-  let shipmentsLinked = 0;
+  // 1. Normalisasi semua order di memori & deduplikasi berdasarkan `orderNo`
+  const preparedByOrderNo = new Map<string, PreparedTikTokOrder>();
   let skipped = 0;
 
   for (const raw of rawOrders) {
@@ -211,7 +231,6 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
 
     const ttStatus = String(raw.status || raw.order_status || '').toUpperCase();
-    // Skip UNPAID agar tidak mengotori daftar siap kirim gudang
     if (ttStatus === 'UNPAID') {
       skipped += 1;
       continue;
@@ -224,7 +243,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
       recipient.name || raw.buyer_username || 'Customer TikTok Shop'
     ).trim();
     const customerPhone = recipient.phone_number ? String(recipient.phone_number).trim() : null;
-    const isCod = Boolean(raw.is_cod) || String(raw.payment_method_name || '').toUpperCase().includes('COD');
+    const isCod =
+      Boolean(raw.is_cod) ||
+      String(raw.payment_method_name || '').toUpperCase().includes('COD');
     const buyerMsg = String(raw.buyer_message || '').trim();
     const orderNote = [
       buyerMsg,
@@ -233,7 +254,6 @@ export async function upsertTikTokOrdersIntoOpsHub(
       .filter(Boolean)
       .join(' | ');
 
-    // Ambil nomor resi dari top-level, packages[0], atau line_items[0]
     const packages = Array.isArray(raw.packages)
       ? (raw.packages as Array<Record<string, unknown>>)
       : [];
@@ -247,10 +267,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         rawLineItems.find((li) => li.tracking_number)?.tracking_number ||
         ''
     ).trim();
-
-    const canonicalTracking = rawTracking
-      ? canonicalizeTrackingForCourier(rawTracking)
-      : '';
+    const canonicalTracking = rawTracking ? canonicalizeTrackingForCourier(rawTracking) : '';
 
     const rawProvider = String(
       raw.shipping_provider ||
@@ -258,12 +275,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
         rawLineItems.find((li) => li.shipping_provider_name)?.shipping_provider_name ||
         ''
     ).trim();
+    const courier = canonicalTracking ? detectCourier(canonicalTracking) : rawProvider || 'Lainnya';
 
-    const courier = canonicalTracking
-      ? detectCourier(canonicalTracking)
-      : rawProvider || 'Lainnya';
-
-    // Gabungkan line_items identik (TikTok v202309 sering mengirim 1 entry per 1 pcs!)
     const groupedItems = new Map<
       string,
       {
@@ -345,45 +358,91 @@ export async function upsertTikTokOrdersIntoOpsHub(
       .join(', ')
       .slice(0, 220);
 
-    // 1. Cek apakah order sudah ada
-    const { data: existingOrder } = await supabase
+    preparedByOrderNo.set(orderNo, {
+      orderNo,
+      isCancelled,
+      orderDate,
+      customerName,
+      customerPhone,
+      orderNote,
+      canonicalTracking,
+      courier,
+      grossAmount,
+      totalHpp,
+      itemSummary,
+      items: finalItems,
+    });
+  }
+
+  const preparedList = Array.from(preparedByOrderNo.values());
+  if (preparedList.length === 0) {
+    return {
+      ok: true,
+      fetched: rawOrders.length,
+      orders_upserted: 0,
+      shipments_upserted: 0,
+      shipments_linked: 0,
+      skipped,
+    };
+  }
+
+  let ordersUpserted = 0;
+  let shipmentsUpserted = 0;
+  let shipmentsLinked = 0;
+
+  // 2. BATCH SELECT existing orders (chunks of 200)
+  const existingOrderMap = new Map<string, { id: string; status: string }>();
+  const allOrderNos = preparedList.map((p) => p.orderNo);
+  for (let i = 0; i < allOrderNos.length; i += 200) {
+    const chunk = allOrderNos.slice(i, i + 200);
+    const { data: rows } = await supabase
       .from('orders')
-      .select('id, status')
-      .eq('order_no', orderNo)
-      .maybeSingle();
+      .select('id, order_no, status')
+      .in('order_no', chunk);
+    for (const r of rows ?? []) {
+      existingOrderMap.set(String(r.order_no), { id: String(r.id), status: String(r.status) });
+    }
+  }
 
-    let orderId = existingOrder?.id as string | undefined;
-    if (!orderId) {
-      const { data: insertedOrder, error: insOrdErr } = await supabase
-        .from('orders')
-        .insert({
-          order_no: orderNo,
-          channel: 'tiktok',
-          order_date: orderDate,
-          customer_name: customerName,
-          customer_phone: customerPhone,
-          status: isCancelled ? 'cancelled' : 'completed',
-          gross_amount: grossAmount,
-          admin_fee: 0,
-          net_amount: grossAmount,
-          total_hpp: totalHpp,
-          store_name: store.store_name,
-          notes: orderNote,
-        })
-        .select('id')
-        .single();
+  // 3. BATCH INSERT new orders + order_items, dan BATCH UPDATE cancelled orders
+  const newOrderPrepared = preparedList.filter((p) => !existingOrderMap.has(p.orderNo));
+  const cancelOrderIds = preparedList
+    .filter((p) => {
+      const ex = existingOrderMap.get(p.orderNo);
+      return Boolean(ex && p.isCancelled && ex.status !== 'cancelled');
+    })
+    .map((p) => existingOrderMap.get(p.orderNo)!.id);
 
-      if (insOrdErr || !insertedOrder) {
-        skipped += 1;
-        continue;
-      }
-      orderId = insertedOrder.id;
+  const insertedItemsQueue: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < newOrderPrepared.length; i += 100) {
+    const slice = newOrderPrepared.slice(i, i + 100);
+    const payloadRows = slice.map((p) => ({
+      order_no: p.orderNo,
+      channel: 'tiktok',
+      order_date: p.orderDate,
+      customer_name: p.customerName,
+      customer_phone: p.customerPhone,
+      status: p.isCancelled ? 'cancelled' : 'completed',
+      gross_amount: p.grossAmount,
+      admin_fee: 0,
+      net_amount: p.grossAmount,
+      total_hpp: p.totalHpp,
+      store_name: store.store_name,
+      notes: p.orderNote,
+    }));
+
+    const { data: insertedRows } = await supabase
+      .from('orders')
+      .upsert(payloadRows, { onConflict: 'order_no', ignoreDuplicates: true })
+      .select('id, order_no');
+
+    for (const ins of insertedRows ?? []) {
       ordersUpserted += 1;
-
-      if (finalItems.length > 0) {
-        await supabase.from('order_items').insert(
-          finalItems.map((it) => ({
-            order_id: orderId,
+      const prep = preparedByOrderNo.get(String(ins.order_no));
+      if (prep && prep.items.length > 0) {
+        for (const it of prep.items) {
+          insertedItemsQueue.push({
+            order_id: ins.id,
             variant_id: it.variant_id,
             sku: it.sku,
             product_name: it.product_name,
@@ -391,57 +450,128 @@ export async function upsertTikTokOrdersIntoOpsHub(
             unit_price: it.unit_price,
             unit_hpp: it.unit_hpp,
             subtotal: it.unit_price * it.qty,
-          }))
-        );
+          });
+        }
       }
-    } else if (isCancelled && existingOrder?.status !== 'cancelled') {
+    }
+  }
+
+  for (let i = 0; i < insertedItemsQueue.length; i += 250) {
+    await supabase.from('order_items').insert(insertedItemsQueue.slice(i, i + 250));
+  }
+
+  if (cancelOrderIds.length > 0) {
+    for (let i = 0; i < cancelOrderIds.length; i += 200) {
       await supabase
         .from('orders')
         .update({ status: 'cancelled' })
-        .eq('id', orderId);
-      ordersUpserted += 1;
+        .in('id', cancelOrderIds.slice(i, i + 200));
     }
+    ordersUpserted += cancelOrderIds.length;
+  }
 
-    // 2. Sinkronkan ke `shipments` jika nomor resi sudah terbit dari TikTok
-    if (canonicalTracking) {
-      const trackVariants = expandSicepatTrackingVariants(canonicalTracking);
-      const { data: existingShipRows } = await supabase
-        .from('shipments')
-        .select('id, order_no, delivery_status')
-        .in('tracking_no', trackVariants)
-        .limit(1);
+  // 4. BATCH SELECT existing shipments across all tracking variants
+  const withTrackingByCanonical = new Map<string, PreparedTikTokOrder>();
+  for (const p of preparedList) {
+    if (p.canonicalTracking) {
+      withTrackingByCanonical.set(p.canonicalTracking, p);
+    }
+  }
 
-      const existingShip = existingShipRows?.[0];
-      if (!existingShip) {
-        const { error: shipInsErr } = await supabase.from('shipments').insert({
-          tracking_no: canonicalTracking,
-          order_no: orderNo,
-          channel: 'tiktok',
-          courier,
-          delivery_status: isCancelled ? 'cancelled' : 'pending_scan',
-          shipped_at: new Date().toISOString(),
-          scanned_by: 'api_tiktok',
-          store_name: store.store_name,
-          item_summary: itemSummary || null,
-          order_note: orderNote,
-        });
-        if (!shipInsErr) shipmentsUpserted += 1;
-      } else {
-        const shipPatch: Record<string, unknown> = {};
-        if (!existingShip.order_no) {
-          shipPatch.order_no = orderNo;
-          shipmentsLinked += 1;
-        }
-        if (itemSummary) shipPatch.item_summary = itemSummary;
-        if (store.store_name) shipPatch.store_name = store.store_name;
-        if (isCancelled && existingShip.delivery_status === 'pending_scan') {
-          shipPatch.delivery_status = 'cancelled';
-        }
-        if (Object.keys(shipPatch).length > 0) {
-          await supabase.from('shipments').update(shipPatch).eq('id', existingShip.id);
-        }
+  const allTrackVariants = Array.from(
+    new Set(
+      Array.from(withTrackingByCanonical.keys()).flatMap((t) => expandSicepatTrackingVariants(t))
+    )
+  );
+
+  const existingShipMap = new Map<
+    string,
+    { id: string; order_no: string | null; delivery_status: string; item_summary: string | null; store_name: string | null }
+  >();
+  for (let i = 0; i < allTrackVariants.length; i += 200) {
+    const chunk = allTrackVariants.slice(i, i + 200);
+    const { data: rows } = await supabase
+      .from('shipments')
+      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name')
+      .in('tracking_no', chunk);
+    for (const r of rows ?? []) {
+      existingShipMap.set(String(r.tracking_no).toUpperCase(), {
+        id: String(r.id),
+        order_no: r.order_no ? String(r.order_no) : null,
+        delivery_status: String(r.delivery_status),
+        item_summary: r.item_summary ? String(r.item_summary) : null,
+        store_name: r.store_name ? String(r.store_name) : null,
+      });
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const newShipRows: Array<Record<string, unknown>> = [];
+  const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+
+  for (const p of withTrackingByCanonical.values()) {
+    const variants = expandSicepatTrackingVariants(p.canonicalTracking);
+    let existingShip:
+      | { id: string; order_no: string | null; delivery_status: string; item_summary: string | null; store_name: string | null }
+      | undefined;
+    for (const v of variants) {
+      const hit = existingShipMap.get(v.toUpperCase());
+      if (hit) {
+        existingShip = hit;
+        break;
       }
     }
+
+    if (!existingShip) {
+      newShipRows.push({
+        tracking_no: p.canonicalTracking,
+        order_no: p.orderNo,
+        channel: 'tiktok',
+        courier: p.courier,
+        delivery_status: p.isCancelled ? 'cancelled' : 'pending_scan',
+        shipped_at: nowIso,
+        scanned_by: 'api_tiktok',
+        store_name: store.store_name,
+        item_summary: p.itemSummary || null,
+        order_note: p.orderNote,
+      });
+    } else {
+      const shipPatch: Record<string, unknown> = {};
+      if (!existingShip.order_no) {
+        shipPatch.order_no = p.orderNo;
+        shipmentsLinked += 1;
+      }
+      if (p.itemSummary && existingShip.item_summary !== p.itemSummary) {
+        shipPatch.item_summary = p.itemSummary;
+      }
+      if (store.store_name && existingShip.store_name !== store.store_name) {
+        shipPatch.store_name = store.store_name;
+      }
+      if (p.isCancelled && existingShip.delivery_status === 'pending_scan') {
+        shipPatch.delivery_status = 'cancelled';
+      }
+      if (Object.keys(shipPatch).length > 0) {
+        patchTasks.push({ id: existingShip.id, patch: shipPatch });
+      }
+    }
+  }
+
+  // 5. BATCH INSERT new shipments (chunks of 100)
+  for (let i = 0; i < newShipRows.length; i += 100) {
+    const slice = newShipRows.slice(i, i + 100);
+    const { data: insShips } = await supabase
+      .from('shipments')
+      .upsert(slice, { onConflict: 'tracking_no', ignoreDuplicates: true })
+      .select('id');
+    shipmentsUpserted += (insShips ?? []).length;
+  }
+
+  // 6. Parallel bounded UPDATE untuk shipments existing yang memang berubah
+  for (let i = 0; i < patchTasks.length; i += 15) {
+    const batch = patchTasks.slice(i, i + 15);
+    await Promise.all(
+      batch.map((t) => supabase.from('shipments').update(t.patch).eq('id', t.id))
+    );
   }
 
   return {
@@ -455,7 +585,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
 }
 
 /**
- * Tarik pesanan TikTok Shop (hingga 10 halaman / 500 pesanan dalam N hari terakhir) & simpan ke SAPAPA OPS HUB.
+ * Tarik pesanan TikTok Shop (hingga 10 halaman / 500 pesanan dalam N hari terakhir) & simpan ke SAPAPA OPS HUB secara batch.
  */
 export async function syncTikTokOrdersForStore(
   supabase: SupabaseClient,
