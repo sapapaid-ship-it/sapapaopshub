@@ -13,9 +13,11 @@ import {
   Trash2,
   Loader2,
   History,
+  Sparkles,
 } from 'lucide-react';
 import { AppUserRow, UserRole } from '@/lib/types';
 import {
+  OWNER_ONLY_PERMISSION_SET,
   PermissionDefinition,
   PermissionKey,
   RoleDefinition,
@@ -24,6 +26,7 @@ import ActivityLogTab from '@/components/ActivityLogTab';
 
 const SECTION_ORDER = [
   'Utama',
+  'Omnichannel',
   'Pesanan & Pengiriman',
   'Katalog & Gudang',
   'Operasional & Tim',
@@ -62,6 +65,7 @@ export default function UsersPage() {
     {}
   );
   const [savingRoleSlug, setSavingRoleSlug] = useState<string | null>(null);
+  const [applyingDefaults, setApplyingDefaults] = useState(false);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -165,6 +169,7 @@ export default function UsersPage() {
 
   function toggleDraftPerm(slug: string, key: PermissionKey) {
     if (slug === 'owner') return;
+    if (OWNER_ONLY_PERMISSION_SET.has(key)) return;
     setRoleDrafts((prev) => {
       const current = prev[slug] ?? [];
       const next = current.includes(key)
@@ -176,7 +181,39 @@ export default function UsersPage() {
 
   function setDraftAll(slug: string, keys: PermissionKey[]) {
     if (slug === 'owner') return;
-    setRoleDrafts((prev) => ({ ...prev, [slug]: keys }));
+    const safeKeys = keys.filter((k) => !OWNER_ONLY_PERMISSION_SET.has(k));
+    setRoleDrafts((prev) => ({ ...prev, [slug]: safeKeys }));
+  }
+
+  async function handleApplyRecommendedDefaults() {
+    if (
+      !confirm(
+        'Terapkan pembagian tugas standar sesuai kapasitas (6 Role: Owner, Admin Gudang, Admin CS & Reseller, Admin Keuangan & Nota, Staff Packing & Scanner, Admin Marketplace & Stok)?\n\nSemua fitur Laba, Margin, HPP, Biaya Ads, dan Kelola Tim tetap terkunci khusus untuk Owner.'
+      )
+    ) {
+      return;
+    }
+    setApplyingDefaults(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/roles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'apply_recommended_defaults' }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        await loadAll();
+      } else {
+        setFeedback({
+          type: 'error',
+          text: json.error || 'Gagal menerapkan pembagian tugas standar.',
+        });
+      }
+    } finally {
+      setApplyingDefaults(false);
+    }
   }
 
   async function handleSaveRolePermissions(r: RoleDefinition) {
@@ -259,7 +296,9 @@ export default function UsersPage() {
     }
   }
 
-  const allKeys = catalog.map((c) => c.key);
+  const assignableKeys = catalog
+    .filter((c) => !OWNER_ONLY_PERMISSION_SET.has(c.key))
+    .map((c) => c.key);
 
   return (
     <div className="space-y-6">
@@ -512,6 +551,32 @@ export default function UsersPage() {
       {/* ==================== TAB 2: ROLE & HAK AKSES ==================== */}
       {activeTab === 'roles' && (
         <div className="space-y-6">
+          {/* Banner Proteksi Laba Owner-Only + Tombol Pembagian Tugas Sesuai Kapasitas */}
+          <div className="rounded-2xl border border-[#E5E1D8] bg-gradient-to-br from-[#FAF9F6] to-[#F3F0EA] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1C1B19]">
+                <Lock className="w-3.5 h-3.5" />
+                Proteksi Laba, Margin &amp; HPP Khusus Owner (Aktif Permanen)
+              </div>
+              <p className="text-xs text-[#5C584F] leading-relaxed max-w-3xl">
+                Seluruh angka <strong>Laba Bersih, Margin, HPP, Biaya Iklan/Ads, Rincian Potongan Settlement, dan Manajemen Tim</strong> otomatis disembunyikan dari semua role non-Owner di seluruh halaman &amp; API. Gunakan preset di samping untuk menyelaraskan pembagian tugas tim sesuai kapasitas kerja masing-masing divisi.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={applyingDefaults}
+              onClick={handleApplyRecommendedDefaults}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] px-4 py-2.5 text-xs font-semibold text-[#FAF9F6] shadow-xs disabled:opacity-60 shrink-0"
+            >
+              {applyingDefaults ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              Terapkan Pembagian Tugas Standar (6 Role)
+            </button>
+          </div>
+
           {/* Form Tambah Role Kustom Baru */}
           <form
             onSubmit={handleCreateRole}
@@ -544,30 +609,43 @@ export default function UsersPage() {
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
               {catalog.map((perm) => {
-                const checked = newRolePerms.includes(perm.key);
+                const isOwnerLocked = OWNER_ONLY_PERMISSION_SET.has(perm.key);
+                const checked = !isOwnerLocked && newRolePerms.includes(perm.key);
                 return (
                   <label
                     key={perm.key}
-                    className={`flex items-start gap-2 rounded-xl border p-2.5 text-xs cursor-pointer transition ${
-                      checked
-                        ? 'border-indigo-300 bg-indigo-50/70 text-indigo-950'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    className={`flex items-start gap-2 rounded-xl border p-2.5 text-xs transition ${
+                      isOwnerLocked
+                        ? 'border-[#E5E1D8] bg-[#FAF8F4] text-[#8A857B] cursor-not-allowed opacity-75'
+                        : checked
+                          ? 'border-[#1C1B19] bg-[#F4F1EA] text-[#1C1B19] cursor-pointer'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 cursor-pointer'
                     }`}
                   >
                     <input
                       type="checkbox"
+                      disabled={isOwnerLocked}
                       checked={checked}
-                      onChange={() =>
+                      onChange={() => {
+                        if (isOwnerLocked) return;
                         setNewRolePerms((prev) =>
                           prev.includes(perm.key)
                             ? prev.filter((k) => k !== perm.key)
                             : [...prev, perm.key]
-                        )
-                      }
-                      className="mt-0.5 rounded border-slate-300 text-indigo-600"
+                        );
+                      }}
+                      className="mt-0.5 rounded border-slate-300 text-[#1C1B19]"
                     />
-                    <span>
-                      <strong className="block">{perm.label}</strong>
+                    <span className="min-w-0">
+                      <strong className="flex items-center gap-1 flex-wrap">
+                        <span>{perm.label}</span>
+                        {isOwnerLocked && (
+                          <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.2 bg-[#ECE8DF] text-[#5C584F] text-[9px] font-bold">
+                            <Lock className="w-2.5 h-2.5" />
+                            Khusus Owner
+                          </span>
+                        )}
+                      </strong>
                       <span className="text-[10px] text-slate-500">
                         {perm.section}
                       </span>
@@ -644,10 +722,10 @@ export default function UsersPage() {
                           <>
                             <button
                               type="button"
-                              onClick={() => setDraftAll(r.slug, allKeys)}
+                              onClick={() => setDraftAll(r.slug, assignableKeys)}
                               className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                             >
-                              Pilih Semua
+                              Pilih Semua Operasional
                             </button>
                             <button
                               type="button"
@@ -704,23 +782,27 @@ export default function UsersPage() {
                             </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                               {secItems.map((perm) => {
+                                const isOwnerLocked =
+                                  !isOwnerRole && OWNER_ONLY_PERMISSION_SET.has(perm.key);
                                 const checked = isOwnerRole
                                   ? true
-                                  : draft.includes(perm.key);
+                                  : !isOwnerLocked && draft.includes(perm.key);
                                 return (
                                   <label
                                     key={perm.key}
                                     className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-xs transition ${
                                       isOwnerRole
                                         ? 'border-slate-200 bg-slate-50/70 text-slate-700 cursor-not-allowed'
-                                        : checked
-                                          ? 'border-emerald-300 bg-emerald-50/60 text-slate-900 cursor-pointer'
-                                          : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50 cursor-pointer'
+                                        : isOwnerLocked
+                                          ? 'border-[#E5E1D8] bg-[#FAF8F4] text-[#8A857B] cursor-not-allowed opacity-75'
+                                          : checked
+                                            ? 'border-emerald-300 bg-emerald-50/60 text-slate-900 cursor-pointer'
+                                            : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50 cursor-pointer'
                                     }`}
                                   >
                                     <input
                                       type="checkbox"
-                                      disabled={isOwnerRole}
+                                      disabled={isOwnerRole || isOwnerLocked}
                                       checked={checked}
                                       onChange={() =>
                                         toggleDraftPerm(r.slug, perm.key)
@@ -728,8 +810,14 @@ export default function UsersPage() {
                                       className="mt-0.5 rounded border-slate-300 text-emerald-600"
                                     />
                                     <div className="min-w-0">
-                                      <div className="font-semibold text-slate-800">
-                                        {perm.label}
+                                      <div className="font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap">
+                                        <span>{perm.label}</span>
+                                        {isOwnerLocked && (
+                                          <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 bg-[#ECE8DF] text-[#5C584F] text-[9.5px] font-bold">
+                                            <Lock className="w-2.5 h-2.5" />
+                                            Khusus Owner
+                                          </span>
+                                        )}
                                       </div>
                                       <div className="text-[11px] text-slate-500 leading-snug">
                                         {perm.description}

@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 
 export const maxDuration = 60;
 
 export async function GET() {
-  const auth = await requirePermission('produk');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -129,7 +129,7 @@ interface VariantInput {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requirePermission('produk');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -267,7 +267,7 @@ interface BulkRowUpdate {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requirePermission('produk');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: Partial<VariantInput> & {

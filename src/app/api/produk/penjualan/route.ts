@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { Channel } from '@/lib/types';
@@ -63,7 +63,7 @@ export interface ProductSalesRow {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requirePermission('produk');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const today = getTodayDateWIB();

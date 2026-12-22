@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   ALL_PERMISSIONS,
+  DEFAULT_ROLES,
   getAllRoles,
   invalidateRolesCache,
   PERMISSION_CATALOG,
@@ -20,7 +21,7 @@ function slugifyRole(name: string): string {
 }
 
 export async function GET() {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const roles = await getAllRoles();
@@ -32,10 +33,11 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
+    action?: string;
     label?: string;
     slug?: string;
     description?: string;
@@ -48,6 +50,52 @@ export async function POST(req: NextRequest) {
       { ok: false, error: 'Payload JSON tidak valid.' },
       { status: 400 }
     );
+  }
+
+  // Aksi 1-klik: Terapkan pembagian tugas standar sesuai kapasitas & kunci Laba/HPP khusus Owner
+  if (body.action === 'apply_recommended_defaults') {
+    const supabase = getSupabaseAdmin();
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        message: 'Mode Demo: Pembagian tugas standar sesuai kapasitas diterapkan.',
+      });
+    }
+    const nowIso = new Date().toISOString();
+    const rowsToUpsert = DEFAULT_ROLES.map((r) => ({
+      slug: r.slug,
+      label: r.label,
+      description: r.description,
+      permissions:
+        r.slug === 'owner'
+          ? [...ALL_PERMISSIONS]
+          : sanitizePermissions(r.permissions, false),
+      is_system: r.is_system,
+      updated_at: nowIso,
+    }));
+    const { error } = await supabase
+      .from('app_roles')
+      .upsert(rowsToUpsert, { onConflict: 'slug' });
+    if (error) {
+      return NextResponse.json(
+        { ok: false, error: error.message },
+        { status: 500 }
+      );
+    }
+    invalidateRolesCache();
+    await logActivity(auth.user, {
+      module: 'roles',
+      action: 'apply_recommended_defaults',
+      target_id: 'all_roles',
+      summary: `Terapkan pembagian tugas standar sesuai kapasitas (${rowsToUpsert.length} role, Laba/HPP terkunci khusus Owner)`,
+      metadata: { roles: rowsToUpsert.map((r) => r.slug) },
+    });
+    return NextResponse.json({
+      ok: true,
+      updated_count: rowsToUpsert.length,
+      message: `Pembagian tugas standar (${rowsToUpsert.length} role sesuai kapasitas) berhasil diterapkan. Semua fitur Laba/HPP/Biaya terkunci khusus Owner.`,
+    });
   }
 
   const label = String(body.label || '').trim();
@@ -114,7 +162,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -200,7 +248,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const slug = (req.nextUrl.searchParams.get('slug') || '').trim().toLowerCase();

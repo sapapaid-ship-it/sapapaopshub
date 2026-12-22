@@ -48,7 +48,7 @@ function normalizeStoreKey(channel: string, storeName: string | null | undefined
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_keuangan'], 'keuangan');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const today = getTodayDateWIB();

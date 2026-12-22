@@ -60,7 +60,7 @@ export async function GET(req: NextRequest) {
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
-  const canSeeFinance = isOwner || auth.permissions.includes('keuangan');
+  const canSeeFinance = isOwner;
   const canUpload = isOwner || auth.permissions.includes('upload');
 
   const today = getTodayDateWIB();

@@ -14,8 +14,7 @@ export async function GET() {
       { status: 403 }
     );
   }
-  const canSeeHpp =
-    auth.user.role === 'owner' || auth.permissions.includes('keuangan');
+  const canSeeHpp = auth.user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

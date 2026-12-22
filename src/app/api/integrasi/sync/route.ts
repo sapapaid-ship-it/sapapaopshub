@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { getSessionUser, requirePermission } from '@/lib/auth';
+import { getRoleInfo } from '@/lib/permissions';
 import { logActivity } from '@/lib/activity-logger';
 import {
   isMissingTableError,
@@ -54,8 +55,15 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { user, errorResponse } = await requirePermission('integrasi');
-  if (errorResponse) return errorResponse;
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json(
+      { ok: false, error: 'Unauthorized: Silakan login terlebih dahulu.' },
+      { status: 401 }
+    );
+  }
+  const roleInfo = await getRoleInfo(user.role);
+  const isOwner = user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -79,6 +87,47 @@ export async function POST(req: NextRequest) {
           : body.action === 'sync_returns'
             ? 'sync_returns'
             : 'push_stock';
+
+  if (action === 'sync_finance' && !isOwner) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: 'Forbidden: Sinkronisasi Biaya Settlement & Ads khusus untuk Owner.',
+      },
+      { status: 403 }
+    );
+  }
+
+  const canRunOrderSync =
+    isOwner ||
+    roleInfo.permissions.includes('integrasi') ||
+    roleInfo.permissions.includes('resi');
+  const canRunStockSync = isOwner || roleInfo.permissions.includes('integrasi');
+
+  if (
+    (action === 'sync_orders' || action === 'sync_returns') &&
+    !canRunOrderSync
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin sinkronisasi pesanan.`,
+      },
+      { status: 403 }
+    );
+  }
+  if (
+    (action === 'push_stock' || action === 'pull_stock') &&
+    !canRunStockSync
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin sinkronisasi stok omnichannel.`,
+      },
+      { status: 403 }
+    );
+  }
   const targetStoreId = body.store_id ? String(body.store_id).trim() : null;
 
   let storeQuery = supabase.from('marketplace_stores').select('*');

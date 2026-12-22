@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  const auth = await requirePermission('produk');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const today = getTodayDateWIB();

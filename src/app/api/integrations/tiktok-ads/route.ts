@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   disconnectTikTokMarketing,
@@ -11,7 +11,7 @@ import {
 } from '@/lib/tiktok-marketing-api';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { errorResponse } = await requireRole(['owner']);
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -44,7 +44,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { user, errorResponse } = await requirePermission('integrasi');
+  const { user, errorResponse } = await requireRole(['owner']);
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();

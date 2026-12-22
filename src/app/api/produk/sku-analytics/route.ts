@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 import {
@@ -110,7 +110,7 @@ export interface SkuAnalyticsItem {
 }
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('produk');
+  const { errorResponse } = await requireRole(['owner']);
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();

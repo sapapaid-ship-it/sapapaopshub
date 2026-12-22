@@ -21,7 +21,17 @@ export interface PermissionDefinition {
   description: string;
   section: string;
   href: string;
+  owner_only?: boolean;
 }
+
+export const OWNER_ONLY_PERMISSIONS: PermissionKey[] = [
+  'keuangan',
+  'biaya',
+  'produk',
+  'users',
+];
+
+export const OWNER_ONLY_PERMISSION_SET = new Set<PermissionKey>(OWNER_ONLY_PERMISSIONS);
 
 export interface RoleDefinition {
   slug: string;
@@ -70,9 +80,10 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   {
     key: 'produk',
     label: 'Produk & Kalkulator Margin',
-    description: 'Master produk, HPP, biaya packing & simulasi harga jual',
+    description: 'Master produk, HPP, biaya packing, profitabilitas SKU & simulasi harga jual (Khusus Owner)',
     section: 'Katalog & Gudang',
     href: '/produk',
+    owner_only: true,
   },
   {
     key: 'stok',
@@ -119,23 +130,26 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   {
     key: 'biaya',
     label: 'Biaya & Iklan Ads',
-    description: 'Pengaturan fee marketplace & pencatatan pengeluaran iklan',
+    description: 'Pengaturan fee marketplace, pengeluaran iklan Ads & margin bersih (Khusus Owner)',
     section: 'Keuangan & Admin',
     href: '/biaya',
+    owner_only: true,
   },
   {
     key: 'keuangan',
     label: 'Laba Rugi & Neraca',
-    description: 'Laporan Laba Rugi bulanan, valuasi stok & neraca keuangan',
+    description: 'Laporan Laba Rugi bulanan, net margin per toko, valuasi stok & neraca (Khusus Owner)',
     section: 'Keuangan & Admin',
     href: '/keuangan',
+    owner_only: true,
   },
   {
     key: 'users',
     label: 'Kelola Tim & Hak Akses Role',
-    description: 'Tambah/edit akun tim & atur izin akses per role',
+    description: 'Tambah/edit akun tim & atur izin akses per role (Khusus Owner)',
     section: 'Keuangan & Admin',
     href: '/users',
+    owner_only: true,
   },
 ];
 

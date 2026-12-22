@@ -11,7 +11,7 @@ export async function GET() {
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
-  const canSeeHpp = isOwner || auth.permissions.includes('keuangan');
+  const canSeeHpp = isOwner;
   const canEditStock =
     isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
 

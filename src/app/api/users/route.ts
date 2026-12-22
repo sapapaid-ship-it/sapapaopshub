@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { hashPassword, requirePermission } from '@/lib/auth';
+import { hashPassword, requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getAllRoles } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabase';
@@ -33,7 +33,7 @@ const DEMO_USER_LIST: AppUserRow[] = [
 ];
 
 export async function GET() {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const roles = await getAllRoles();
@@ -65,7 +65,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -150,7 +150,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -304,7 +304,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  const auth = await requirePermission('users');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const idParam = req.nextUrl.searchParams.get('id');

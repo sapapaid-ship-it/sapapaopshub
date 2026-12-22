@@ -2,7 +2,11 @@ import { randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { SESSION_COOKIE_NAME, verifySessionToken } from './session-edge';
-import { getRoleInfo, PermissionKey } from './permissions';
+import {
+  getRoleInfo,
+  OWNER_ONLY_PERMISSION_SET,
+  PermissionKey,
+} from './permissions';
 import { SessionUser, UserRole } from './types';
 
 export function hashPassword(password: string): string {
@@ -50,7 +54,23 @@ export async function requirePermission(
   }
 
   const roleInfo = await getRoleInfo(user.role);
-  if (user.role === 'owner' || roleInfo.permissions.includes(permission)) {
+  if (user.role === 'owner') {
+    return { user, permissions: roleInfo.permissions, errorResponse: null };
+  }
+  if (OWNER_ONLY_PERMISSION_SET.has(permission)) {
+    return {
+      user: null,
+      permissions: roleInfo.permissions,
+      errorResponse: NextResponse.json(
+        {
+          ok: false,
+          error: 'Forbidden: Fitur Laba, HPP, Biaya, dan Manajemen Tim khusus untuk Owner.',
+        },
+        { status: 403 }
+      ),
+    };
+  }
+  if (roleInfo.permissions.includes(permission)) {
     return { user, permissions: roleInfo.permissions, errorResponse: null };
   }
 
@@ -104,7 +124,8 @@ export async function requireRole(
 
   // Endpoint khusus Owner saja tidak boleh dibypass oleh role/permission mana pun
   const isOwnerOnly =
-    allowedRoles.length > 0 && allowedRoles.every((r) => r === 'owner');
+    (allowedRoles.length > 0 && allowedRoles.every((r) => r === 'owner')) ||
+    Boolean(permission && OWNER_ONLY_PERMISSION_SET.has(permission));
   if (isOwnerOnly) {
     return {
       user: null,

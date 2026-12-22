@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
       ? endParam
       : `${monthParam}-${String(daysInMonth).padStart(2, '0')}`;
 
-  const canSeeHpp = auth.user.role === 'owner' || auth.permissions.includes('keuangan');
+  const canSeeHpp = auth.user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

@@ -39,7 +39,7 @@ interface OrderForBiaya {
 }
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_keuangan'], 'biaya');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -345,7 +345,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_keuangan'], 'biaya');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -443,7 +443,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_keuangan'], 'biaya');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {

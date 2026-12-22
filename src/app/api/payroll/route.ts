@@ -34,7 +34,7 @@ export interface HostPayoutSummaryRow {
 export async function GET(req: NextRequest) {
   const auth = await requirePermission('absensi');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner' || auth.permissions.includes('keuangan');
+  const isOwner = auth.user.role === 'owner';
 
   const today = getTodayDateWIB();
   const { searchParams } = new URL(req.url);

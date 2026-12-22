@@ -148,13 +148,15 @@ function resolveStage(
 }
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('resi');
+  const { user, errorResponse } = await requirePermission('resi');
   if (errorResponse) return errorResponse;
+  const isOwner = user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,
+      can_see_profit: isOwner,
       orders: [],
       counts: { semua: 0, perlu_dikirim: 0, dikirim: 0, selesai: 0, retur: 0, dibatalkan: 0 },
       summary: {
@@ -949,11 +951,37 @@ export async function GET(req: NextRequest) {
   }
 
   const enriched = pageSlice.map((r) => {
-    const items = itemsByOrderId.get(r.order.id) ?? [];
+    const rawItems = itemsByOrderId.get(r.order.id) ?? [];
+    const items = isOwner
+      ? rawItems
+      : rawItems.map((it) => ({ ...it, unit_hpp: 0 }));
     const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0);
     const gross = Number(r.order.gross_amount || 0);
     const hpp = Number(r.order.total_hpp || 0);
     const isDead = r.stage === 'dibatalkan' || r.stage === 'retur';
+    const safeFeeBreakdown: OrderFeeBreakdown = isOwner
+      ? r.feeBreakdown
+      : {
+          source: 'estimated',
+          catalog_price: r.feeBreakdown.catalog_price,
+          seller_discount: r.feeBreakdown.seller_discount,
+          platform_discount: r.feeBreakdown.platform_discount,
+          buyer_paid: r.feeBreakdown.buyer_paid,
+          seller_revenue: r.feeBreakdown.seller_revenue,
+          platform_commission: 0,
+          dynamic_commission: 0,
+          program_cashback_fee: 0,
+          shipping_program_fee: 0,
+          fixed_process_fee: 0,
+          pph22_tax: 0,
+          affiliate_commission: 0,
+          gmv_max_ads_fee: 0,
+          other_fee: 0,
+          total_fees: 0,
+          total_fees_pct: 0,
+          net_settlement: 0,
+          items: [],
+        };
     return {
       id: r.order.id,
       order_no: r.order.order_no,
@@ -969,19 +997,19 @@ export async function GET(req: NextRequest) {
       is_cod: r.isCod,
       print_info: r.printInfo,
       gross_amount: gross,
-      admin_fee: r.effectiveFees,
-      admin_fee_pct: isDead ? 0 : r.feeBreakdown.total_fees_pct,
-      net_amount: r.effectiveNet,
-      total_hpp: hpp,
-      est_profit: r.estProfitBeforeExtraAds,
-      ads_cost: r.adsCost,
-      ads_source: r.adsSource,
-      ads_pct: r.adsPct,
-      net_profit_after_ads: r.netProfitAfterAds,
-      margin_after_ads_pct: r.marginAfterAdsPct,
+      admin_fee: isOwner ? r.effectiveFees : 0,
+      admin_fee_pct: isOwner && !isDead ? r.feeBreakdown.total_fees_pct : 0,
+      net_amount: isOwner ? r.effectiveNet : 0,
+      total_hpp: isOwner ? hpp : 0,
+      est_profit: isOwner ? r.estProfitBeforeExtraAds : 0,
+      ads_cost: isOwner ? r.adsCost : 0,
+      ads_source: isOwner ? r.adsSource : ('none' as const),
+      ads_pct: isOwner ? r.adsPct : 0,
+      net_profit_after_ads: isOwner ? r.netProfitAfterAds : 0,
+      margin_after_ads_pct: isOwner ? r.marginAfterAdsPct : 0,
       days_in_transit: r.daysInTransit,
       buyer_risk: r.buyerRisk,
-      fee_breakdown: r.feeBreakdown,
+      fee_breakdown: safeFeeBreakdown,
       notes: r.cleanNote,
       total_qty: totalQty || r.approxPcs || 1,
       items,
@@ -1015,33 +1043,42 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json({
     ok: true,
+    can_see_profit: isOwner,
     orders: enriched,
     counts,
     summary: {
       total_omzet: totalOmzet,
-      total_admin_fee: totalAdminFee,
-      total_affiliate_fee: totalAffiliateFee,
+      total_admin_fee: isOwner ? totalAdminFee : 0,
+      total_affiliate_fee: isOwner ? totalAffiliateFee : 0,
       avg_affiliate_pct:
-        totalOmzet > 0 ? Number(((totalAffiliateFee / totalOmzet) * 100).toFixed(2)) : 0,
-      avg_fee_pct: avgFeePct,
-      total_net_settlement: totalNetSettlement,
-      total_hpp: totalHpp,
-      total_ads: totalAds,
-      acos_pct: acosPct,
-      roas,
-      est_profit: estProfit,
-      net_profit_after_ads: netProfitAfterAds,
-      margin_after_ads_pct: marginAfterAdsPct,
+        isOwner && totalOmzet > 0
+          ? Number(((totalAffiliateFee / totalOmzet) * 100).toFixed(2))
+          : 0,
+      avg_fee_pct: isOwner ? avgFeePct : 0,
+      total_net_settlement: isOwner ? totalNetSettlement : 0,
+      total_hpp: isOwner ? totalHpp : 0,
+      total_ads: isOwner ? totalAds : 0,
+      acos_pct: isOwner ? acosPct : 0,
+      roas: isOwner ? roas : 0,
+      est_profit: isOwner ? estProfit : 0,
+      net_profit_after_ads: isOwner ? netProfitAfterAds : 0,
+      margin_after_ads_pct: isOwner ? marginAfterAdsPct : 0,
       total_orders: stageFiltered.length,
     },
     in_transit_summary: {
-      perlu_dikirim: perluSummary,
+      perlu_dikirim: isOwner
+        ? perluSummary
+        : { ...perluSummary, est_net_cair: 0, est_profit_after_ads: 0 },
       dikirim: {
-        ...dikirimSummary,
+        ...(isOwner
+          ? dikirimSummary
+          : { ...dikirimSummary, est_net_cair: 0, est_profit_after_ads: 0 }),
         by_courier: Array.from(dikirimByCourier.values()).sort((a, b) => b.omzet - a.omzet),
       },
       total_berlangsung_omzet: perluSummary.omzet + dikirimSummary.omzet,
-      total_berlangsung_cair: perluSummary.est_net_cair + dikirimSummary.est_net_cair,
+      total_berlangsung_cair: isOwner
+        ? perluSummary.est_net_cair + dikirimSummary.est_net_cair
+        : 0,
     },
     return_validation_summary: {
       total_returns: filteredReturns.length,

@@ -30,7 +30,11 @@ import {
   X,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
-import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
+import {
+  getPermissionKeyForPath,
+  OWNER_ONLY_PERMISSION_SET,
+  PermissionKey,
+} from '@/lib/permissions-catalog';
 import { clearSessionCache, fetchSessionMe } from '@/lib/client-cache';
 
 const AssistantChatbox = dynamic(() => import('./AssistantChatbox'), { ssr: false });
@@ -276,10 +280,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const visibleNav = user
     ? user.role === 'owner'
       ? NAV_ITEMS
-      : NAV_ITEMS.filter((item) => userPerms.includes(item.permKey))
+      : NAV_ITEMS.filter(
+          (item) =>
+            !OWNER_ONLY_PERMISSION_SET.has(item.permKey) &&
+            userPerms.includes(item.permKey)
+        )
     : NAV_ITEMS.filter((item) => item.href === '/' || item.href === pathname);
 
-  const MOBILE_PRIMARY_HREFS = ['/', '/pesanan', '/resi', '/produk'];
+  const MOBILE_PRIMARY_HREFS = ['/', '/pesanan', '/resi', '/stok', '/operasional', '/absensi'];
   const mobilePrimaryNav = visibleNav
     .filter((item) => MOBILE_PRIMARY_HREFS.includes(item.href))
     .slice(0, 4);
@@ -289,7 +297,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     user &&
       user.role !== 'owner' &&
       requiredPerm &&
-      !userPerms.includes(requiredPerm)
+      (OWNER_ONLY_PERMISSION_SET.has(requiredPerm) ||
+        !userPerms.includes(requiredPerm))
   );
 
   const activeItem =

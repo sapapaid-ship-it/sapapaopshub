@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'node:crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import {
   buildTikTokMarketingAuthUrl,
   getTikTokMarketingConfig,
 } from '@/lib/tiktok-marketing-api';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { errorResponse } = await requireRole(['owner']);
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();

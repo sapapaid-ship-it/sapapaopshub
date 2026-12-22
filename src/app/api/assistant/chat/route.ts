@@ -114,7 +114,7 @@ async function tryLiveLookup(
   const q = message.trim();
   const lower = q.toLowerCase();
   const isOwner = role === 'owner';
-  const canSeeFinance = isOwner || permissions.includes('keuangan');
+  const canSeeFinance = isOwner;
   const canSeeKonveksi = isOwner || permissions.includes('konveksi');
   const canSeeRekonsiliasi = isOwner || permissions.includes('rekonsiliasi');
   const canSeeStok = isOwner || permissions.includes('stok') || permissions.includes('produk');
@@ -454,7 +454,7 @@ export async function POST(req: NextRequest) {
   }
 
   const role = auth.user.role;
-  const canSeeFinance = role === 'owner' || auth.permissions.includes('keuangan');
+  const canSeeFinance = role === 'owner';
   const lower = message.toLowerCase();
 
   // 1. Cek query data live dari Supabase (stok, resi, ringkasan — sesuai RBAC role)

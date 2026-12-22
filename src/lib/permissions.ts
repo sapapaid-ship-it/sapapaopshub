@@ -2,6 +2,8 @@ import { getSupabaseAdmin } from './supabase';
 import {
   ALL_PERMISSIONS,
   getPermissionKeyForPath,
+  OWNER_ONLY_PERMISSIONS,
+  OWNER_ONLY_PERMISSION_SET,
   PERMISSION_CATALOG,
   PermissionDefinition,
   PermissionKey,
@@ -11,6 +13,8 @@ import {
 export {
   ALL_PERMISSIONS,
   getPermissionKeyForPath,
+  OWNER_ONLY_PERMISSIONS,
+  OWNER_ONLY_PERMISSION_SET,
   PERMISSION_CATALOG,
 };
 export type { PermissionDefinition, PermissionKey, RoleDefinition };
@@ -20,7 +24,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     slug: 'owner',
     label: 'Owner',
     description:
-      'Akses penuh ke seluruh fitur, laporan keuangan, dan manajemen tim.',
+      'Akses penuh ke seluruh fitur, Laba Rugi, Margin, HPP, Biaya Ads, dan manajemen tim.',
     permissions: [...ALL_PERMISSIONS],
     is_system: true,
   },
@@ -28,39 +32,58 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     slug: 'admin_gudang',
     label: 'Admin Gudang',
     description:
-      'Operasional gudang, scan resi, upload label/pesanan, stok, pembelian konveksi & absensi.',
+      'Fokus gudang fisik: daftar pesanan & cetak resi, scanner keluar/retur, berita acara kurir, WMS packing, stok & opname (tanpa laba/HPP).',
     permissions: [
       'dashboard',
       'resi',
       'fulfillment',
       'upload',
-      'integrasi',
       'stok',
-      'konveksi',
       'absensi',
-      'rekonsiliasi',
     ],
     is_system: true,
   },
   {
     slug: 'admin_cs',
-    label: 'Admin CS',
+    label: 'Admin CS & Reseller',
     description:
-      'Customer service, cek resi/pesanan, stok & order reseller, absensi.',
-    permissions: ['dashboard', 'resi', 'stok', 'operasional', 'crm', 'absensi'],
+      'Fokus layanan pembeli & penjualan offline: cek pesanan/resi, CRM & komplain CS, POS kasir/reseller, cek stok baca-saja & absensi (tanpa laba/HPP).',
+    permissions: ['dashboard', 'resi', 'crm', 'operasional', 'stok', 'absensi'],
     is_system: true,
   },
   {
     slug: 'admin_keuangan',
-    label: 'Admin Keuangan',
+    label: 'Admin Keuangan & Nota',
     description:
-      'Rekonsiliasi penghasilan mingguan, pembelian konveksi, biaya ads & laporan keuangan.',
+      'Administrasi rekonsiliasi mingguan, nota & hutang konveksi, arus kas & piutang reseller (tanpa Laba Rugi / Margin / HPP rahasia Owner).',
     permissions: [
       'dashboard',
       'rekonsiliasi',
       'konveksi',
-      'biaya',
-      'keuangan',
+      'operasional',
+      'absensi',
+    ],
+    is_system: false,
+  },
+  {
+    slug: 'staff_packing',
+    label: 'Staff Packing & Scanner',
+    description:
+      'Tim lapangan packing: scan resi keluar, validasi fisik retur, berita acara serah terima kurir, picklist rak WMS & absensi.',
+    permissions: ['resi', 'fulfillment', 'absensi'],
+    is_system: false,
+  },
+  {
+    slug: 'admin_toko',
+    label: 'Admin Marketplace & Stok',
+    description:
+      'PIC etalase marketplace: kelola pesanan & cetak resi, koneksi toko & auto-sync stok anti-oversell, stok gudang, upload data & absensi (tanpa laba/HPP).',
+    permissions: [
+      'dashboard',
+      'resi',
+      'integrasi',
+      'stok',
+      'upload',
       'absensi',
     ],
     is_system: false,
@@ -77,14 +100,23 @@ export function invalidateRolesCache() {
   cachedRoles = null;
 }
 
-export function sanitizePermissions(raw: unknown): PermissionKey[] {
+export function sanitizePermissions(
+  raw: unknown,
+  allowOwnerOnly = false
+): PermissionKey[] {
   if (!Array.isArray(raw)) return [];
   const validSet = new Set<string>(ALL_PERMISSIONS);
   return Array.from(
     new Set(
       raw
         .map((x) => String(x || '').trim())
-        .filter((x): x is PermissionKey => validSet.has(x))
+        .filter((x): x is PermissionKey => {
+          if (!validSet.has(x)) return false;
+          if (!allowOwnerOnly && OWNER_ONLY_PERMISSION_SET.has(x as PermissionKey)) {
+            return false;
+          }
+          return true;
+        })
     )
   );
 }

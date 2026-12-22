@@ -22,6 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
+import { fetchSessionMe } from '@/lib/client-cache';
 const CatalogFuzzyAuditPanel = dynamic(
   () => import('@/components/sheets/CatalogFuzzyAuditPanel'),
   { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Audit Katalog…</div> }
@@ -138,6 +139,7 @@ export default function IntegrasiPage() {
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [origin, setOrigin] = useState('https://sapapaopshub.vercel.app');
+  const [isOwner, setIsOwner] = useState(false);
 
   const [stores, setStores] = useState<StoreItem[]>([]);
   const [detectedStores, setDetectedStores] = useState<DetectedStore[]>([]);
@@ -270,6 +272,9 @@ export default function IntegrasiPage() {
       }
     }
     loadStoresOnly();
+    fetchSessionMe().then((u) => {
+      setIsOwner(u?.role === 'owner');
+    });
   }, [loadStoresOnly]);
 
   function copyText(key: string, value: string) {
@@ -726,8 +731,8 @@ export default function IntegrasiPage() {
       {/* TAB 1: STORES & OAUTH */}
       {tab === 'stores' && (
         <div className="space-y-5">
-          {/* TikTok Marketing API — Biaya Ads Real-Time (GMV Max & Ads Manager) */}
-          <TikTokMarketingAdsCard onSynced={loadAll} />
+          {/* TikTok Marketing API — Biaya Ads Real-Time (Khusus Owner) */}
+          {isOwner && <TikTokMarketingAdsCard onSynced={loadAll} />}
 
           {/* Detected stores shortcut */}
           {detectedStores.length > 0 && (
@@ -1132,15 +1137,17 @@ export default function IntegrasiPage() {
                             <Package className="w-3 h-3" />
                             Stok &amp; Harga Live
                           </button>
-                          <button
-                            type="button"
-                            disabled={syncing}
-                            onClick={() => handleTriggerSync('sync_finance', st.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-violet-200 bg-violet-50 text-[11px] font-semibold text-violet-800 hover:bg-violet-100"
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            Biaya &amp; Ads Live
-                          </button>
+                          {isOwner && (
+                            <button
+                              type="button"
+                              disabled={syncing}
+                              onClick={() => handleTriggerSync('sync_finance', st.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-violet-200 bg-violet-50 text-[11px] font-semibold text-violet-800 hover:bg-violet-100"
+                            >
+                              <Sparkles className="w-3 h-3" />
+                              Biaya &amp; Ads Live
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={syncing}
