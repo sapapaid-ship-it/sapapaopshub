@@ -63,6 +63,7 @@ export default function BiayaPage() {
     dynamic_commission_pct: number;
     program_cashback_pct: number;
     shipping_program_pct: number;
+    pph22_pct?: number;
     other_pct: number;
     avg_fixed_fee: number;
     gmv_max_ads_pct: number;
@@ -92,7 +93,8 @@ export default function BiayaPage() {
     }>
   >([]);
   const [syncingAds, setSyncingAds] = useState(false);
-  const [dailyExtraTiktok, setDailyExtraTiktok] = useState('7500000');
+  const [dailyExtraTiktok, setDailyExtraTiktok] = useState('1750000');
+  const [tiktokAdsMode, setTiktokAdsMode] = useState<'total_target' | 'extra_only'>('total_target');
   const [savingDailyExtra, setSavingDailyExtra] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -124,6 +126,9 @@ export default function BiayaPage() {
         setOrderMarginPreview(json.order_margin_preview ?? []);
         if (json.daily_extra_ads_config?.tiktok_daily_extra_ads !== undefined) {
           setDailyExtraTiktok(String(json.daily_extra_ads_config.tiktok_daily_extra_ads));
+        }
+        if (json.daily_extra_ads_config?.tiktok_ads_mode) {
+          setTiktokAdsMode(json.daily_extra_ads_config.tiktok_ads_mode);
         }
       }
     } catch (err) {
@@ -293,6 +298,7 @@ export default function BiayaPage() {
         body: JSON.stringify({
           action: 'save_daily_extra_ads',
           tiktok_daily_extra_ads: Number(dailyExtraTiktok || 0),
+          tiktok_ads_mode: tiktokAdsMode,
         }),
       });
       const json = await res.json();
@@ -445,43 +451,79 @@ export default function BiayaPage() {
             </button>
           </div>
 
-          {/* Pengaturan Tambahan Biaya Ads Harian Otomatis (Luar Settlement — mis. Rp 7.500.000/hari) */}
+          {/* Pengaturan Biaya Ads Harian Otomatis (Kisaran Rp 1.500.000 - Rp 2.000.000/hari) */}
           <form
             onSubmit={handleSaveDailyExtraAds}
-            className="bg-fuchsia-50/70 border border-fuchsia-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-end justify-between gap-3"
+            className="bg-fuchsia-50/70 border border-fuchsia-200 rounded-2xl p-4 space-y-3"
           >
-            <div className="space-y-1 flex-1">
-              <div className="text-xs font-bold uppercase text-fuchsia-900">
-                Tambahan Biaya Ads Harian Otomatis (Top-Up / Luar Settlement TikTok)
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+              <div className="space-y-1 flex-1">
+                <div className="text-xs font-bold uppercase text-fuchsia-900">
+                  Biaya Ads Harian Otomatis TikTok (Rentang Rp 1.500.000 – Rp 2.000.000 / hari)
+                </div>
+                <p className="text-xs text-fuchsia-800/90">
+                  Pada mode <strong>Target Total Harian</strong>, sistem otomatis melengkapi selisih
+                  dari GMV Max settlement agar <strong>total biaya Ads per hari</strong> persis
+                  sesuai nominal harian toko Anda (mis. <strong>Rp 1.750.000/hari</strong>), dan
+                  langsung diterapkan ke ACOS, ROAS, Laba Rugi, serta Detail Laba per Pesanan.
+                </p>
               </div>
-              <p className="text-xs text-fuchsia-800/90">
-                TikTok Shop API hanya mencatat GMV Max potongan settlement (~Rp 800rb/hari). Isi
-                rata-rata belanja iklan top-up harian (contoh: <strong>Rp 7.500.000/hari</strong>)
-                agar otomatis tergabung tiap hari ke ACOS, ROAS, Laba Rugi, dan Margin per Pesanan.
-              </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <select
+                  value={tiktokAdsMode}
+                  onChange={(e) =>
+                    setTiktokAdsMode(
+                      e.target.value === 'extra_only' ? 'extra_only' : 'total_target'
+                    )
+                  }
+                  className="px-3 py-2 rounded-xl border border-fuchsia-300 bg-white text-xs font-semibold text-slate-800"
+                >
+                  <option value="total_target">Target Total Harian (incl. GMV Max)</option>
+                  <option value="extra_only">Tambahan di Luar GMV Max</option>
+                </select>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                    Rp
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50000}
+                    value={dailyExtraTiktok}
+                    onChange={(e) => setDailyExtraTiktok(e.target.value)}
+                    className="pl-9 pr-3 py-2 w-40 rounded-xl border border-fuchsia-300 bg-white text-sm font-bold text-slate-900"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingDailyExtra}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-800 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {savingDailyExtra ? 'Menyinkronkan...' : 'Simpan & Sinkronkan'}
+                </button>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                  Rp
-                </span>
-                <input
-                  type="number"
-                  min={0}
-                  step={50000}
-                  value={dailyExtraTiktok}
-                  onChange={(e) => setDailyExtraTiktok(e.target.value)}
-                  className="pl-9 pr-3 py-2 w-44 rounded-xl border border-fuchsia-300 bg-white text-sm font-bold text-slate-900"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={savingDailyExtra}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-800 text-white text-xs font-bold shadow-xs disabled:opacity-60"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {savingDailyExtra ? 'Menyinkronkan...' : 'Simpan & Sinkronkan Harian'}
-              </button>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-fuchsia-800 font-semibold mr-1">Preset Cepat:</span>
+              {[
+                { label: 'Rp 1,5 jt/hari', val: '1500000' },
+                { label: 'Rp 1,75 jt/hari (Tengah)', val: '1750000' },
+                { label: 'Rp 2,0 jt/hari', val: '2000000' },
+              ].map((p) => (
+                <button
+                  key={p.val}
+                  type="button"
+                  onClick={() => setDailyExtraTiktok(p.val)}
+                  className={`px-2.5 py-1 rounded-lg border font-bold transition-colors ${
+                    dailyExtraTiktok === p.val
+                      ? 'bg-fuchsia-700 text-white border-fuchsia-700'
+                      : 'bg-white text-fuchsia-800 border-fuchsia-200 hover:bg-fuchsia-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
             </div>
           </form>
 
@@ -796,22 +838,25 @@ export default function BiayaPage() {
                 </div>
                 <div className="flex flex-wrap gap-2 text-xs text-emerald-900">
                   <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
-                    Komisi Platform: <strong>{actualTelemetry.platform_commission_pct}%</strong>
+                    Biaya komisi platform: <strong>{actualTelemetry.platform_commission_pct}%</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
-                    Komisi Dinamis: <strong>{actualTelemetry.dynamic_commission_pct}%</strong>
+                    Komisi dinamis: <strong>{actualTelemetry.dynamic_commission_pct}%</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
-                    Voucher/Cashback Xtra: <strong>{actualTelemetry.program_cashback_pct}%</strong>
+                    Program Growth Xtra: <strong>{actualTelemetry.program_cashback_pct}%</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
-                    Ongkir Xtra (avg): <strong>{actualTelemetry.shipping_program_pct}%</strong>
+                    Ongkir (avg): <strong>{actualTelemetry.shipping_program_pct}%</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
-                    Biaya Proses: <strong>{formatRupiah(actualTelemetry.avg_fixed_fee)}</strong>
+                    Biaya pemrosesan pesanan: <strong>{formatRupiah(actualTelemetry.avg_fixed_fee)}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 font-semibold">
+                    PPh Pasal 22 dipungut: <strong>{actualTelemetry.pph22_pct ?? actualTelemetry.other_pct}%</strong>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-fuchsia-50 border border-fuchsia-200 text-fuchsia-800 font-semibold">
-                    + Variabel GMV Max Ads {actualTelemetry.gmv_max_ads_pct}% &amp; Affiliate {actualTelemetry.affiliate_pct}%
+                    + Variabel GMV Max Ads {actualTelemetry.gmv_max_ads_pct}% &amp; Komisi Afiliasi {actualTelemetry.affiliate_pct}%
                   </span>
                 </div>
                 <p className="text-[11px] text-emerald-800">

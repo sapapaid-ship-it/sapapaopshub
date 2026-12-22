@@ -27,6 +27,9 @@ import {
   ShieldAlert,
   UserCheck,
   Navigation,
+  ChevronDown,
+  ChevronUp,
+  ReceiptText,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { getCourierTrackingUrl } from '@/lib/courier-detector';
@@ -278,6 +281,7 @@ const FEE_CAT_PILL: Record<string, string> = {
   ads: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200',
   affiliate: 'bg-violet-50 text-violet-700 border-violet-200',
   fixed: 'bg-amber-50 text-amber-800 border-amber-200',
+  tax: 'bg-rose-50 text-rose-700 border-rose-200',
 };
 
 export default function DaftarPesananSellerCenter({
@@ -298,6 +302,17 @@ export default function DaftarPesananSellerCenter({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(30);
   const [selectedOrderNos, setSelectedOrderNos] = useState<Set<string>>(new Set());
+  const [expandedDetailIds, setExpandedDetailIds] = useState<Set<string>>(new Set());
+  const [expandAllDetails, setExpandAllDetails] = useState(false);
+
+  const toggleOrderDetail = (id: string) => {
+    setExpandedDetailIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const [data, setData] = useState<SellerCenterResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1075,7 +1090,23 @@ export default function DaftarPesananSellerCenter({
                 </span>
               </label>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !expandAllDetails;
+                    setExpandAllDetails(next);
+                    if (!next) setExpandedDetailIds(new Set());
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors ${
+                    expandAllDetails
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <ReceiptText className="w-3.5 h-3.5" />
+                  {expandAllDetails ? 'Ringkas Detail Biaya' : 'Buka Semua Detail Penyelesaian'}
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -1526,6 +1557,26 @@ export default function DaftarPesananSellerCenter({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {ord.stage !== 'dibatalkan' && (
+                          <button
+                            type="button"
+                            onClick={() => toggleOrderDetail(ord.id)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              expandAllDetails || expandedDetailIds.has(ord.id)
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800'
+                            }`}
+                            title="Lihat Detail penyelesaian pembayaran persis TikTok Seller Center + HPP & Estimasi Laba"
+                          >
+                            <ReceiptText className="w-3 h-3" />
+                            Detail Biaya
+                            {expandAllDetails || expandedDetailIds.has(ord.id) ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handlePrintOrders([ord])}
@@ -1579,11 +1630,22 @@ export default function DaftarPesananSellerCenter({
                     </div>
                   </div>
 
-                  {/* Rincian Biaya Admin / Program / Ads / Affiliate (%) Strip */}
+                  {/* Rincian Biaya Strip (klik untuk buka Detail Penyelesaian Pembayaran penuh) */}
                   {ord.stage !== 'dibatalkan' && fb.items && fb.items.length > 0 && (
-                    <div className="px-4 py-2 bg-slate-50/60 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+                    <div
+                      onClick={() => toggleOrderDetail(ord.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleOrderDetail(ord.id);
+                        }
+                      }}
+                      className="px-4 py-2 bg-slate-50/60 hover:bg-slate-100/70 border-t border-slate-100 flex flex-wrap items-center gap-1.5 cursor-pointer transition-colors"
+                    >
                       <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400 mr-1">
-                        Rincian Potongan:
+                        Rincian Biaya:
                       </span>
                       {fb.items.map((item) => (
                         <span
@@ -1599,6 +1661,187 @@ export default function DaftarPesananSellerCenter({
                       ))}
                     </div>
                   )}
+
+                  {/* Panel "Detail penyelesaian pembayaran" (Persis TikTok Seller Center) + HPP, Biaya Ads & Estimasi Laba */}
+                  {ord.stage !== 'dibatalkan' &&
+                    (expandAllDetails || expandedDetailIds.has(ord.id)) && (() => {
+                      const extraAdsDeducted = Math.max(
+                        0,
+                        ord.ads_cost - Number(fb.gmv_max_ads_fee || 0)
+                      );
+                      const grossProfitAfterHpp = ord.net_amount - ord.total_hpp;
+                      const hppPct =
+                        ord.gross_amount > 0
+                          ? Number(((ord.total_hpp / ord.gross_amount) * 100).toFixed(1))
+                          : 0;
+                      const grossProfitPct =
+                        ord.gross_amount > 0
+                          ? Number(((grossProfitAfterHpp / ord.gross_amount) * 100).toFixed(1))
+                          : 0;
+                      return (
+                        <div className="px-4 py-4 bg-slate-50/90 border-t border-slate-200 grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs tabular-nums">
+                          {/* Kiri: Detail penyelesaian pembayaran persis TikTok Seller Center */}
+                          <div className="lg:col-span-7 bg-white rounded-xl border border-slate-200 p-4 space-y-2.5 shadow-2xs">
+                            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                              <span className="text-sm font-bold text-slate-900">
+                                Detail penyelesaian pembayaran
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  fb.source === 'actual_settlement'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-slate-100 text-slate-600 border border-slate-200'
+                                }`}
+                              >
+                                {fb.source === 'actual_settlement'
+                                  ? '✓ Aktual Settlement'
+                                  : 'Estimasi Tarif Toko'}
+                              </span>
+                            </div>
+
+                            {/* Total Pendapatan */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between font-bold text-slate-900">
+                                <span>Total Pendapatan</span>
+                                <span>{formatRupiah(fb.seller_revenue || ord.gross_amount)}</span>
+                              </div>
+                              <div className="flex items-center justify-between text-slate-600 pl-3">
+                                <span>Subtotal setelah diskon penjual</span>
+                                <span>{formatRupiah(fb.seller_revenue || ord.gross_amount)}</span>
+                              </div>
+                              {fb.seller_discount > 0 && (
+                                <div className="flex items-center justify-between text-[11px] text-slate-400 pl-3">
+                                  <span>
+                                    Harga katalog {formatRupiah(fb.catalog_price)} · Diskon penjual
+                                  </span>
+                                  <span>-{formatRupiah(fb.seller_discount)}</span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Total Biaya + Breakdown line-by-line */}
+                            <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                              <div className="flex items-center justify-between font-bold text-slate-900">
+                                <span>
+                                  Total Biaya{' '}
+                                  <span className="text-[11px] font-semibold text-amber-700">
+                                    ({fb.total_fees_pct}%)
+                                  </span>
+                                </span>
+                                <span className="text-rose-700">
+                                  {ord.admin_fee > 0 ? `-${formatRupiah(ord.admin_fee)}` : 'Rp 0'}
+                                </span>
+                              </div>
+                              {fb.items.map((item) => (
+                                <div
+                                  key={item.key}
+                                  className="flex items-center justify-between text-slate-600 pl-3"
+                                >
+                                  <span>
+                                    {item.label}{' '}
+                                    <span className="text-[10.5px] text-slate-400">
+                                      ({item.pct}%)
+                                    </span>
+                                  </span>
+                                  <span className="font-medium text-slate-800">
+                                    -{formatRupiah(item.amount)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* Total Penyelesaian */}
+                            <div className="pt-2 border-t border-slate-200 flex items-center justify-between font-extrabold text-indigo-800 text-[13px]">
+                              <span>Total Penyelesaian (Dana Cair)</span>
+                              <span>{formatRupiah(ord.net_amount)}</span>
+                            </div>
+                          </div>
+
+                          {/* Kanan: Tambahan HPP, Biaya Ads Harian & Estimasi Laba Bersih */}
+                          <div className="lg:col-span-5 bg-white rounded-xl border border-slate-200 p-4 flex flex-col justify-between gap-3 shadow-2xs">
+                            <div className="space-y-2">
+                              <div className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-2">
+                                Tambahan HPP &amp; Estimasi Laba
+                              </div>
+                              <div className="flex items-center justify-between text-slate-700">
+                                <span>Total Penyelesaian (Dana Cair)</span>
+                                <span className="font-bold text-indigo-700">
+                                  {formatRupiah(ord.net_amount)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between text-slate-700">
+                                <span>
+                                  HPP Produk{' '}
+                                  <span className="text-[10.5px] text-slate-400">({hppPct}%)</span>
+                                </span>
+                                <span className="font-semibold text-rose-700">
+                                  -{formatRupiah(ord.total_hpp)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between text-slate-700 pt-1.5 border-t border-dashed border-slate-200">
+                                <span>
+                                  Laba Kotor (Sebelum Ads Luar){' '}
+                                  <span className="text-[10.5px] text-slate-400">
+                                    ({grossProfitPct}%)
+                                  </span>
+                                </span>
+                                <span
+                                  className={`font-bold ${
+                                    grossProfitAfterHpp >= 0 ? 'text-slate-900' : 'text-rose-700'
+                                  }`}
+                                >
+                                  {grossProfitAfterHpp >= 0 ? '+' : ''}
+                                  {formatRupiah(grossProfitAfterHpp)}
+                                </span>
+                              </div>
+                              {ord.ads_cost > 0 && (
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center justify-between text-fuchsia-800">
+                                    <span>
+                                      {fb.gmv_max_ads_fee > 0
+                                        ? `Tambahan Ads Harian (di luar GMV Max)`
+                                        : `Estimasi Biaya Ads (${ord.ads_pct}%)`}
+                                    </span>
+                                    <span className="font-semibold">
+                                      -{formatRupiah(extraAdsDeducted)}
+                                    </span>
+                                  </div>
+                                  {fb.gmv_max_ads_fee > 0 && (
+                                    <p className="text-[10px] text-slate-400">
+                                      Total beban Ads pesanan: {formatRupiah(ord.ads_cost)} (
+                                      {ord.ads_pct}%) — GMV Max {formatRupiah(fb.gmv_max_ads_fee)}{' '}
+                                      sudah termasuk di Total Biaya.
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <div
+                              className={`rounded-xl p-3 border flex items-center justify-between ${
+                                ord.net_profit_after_ads >= 0
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                  : 'bg-rose-50 border-rose-200 text-rose-900'
+                              }`}
+                            >
+                              <div>
+                                <div className="text-[10.5px] font-bold uppercase tracking-wide opacity-80">
+                                  Estimasi Laba Bersih
+                                </div>
+                                <div className="text-[11px] opacity-80">
+                                  Margin bersih: <strong>{ord.margin_after_ads_pct}%</strong> dari
+                                  omzet
+                                </div>
+                              </div>
+                              <div className="text-base font-black">
+                                {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                                {formatRupiah(ord.net_profit_after_ads)}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                 </div>
               );
             })

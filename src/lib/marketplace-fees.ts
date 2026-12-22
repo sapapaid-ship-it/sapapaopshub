@@ -3,7 +3,7 @@ export interface FeeLineItem {
   label: string;
   amount: number; // positif = potongan biaya (Rp)
   pct: number; // persen terhadap seller_revenue
-  category: 'admin' | 'program' | 'ads' | 'affiliate' | 'shipping' | 'fixed';
+  category: 'admin' | 'program' | 'ads' | 'affiliate' | 'shipping' | 'fixed' | 'tax';
 }
 
 export interface OrderFeeBreakdown {
@@ -18,6 +18,7 @@ export interface OrderFeeBreakdown {
   program_cashback_fee: number;
   shipping_program_fee: number;
   fixed_process_fee: number;
+  pph22_tax: number;
   affiliate_commission: number;
   gmv_max_ads_fee: number;
   other_fee: number;
@@ -49,10 +50,12 @@ function buildLineItems(b: {
   program_cashback_fee: number;
   shipping_program_fee: number;
   fixed_process_fee: number;
+  pph22_tax: number;
   affiliate_commission: number;
   gmv_max_ads_fee: number;
   other_fee: number;
 }): FeeLineItem[] {
+  // Urutan & penamaan persis mengikuti "Detail penyelesaian pembayaran" TikTok Seller Center Indonesia
   const rows: Array<{
     key: string;
     label: string;
@@ -61,33 +64,45 @@ function buildLineItems(b: {
   }> = [
     {
       key: 'platform_commission',
-      label: 'Komisi Platform (Admin)',
+      label: 'Biaya komisi platform',
       amount: Math.round(Math.abs(b.platform_commission)),
       category: 'admin',
     },
     {
+      key: 'shipping_program_fee',
+      label: 'Ongkir',
+      amount: Math.round(Math.abs(b.shipping_program_fee)),
+      category: 'shipping',
+    },
+    {
+      key: 'affiliate_commission',
+      label: 'Komisi Afiliasi',
+      amount: Math.round(Math.abs(b.affiliate_commission)),
+      category: 'affiliate',
+    },
+    {
       key: 'dynamic_commission',
-      label: 'Komisi Dinamis / Layanan',
+      label: 'Komisi dinamis',
       amount: Math.round(Math.abs(b.dynamic_commission)),
       category: 'program',
     },
     {
       key: 'program_cashback_fee',
-      label: 'Biaya Program Voucher/Cashback',
+      label: 'Biaya layanan Program Growth Xtra',
       amount: Math.round(Math.abs(b.program_cashback_fee)),
       category: 'program',
     },
     {
-      key: 'shipping_program_fee',
-      label: 'Program Gratis Ongkir Xtra',
-      amount: Math.round(Math.abs(b.shipping_program_fee)),
-      category: 'shipping',
-    },
-    {
       key: 'fixed_process_fee',
-      label: 'Biaya Proses Pesanan',
+      label: 'Biaya pemrosesan pesanan',
       amount: Math.round(Math.abs(b.fixed_process_fee)),
       category: 'fixed',
+    },
+    {
+      key: 'pph22_tax',
+      label: 'PPh Pasal 22 dipungut',
+      amount: Math.round(Math.abs(b.pph22_tax)),
+      category: 'tax',
     },
     {
       key: 'gmv_max_ads_fee',
@@ -96,14 +111,8 @@ function buildLineItems(b: {
       category: 'ads',
     },
     {
-      key: 'affiliate_commission',
-      label: 'Komisi Affiliate',
-      amount: Math.round(Math.abs(b.affiliate_commission)),
-      category: 'affiliate',
-    },
-    {
       key: 'other_fee',
-      label: 'Biaya Layanan Lainnya',
+      label: 'Biaya layanan lainnya',
       amount: Math.round(Math.abs(b.other_fee)),
       category: 'program',
     },
@@ -128,9 +137,11 @@ export function parseTikTokFinanceTransaction(
   const revenue = Math.round(Number(tx.revenue_amount || 0));
   if (revenue <= 0) return null;
 
-  const feeObj = ((tx.fee_tax_breakdown as Record<string, unknown> | undefined)?.fee ??
-    {}) as Record<string, unknown>;
+  const feeTaxBrk = (tx.fee_tax_breakdown as Record<string, unknown> | undefined) ?? {};
+  const feeObj = (feeTaxBrk.fee ?? {}) as Record<string, unknown>;
+  const taxObj = (feeTaxBrk.tax ?? {}) as Record<string, unknown>;
   const absFee = (key: string) => Math.round(Math.abs(Number(feeObj[key] || 0)));
+  const absTax = (key: string) => Math.round(Math.abs(Number(taxObj[key] || 0)));
 
   const platformCommission = absFee('platform_commission_amount') + absFee('referral_fee_amount');
   const dynamicCommission =
@@ -165,6 +176,7 @@ export function parseTikTokFinanceTransaction(
     absFee('auto_post_shoppable_video_commission_fee') +
     absFee('cofunded_creator_bonus_amount');
   const shippingProgramFee = Math.round(Math.abs(Number(tx.shipping_cost_amount || 0)));
+  const pph22Tax = absTax('article_22_income_tax_withheld');
 
   const totalFeeTaxAbs = Math.round(Math.abs(Number(tx.fee_tax_amount || 0)));
   const accountedFeeTax =
@@ -172,6 +184,7 @@ export function parseTikTokFinanceTransaction(
     dynamicCommission +
     programCashbackFee +
     fixedProcessFee +
+    pph22Tax +
     gmvMaxAdsFee +
     affiliateCommission;
   const otherFee = Math.max(0, totalFeeTaxAbs - accountedFeeTax);
@@ -200,6 +213,7 @@ export function parseTikTokFinanceTransaction(
     program_cashback_fee: programCashbackFee,
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
     affiliate_commission: affiliateCommission,
     gmv_max_ads_fee: gmvMaxAdsFee,
     other_fee: otherFee,
@@ -217,6 +231,7 @@ export function parseTikTokFinanceTransaction(
     program_cashback_fee: programCashbackFee,
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
     affiliate_commission: affiliateCommission,
     gmv_max_ads_fee: gmvMaxAdsFee,
     other_fee: otherFee,
@@ -263,6 +278,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
       program_cashback_fee: 0,
       shipping_program_fee: 0,
       fixed_process_fee: 0,
+      pph22_tax: 0,
       affiliate_commission: 0,
       gmv_max_ads_fee: 0,
       other_fee: 0,
@@ -278,19 +294,24 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   let programCashbackFee = 0;
   let shippingProgramFee = 0;
   let fixedProcessFee = 1250;
+  let pph22Tax = 0;
 
   if (ch === 'tiktok') {
-    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program + Rp 1.250)
+    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program/PPh/Ongkir + Rp 1.250)
     const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 5.0);
     const extraPct = Number(params.feeSetting?.extra_program_fee_pct ?? 13.5);
     fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
     platformCommission = Math.round((revenue * adminPct) / 100);
-    // Pecah Program XTRA secara proporsional sesuai struktur aktual TikTok Indonesia:
-    // Dinamis (~59.3%), Voucher/Cashback (~29.6%), Gratis Ongkir Xtra (~11.1%)
+    // Pecah 13.5% sesuai rincian aktual TikTok Seller Center SAPAPA:
+    // Komisi dinamis (8.0%), Program Growth Xtra (4.0%), PPh Pasal 22 (0.5%), Ongkir (~1.0%)
     const totalExtraRp = Math.round((revenue * extraPct) / 100);
-    dynamicCommission = Math.round(totalExtraRp * 0.5926);
-    programCashbackFee = Math.round(totalExtraRp * 0.2963);
-    shippingProgramFee = Math.max(0, totalExtraRp - dynamicCommission - programCashbackFee);
+    dynamicCommission = Math.round(totalExtraRp * (8.0 / 13.5));
+    programCashbackFee = Math.round(totalExtraRp * (4.0 / 13.5));
+    pph22Tax = Math.round(totalExtraRp * (0.5 / 13.5));
+    shippingProgramFee = Math.max(
+      0,
+      totalExtraRp - dynamicCommission - programCashbackFee - pph22Tax
+    );
   } else {
     const adminPct = Number(params.feeSetting?.admin_fee_pct ?? (ch === 'shopee' ? 8.0 : 7.0));
     const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? (ch === 'shopee' ? 8.5 : 6.0));
@@ -304,7 +325,8 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     dynamicCommission +
     programCashbackFee +
     shippingProgramFee +
-    fixedProcessFee;
+    fixedProcessFee +
+    pph22Tax;
   const netSettlement = Math.max(0, revenue - totalFees);
 
   const items = buildLineItems({
@@ -314,6 +336,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     program_cashback_fee: programCashbackFee,
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
     affiliate_commission: 0,
     gmv_max_ads_fee: 0,
     other_fee: 0,
@@ -331,6 +354,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     program_cashback_fee: programCashbackFee,
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
     affiliate_commission: 0,
     gmv_max_ads_fee: 0,
     other_fee: 0,
@@ -361,6 +385,7 @@ export function encodeOrderNotesWithFees(
     pf: breakdown.program_cashback_fee,
     sf: breakdown.shipping_program_fee,
     fx: breakdown.fixed_process_fee,
+    tx: breakdown.pph22_tax,
     af: breakdown.affiliate_commission,
     ad: breakdown.gmv_max_ads_fee,
     ot: breakdown.other_fee,
@@ -395,8 +420,14 @@ export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
     const fx = Number(c.fx || 0);
     const af = Number(c.af || 0);
     const ad = Number(c.ad || 0);
-    const ot = Number(c.ot || 0);
-    const tf = Number(c.tf || pc + dc + pf + sf + fx + af + ad + ot);
+    let txVal = Number(c.tx || 0);
+    let ot = Number(c.ot || 0);
+    // Kompatibilitas mundur: pada catatan settlement lama sebelum kolom `tx`, PPh 22 (0.5%) sempat masuk `ot`
+    if (c.tx === undefined && ot > 0 && sr > 0 && Math.abs(ot - Math.round(sr * 0.005)) <= 10) {
+      txVal = ot;
+      ot = 0;
+    }
+    const tf = Number(c.tf || pc + dc + pf + sf + fx + txVal + af + ad + ot);
     const ns = Number(c.ns ?? Math.max(0, sr - tf));
     const items = buildLineItems({
       seller_revenue: sr,
@@ -405,6 +436,7 @@ export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
       program_cashback_fee: pf,
       shipping_program_fee: sf,
       fixed_process_fee: fx,
+      pph22_tax: txVal,
       affiliate_commission: af,
       gmv_max_ads_fee: ad,
       other_fee: ot,
@@ -423,6 +455,7 @@ export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
         program_cashback_fee: pf,
         shipping_program_fee: sf,
         fixed_process_fee: fx,
+        pph22_tax: txVal,
         affiliate_commission: af,
         gmv_max_ads_fee: ad,
         other_fee: ot,

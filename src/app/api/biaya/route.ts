@@ -16,6 +16,7 @@ import {
 } from '@/lib/marketplace-fees';
 import {
   allocateOrderAdsCost,
+  DEFAULT_TIKTOK_ADS_MODE,
   DEFAULT_TIKTOK_DAILY_EXTRA_ADS,
   getDailyExtraAdsConfig,
   saveDailyExtraAdsConfig,
@@ -67,6 +68,7 @@ export async function GET() {
       order_margin_preview: [],
       daily_extra_ads_config: {
         tiktok_daily_extra_ads: DEFAULT_TIKTOK_DAILY_EXTRA_ADS,
+        tiktok_ads_mode: DEFAULT_TIKTOK_ADS_MODE,
         shopee_daily_extra_ads: 0,
       },
     });
@@ -269,6 +271,7 @@ export async function GET() {
     sPf = 0,
     sSf = 0,
     sFx = 0,
+    sTx = 0,
     sAd = 0,
     sAf = 0,
     sOt = 0,
@@ -284,6 +287,7 @@ export async function GET() {
     sPf += breakdown.program_cashback_fee;
     sSf += breakdown.shipping_program_fee;
     sFx += breakdown.fixed_process_fee;
+    sTx += breakdown.pph22_tax;
     sAd += breakdown.gmv_max_ads_fee;
     sAf += breakdown.affiliate_commission;
     sOt += breakdown.other_fee;
@@ -299,13 +303,14 @@ export async function GET() {
           dynamic_commission_pct: toPct(sDc),
           program_cashback_pct: toPct(sPf),
           shipping_program_pct: toPct(sSf),
+          pph22_pct: toPct(sTx),
           other_pct: toPct(sOt),
           avg_fixed_fee: Math.round(sFx / sCnt),
           gmv_max_ads_pct: toPct(sAd),
           affiliate_pct: toPct(sAf),
-          non_ads_marketplace_pct: toPct(sPc + sDc + sPf + sSf + sOt),
+          non_ads_marketplace_pct: toPct(sPc + sDc + sPf + sSf + sTx + sOt),
           recommended_admin_pct: toPct(sPc),
-          recommended_program_pct: toPct(sDc + sPf + sSf + sOt),
+          recommended_program_pct: toPct(sDc + sPf + sSf + sTx + sOt),
           total_all_fees_pct: toPct(sTf),
         }
       : null;
@@ -340,6 +345,7 @@ export async function POST(req: NextRequest) {
   let body: {
     action?: string;
     tiktok_daily_extra_ads?: number;
+    tiktok_ads_mode?: 'total_target' | 'extra_only';
     shopee_daily_extra_ads?: number;
     ad_date?: string;
     platform?: string;
@@ -361,26 +367,29 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         ok: true,
         is_demo: true,
-        message: 'Mode Demo: Tambahan biaya Ads harian disimpan.',
+        message: 'Mode Demo: Pengaturan biaya Ads harian disimpan.',
       });
     }
     const saved = await saveDailyExtraAdsConfig(supabase, {
       tiktok_daily_extra_ads: Number(body.tiktok_daily_extra_ads ?? 0),
+      tiktok_ads_mode: body.tiktok_ads_mode === 'extra_only' ? 'extra_only' : 'total_target',
       shopee_daily_extra_ads: Number(body.shopee_daily_extra_ads ?? 0),
     });
     const syncRes = await syncDailyExtraAdsSpend(supabase);
+    const modeLabel =
+      saved.tiktok_ads_mode === 'total_target' ? 'Target Total Harian' : 'Tambahan Luar Settlement';
     await logActivity(auth.user, {
       module: 'keuangan',
       action: 'save_daily_extra_ads',
       target_id: 'tiktok_ads',
-      summary: `Set Tambahan Biaya Ads Harian TikTok Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari (${syncRes.dates_synced.length} hari aktif disinkronkan)`,
+      summary: `Set Biaya Ads Harian TikTok (${modeLabel}) Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari (${syncRes.dates_synced.length} hari aktif disinkronkan)`,
       metadata: { ...saved, ...syncRes },
     });
     return NextResponse.json({
       ok: true,
       daily_extra_ads_config: saved,
       sync_result: syncRes,
-      message: `Tambahan Biaya Ads Harian TikTok Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari tersimpan & langsung tersinkron untuk ${syncRes.dates_synced.length} hari aktif!`,
+      message: `Biaya Ads Harian TikTok (${modeLabel}) Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari tersimpan & langsung tersinkron untuk ${syncRes.dates_synced.length} hari aktif!`,
     });
   }
 
