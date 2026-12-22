@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
+import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
@@ -105,7 +106,7 @@ export async function GET(req: NextRequest) {
     ? fetchAllRows<Record<string, unknown>>((from, to) => {
         let q = supabase
           .from('orders')
-          .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name')
+          .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
           .neq('status', 'cancelled')
           .gte('order_date', trendStart)
           .lte('order_date', endDate)
@@ -312,7 +313,11 @@ export async function GET(req: NextRequest) {
     const slot = dailyMap.get(d);
     if (!slot) continue;
     slot.omzet += Number(o.gross_amount || 0);
-    slot.admin_fee += Number(o.admin_fee || 0);
+    const gmvMax = Number(
+      decodeOrderNotesWithFees(typeof o.notes === 'string' ? o.notes : null).breakdown
+        ?.gmv_max_ads_fee || 0
+    );
+    slot.admin_fee += Math.max(0, Number(o.admin_fee || 0) - gmvMax);
     slot.hpp += Number(o.total_hpp || 0);
   }
   for (const a of (trendAdsRes.data ?? []) as Array<Record<string, unknown>>) {

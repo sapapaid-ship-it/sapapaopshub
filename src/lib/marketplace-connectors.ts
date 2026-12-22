@@ -858,6 +858,14 @@ export async function fetchTikTokOrdersPage(params: {
   store: MarketplaceStoreRecord;
   createTimeGe?: number;
   updateTimeGe?: number;
+  orderStatus?:
+    | 'UNPAID'
+    | 'AWAITING_SHIPMENT'
+    | 'AWAITING_COLLECTION'
+    | 'IN_TRANSIT'
+    | 'DELIVERED'
+    | 'COMPLETED'
+    | 'CANCELLED';
   pageSize?: number;
   pageToken?: string;
 }): Promise<{
@@ -877,6 +885,7 @@ export async function fetchTikTokOrdersPage(params: {
   const bodyObj: Record<string, unknown> = {};
   if (params.createTimeGe) bodyObj.create_time_ge = params.createTimeGe;
   if (params.updateTimeGe) bodyObj.update_time_ge = params.updateTimeGe;
+  if (params.orderStatus) bodyObj.order_status = params.orderStatus;
   const rawBody = JSON.stringify(bodyObj);
 
   const queryParams: Record<string, string> = {

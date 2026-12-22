@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
+import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
 export const maxDuration = 60;
 
@@ -93,11 +94,12 @@ export async function GET(req: NextRequest) {
       admin_fee: number;
       net_amount: number;
       total_hpp: number;
+      notes?: string | null;
     }>(
       (from, to) =>
         supabase
           .from('orders')
-          .select('channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp')
+          .select('channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
           .gte('order_date', startDate)
           .lte('order_date', endDate)
           .range(from, to),
@@ -247,7 +249,9 @@ export async function GET(req: NextRequest) {
     }
     row.order_count += 1;
     row.omzet_kotor += gross;
-    row.potongan_marketplace += Number(o.admin_fee || 0);
+    // Pisahkan GMV Max Ads yang sudah termasuk dalam `admin_fee` settlement agar tidak double-count dengan tabel `ad_spends`
+    const gmvMaxInOrder = Number(decodeOrderNotesWithFees(o.notes).breakdown?.gmv_max_ads_fee || 0);
+    row.potongan_marketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMaxInOrder);
     row.hpp += Number(o.total_hpp || 0);
   }
 

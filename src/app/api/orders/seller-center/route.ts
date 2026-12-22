@@ -17,6 +17,7 @@ import {
   normalizeBuyerName,
   normalizeBuyerPhone,
 } from '@/lib/buyer-risk';
+import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 
 export type SellerCenterStage =
   | 'semua'
@@ -126,6 +127,9 @@ function resolveStage(
   }
   if (ordStatus === 'cancelled' || shipStatus === 'cancelled') {
     return 'dibatalkan';
+  }
+  if (order.channel === 'reseller' && !ship) {
+    return 'selesai';
   }
   if (shipStatus === 'delivered') {
     return 'selesai';
@@ -239,7 +243,7 @@ export async function GET(req: NextRequest) {
     supabase.from('marketplace_fee_settings').select('*'),
     supabase
       .from('ad_spends')
-      .select('ad_date, platform, spend_amount')
+      .select('ad_date, platform, spend_amount, settlement_batch_key')
       .order('ad_date', { ascending: false })
       .limit(300),
     supabase
@@ -376,10 +380,19 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // ---- Hitung Rasio ACOS Harian & Channel dari `ad_spends` untuk Alokasi Biaya Ads per Pesanan ----
-  const adsByChanDate = new Map<string, number>();
-  const adsByChannelAll = new Map<string, number>();
-  for (const a of (adsRows ?? []) as Array<{ ad_date?: string; platform?: string; spend_amount?: number }>) {
+  // ---- Hitung Rasio ACOS Harian & Channel dari `ad_spends` (pisahkan GMV Max vs Extra Top-Up agar anti double-count) ----
+  const adsTotalByChanDate = new Map<string, number>();
+  const adsExtraByChanDate = new Map<string, number>();
+  const adsTotalByChannelAll = new Map<string, number>();
+  const adsExtraByChannelAll = new Map<string, number>();
+  const datesWithAdsByChan = new Map<string, Set<string>>();
+
+  for (const a of (adsRows ?? []) as Array<{
+    ad_date?: string;
+    platform?: string;
+    spend_amount?: number;
+    settlement_batch_key?: string | null;
+  }>) {
     const dt = String(a.ad_date || '');
     const plat = String(a.platform || '').toLowerCase();
     const ch = plat.includes('tiktok')
@@ -390,8 +403,20 @@ export async function GET(req: NextRequest) {
           ? 'lazada'
           : 'other';
     const amt = Number(a.spend_amount || 0);
-    adsByChannelAll.set(ch, (adsByChannelAll.get(ch) || 0) + amt);
-    if (dt) adsByChanDate.set(`${ch}|${dt}`, (adsByChanDate.get(`${ch}|${dt}`) || 0) + amt);
+    const isGmvSettlement = String(a.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
+    adsTotalByChannelAll.set(ch, (adsTotalByChannelAll.get(ch) || 0) + amt);
+    if (!isGmvSettlement) {
+      adsExtraByChannelAll.set(ch, (adsExtraByChannelAll.get(ch) || 0) + amt);
+    }
+    if (dt) {
+      const k = `${ch}|${dt}`;
+      adsTotalByChanDate.set(k, (adsTotalByChanDate.get(k) || 0) + amt);
+      if (!isGmvSettlement) {
+        adsExtraByChanDate.set(k, (adsExtraByChanDate.get(k) || 0) + amt);
+      }
+      if (!datesWithAdsByChan.has(ch)) datesWithAdsByChan.set(ch, new Set());
+      datesWithAdsByChan.get(ch)!.add(dt);
+    }
   }
 
   const omzetByChanDate = new Map<string, number>();
@@ -400,9 +425,32 @@ export async function GET(req: NextRequest) {
     if (String(o.status || '').toLowerCase() === 'cancelled') continue;
     const ch = String(o.channel || 'tiktok').toLowerCase();
     const g = Number(o.gross_amount || 0);
-    omzetByChannelAll.set(ch, (omzetByChannelAll.get(ch) || 0) + g);
     if (o.order_date) {
       omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + g);
+    }
+  }
+  // Hitung rolling channel omzet hanya dari hari-hari yang punya data Ads & omzet penuh (>= Rp 10 jt) agar rasio akurat
+  for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
+    let sumFullOmz = 0;
+    let sumFullAds = 0;
+    let sumFullExtra = 0;
+    for (const dt of dtSet) {
+      const k = `${ch}|${dt}`;
+      const omz = omzetByChanDate.get(k) || 0;
+      if (omz >= 10_000_000) {
+        sumFullOmz += omz;
+        sumFullAds += adsTotalByChanDate.get(k) || 0;
+        sumFullExtra += adsExtraByChanDate.get(k) || 0;
+      }
+    }
+    if (sumFullOmz > 0) {
+      omzetByChannelAll.set(ch, sumFullOmz);
+      adsTotalByChannelAll.set(ch, sumFullAds);
+      adsExtraByChannelAll.set(ch, sumFullExtra);
+    } else {
+      let fallbackOmz = 0;
+      for (const dt of dtSet) fallbackOmz += omzetByChanDate.get(`${ch}|${dt}`) || 0;
+      omzetByChannelAll.set(ch, fallbackOmz);
     }
   }
 
@@ -440,38 +488,27 @@ export async function GET(req: NextRequest) {
       const effectiveFees = isDeadOrder ? 0 : feeBreakdown.total_fees;
       const effectiveNet = isDeadOrder ? 0 : feeBreakdown.net_settlement;
 
-      // Biaya Ads Per Pesanan (Aktual GMV Max atau Alokasi ACOS Harian/Channel)
-      let adsCost = 0;
-      let adsSource: 'actual' | 'allocated' | 'none' = 'none';
-      if (!isDeadOrder && gross > 0) {
-        if (feeBreakdown.gmv_max_ads_fee > 0) {
-          adsCost = feeBreakdown.gmv_max_ads_fee;
-          adsSource = 'actual';
-        } else if (ch !== 'reseller') {
-          const dayAds = adsByChanDate.get(`${ch}|${o.order_date}`) || 0;
-          const dayOmz = omzetByChanDate.get(`${ch}|${o.order_date}`) || 0;
-          const chAds = adsByChannelAll.get(ch) || 0;
-          const chOmz = omzetByChannelAll.get(ch) || 0;
-          const rate =
-            dayAds > 0 && dayOmz > 0
-              ? dayAds / dayOmz
-              : chAds > 0 && chOmz > 0
-                ? chAds / chOmz
-                : 0;
-          if (rate > 0) {
-            adsCost = Math.round(gross * Math.min(0.45, rate));
-            adsSource = 'allocated';
-          }
-        }
-      }
-      const adsPct = !isDeadOrder && gross > 0 ? Number(((adsCost / gross) * 100).toFixed(1)) : 0;
+      // Biaya Ads Per Pesanan (GMV Max Aktual + Tambahan Biaya Ads Harian Rp 7,5jt/hari, anti double-count!)
+      const adsAlloc = allocateOrderAdsCost({
+        channel: ch,
+        orderDate: o.order_date,
+        grossAmount: gross,
+        isDeadOrder,
+        actualGmvMaxAds: Number(feeBreakdown.gmv_max_ads_fee || 0),
+        dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
+        dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,
+        dayOmzet: omzetByChanDate.get(`${ch}|${o.order_date}`) || 0,
+        rollingChannelAds: adsTotalByChannelAll.get(ch) || 0,
+        rollingChannelExtraAds: adsExtraByChannelAll.get(ch) || 0,
+        rollingChannelOmzet: omzetByChannelAll.get(ch) || 0,
+      });
+      const adsCost = adsAlloc.ads_cost;
+      const adsSource = adsAlloc.ads_source;
+      const adsPct = adsAlloc.ads_pct;
       const estProfitBeforeExtraAds = isDeadOrder ? 0 : effectiveNet - hpp;
-      // Anti double-counting: jika adsSource === 'actual', GMV Max Ads sudah dipotong di effectiveNet!
       const netProfitAfterAds = isDeadOrder
         ? 0
-        : adsSource === 'actual'
-          ? estProfitBeforeExtraAds
-          : estProfitBeforeExtraAds - adsCost;
+        : estProfitBeforeExtraAds - adsAlloc.extra_ads_deduct_from_net;
       const marginAfterAdsPct =
         !isDeadOrder && gross > 0 ? Number(((netProfitAfterAds / gross) * 100).toFixed(1)) : 0;
 
@@ -690,6 +727,8 @@ export async function GET(req: NextRequest) {
   let totalNetSettlement = 0;
   let totalHpp = 0;
   let totalOrderGmvMaxAds = 0;
+  let totalAllocatedAds = 0;
+  let totalAllocatedNetProfitAfterAds = 0;
   let minOrderDate = '';
   let maxOrderDate = '';
 
@@ -704,8 +743,13 @@ export async function GET(req: NextRequest) {
       totalNetSettlement += r.effectiveNet;
       totalHpp += Number(r.order.total_hpp || 0);
       totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
+      totalAllocatedAds += r.adsCost;
+      totalAllocatedNetProfitAfterAds += r.netProfitAfterAds;
     }
   }
+
+  const isSubsetView =
+    stage !== 'semua' || Boolean(q) || courierFilter !== 'all' || paymentFilter !== 'all';
 
   const effectiveFrom = dateFrom || minOrderDate;
   const effectiveTo = dateTo || maxOrderDate;
@@ -726,14 +770,18 @@ export async function GET(req: NextRequest) {
     totalAdsFromTable += Number(a.spend_amount || 0);
   }
 
-  const totalAds = Math.max(totalAdsFromTable, totalOrderGmvMaxAds);
+  const totalAds = isSubsetView
+    ? totalAllocatedAds
+    : Math.max(totalAdsFromTable, totalOrderGmvMaxAds);
   const extraAdsNotInOrderFees = Math.max(0, totalAds - totalOrderGmvMaxAds);
   const avgFeePct =
     totalOmzet > 0 ? Number(((totalAdminFee / totalOmzet) * 100).toFixed(2)) : 0;
   const acosPct = totalOmzet > 0 ? Number(((totalAds / totalOmzet) * 100).toFixed(2)) : 0;
   const roas = totalAds > 0 ? Number((totalOmzet / totalAds).toFixed(2)) : 0;
   const estProfit = totalNetSettlement - totalHpp;
-  const netProfitAfterAds = estProfit - extraAdsNotInOrderFees;
+  const netProfitAfterAds = isSubsetView
+    ? totalAllocatedNetProfitAfterAds
+    : estProfit - extraAdsNotInOrderFees;
   const marginAfterAdsPct =
     totalOmzet > 0 ? Number(((netProfitAfterAds / totalOmzet) * 100).toFixed(1)) : 0;
 

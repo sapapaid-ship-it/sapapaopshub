@@ -72,7 +72,7 @@ interface SellerOrderCard {
   total_hpp: number;
   est_profit: number;
   ads_cost: number;
-  ads_source: 'actual' | 'allocated' | 'none';
+  ads_source: 'actual' | 'actual_plus_allocated' | 'allocated' | 'none';
   ads_pct: number;
   net_profit_after_ads: number;
   margin_after_ads_pct: number;
@@ -1491,9 +1491,11 @@ export default function DaftarPesananSellerCenter({
                         {ord.stage !== 'dibatalkan' && ord.stage !== 'retur' && ord.ads_cost > 0 && (
                           <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px]">
                             <span className="text-fuchsia-700">
-                              {ord.ads_source === 'actual'
-                                ? `Ads GMV Max (${ord.ads_pct}%):`
-                                : `Alokasi Ads (${ord.ads_pct}%):`}
+                              {ord.ads_source === 'actual_plus_allocated'
+                                ? `Ads GMV+TopUp (${ord.ads_pct}%):`
+                                : ord.ads_source === 'actual'
+                                  ? `Ads GMV Max (${ord.ads_pct}%):`
+                                  : `Alokasi Ads (${ord.ads_pct}%):`}
                             </span>
                             <span className="font-semibold text-fuchsia-700">
                               -{formatRupiah(ord.ads_cost)}

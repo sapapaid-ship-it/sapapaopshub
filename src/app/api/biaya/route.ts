@@ -14,6 +14,13 @@ import {
   ChannelFeeSettingRow,
   decodeOrderNotesWithFees,
 } from '@/lib/marketplace-fees';
+import {
+  allocateOrderAdsCost,
+  DEFAULT_TIKTOK_DAILY_EXTRA_ADS,
+  getDailyExtraAdsConfig,
+  saveDailyExtraAdsConfig,
+  syncDailyExtraAdsSpend,
+} from '@/lib/daily-extra-ads';
 
 interface OrderForBiaya {
   id: string;
@@ -58,16 +65,20 @@ export async function GET() {
       },
       actual_tiktok_telemetry: null,
       order_margin_preview: [],
+      daily_extra_ads_config: {
+        tiktok_daily_extra_ads: DEFAULT_TIKTOK_DAILY_EXTRA_ADS,
+        shopee_daily_extra_ads: 0,
+      },
     });
   }
 
-  const [adsRes, feeRes, ordersMonthRes, settledTtRes] = await Promise.all([
+  const [adsRes, feeRes, ordersMonthRes, settledTtRes, dailyExtraCfg] = await Promise.all([
     supabase
       .from('ad_spends')
       .select('*, products(name)')
       .order('ad_date', { ascending: false })
       .order('created_at', { ascending: false })
-      .limit(120),
+      .limit(150),
     supabase
       .from('marketplace_fee_settings')
       .select('*')
@@ -92,6 +103,7 @@ export async function GET() {
       .ilike('notes', '%"s":"a"%')
       .order('order_date', { ascending: false })
       .limit(600),
+    getDailyExtraAdsConfig(supabase),
   ]);
 
   if (adsRes.error) {
@@ -113,21 +125,37 @@ export async function GET() {
     };
   });
 
-  // Hitung ringkasan Ads & Omzet per channel & tanggal bulan ini untuk alokasi Ads per pesanan
+  // Hitung ringkasan Ads & Omzet per channel & tanggal bulan ini (pisahkan GMV Max vs Extra Top-Up)
   const monthOrders = ordersMonthRes.data ?? [];
   const monthAdsRows = adSpends.filter((a) => String((a as Record<string, unknown>).ad_date || '').startsWith(monthPrefix));
   const totalAdsTableMonth = monthAdsRows.reduce((s, a) => s + Number(a.spend_amount || 0), 0);
 
-  const adsByChanDate = new Map<string, number>();
-  const adsByChannel = new Map<string, number>();
+  const adsTotalByChanDate = new Map<string, number>();
+  const adsExtraByChanDate = new Map<string, number>();
+  const adsTotalByChannel = new Map<string, number>();
+  const adsExtraByChannel = new Map<string, number>();
+  const datesWithAdsByChan = new Map<string, Set<string>>();
+
   for (const a of monthAdsRows) {
     const rec = a as Record<string, unknown>;
     const dt = String(rec.ad_date || '');
     const plat = String(rec.platform || '').toLowerCase();
     const ch = plat.includes('tiktok') ? 'tiktok' : plat.includes('shopee') ? 'shopee' : plat.includes('lazada') ? 'lazada' : 'other';
     const amt = Number(a.spend_amount || 0);
-    adsByChannel.set(ch, (adsByChannel.get(ch) || 0) + amt);
-    if (dt) adsByChanDate.set(`${ch}|${dt}`, (adsByChanDate.get(`${ch}|${dt}`) || 0) + amt);
+    const isGmvSettlement = String(rec.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
+    adsTotalByChannel.set(ch, (adsTotalByChannel.get(ch) || 0) + amt);
+    if (!isGmvSettlement) {
+      adsExtraByChannel.set(ch, (adsExtraByChannel.get(ch) || 0) + amt);
+    }
+    if (dt) {
+      const k = `${ch}|${dt}`;
+      adsTotalByChanDate.set(k, (adsTotalByChanDate.get(k) || 0) + amt);
+      if (!isGmvSettlement) {
+        adsExtraByChanDate.set(k, (adsExtraByChanDate.get(k) || 0) + amt);
+      }
+      if (!datesWithAdsByChan.has(ch)) datesWithAdsByChan.set(ch, new Set());
+      datesWithAdsByChan.get(ch)!.add(dt);
+    }
   }
 
   const omzetByChanDate = new Map<string, number>();
@@ -156,12 +184,35 @@ export async function GET() {
     totalNetMonth += fb.net_settlement;
     totalHppMonth += hpp;
     totalGmvMaxInOrders += Number(fb.gmv_max_ads_fee || 0);
-    omzetByChannel.set(ch, (omzetByChannel.get(ch) || 0) + gross);
     if (o.order_date) {
       omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + gross);
     }
     return { order: o, channel: ch, gross, hpp, fb };
   });
+
+  for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
+    let sumFullOmz = 0;
+    let sumFullAds = 0;
+    let sumFullExtra = 0;
+    for (const dt of dtSet) {
+      const k = `${ch}|${dt}`;
+      const omz = omzetByChanDate.get(k) || 0;
+      if (omz >= 10_000_000) {
+        sumFullOmz += omz;
+        sumFullAds += adsTotalByChanDate.get(k) || 0;
+        sumFullExtra += adsExtraByChanDate.get(k) || 0;
+      }
+    }
+    if (sumFullOmz > 0) {
+      omzetByChannel.set(ch, sumFullOmz);
+      adsTotalByChannel.set(ch, sumFullAds);
+      adsExtraByChannel.set(ch, sumFullExtra);
+    } else {
+      let fallbackOmz = 0;
+      for (const dt of dtSet) fallbackOmz += omzetByChanDate.get(`${ch}|${dt}`) || 0;
+      omzetByChannel.set(ch, fallbackOmz);
+    }
+  }
 
   const totalAdsEffective = Math.max(totalAdsTableMonth, totalGmvMaxInOrders);
   const extraAdsNotInOrderFees = Math.max(0, totalAdsEffective - totalGmvMaxInOrders);
@@ -177,25 +228,20 @@ export async function GET() {
 
   // Preview 25 pesanan terbaru dengan alokasi Biaya Ads & Margin Riil per pesanan
   const orderMarginPreview = decodedOrders.slice(0, 25).map(({ order, channel, gross, hpp, fb }) => {
-    let adsCost = 0;
-    let adsSource: 'actual' | 'allocated' | 'none' = 'none';
-    if (fb.gmv_max_ads_fee > 0) {
-      adsCost = fb.gmv_max_ads_fee;
-      adsSource = 'actual';
-    } else if (channel !== 'reseller' && gross > 0) {
-      const dayKey = `${channel}|${order.order_date}`;
-      const dayAds = adsByChanDate.get(dayKey) || 0;
-      const dayOmz = omzetByChanDate.get(dayKey) || 0;
-      const chAds = adsByChannel.get(channel) || 0;
-      const chOmz = omzetByChannel.get(channel) || 0;
-      const rate = dayAds > 0 && dayOmz > 0 ? dayAds / dayOmz : chAds > 0 && chOmz > 0 ? chAds / chOmz : 0;
-      if (rate > 0) {
-        adsCost = Math.round(gross * Math.min(0.45, rate));
-        adsSource = 'allocated';
-      }
-    }
-    const netProfit =
-      adsSource === 'actual' ? fb.net_settlement - hpp : fb.net_settlement - hpp - adsCost;
+    const alloc = allocateOrderAdsCost({
+      channel,
+      orderDate: order.order_date,
+      grossAmount: gross,
+      isDeadOrder: false,
+      actualGmvMaxAds: Number(fb.gmv_max_ads_fee || 0),
+      dayTotalAds: adsTotalByChanDate.get(`${channel}|${order.order_date}`) || 0,
+      dayExtraAds: adsExtraByChanDate.get(`${channel}|${order.order_date}`) || 0,
+      dayOmzet: omzetByChanDate.get(`${channel}|${order.order_date}`) || 0,
+      rollingChannelAds: adsTotalByChannel.get(channel) || 0,
+      rollingChannelExtraAds: adsExtraByChannel.get(channel) || 0,
+      rollingChannelOmzet: omzetByChannel.get(channel) || 0,
+    });
+    const netProfit = fb.net_settlement - hpp - alloc.extra_ads_deduct_from_net;
     const marginPct = gross > 0 ? Number(((netProfit / gross) * 100).toFixed(1)) : 0;
     return {
       order_no: order.order_no,
@@ -207,9 +253,9 @@ export async function GET() {
       marketplace_fee: fb.total_fees,
       marketplace_fee_pct: fb.total_fees_pct,
       fee_source: fb.source,
-      ads_cost: adsCost,
-      ads_source: adsSource,
-      ads_pct: gross > 0 ? Number(((adsCost / gross) * 100).toFixed(1)) : 0,
+      ads_cost: alloc.ads_cost,
+      ads_source: alloc.ads_source,
+      ads_pct: alloc.ads_pct,
       net_settlement: fb.net_settlement,
       net_profit_after_ads: netProfit,
       margin_after_ads_pct: marginPct,
@@ -283,6 +329,7 @@ export async function GET() {
     },
     actual_tiktok_telemetry: actualTiktokTelemetry,
     order_margin_preview: orderMarginPreview,
+    daily_extra_ads_config: dailyExtraCfg,
   });
 }
 
@@ -291,6 +338,9 @@ export async function POST(req: NextRequest) {
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
+    action?: string;
+    tiktok_daily_extra_ads?: number;
+    shopee_daily_extra_ads?: number;
     ad_date?: string;
     platform?: string;
     product_id?: string | null;
@@ -304,6 +354,36 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
   }
 
+  const supabase = getSupabaseAdmin();
+
+  if (body.action === 'save_daily_extra_ads') {
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        message: 'Mode Demo: Tambahan biaya Ads harian disimpan.',
+      });
+    }
+    const saved = await saveDailyExtraAdsConfig(supabase, {
+      tiktok_daily_extra_ads: Number(body.tiktok_daily_extra_ads ?? 0),
+      shopee_daily_extra_ads: Number(body.shopee_daily_extra_ads ?? 0),
+    });
+    const syncRes = await syncDailyExtraAdsSpend(supabase);
+    await logActivity(auth.user, {
+      module: 'keuangan',
+      action: 'save_daily_extra_ads',
+      target_id: 'tiktok_ads',
+      summary: `Set Tambahan Biaya Ads Harian TikTok Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari (${syncRes.dates_synced.length} hari aktif disinkronkan)`,
+      metadata: { ...saved, ...syncRes },
+    });
+    return NextResponse.json({
+      ok: true,
+      daily_extra_ads_config: saved,
+      sync_result: syncRes,
+      message: `Tambahan Biaya Ads Harian TikTok Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari tersimpan & langsung tersinkron untuk ${syncRes.dates_synced.length} hari aktif!`,
+    });
+  }
+
   const spend = Number(body.spend_amount);
   if (Number.isNaN(spend) || spend <= 0) {
     return NextResponse.json(
@@ -312,7 +392,6 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,

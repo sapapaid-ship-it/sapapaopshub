@@ -10,6 +10,7 @@ import {
 } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { BalanceSheetGroup, IncomeStatementData } from '@/lib/types';
+import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
 function getPrevMonthStr(ym: string): string {
   const [y, m] = ym.split('-').map(Number);
@@ -120,10 +121,11 @@ export async function GET(req: NextRequest) {
         gross_amount: number;
         admin_fee: number;
         total_hpp: number;
+        notes?: string | null;
       }>((from, to) =>
         supabase
           .from('orders')
-          .select('id, channel, gross_amount, admin_fee, total_hpp')
+          .select('id, channel, gross_amount, admin_fee, total_hpp, notes')
           .neq('status', 'cancelled')
           .gte('order_date', startParam)
           .lte('order_date', endParam)
@@ -189,7 +191,10 @@ export async function GET(req: NextRequest) {
     const omzetReseller = sumCh('reseller');
     const pendapatanKotor = omzetShopee + omzetTiktok + omzetLazada + omzetReseller;
     const biayaMarketplace = orders.reduce(
-      (s: number, o: { admin_fee: number }) => s + Number(o.admin_fee || 0),
+      (s: number, o: { admin_fee: number; notes?: string | null }) => {
+        const gmvMax = Number(decodeOrderNotesWithFees(o.notes).breakdown?.gmv_max_ads_fee || 0);
+        return s + Math.max(0, Number(o.admin_fee || 0) - gmvMax);
+      },
       0
     );
     const totalHpp = orders.reduce(

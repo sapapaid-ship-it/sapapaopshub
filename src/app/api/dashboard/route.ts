@@ -13,6 +13,7 @@ import {
 } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { Channel, DailyProfitSummary, DailyReportRow, LowStockAlertRow } from '@/lib/types';
+import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
@@ -121,7 +122,7 @@ export async function GET(req: NextRequest) {
     let q = supabase
       .from('orders')
       .select(
-        'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, order_items(qty)'
+        'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
       )
       .neq('status', 'cancelled')
       .gte('order_date', startDate)
@@ -253,7 +254,12 @@ export async function GET(req: NextRequest) {
     const orderPcs = items.reduce((s, it) => s + Number(it.qty || 0), 0);
 
     const gross = Number(ord.gross_amount || 0);
-    const admin = Number(ord.admin_fee || 0);
+    // Pisahkan potongan GMV Max Ads yang sudah tercatat di `ad_spends` agar tidak terhitung ganda di Profit Bersih Real
+    const gmvMaxInOrder = Number(
+      decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown
+        ?.gmv_max_ads_fee || 0
+    );
+    const admin = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder);
     const net = Number(ord.net_amount || 0);
     const hpp = Number(ord.total_hpp || 0);
     const estProfit = Number(ord.estimated_profit ?? net - hpp);

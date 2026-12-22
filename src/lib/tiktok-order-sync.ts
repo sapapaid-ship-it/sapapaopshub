@@ -30,6 +30,7 @@ import {
   OrderFeeBreakdown,
   parseTikTokFinanceTransaction,
 } from './marketplace-fees';
+import { syncDailyExtraAdsSpend } from './daily-extra-ads';
 
 export interface TikTokSyncSummary {
   ok: boolean;
@@ -533,24 +534,30 @@ export async function upsertTikTokOrdersIntoOpsHub(
     ordersUpserted += cancelOrderIds.length;
   }
 
-  // 4. BATCH SELECT existing shipments across all tracking variants
-  const withTrackingByCanonical = new Map<string, PreparedTikTokOrder>();
-  for (const p of preparedList) {
-    if (p.canonicalTracking) {
-      withTrackingByCanonical.set(p.canonicalTracking, p);
-    }
-  }
+  // 4. BATCH SELECT existing shipments across all tracking variants AND by order_no (mendukung TikTok Gabung Paket / Combined Shipment!)
+  const ordersWithTracking = preparedList.filter((p) => Boolean(p.canonicalTracking));
+  const allOrderNosForShip = preparedList.map((p) => p.orderNo);
 
   const allTrackVariants = Array.from(
     new Set(
-      Array.from(withTrackingByCanonical.keys()).flatMap((t) => expandSicepatTrackingVariants(t))
+      ordersWithTracking.flatMap((p) => [
+        ...expandSicepatTrackingVariants(p.canonicalTracking),
+        `${p.canonicalTracking}#${p.orderNo.slice(-6)}`,
+      ])
     )
   );
 
-  const existingShipMap = new Map<
-    string,
-    { id: string; order_no: string | null; delivery_status: string; item_summary: string | null; store_name: string | null }
-  >();
+  type ExistingShipInfo = {
+    id: string;
+    tracking_no: string;
+    order_no: string | null;
+    delivery_status: string;
+    item_summary: string | null;
+    store_name: string | null;
+  };
+  const existingShipMap = new Map<string, ExistingShipInfo>();
+  const existingShipByOrderMap = new Map<string, ExistingShipInfo>();
+
   for (let i = 0; i < allTrackVariants.length; i += 200) {
     const chunk = allTrackVariants.slice(i, i + 200);
     const { data: rows } = await supabase
@@ -558,36 +565,79 @@ export async function upsertTikTokOrdersIntoOpsHub(
       .select('id, tracking_no, order_no, delivery_status, item_summary, store_name')
       .in('tracking_no', chunk);
     for (const r of rows ?? []) {
-      existingShipMap.set(String(r.tracking_no).toUpperCase(), {
+      const info: ExistingShipInfo = {
         id: String(r.id),
+        tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
         delivery_status: String(r.delivery_status),
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
-      });
+      };
+      existingShipMap.set(info.tracking_no.toUpperCase(), info);
+      if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
+    }
+  }
+
+  for (let i = 0; i < allOrderNosForShip.length; i += 200) {
+    const chunk = allOrderNosForShip.slice(i, i + 200);
+    const { data: rows } = await supabase
+      .from('shipments')
+      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name')
+      .in('order_no', chunk);
+    for (const r of rows ?? []) {
+      const info: ExistingShipInfo = {
+        id: String(r.id),
+        tracking_no: String(r.tracking_no),
+        order_no: r.order_no ? String(r.order_no) : null,
+        delivery_status: String(r.delivery_status),
+        item_summary: r.item_summary ? String(r.item_summary) : null,
+        store_name: r.store_name ? String(r.store_name) : null,
+      };
+      existingShipMap.set(info.tracking_no.toUpperCase(), info);
+      if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
     }
   }
 
   const nowIso = new Date().toISOString();
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const claimedTrackings = new Set<string>();
 
-  for (const p of withTrackingByCanonical.values()) {
-    const variants = expandSicepatTrackingVariants(p.canonicalTracking);
-    let existingShip:
-      | { id: string; order_no: string | null; delivery_status: string; item_summary: string | null; store_name: string | null }
-      | undefined;
-    for (const v of variants) {
-      const hit = existingShipMap.get(v.toUpperCase());
-      if (hit) {
-        existingShip = hit;
-        break;
+  for (const p of ordersWithTracking) {
+    const combinedTrackingKey = `${p.canonicalTracking}#${p.orderNo.slice(-6)}`;
+    // 1) Cek apakah order_no ini sudah punya baris shipment sendiri
+    let existingShip = existingShipByOrderMap.get(p.orderNo);
+
+    // 2) Jika belum, cari berdasarkan nomor resi fisik (hanya pakai jika belum dimiliki order lain!)
+    let isCombinedSibling = false;
+    if (!existingShip) {
+      const variants = expandSicepatTrackingVariants(p.canonicalTracking);
+      for (const v of variants) {
+        const hit = existingShipMap.get(v.toUpperCase());
+        if (hit) {
+          if (!hit.order_no || hit.order_no === p.orderNo) {
+            existingShip = hit;
+          } else {
+            // Nomor resi ini sudah dipakai order lain (TikTok Combine Package / Gabung Paket)!
+            isCombinedSibling = true;
+          }
+          break;
+        }
+      }
+      if (!existingShip && isCombinedSibling) {
+        existingShip = existingShipMap.get(combinedTrackingKey.toUpperCase());
       }
     }
 
     if (!existingShip) {
+      const primaryKeyUpper = p.canonicalTracking.toUpperCase();
+      const useCombinedKey = isCombinedSibling || claimedTrackings.has(primaryKeyUpper);
+      const finalTrackingNo = useCombinedKey ? combinedTrackingKey : p.canonicalTracking;
+      claimedTrackings.add(finalTrackingNo.toUpperCase());
+      if (!useCombinedKey) claimedTrackings.add(primaryKeyUpper);
+
       newShipRows.push({
-        tracking_no: p.canonicalTracking,
+        tracking_no: finalTrackingNo,
         order_no: p.orderNo,
         channel: 'tiktok',
         courier: p.courier,
@@ -596,7 +646,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
         scanned_by: 'api_tiktok',
         store_name: store.store_name,
         item_summary: p.itemSummary || null,
-        order_note: p.orderNote,
+        order_note: useCombinedKey
+          ? `${p.orderNote} [GABUNG RESI ${p.canonicalTracking}]`
+          : p.orderNote,
       });
     } else {
       const shipPatch: Record<string, unknown> = {};
@@ -650,6 +702,58 @@ export async function upsertTikTokOrdersIntoOpsHub(
     await Promise.all(
       batch.map((t) => supabase.from('shipments').update(t.patch).eq('id', t.id))
     );
+  }
+
+  // 7. Pastikan pesanan tanpa nomor resi namun sudah berstatus delivered/shipped di TikTok TIDAK terjebak di "Perlu Dikirim"
+  const noTrackingDoneOrders = preparedList.filter(
+    (p) =>
+      !p.canonicalTracking &&
+      (p.targetDeliveryStatus === 'delivered' || p.targetDeliveryStatus === 'shipped')
+  );
+  if (noTrackingDoneOrders.length > 0) {
+    const ntOrderNos = noTrackingDoneOrders.map((p) => p.orderNo);
+    const { data: existingNtShips } = await supabase
+      .from('shipments')
+      .select('id, order_no, delivery_status')
+      .in('order_no', ntOrderNos);
+    const ntShipByOrder = new Map(
+      (existingNtShips ?? []).map((s) => [String(s.order_no), s])
+    );
+    const ntInserts: Array<Record<string, unknown>> = [];
+    const ntUpdates: Array<{ id: string; status: string }> = [];
+    for (const p of noTrackingDoneOrders) {
+      const ex = ntShipByOrder.get(p.orderNo);
+      if (ex) {
+        if (ex.delivery_status === 'pending_scan' || (ex.delivery_status === 'shipped' && p.targetDeliveryStatus === 'delivered')) {
+          ntUpdates.push({ id: String(ex.id), status: p.targetDeliveryStatus });
+        }
+      } else {
+        ntInserts.push({
+          tracking_no: `TT-${p.orderNo}`,
+          order_no: p.orderNo,
+          channel: 'tiktok',
+          courier: p.courier || 'TikTok Logistics',
+          delivery_status: p.targetDeliveryStatus,
+          shipped_at: nowIso,
+          scanned_by: 'api_tiktok',
+          store_name: store.store_name,
+          item_summary: p.itemSummary || null,
+          order_note: p.orderNote,
+        });
+      }
+    }
+    if (ntInserts.length > 0) {
+      await supabase
+        .from('shipments')
+        .upsert(ntInserts, { onConflict: 'tracking_no', ignoreDuplicates: true });
+    }
+    for (let i = 0; i < ntUpdates.length; i += 20) {
+      await Promise.all(
+        ntUpdates.slice(i, i + 20).map((u) =>
+          supabase.from('shipments').update({ delivery_status: u.status }).eq('id', u.id)
+        )
+      );
+    }
   }
 
   return {
@@ -712,7 +816,177 @@ export async function syncTikTokOrdersForStore(
     pageToken = res.nextPageToken;
   }
 
-  return upsertTikTokOrdersIntoOpsHub(supabase, ready.store, allOrders);
+  const upsertSummary = await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, allOrders);
+  if (upsertSummary.ok) {
+    // Otomatis rekonsiliasi status "Perlu Dikirim" agar 100% cocok dengan Seller Center TikTok (AWAITING_SHIPMENT + AWAITING_COLLECTION)
+    await reconcileActiveTikTokStatuses(supabase, ready.store);
+  }
+  return upsertSummary;
+}
+
+export interface TikTokReconcileStatusSummary {
+  ok: boolean;
+  live_awaiting_shipment: number;
+  live_awaiting_collection: number;
+  live_perlu_dikirim_total: number;
+  stale_checked: number;
+  promoted_to_delivered: number;
+  promoted_to_shipped: number;
+  promoted_to_cancelled: number;
+  error?: string;
+}
+
+/**
+ * Rekonsiliasi status aktif TikTok Shop agar tab "Perlu Dikirim" di SAPAPA OPS HUB 100% cocok 1:1
+ * dengan TikTok Seller Center (`AWAITING_SHIPMENT + AWAITING_COLLECTION`):
+ * 1. Tarik semua pesanan `AWAITING_SHIPMENT` & `AWAITING_COLLECTION` langsung dari TikTok API.
+ * 2. Cek seluruh pesanan TikTok di DB yang masih `pending_scan` atau belum punya baris shipment,
+ *    tanyakan status live terkininya ke TikTok API, lalu promosikan ke `delivered` / `shipped` / `cancelled`.
+ */
+export async function reconcileActiveTikTokStatuses(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord
+): Promise<TikTokReconcileStatusSummary> {
+  const ready = await ensureFreshTikTokStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      live_awaiting_shipment: 0,
+      live_awaiting_collection: 0,
+      live_perlu_dikirim_total: 0,
+      stale_checked: 0,
+      promoted_to_delivered: 0,
+      promoted_to_shipped: 0,
+      promoted_to_cancelled: 0,
+      error: ready.error,
+    };
+  }
+
+  const fetchAllByStatus = async (
+    status: 'AWAITING_SHIPMENT' | 'AWAITING_COLLECTION'
+  ): Promise<Array<Record<string, unknown>>> => {
+    const out: Array<Record<string, unknown>> = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const res = await fetchTikTokOrdersPage({
+        store: ready.store,
+        orderStatus: status,
+        pageSize: 100,
+        pageToken,
+      });
+      if (!res.ok) break;
+      out.push(...res.orders);
+      if (!res.nextPageToken || res.orders.length === 0) break;
+      pageToken = res.nextPageToken;
+    }
+    return out;
+  };
+
+  const [awaitingShipment, awaitingCollection] = await Promise.all([
+    fetchAllByStatus('AWAITING_SHIPMENT'),
+    fetchAllByStatus('AWAITING_COLLECTION'),
+  ]);
+
+  const livePerluOrders = [...awaitingShipment, ...awaitingCollection];
+  const livePerluIdSet = new Set(
+    livePerluOrders.map((o) => String(o.id || o.order_id || '').trim()).filter(Boolean)
+  );
+
+  // Pastikan semua order Perlu Dikirim live sudah ada di DB
+  if (livePerluOrders.length > 0) {
+    await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, livePerluOrders);
+  }
+
+  // Temukan semua order TikTok di DB yang masih tampak sebagai "Perlu Dikirim" namun TIDAK ada di livePerluIdSet
+  const [{ data: ttOrders }, { data: ttShips }] = await Promise.all([
+    fetchAllRows<{ id: string; order_no: string; status: string }>((from, to) =>
+      supabase
+        .from('orders')
+        .select('id, order_no, status')
+        .eq('channel', 'tiktok')
+        .neq('status', 'cancelled')
+        .range(from, to)
+    ),
+    fetchAllRows<{ id: string; order_no: string | null; delivery_status: string }>((from, to) =>
+      supabase
+        .from('shipments')
+        .select('id, order_no, delivery_status')
+        .eq('channel', 'tiktok')
+        .not('order_no', 'is', null)
+        .range(from, to)
+    ),
+  ]);
+
+  const shipByOrd = new Map<string, { id: string; delivery_status: string }>();
+  for (const s of ttShips) {
+    if (s.order_no) {
+      shipByOrd.set(String(s.order_no).trim(), {
+        id: String(s.id),
+        delivery_status: String(s.delivery_status),
+      });
+    }
+  }
+
+  const staleOrderIds: string[] = [];
+  for (const o of ttOrders) {
+    const ono = String(o.order_no || '').trim();
+    if (!ono || livePerluIdSet.has(ono)) continue;
+    const ship = shipByOrd.get(ono);
+    if (!ship || ship.delivery_status === 'pending_scan') {
+      staleOrderIds.push(ono);
+    }
+  }
+
+  let promotedDelivered = 0;
+  let promotedShipped = 0;
+  let promotedCancelled = 0;
+
+  // Query detail live TikTok (chunk 50) & update semua order yang sudah berpindah status!
+  const refreshedRawOrders: Array<Record<string, unknown>> = [];
+  const unpaidToCancelNos: string[] = [];
+  for (let i = 0; i < staleOrderIds.length; i += 50) {
+    const chunk = staleOrderIds.slice(i, i + 50);
+    const det = await fetchTikTokOrderDetail({ store: ready.store, orderIds: chunk });
+    if (!det.ok) continue;
+    for (const o of det.orders) {
+      const st = String(o.status || '').toUpperCase();
+      if (st === 'COMPLETED' || st === 'DELIVERED') {
+        promotedDelivered += 1;
+        refreshedRawOrders.push(o);
+      } else if (st === 'IN_TRANSIT') {
+        promotedShipped += 1;
+        refreshedRawOrders.push(o);
+      } else if (st === 'CANCELLED') {
+        promotedCancelled += 1;
+        refreshedRawOrders.push(o);
+      } else if (st === 'UNPAID') {
+        promotedCancelled += 1;
+        const oid = String(o.id || o.order_id || '').trim();
+        if (oid) unpaidToCancelNos.push(oid);
+      }
+    }
+  }
+
+  if (refreshedRawOrders.length > 0) {
+    await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, refreshedRawOrders);
+  }
+  if (unpaidToCancelNos.length > 0) {
+    await supabase
+      .from('orders')
+      .update({ status: 'cancelled', admin_fee: 0, net_amount: 0 })
+      .in('order_no', unpaidToCancelNos);
+  }
+
+  return {
+    ok: true,
+    live_awaiting_shipment: awaitingShipment.length,
+    live_awaiting_collection: awaitingCollection.length,
+    live_perlu_dikirim_total: livePerluIdSet.size,
+    stale_checked: staleOrderIds.length,
+    promoted_to_delivered: promotedDelivered,
+    promoted_to_shipped: promotedShipped,
+    promoted_to_cancelled: promotedCancelled,
+  };
 }
 
 export interface TikTokStockPullSummary {
@@ -1188,6 +1462,9 @@ export async function syncTikTokFinanceSettlements(
       ordersUpdated += batch.length;
     }
   }
+
+  // Otomatis sinkronkan juga Tambahan Biaya Ads Harian (luar settlement) sesuai pengaturan `/biaya`
+  await syncDailyExtraAdsSpend(supabase, { storeName: ready.store.store_name });
 
   const avgFeePct =
     totalActualRevenue > 0

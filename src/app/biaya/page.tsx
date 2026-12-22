@@ -84,7 +84,7 @@ export default function BiayaPage() {
       marketplace_fee_pct: number;
       fee_source: 'actual_settlement' | 'estimated';
       ads_cost: number;
-      ads_source: 'actual' | 'allocated' | 'none';
+      ads_source: 'actual' | 'actual_plus_allocated' | 'allocated' | 'none';
       ads_pct: number;
       net_settlement: number;
       net_profit_after_ads: number;
@@ -92,6 +92,8 @@ export default function BiayaPage() {
     }>
   >([]);
   const [syncingAds, setSyncingAds] = useState(false);
+  const [dailyExtraTiktok, setDailyExtraTiktok] = useState('7500000');
+  const [savingDailyExtra, setSavingDailyExtra] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -120,6 +122,9 @@ export default function BiayaPage() {
         if (json.month_summary) setMonthSummary((prev) => ({ ...prev, ...json.month_summary }));
         setActualTelemetry(json.actual_tiktok_telemetry ?? null);
         setOrderMarginPreview(json.order_margin_preview ?? []);
+        if (json.daily_extra_ads_config?.tiktok_daily_extra_ads !== undefined) {
+          setDailyExtraTiktok(String(json.daily_extra_ads_config.tiktok_daily_extra_ads));
+        }
       }
     } catch (err) {
       console.error(err);
@@ -277,6 +282,31 @@ export default function BiayaPage() {
     }
   }
 
+  async function handleSaveDailyExtraAds(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingDailyExtra(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/biaya', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'save_daily_extra_ads',
+          tiktok_daily_extra_ads: Number(dailyExtraTiktok || 0),
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        await loadBiaya();
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan tambahan biaya ads harian.' });
+      }
+    } finally {
+      setSavingDailyExtra(false);
+    }
+  }
+
   async function handleSyncLiveAdsAndFees() {
     setSyncingAds(true);
     setFeedback(null);
@@ -399,9 +429,10 @@ export default function BiayaPage() {
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl p-4">
             <div className="text-xs sm:text-sm text-indigo-950">
-              <strong>Auto-Sync Biaya Ads GMV Max &amp; Margin Per Pesanan:</strong> Biaya iklan
-              GMV Max TikTok ditarik otomatis dari settlement harian dan langsung dialokasikan ke
-              setiap pesanan untuk menghitung <strong>Laba &amp; Margin Bersih Riil (%)</strong>.
+              <strong>Auto-Sync Biaya Ads GMV Max + Tambahan Ads Harian:</strong> Potongan GMV Max
+              ditarik otomatis dari TikTok Finance API, digabung otomatis dengan{' '}
+              <strong>Tambahan Biaya Ads Harian (Top-Up / Ads Manager)</strong> dan langsung
+              diterapkan ke margin setiap pesanan.
             </div>
             <button
               type="button"
@@ -413,6 +444,46 @@ export default function BiayaPage() {
               {syncingAds ? 'Menarik Ads Live...' : 'Sync Biaya & Ads Live'}
             </button>
           </div>
+
+          {/* Pengaturan Tambahan Biaya Ads Harian Otomatis (Luar Settlement — mis. Rp 7.500.000/hari) */}
+          <form
+            onSubmit={handleSaveDailyExtraAds}
+            className="bg-fuchsia-50/70 border border-fuchsia-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-end justify-between gap-3"
+          >
+            <div className="space-y-1 flex-1">
+              <div className="text-xs font-bold uppercase text-fuchsia-900">
+                Tambahan Biaya Ads Harian Otomatis (Top-Up / Luar Settlement TikTok)
+              </div>
+              <p className="text-xs text-fuchsia-800/90">
+                TikTok Shop API hanya mencatat GMV Max potongan settlement (~Rp 800rb/hari). Isi
+                rata-rata belanja iklan top-up harian (contoh: <strong>Rp 7.500.000/hari</strong>)
+                agar otomatis tergabung tiap hari ke ACOS, ROAS, Laba Rugi, dan Margin per Pesanan.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="relative">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                  Rp
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  step={50000}
+                  value={dailyExtraTiktok}
+                  onChange={(e) => setDailyExtraTiktok(e.target.value)}
+                  className="pl-9 pr-3 py-2 w-44 rounded-xl border border-fuchsia-300 bg-white text-sm font-bold text-slate-900"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingDailyExtra}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-fuchsia-700 hover:bg-fuchsia-800 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingDailyExtra ? 'Menyinkronkan...' : 'Simpan & Sinkronkan Harian'}
+              </button>
+            </div>
+          </form>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
@@ -538,11 +609,13 @@ export default function BiayaPage() {
                             {ord.ads_cost > 0 ? `-${formatRupiah(ord.ads_cost)}` : 'Rp 0'}
                           </span>
                           <span className="text-[10px] text-slate-400">
-                            {ord.ads_source === 'actual'
-                              ? `GMV Max Aktual (${ord.ads_pct}%)`
-                              : ord.ads_source === 'allocated'
-                                ? `Alokasi ACOS (${ord.ads_pct}%)`
-                                : 'Tanpa Ads'}
+                            {ord.ads_source === 'actual_plus_allocated'
+                              ? `GMV Max + Top-Up (${ord.ads_pct}%)`
+                              : ord.ads_source === 'actual'
+                                ? `GMV Max Aktual (${ord.ads_pct}%)`
+                                : ord.ads_source === 'allocated'
+                                  ? `Alokasi ACOS (${ord.ads_pct}%)`
+                                  : 'Tanpa Ads'}
                           </span>
                         </td>
                         <td className="px-3.5 py-2.5 text-right text-slate-600">
