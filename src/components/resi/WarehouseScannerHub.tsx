@@ -255,6 +255,7 @@ function playWarehouseSound(
 export default function WarehouseScannerHub({
   activeSection,
   onChangeSection,
+  onOpenHandover,
   operatorName,
   canWrite,
   onSummaryChange,
@@ -262,6 +263,7 @@ export default function WarehouseScannerHub({
 }: {
   activeSection: HubSection;
   onChangeSection: (section: HubSection) => void;
+  onOpenHandover?: () => void;
   operatorName: string;
   canWrite: boolean;
   onSummaryChange?: (summary: WorkflowSummary) => void;
@@ -1285,14 +1287,25 @@ export default function WarehouseScannerHub({
                 <h3 className="text-sm font-bold text-slate-900">
                   Paket Terkirim Hari Ini ({data?.outbound_today.recent_scans.length ?? 0})
                 </h3>
-                <button
-                  type="button"
-                  onClick={() => loadWorkflow(false)}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:underline"
-                >
-                  <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
-                  Refresh
-                </button>
+                <div className="flex items-center gap-3">
+                  {onOpenHandover && (
+                    <button
+                      type="button"
+                      onClick={onOpenHandover}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1C1B19] hover:bg-[#2C2A27] text-white text-[11px] font-semibold"
+                    >
+                      Berita Acara Kurir <ArrowRight className="w-3 h-3" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => loadWorkflow(false)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 hover:underline"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
               </div>
               <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
                 {(data?.outbound_today.recent_scans ?? []).length === 0 ? (

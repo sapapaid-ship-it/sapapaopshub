@@ -27,6 +27,7 @@ import {
   Trash2,
   ShieldCheck,
   ShoppingBag,
+  FileSignature,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import {
@@ -55,6 +56,10 @@ const ReturanValidPanel = dynamic(
 const StasiunScannerKantor = dynamic(
   () => import('@/components/sheets/StasiunScannerKantor'),
   { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Scanner…</div> }
+);
+const BeritaAcaraKurirPanel = dynamic(
+  () => import('@/components/resi/BeritaAcaraKurirPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Berita Acara Kurir…</div> }
 );
 import WarehouseScannerHub, {
   HubSection,
@@ -251,6 +256,7 @@ export default function ResiPage() {
     | 'outbound'
     | 'batal_telat'
     | 'validasi'
+    | 'handover'
     | 'scanner'
     | 'shipments'
     | 'returns'
@@ -282,6 +288,7 @@ export default function ResiPage() {
       'outbound',
       'batal_telat',
       'validasi',
+      'handover',
       'scanner',
       'shipments',
       'returns',
@@ -1965,6 +1972,18 @@ export default function ResiPage() {
         </button>
 
         <button
+          onClick={() => selectTab('handover')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
+            tab === 'handover'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-700 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <FileSignature className={`w-4 h-4 ${tab === 'handover' ? 'text-stone-300' : 'text-slate-500'}`} />
+          <span>4. Berita Acara Kurir</span>
+        </button>
+
+        <button
           onClick={() => selectTab('shipments')}
           className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'shipments'
@@ -2025,6 +2044,7 @@ export default function ResiPage() {
         <WarehouseScannerHub
           activeSection={tab as HubSection}
           onChangeSection={(sec) => selectTab(sec)}
+          onOpenHandover={() => selectTab('handover')}
           operatorName={scannedBy}
           canWrite={canWriteResi}
           onSummaryChange={(s) =>
@@ -2038,6 +2058,15 @@ export default function ResiPage() {
           onMutated={() => {
             if (legacyLoadedRef.current) loadResi(false);
           }}
+        />
+      )}
+
+      {/* TAB 4: BERITA ACARA SERAH TERIMA KURIR DIGITAL (TTD + FOTO + PDF A4) */}
+      {tab === 'handover' && (
+        <BeritaAcaraKurirPanel
+          operatorName={scannedBy}
+          canWrite={canWriteResi}
+          isOwner={isOwner}
         />
       )}
 
