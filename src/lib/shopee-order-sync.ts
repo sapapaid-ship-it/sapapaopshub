@@ -1349,14 +1349,27 @@ export async function syncShopeeFinanceSettlements(
     };
   }
 
-  const { data: recentOrders } = await supabase
-    .from('orders')
-    .select('id, order_no, gross_amount, admin_fee, net_amount, notes, status, order_date')
-    .eq('channel', 'shopee')
-    .neq('status', 'cancelled')
-    .order('order_date', { ascending: false })
-    .order('created_at', { ascending: false })
-    .limit(Math.min(400, Math.max(40, maxOrders * 2)));
+  const { data: recentOrders } = await fetchAllRows<{
+    id: string;
+    order_no: string;
+    gross_amount: number;
+    admin_fee: number;
+    net_amount: number;
+    notes: string | null;
+    status: string;
+    order_date: string;
+  }>(
+    (from, to) =>
+      supabase
+        .from('orders')
+        .select('id, order_no, gross_amount, admin_fee, net_amount, notes, status, order_date')
+        .eq('channel', 'shopee')
+        .neq('status', 'cancelled')
+        .order('order_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .range(from, to),
+    { pageSize: 1000, maxRows: 3000 }
+  );
 
   const candidates = (recentOrders ?? [])
     .map((o) => ({
