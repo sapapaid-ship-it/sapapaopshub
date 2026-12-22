@@ -301,7 +301,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 Selisih Klaim Retur
               </span>
               <Link
-                href="/resi"
+                href="/resi?tab=validasi"
                 onClick={(e) => e.stopPropagation()}
                 className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
               >

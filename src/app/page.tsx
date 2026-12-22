@@ -798,13 +798,21 @@ export default function DashboardPage() {
             <ScanBarcode className="w-5 h-5 text-indigo-600" />
             Monitoring Resi &amp; Kedatangan Retur
           </h2>
-          <Link
-            href="/resi"
-            className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700"
-          >
-            Buka Halaman Resi &amp; Retur
-            <ArrowRight className="w-3.5 h-3.5" />
-          </Link>
+          <div className="flex items-center gap-3">
+            <Link
+              href="/pesanan"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-indigo-700"
+            >
+              Daftar Pesanan
+            </Link>
+            <Link
+              href="/resi"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700"
+            >
+              Buka Scanner Resi &amp; Retur
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">

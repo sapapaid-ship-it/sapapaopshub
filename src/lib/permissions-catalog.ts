@@ -41,8 +41,8 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   },
   {
     key: 'resi',
-    label: 'Pesanan & Resi',
-    description: 'Scan resi keluar, cek retur, validasi batal & tracking',
+    label: 'Pesanan, Resi & Scanner Gudang',
+    description: 'Daftar pesanan Seller Center, cetak resi urut SKU, scan keluar, cek batal telat & validasi fisik retur',
     section: 'Pesanan & Pengiriman',
     href: '/resi',
   },
@@ -145,6 +145,7 @@ export const ALL_PERMISSIONS: PermissionKey[] = PERMISSION_CATALOG.map(
 
 export function getPermissionKeyForPath(pathname: string): PermissionKey | null {
   if (pathname === '/') return 'dashboard';
+  if (pathname === '/pesanan' || pathname.startsWith('/pesanan/')) return 'resi';
   for (const item of PERMISSION_CATALOG) {
     if (
       item.href !== '/' &&

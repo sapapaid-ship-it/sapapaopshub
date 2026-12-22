@@ -23,6 +23,7 @@ import {
   Plug,
   PackageCheck,
   Headphones,
+  ShoppingBag,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
@@ -50,9 +51,17 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     permKey: 'resi',
+    href: '/pesanan',
+    label: 'Daftar Pesanan',
+    shortLabel: 'Pesanan',
+    section: 'Pesanan & Pengiriman',
+    icon: ShoppingBag,
+  },
+  {
+    permKey: 'resi',
     href: '/resi',
-    label: 'Pesanan & Resi',
-    shortLabel: 'Resi',
+    label: 'Resi & Scanner Gudang',
+    shortLabel: 'Scanner',
     section: 'Pesanan & Pengiriman',
     icon: ScanBarcode,
   },

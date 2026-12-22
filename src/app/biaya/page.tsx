@@ -627,7 +627,7 @@ export default function BiayaPage() {
                   </p>
                 </div>
                 <Link
-                  href="/resi"
+                  href="/pesanan"
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800 shrink-0"
                 >
                   Lihat Semua di Seller Center

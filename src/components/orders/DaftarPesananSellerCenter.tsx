@@ -325,6 +325,8 @@ export default function DaftarPesananSellerCenter({
   const [labelDocType, setLabelDocType] = useState<
     'SHIPPING_LABEL' | 'SHIPPING_LABEL_AND_PACKING_SLIP'
   >('SHIPPING_LABEL');
+  const [sortResiBySku, setSortResiBySku] = useState(true);
+  const [includePicklistCover, setIncludePicklistCover] = useState(true);
   const [shippingActionBusy, setShippingActionBusy] = useState<
     'print' | 'arrange' | null
   >(null);
@@ -459,6 +461,8 @@ export default function DaftarPesananSellerCenter({
           document_type: labelDocType,
           document_size: 'A6',
           handover_method: 'PICKUP',
+          sort_by_sku: sortResiBySku,
+          include_picklist_cover: includePicklistCover,
         }),
       });
       const json = await res.json();
@@ -500,7 +504,17 @@ export default function DaftarPesananSellerCenter({
     const w = window.open('', '_blank', 'width=820,height=920');
     if (!w) return;
 
-    const cardsHtml = ordersToPrint
+    const orderedList = sortResiBySku
+      ? [...ordersToPrint].sort((a, b) => {
+          const aMulti = a.items.length > 1 ? '1' : '0';
+          const bMulti = b.items.length > 1 ? '1' : '0';
+          const aKey = `${aMulti}|${(a.items[0]?.sku || 'ZZZ').toUpperCase()}|${a.order_no}`;
+          const bKey = `${bMulti}|${(b.items[0]?.sku || 'ZZZ').toUpperCase()}|${b.order_no}`;
+          return aKey.localeCompare(bKey, 'id', { numeric: true });
+        })
+      : ordersToPrint;
+
+    const cardsHtml = orderedList
       .map((ord) => {
         const chLabel = (CHANNEL_STYLE[ord.channel]?.label || ord.channel.toUpperCase());
         const itemsRows = ord.items
@@ -1167,6 +1181,21 @@ export default function DaftarPesananSellerCenter({
               </label>
 
               <div className="flex flex-wrap items-center gap-2">
+                <label
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 text-[11px] font-bold text-indigo-800 cursor-pointer select-none"
+                  title="Otomatis pisahkan & urutkan halaman resi per Barang/Warna/SKU + tambahkan halaman Picklist Ambil Rak di depan"
+                >
+                  <input
+                    type="checkbox"
+                    checked={sortResiBySku}
+                    onChange={(e) => {
+                      setSortResiBySku(e.target.checked);
+                      setIncludePicklistCover(e.target.checked);
+                    }}
+                    className="w-3.5 h-3.5 rounded border-indigo-300 text-indigo-600"
+                  />
+                  <span>Urut per SKU/Warna + Picklist Rak</span>
+                </label>
                 <select
                   value={labelDocType}
                   onChange={(e) =>

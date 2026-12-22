@@ -1,0 +1,2201 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import * as XLSX from 'xlsx';
+import {
+  ScanBarcode,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  Lock,
+  Unlock,
+  Volume2,
+  VolumeX,
+  RefreshCw,
+  Truck,
+  Package,
+  Search,
+  UploadCloud,
+  Download,
+  ShieldAlert,
+  Sparkles,
+  Copy,
+  Check,
+  Clock,
+  RotateCcw,
+  Ban,
+  ArrowRight,
+  FileSpreadsheet,
+  X,
+} from 'lucide-react';
+import { COURIER_LIST } from '@/lib/courier-detector';
+import { formatRupiah, formatTanggalID } from '@/lib/format';
+import { Channel } from '@/lib/types';
+import TablePagination from '@/components/TablePagination';
+
+export type HubSection = 'outbound' | 'batal_telat' | 'validasi';
+
+interface WorkflowSummary {
+  outbound_today: number;
+  late_cancel_count: number;
+  late_cancel_confirmed?: number;
+  courier_unscanned_count: number;
+  red_validation_count: number;
+  red_batal_count: number;
+  red_retur_count: number;
+  red_overdue_7d_count: number;
+  green_validation_count: number;
+  green_today_count: number;
+  total_refund_at_risk_red: number;
+}
+
+interface OutboundScanItem {
+  id: string;
+  tracking_no: string;
+  order_no: string | null;
+  channel: string;
+  courier: string;
+  delivery_status: string;
+  shipped_at: string | null;
+  scanned_by: string | null;
+  item_summary: string | null;
+  customer_name: string | null;
+  is_cancelled_alert: boolean;
+}
+
+interface LateCancelItem {
+  shipment_id: string;
+  tracking_no: string;
+  order_no: string | null;
+  channel: string;
+  courier: string;
+  customer_name: string | null;
+  item_summary: string | null;
+  scanned_by: string | null;
+  shipped_at: string | null;
+  hours_since_scan: number;
+  alert_type: 'late_cancel' | 'courier_not_picked_up';
+  alert_label: string;
+  courier_last_status: string | null;
+  issue_tag: string | null;
+  validation_color: 'red' | 'green' | 'none';
+  return_id: string | null;
+}
+
+interface ValidationQueueRow {
+  id: string;
+  return_no: string;
+  order_no: string;
+  channel: string;
+  variant_id: string | null;
+  sku: string;
+  qty: number;
+  reason: string | null;
+  status: string;
+  refund_amount: number | null;
+  original_tracking_no: string | null;
+  return_tracking_no: string | null;
+  courier: string | null;
+  arrival_status: string;
+  arrived_at: string | null;
+  received_by: string | null;
+  validated_by: string | null;
+  validated_at: string | null;
+  unboxing_note: string | null;
+  return_kind: string | null;
+  marketplace_status: string | null;
+  item_summary: string | null;
+  buyer_username: string | null;
+  office_scanned: boolean | null;
+  office_scanned_at: string | null;
+  source_format: string | null;
+  created_at: string;
+  color_state: 'red' | 'green';
+  approved: boolean;
+  category: 'batal_gagal' | 'retur_pembeli';
+  days_waiting: number;
+  is_overdue_7d: boolean;
+}
+
+interface WorkflowResponse {
+  ok: boolean;
+  summary: WorkflowSummary;
+  outbound_today: {
+    total: number;
+    by_courier: Array<{ courier: string; count: number }>;
+    recent_scans: OutboundScanItem[];
+  };
+  late_cancels: LateCancelItem[];
+  validation_queue: ValidationQueueRow[];
+}
+
+interface OutboundResultCard {
+  id: string;
+  result: 'ok' | 'cancelled' | 'duplicate' | 'error';
+  tracking_no: string;
+  order_no: string | null;
+  courier: string;
+  item_summary: string | null;
+  customer_name: string | null;
+  is_cod?: boolean;
+  buyer_warning?: string | null;
+  message: string;
+  time: string;
+}
+
+interface ValidationResultCard {
+  id: string;
+  result: 'approved_green' | 'duplicate' | 'error';
+  tracking_no: string;
+  order_no: string;
+  return_no: string;
+  sku: string;
+  item_summary: string;
+  restocked_qty: number;
+  condition?: 'good' | 'damaged';
+  message: string;
+  time: string;
+}
+
+function playWarehouseSound(
+  kind: 'ok' | 'green' | 'cancel_alarm' | 'duplicate' | 'error',
+  soundOn: boolean,
+  speech?: string | null
+) {
+  if (!soundOn) return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      if (kind === 'cancel_alarm') {
+        // Sirine keras 4x agar operator langsung berhenti!
+        [0, 0.14, 0.28, 0.42].forEach((off, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sawtooth';
+          osc.frequency.value = idx % 2 === 0 ? 440 : 210;
+          gain.gain.value = 0.28;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + off);
+          osc.stop(now + off + 0.11);
+        });
+      } else if (kind === 'duplicate') {
+        [0, 0.14].forEach((off) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'square';
+          osc.frequency.value = 300;
+          gain.gain.value = 0.18;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + off);
+          osc.stop(now + off + 0.1);
+        });
+      } else if (kind === 'green') {
+        // Nada naik ceria untuk Approved Hijau!
+        [
+          { off: 0, f: 660 },
+          { off: 0.08, f: 880 },
+          { off: 0.16, f: 1175 },
+        ].forEach(({ off, f }) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = f;
+          gain.gain.value = 0.14;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + off);
+          osc.stop(now + off + 0.09);
+        });
+      } else if (kind === 'ok') {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = 1040;
+        gain.gain.value = 0.12;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.08);
+      } else {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.value = 180;
+        gain.gain.value = 0.2;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.22);
+      }
+    }
+  } catch {
+    // Abaikan bila audio context diblokir browser
+  }
+
+  if (speech && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(speech);
+      u.lang = 'id-ID';
+      u.rate = 1.18;
+      u.volume = 1;
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Abaikan
+    }
+  }
+}
+
+export default function WarehouseScannerHub({
+  activeSection,
+  onChangeSection,
+  operatorName,
+  canWrite,
+  onSummaryChange,
+  onMutated,
+}: {
+  activeSection: HubSection;
+  onChangeSection: (section: HubSection) => void;
+  operatorName: string;
+  canWrite: boolean;
+  onSummaryChange?: (summary: WorkflowSummary) => void;
+  onMutated?: () => void;
+}) {
+  const [data, setData] = useState<WorkflowResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(
+    null
+  );
+  const [copiedText, setCopiedText] = useState<string | null>(null);
+
+  // Common scanner controls
+  const [focusLock, setFocusLock] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  // TAB 1: Outbound Scanner state
+  const outboundInputRef = useRef<HTMLInputElement>(null);
+  const outboundQueueRef = useRef<string[]>([]);
+  const outboundProcessingRef = useRef(false);
+  const [outboundCode, setOutboundCode] = useState('');
+  const [outboundQueueLen, setOutboundQueueLen] = useState(0);
+  const [outboundChannel, setOutboundChannel] = useState<Channel>('tiktok');
+  const [outboundCourier, setOutboundCourier] = useState('auto');
+  const [checkLiveTikTok, setCheckLiveTikTok] = useState(true);
+  const [lastOutbound, setLastOutbound] = useState<OutboundResultCard | null>(null);
+  const [outboundSessionFeed, setOutboundSessionFeed] = useState<OutboundResultCard[]>([]);
+
+  // TAB 2: Cek Ulang Batal Telat state
+  const [recheckingLive, setRecheckingLive] = useState(false);
+  const [lateFilter, setLateFilter] = useState<'all' | 'late_cancel' | 'courier_not_picked_up'>(
+    'all'
+  );
+
+  // TAB 3: Validasi Fisik (Merah -> Hijau) state
+  const valInputRef = useRef<HTMLInputElement>(null);
+  const valQueueRef = useRef<string[]>([]);
+  const valProcessingRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [valCode, setValCode] = useState('');
+  const [valQueueLen, setValQueueLen] = useState(0);
+  const [valCondition, setValCondition] = useState<'good' | 'damaged'>('good');
+  const [valAutoRestock, setValAutoRestock] = useState(true);
+  const [valNote, setValNote] = useState('');
+  const [lastValidation, setLastValidation] = useState<ValidationResultCard | null>(null);
+  const [justApprovedId, setJustApprovedId] = useState<string | null>(null);
+  const [syncingReturns, setSyncingReturns] = useState(false);
+  const [importingList, setImportingList] = useState(false);
+  const [showPasteModal, setShowPasteModal] = useState(false);
+  const [pasteCancelText, setPasteCancelText] = useState('');
+  const [pasteCancelChannel, setPasteCancelChannel] = useState<Channel>('shopee');
+
+  // Filter & pagination for Validation Table
+  const [valColorFilter, setValColorFilter] = useState<
+    'all' | 'red' | 'green' | 'batal_red' | 'retur_red' | 'overdue_red'
+  >('all');
+  const [valSearch, setValSearch] = useState('');
+  const [valPage, setValPage] = useState(1);
+  const [valPageSize, setValPageSize] = useState(30);
+
+  const loadWorkflow = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await fetch('/api/resi/workflow', { cache: 'no-store' });
+        const json = (await res.json()) as WorkflowResponse;
+        if (json.ok) {
+          setData(json);
+          onSummaryChange?.(json.summary);
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [onSummaryChange]
+  );
+
+  useEffect(() => {
+    loadWorkflow(false);
+  }, [loadWorkflow]);
+
+  // Auto-focus lock untuk scanner USB agar operator bisa scan beruntun tanpa pegang mouse!
+  useEffect(() => {
+    if (!focusLock || !canWrite) return;
+    const targetRef =
+      activeSection === 'outbound'
+        ? outboundInputRef
+        : activeSection === 'validasi'
+          ? valInputRef
+          : null;
+    if (!targetRef) return;
+
+    targetRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showPasteModal) return;
+      const active = document.activeElement as HTMLElement | null;
+      const editingOther =
+        active &&
+        active !== targetRef.current &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT');
+      if (!editingOther && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        targetRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSection, focusLock, canWrite, showPasteModal]);
+
+  async function handleCopy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedText(text);
+      setTimeout(() => setCopiedText(null), 1400);
+    } catch {
+      // Abaikan
+    }
+  }
+
+  // =========================================================================
+  // PROCESSOR 1: SCAN OUTBOUND (Resi Terkirim + Live Cancel Alarm)
+  // =========================================================================
+  const processOutboundQueue = useCallback(async () => {
+    if (outboundProcessingRef.current) return;
+    outboundProcessingRef.current = true;
+    let needsRefresh = false;
+
+    while (outboundQueueRef.current.length > 0) {
+      const code = outboundQueueRef.current.shift()!;
+      setOutboundQueueLen(outboundQueueRef.current.length);
+      const nowTime = new Date().toLocaleTimeString('id-ID');
+
+      try {
+        const res = await fetch('/api/resi/workflow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'scan_outbound',
+            code,
+            channel: outboundChannel,
+            courier_override: outboundCourier,
+            check_live_tiktok: checkLiveTikTok,
+            operator_name: operatorName || 'Admin Gudang',
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          playWarehouseSound('error', soundEnabled, 'Gagal scan resi!');
+          const card: OutboundResultCard = {
+            id: `${Date.now()}-${Math.random()}`,
+            result: 'error',
+            tracking_no: code,
+            order_no: null,
+            courier: '-',
+            item_summary: null,
+            customer_name: null,
+            message: json.error || `Gagal memproses resi ${code}`,
+            time: nowTime,
+          };
+          setLastOutbound(card);
+          setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
+          continue;
+        }
+
+        const resultType = json.result as 'ok' | 'cancelled' | 'duplicate';
+        if (resultType === 'cancelled') {
+          playWarehouseSound(
+            'cancel_alarm',
+            soundEnabled,
+            json.speech || 'STOP! Paket dibatalkan! Jangan diserahkan ke kurir!'
+          );
+          needsRefresh = true;
+        } else if (resultType === 'duplicate') {
+          playWarehouseSound(
+            'duplicate',
+            soundEnabled,
+            json.speech || 'Double scan! Paket ini sudah discan!'
+          );
+        } else {
+          playWarehouseSound('ok', soundEnabled);
+          needsRefresh = true;
+        }
+
+        const card: OutboundResultCard = {
+          id: `${Date.now()}-${Math.random()}`,
+          result: resultType,
+          tracking_no: String(json.tracking_no || code),
+          order_no: json.order_no ? String(json.order_no) : null,
+          courier: String(json.courier || '-'),
+          item_summary: json.item_summary ? String(json.item_summary) : null,
+          customer_name: json.customer_name ? String(json.customer_name) : null,
+          is_cod: Boolean(json.is_cod),
+          buyer_warning: json.buyer_warning ? String(json.buyer_warning) : null,
+          message: String(json.message || ''),
+          time: nowTime,
+        };
+        setLastOutbound(card);
+        setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
+      } catch {
+        playWarehouseSound('error', soundEnabled);
+        setLastOutbound({
+          id: `${Date.now()}-err`,
+          result: 'error',
+          tracking_no: code,
+          order_no: null,
+          courier: '-',
+          item_summary: null,
+          customer_name: null,
+          message: `Koneksi gagal saat scan ${code}. Coba tembak ulang.`,
+          time: nowTime,
+        });
+      }
+    }
+
+    outboundProcessingRef.current = false;
+    setOutboundQueueLen(0);
+    if (needsRefresh) {
+      await loadWorkflow(true);
+      onMutated?.();
+    }
+  }, [
+    outboundChannel,
+    outboundCourier,
+    checkLiveTikTok,
+    operatorName,
+    soundEnabled,
+    loadWorkflow,
+    onMutated,
+  ]);
+
+  function handleSubmitOutbound(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = outboundCode.trim().toUpperCase();
+    if (!clean) return;
+    setOutboundCode('');
+    outboundQueueRef.current.push(clean);
+    setOutboundQueueLen(outboundQueueRef.current.length);
+    outboundInputRef.current?.focus();
+    processOutboundQueue();
+  }
+
+  // =========================================================================
+  // PROCESSOR 2: CEK ULANG BATAL TELAT LIVE KE TIKTOK
+  // =========================================================================
+  async function handleRecheckLateCancelsLive() {
+    setRecheckingLive(true);
+    setToast(null);
+    try {
+      const res = await fetch('/api/resi/workflow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'recheck_late_cancels_live' }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({
+          type: json.late_cancels_found > 0 ? 'info' : 'success',
+          text: json.message,
+        });
+        if (json.late_cancels_found > 0) {
+          playWarehouseSound(
+            'cancel_alarm',
+            soundEnabled,
+            `Perhatian! Ditemukan ${json.late_cancels_found} paket batal telat!`
+          );
+        }
+        await loadWorkflow(true);
+        onMutated?.();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal cek ulang ke TikTok Live.' });
+      }
+    } catch {
+      setToast({ type: 'error', text: 'Koneksi bermasalah saat cek ulang TikTok Live.' });
+    } finally {
+      setRecheckingLive(false);
+    }
+  }
+
+  // =========================================================================
+  // PROCESSOR 3: SCAN VALIDASI FISIK RETUR / BATAL (MERAH -> HIJAU AUTO-APPROVE)
+  // =========================================================================
+  const processValidationQueue = useCallback(async () => {
+    if (valProcessingRef.current) return;
+    valProcessingRef.current = true;
+    let needsRefresh = false;
+
+    while (valQueueRef.current.length > 0) {
+      const code = valQueueRef.current.shift()!;
+      setValQueueLen(valQueueRef.current.length);
+      const nowTime = new Date().toLocaleTimeString('id-ID');
+
+      try {
+        const res = await fetch('/api/resi/workflow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'scan_validate_arrival',
+            code,
+            condition: valCondition,
+            auto_restock: valAutoRestock,
+            note: valNote.trim() || undefined,
+            operator_name: operatorName || 'Admin Gudang',
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          playWarehouseSound('error', soundEnabled, 'Gagal validasi resi!');
+          setLastValidation({
+            id: `${Date.now()}-${Math.random()}`,
+            result: 'error',
+            tracking_no: code,
+            order_no: '-',
+            return_no: '-',
+            sku: '-',
+            item_summary: '-',
+            restocked_qty: 0,
+            message: json.error || `Gagal validasi ${code}`,
+            time: nowTime,
+          });
+          continue;
+        }
+
+        if (json.result === 'duplicate') {
+          playWarehouseSound(
+            'duplicate',
+            soundEnabled,
+            json.speech || 'Sudah hijau! Paket ini sudah pernah di-approve!'
+          );
+          setLastValidation({
+            id: `${Date.now()}-${Math.random()}`,
+            result: 'duplicate',
+            tracking_no: String(json.tracking_no || code),
+            order_no: String(json.order_no || '-'),
+            return_no: String(json.return_no || '-'),
+            sku: String(json.sku || '-'),
+            item_summary: String(json.item_summary || '-'),
+            restocked_qty: 0,
+            message: String(json.message || ''),
+            time: nowTime,
+          });
+        } else {
+          playWarehouseSound(
+            'green',
+            soundEnabled,
+            json.speech || 'Approved hijau! Paket datang dan cocok!'
+          );
+          needsRefresh = true;
+          if (json.return_row?.id) {
+            setJustApprovedId(String(json.return_row.id));
+            setTimeout(() => setJustApprovedId(null), 6000);
+          }
+          setLastValidation({
+            id: `${Date.now()}-${Math.random()}`,
+            result: 'approved_green',
+            tracking_no: String(json.tracking_no || code),
+            order_no: String(json.order_no || '-'),
+            return_no: String(json.return_no || '-'),
+            sku: String(json.sku || '-'),
+            item_summary: String(json.item_summary || '-'),
+            restocked_qty: Number(json.restocked_qty || 0),
+            condition: json.condition === 'damaged' ? 'damaged' : 'good',
+            message: String(json.message || ''),
+            time: nowTime,
+          });
+        }
+      } catch {
+        playWarehouseSound('error', soundEnabled);
+        setLastValidation({
+          id: `${Date.now()}-err`,
+          result: 'error',
+          tracking_no: code,
+          order_no: '-',
+          return_no: '-',
+          sku: '-',
+          item_summary: '-',
+          restocked_qty: 0,
+          message: `Koneksi bermasalah saat validasi ${code}.`,
+          time: nowTime,
+        });
+      }
+    }
+
+    valProcessingRef.current = false;
+    setValQueueLen(0);
+    if (needsRefresh) {
+      await loadWorkflow(true);
+      onMutated?.();
+    }
+  }, [valCondition, valAutoRestock, valNote, operatorName, soundEnabled, loadWorkflow, onMutated]);
+
+  function handleSubmitValidation(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = valCode.trim().toUpperCase();
+    if (!clean) return;
+    setValCode('');
+    valQueueRef.current.push(clean);
+    setValQueueLen(valQueueRef.current.length);
+    valInputRef.current?.focus();
+    processValidationQueue();
+  }
+
+  async function handleSyncReturnsAndCancels() {
+    setSyncingReturns(true);
+    setToast(null);
+    try {
+      const res = await fetch('/api/resi/workflow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_returns_and_cancels' }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({ type: 'success', text: json.message });
+        await loadWorkflow(true);
+        onMutated?.();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal menarik daftar retur & batal.' });
+      }
+    } finally {
+      setSyncingReturns(false);
+    }
+  }
+
+  // Upload Excel/CSV Daftar Pesanan Batal / Gagal Kirim / Retur dari Seller Center (Shopee/TikTok/Lazada)
+  async function handleUploadCancelledExcel(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportingList(true);
+    setToast(null);
+    try {
+      const ab = await file.arrayBuffer();
+      const wb = XLSX.read(ab, { type: 'array' });
+      const firstSheet = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet, {
+        defval: '',
+      });
+
+      const pickCol = (row: Record<string, unknown>, patterns: string[]): string => {
+        for (const [k, v] of Object.entries(row)) {
+          const kl = k.toLowerCase();
+          if (patterns.some((p) => kl.includes(p))) {
+            const sv = String(v ?? '').trim();
+            if (sv && sv !== '-') return sv;
+          }
+        }
+        return '';
+      };
+
+      const parsedItems = rows
+        .map((row) => {
+          const tracking = pickCol(row, [
+            'tracking',
+            'no. resi',
+            'no resi',
+            'resi',
+            'awb',
+            'waybill',
+          ]);
+          const orderNo = pickCol(row, [
+            'order id',
+            'no. pesanan',
+            'no pesanan',
+            'order_no',
+            'order number',
+          ]);
+          const sku = pickCol(row, ['seller sku', 'sku', 'nomor referensi sku', 'produk', 'product name']);
+          const reason = pickCol(row, ['alasan', 'reason', 'cancel reason', 'status pesanan', 'order status']);
+          const buyer = pickCol(row, ['username', 'pembeli', 'buyer', 'recipient']);
+          const courier = pickCol(row, ['opsi pengiriman', 'shipping provider', 'kurir', 'ekspedisi']);
+          const qtyRaw = Number(pickCol(row, ['quantity', 'jumlah', 'qty']) || 1);
+          const isBuyerReturn =
+            reason.toLowerCase().includes('pengembalian') ||
+            reason.toLowerCase().includes('return');
+
+          return {
+            tracking_no: tracking,
+            order_no: orderNo,
+            sku: sku || undefined,
+            qty: Number.isFinite(qtyRaw) && qtyRaw > 0 ? Math.round(qtyRaw) : 1,
+            courier: courier || undefined,
+            buyer_username: buyer || undefined,
+            reason: reason || `Upload File Batal/Retur (${file.name})`,
+            return_kind: isBuyerReturn ? 'retur_pembeli' : 'batal_gagal_kirim',
+          };
+        })
+        .filter((it) => it.tracking_no || it.order_no);
+
+      if (parsedItems.length === 0) {
+        setToast({
+          type: 'error',
+          text: 'Kolom No. Resi / No. Pesanan tidak ditemukan di file Excel/CSV tersebut.',
+        });
+        return;
+      }
+
+      const res = await fetch('/api/resi/workflow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'import_cancelled_list',
+          items: parsedItems,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({ type: 'success', text: json.message });
+        await loadWorkflow(true);
+        onMutated?.();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal mengimpor file batal/retur.' });
+      }
+    } catch {
+      setToast({ type: 'error', text: 'Gagal membaca file Excel/CSV.' });
+    } finally {
+      setImportingList(false);
+    }
+  }
+
+  async function handleSubmitPasteCancelList() {
+    const lines = pasteCancelText
+      .split(/[\r\n,;]+/)
+      .map((x) => x.trim().toUpperCase())
+      .filter((x) => x.length >= 6);
+    if (lines.length === 0) return;
+
+    setImportingList(true);
+    setToast(null);
+    try {
+      const items = lines.map((code) => ({
+        tracking_no: /^\d{15,}$/.test(code) ? '' : code,
+        order_no: /^\d{15,}$/.test(code) ? code : '',
+        channel: pasteCancelChannel,
+        reason: 'Daftar Resi Batal / Gagal Kirim (Paste Manual) — Menunggu Scan Fisik',
+        return_kind: 'batal_gagal_kirim',
+      }));
+      const res = await fetch('/api/resi/workflow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'import_cancelled_list', items }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({ type: 'success', text: json.message });
+        setPasteCancelText('');
+        setShowPasteModal(false);
+        await loadWorkflow(true);
+        onMutated?.();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal menyimpan daftar resi batal.' });
+      }
+    } finally {
+      setImportingList(false);
+    }
+  }
+
+  function handleExportValidationExcel() {
+    const rows = data?.validation_queue ?? [];
+    if (rows.length === 0) return;
+    const wb = XLSX.utils.book_new();
+    const mapRow = (r: ValidationQueueRow) => ({
+      Warna_Status: r.color_state === 'green' ? 'HIJAU (APPROVED DATANG)' : 'MERAH (BELUM DATANG)',
+      Kategori: r.category === 'batal_gagal' ? 'Batal / Gagal Kirim (RTS)' : 'Retur Pembeli',
+      Channel: r.channel.toUpperCase(),
+      No_Retur: r.return_no,
+      No_Pesanan: r.order_no,
+      Resi_Awal: r.original_tracking_no || '-',
+      Resi_Balik: r.return_tracking_no || '-',
+      Kurir: r.courier || '-',
+      Pembeli: r.buyer_username || '-',
+      SKU: r.sku,
+      Rincian_Barang: r.item_summary || '-',
+      Qty: r.qty,
+      Nilai_Rp: Number(r.refund_amount || 0),
+      Usia_Menunggu_Hari: r.days_waiting,
+      Status_Validasi: r.status,
+      Validator: r.validated_by || r.received_by || '-',
+      Waktu_Scan_Hijau: r.office_scanned_at || r.arrived_at || '-',
+      Alasan: r.reason || '-',
+    });
+    const redRows = rows.filter((r) => r.color_state === 'red').map(mapRow);
+    const greenRows = rows.filter((r) => r.color_state === 'green').map(mapRow);
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(redRows.length ? redRows : [{ Info: 'Semua paket sudah datang!' }]),
+      'MERAH Belum Datang'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.json_to_sheet(greenRows.length ? greenRows : [{ Info: 'Belum ada yang di-approve' }]),
+      'HIJAU Approved'
+    );
+    XLSX.writeFile(wb, `SAPAPA-Validasi-Retur-Batal-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }
+
+  // Filtered lists
+  const filteredLateCancels = useMemo(() => {
+    const list = data?.late_cancels ?? [];
+    if (lateFilter === 'all') return list;
+    return list.filter((x) => x.alert_type === lateFilter);
+  }, [data, lateFilter]);
+
+  const filteredValidation = useMemo(() => {
+    const q = valSearch.trim().toLowerCase();
+    return (data?.validation_queue ?? []).filter((r) => {
+      if (valColorFilter === 'red' && r.color_state !== 'red') return false;
+      if (valColorFilter === 'green' && r.color_state !== 'green') return false;
+      if (valColorFilter === 'batal_red' && !(r.color_state === 'red' && r.category === 'batal_gagal')) {
+        return false;
+      }
+      if (valColorFilter === 'retur_red' && !(r.color_state === 'red' && r.category === 'retur_pembeli')) {
+        return false;
+      }
+      if (valColorFilter === 'overdue_red' && !r.is_overdue_7d) return false;
+
+      if (q) {
+        return (
+          (r.original_tracking_no ?? '').toLowerCase().includes(q) ||
+          (r.return_tracking_no ?? '').toLowerCase().includes(q) ||
+          r.order_no.toLowerCase().includes(q) ||
+          r.return_no.toLowerCase().includes(q) ||
+          r.sku.toLowerCase().includes(q) ||
+          (r.item_summary ?? '').toLowerCase().includes(q) ||
+          (r.buyer_username ?? '').toLowerCase().includes(q) ||
+          (r.courier ?? '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [data, valColorFilter, valSearch]);
+
+  const pagedValidation = useMemo(() => {
+    const start = (valPage - 1) * valPageSize;
+    return filteredValidation.slice(start, start + valPageSize);
+  }, [filteredValidation, valPage, valPageSize]);
+
+  useEffect(() => {
+    setValPage(1);
+  }, [valColorFilter, valSearch]);
+
+  const summary = data?.summary ?? {
+    outbound_today: 0,
+    late_cancel_count: 0,
+    late_cancel_confirmed: 0,
+    courier_unscanned_count: 0,
+    red_validation_count: 0,
+    red_batal_count: 0,
+    red_retur_count: 0,
+    red_overdue_7d_count: 0,
+    green_validation_count: 0,
+    green_today_count: 0,
+    total_refund_at_risk_red: 0,
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs sm:text-sm font-semibold ${
+            toast.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : toast.type === 'info'
+                ? 'bg-amber-50 border-amber-300 text-amber-950'
+                : 'bg-rose-50 border-rose-300 text-rose-900'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {toast.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{toast.text}</span>
+          </div>
+          <button type="button" onClick={() => setToast(null)} className="p-1 hover:opacity-70">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SECTION 1: SCAN RESI TERKIRIM (OUTBOUND NYAMAN + ALARM BATAL LIVE) */}
+      {/* ================================================================== */}
+      {activeSection === 'outbound' && (
+        <div className="space-y-5">
+          {/* Counter Hari Ini per Ekspedisi */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl p-4 shadow-sm col-span-2 sm:col-span-1">
+              <div className="text-[11px] font-semibold text-indigo-200 uppercase tracking-wide">
+                Terkirim Hari Ini
+              </div>
+              <p className="mt-1 text-3xl font-black tabular-nums">{summary.outbound_today}</p>
+              <p className="text-[11px] text-slate-300 mt-0.5">Paket lolos scan keluar</p>
+            </div>
+            {(data?.outbound_today.by_courier ?? []).slice(0, 5).map((c) => (
+              <div
+                key={c.courier}
+                className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-xs"
+              >
+                <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5 truncate">
+                  <Truck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span className="truncate">{c.courier}</span>
+                </div>
+                <p className="mt-1.5 text-2xl font-black text-slate-900 tabular-nums">{c.count}</p>
+                <p className="text-[10.5px] text-slate-400">paket hari ini</p>
+              </div>
+            ))}
+          </div>
+
+          {/* KARTU SCANNER UTAMA (NYAMAN, BESAR, CEPAT, AUTO-FOCUS LOCK) */}
+          <div className="bg-white rounded-3xl border-2 border-slate-900/90 shadow-sm overflow-hidden">
+            <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center">
+                  <ScanBarcode className="w-5 h-5 text-emerald-400" />
+                </span>
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold tracking-tight">
+                    Stasiun Scan Resi Terkirim (Setelah Packing)
+                  </h2>
+                  <p className="text-[11px] text-slate-300">
+                    Tembak barcode paket setelah dipacking — jika batal langsung bunyi alarm keras &amp; otomatis masuk antrian cek fisik!
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCheckLiveTikTok(!checkLiveTikTok)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-colors ${
+                    checkLiveTikTok
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                      : 'bg-white/10 border-white/15 text-slate-300'
+                  }`}
+                  title="Cek langsung status batal terbaru ke API TikTok saat scan"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Cek Batal Live TikTok: {checkLiveTikTok ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFocusLock(!focusLock)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border ${
+                    focusLock
+                      ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-100'
+                      : 'bg-white/10 border-white/15 text-slate-300'
+                  }`}
+                >
+                  {focusLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                  {focusLock ? 'Fokus Terkunci' : 'Fokus Bebas'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSoundEnabled(!soundEnabled)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border ${
+                    soundEnabled
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100'
+                      : 'bg-white/10 border-white/15 text-slate-300'
+                  }`}
+                >
+                  {soundEnabled ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  )}
+                  {soundEnabled ? 'Suara ON' : 'Mute'}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Input Barcode Besar */}
+              <form onSubmit={handleSubmitOutbound} className="space-y-3">
+                <div className="flex flex-col md:flex-row gap-2.5">
+                  <div className="relative flex-1">
+                    <ScanBarcode className="w-6 h-6 text-indigo-600 absolute left-4 top-1/2 -translate-y-1/2" />
+                    <input
+                      ref={outboundInputRef}
+                      value={outboundCode}
+                      onChange={(e) => setOutboundCode(e.target.value)}
+                      disabled={!canWrite}
+                      autoComplete="off"
+                      placeholder="TEMBAK BARCODE RESI PAKET (J&T / GTL / SPX / SICEPAT / JNE) LALU ENTER..."
+                      className="w-full pl-12 pr-28 py-4 rounded-2xl border-2 border-indigo-300 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-100 text-base sm:text-lg font-mono font-bold uppercase tracking-wider bg-indigo-50/30 focus:bg-white outline-none transition-all"
+                    />
+                    {outboundQueueLen > 0 && (
+                      <span className="absolute right-3 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-xl bg-indigo-600 text-white text-xs font-bold animate-pulse">
+                        Antrian: {outboundQueueLen}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!canWrite || !outboundCode.trim()}
+                    className="px-6 py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm shadow-sm disabled:opacity-50 shrink-0"
+                  >
+                    Scan Keluar
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-600">Default jika resi baru:</span>
+                    <select
+                      value={outboundChannel}
+                      onChange={(e) => setOutboundChannel(e.target.value as Channel)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                    >
+                      <option value="tiktok">TikTok Shop</option>
+                      <option value="shopee">Shopee</option>
+                      <option value="lazada">Lazada</option>
+                      <option value="reseller">Reseller</option>
+                    </select>
+                    <select
+                      value={outboundCourier}
+                      onChange={(e) => setOutboundCourier(e.target.value)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                    >
+                      <option value="auto">Auto Deteksi Kurir</option>
+                      {COURIER_LIST.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span>
+                      Operator: <strong className="text-slate-800">{operatorName || 'Admin Gudang'}</strong>
+                    </span>
+                    <Link
+                      href="/pesanan"
+                      className="inline-flex items-center gap-1 text-indigo-600 hover:underline font-bold"
+                    >
+                      Cetak Resi Urut SKU <ArrowRight className="w-3 h-3" />
+                    </Link>
+                  </div>
+                </div>
+              </form>
+
+              {/* HASIL SCAN TERAKHIR — BANNER FULL-WIDTH TIDAK MUNGKIN TERLEWAT! */}
+              {lastOutbound && (
+                <div
+                  className={`rounded-2xl p-4 sm:p-5 border-2 transition-all ${
+                    lastOutbound.result === 'cancelled'
+                      ? 'bg-rose-600 text-white border-rose-800 shadow-lg shadow-rose-600/30 animate-pulse'
+                      : lastOutbound.result === 'duplicate'
+                        ? 'bg-amber-100 text-amber-950 border-amber-400'
+                        : lastOutbound.result === 'ok'
+                          ? 'bg-emerald-50 text-emerald-950 border-emerald-400'
+                          : 'bg-rose-50 text-rose-900 border-rose-300'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="mt-0.5 shrink-0">
+                        {lastOutbound.result === 'cancelled' ? (
+                          <Ban className="w-9 h-9 text-white" />
+                        ) : lastOutbound.result === 'duplicate' ? (
+                          <AlertTriangle className="w-8 h-8 text-amber-600" />
+                        ) : lastOutbound.result === 'ok' ? (
+                          <CheckCircle2 className="w-8 h-8 text-emerald-600" />
+                        ) : (
+                          <XCircle className="w-8 h-8 text-rose-600" />
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-base sm:text-lg font-black tracking-tight">
+                            {lastOutbound.result === 'cancelled'
+                              ? 'STOP! PAKET DIBATALKAN — JANGAN SERAHKAN KE KURIR!'
+                              : lastOutbound.result === 'duplicate'
+                                ? 'PERINGATAN DOUBLE SCAN!'
+                                : lastOutbound.result === 'ok'
+                                  ? 'TERKIRIM OK — SIAP DISERAHKAN KE KURIR'
+                                  : 'GAGAL SCAN'}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-xs font-mono font-bold ${
+                              lastOutbound.result === 'cancelled'
+                                ? 'bg-black/25 text-white'
+                                : 'bg-white/80 text-slate-900 border border-slate-200'
+                            }`}
+                          >
+                            {lastOutbound.tracking_no}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
+                              lastOutbound.result === 'cancelled'
+                                ? 'bg-white text-rose-700'
+                                : 'bg-slate-900 text-white'
+                            }`}
+                          >
+                            {lastOutbound.courier}
+                          </span>
+                          {lastOutbound.is_cod && (
+                            <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-amber-500 text-white">
+                              COD
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`text-xs sm:text-sm font-semibold ${
+                            lastOutbound.result === 'cancelled' ? 'text-rose-100' : 'text-slate-700'
+                          }`}
+                        >
+                          {lastOutbound.message}
+                        </p>
+                        {(lastOutbound.item_summary || lastOutbound.customer_name) && (
+                          <div
+                            className={`text-xs font-bold flex flex-wrap gap-x-4 gap-y-1 pt-0.5 ${
+                              lastOutbound.result === 'cancelled' ? 'text-white' : 'text-slate-800'
+                            }`}
+                          >
+                            {lastOutbound.item_summary && (
+                              <span>📦 Isi: {lastOutbound.item_summary}</span>
+                            )}
+                            {lastOutbound.customer_name && (
+                              <span>👤 Pembeli: {lastOutbound.customer_name}</span>
+                            )}
+                            {lastOutbound.order_no && (
+                              <span className="font-mono">#{lastOutbound.order_no}</span>
+                            )}
+                          </div>
+                        )}
+                        {lastOutbound.buyer_warning && (
+                          <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-200/90 text-amber-950 text-xs font-bold">
+                            <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                            <span>{lastOutbound.buyer_warning}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {lastOutbound.result === 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLastOutbound(null);
+                          outboundInputRef.current?.focus();
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-white text-rose-700 font-black text-xs shadow-sm hover:bg-rose-50 shrink-0"
+                      >
+                        Tarik Paket &amp; Lanjut Scan
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Grid Bawah: Log Scan Sesi Ini + Scan Hari Ini dari DB */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Log Scan Sesi Ini ({outboundSessionFeed.length})
+                </h3>
+                {outboundSessionFeed.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setOutboundSessionFeed([])}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                  >
+                    Bersihkan Log
+                  </button>
+                )}
+              </div>
+              {outboundSessionFeed.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  Siap menerima tembakan USB barcode scanner. Setiap paket langsung tampil di sini.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {outboundSessionFeed.map((item) => (
+                    <div
+                      key={item.id}
+                      className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 ${
+                        item.result === 'cancelled'
+                          ? 'bg-rose-50 border-rose-300 text-rose-900'
+                          : item.result === 'duplicate'
+                            ? 'bg-amber-50 border-amber-300 text-amber-900'
+                            : item.result === 'ok'
+                              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                              : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-bold">
+                          <span className="font-mono">{item.tracking_no}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-white/80 text-[10px] border border-slate-200">
+                            {item.courier}
+                          </span>
+                          {item.result === 'cancelled' && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px]">
+                              BATAL!
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] opacity-85 truncate mt-0.5">
+                          {item.item_summary || item.message}
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono opacity-70 shrink-0">{item.time}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Paket Terkirim Hari Ini ({data?.outbound_today.recent_scans.length ?? 0})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => loadWorkflow(false)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:underline"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+              <div className="space-y-1.5 max-h-80 overflow-y-auto pr-1">
+                {(data?.outbound_today.recent_scans ?? []).length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    Belum ada paket yang discan terkirim hari ini.
+                  </div>
+                ) : (
+                  (data?.outbound_today.recent_scans ?? []).map((s) => (
+                    <div
+                      key={s.id}
+                      className={`p-2.5 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                        s.is_cancelled_alert
+                          ? 'bg-rose-50 border-rose-300'
+                          : 'bg-slate-50/70 border-slate-200/80'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-bold text-slate-900">{s.tracking_no}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700">
+                            {s.courier}
+                          </span>
+                          {s.is_cancelled_alert && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                              BATAL — CEK ULANG!
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-600 truncate mt-0.5">
+                          {s.item_summary || s.order_no || '-'} {s.scanned_by ? `· ${s.scanned_by}` : ''}
+                        </p>
+                      </div>
+                      <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                        {s.shipped_at
+                          ? new Date(s.shipped_at).toLocaleTimeString('id-ID', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : '-'}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SECTION 2: CEK ULANG BATAL TELAT & GAGAL SCAN JASA KIRIM           */}
+      {/* ================================================================== */}
+      {activeSection === 'batal_telat' && (
+        <div className="space-y-5">
+          {/* Header Action Radar */}
+          <div className="bg-gradient-to-br from-amber-50 via-white to-rose-50 rounded-3xl border border-amber-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-bold">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Tahap 3 · Radar Batal Telat &amp; Gagal Scan Jasa Kirim
+              </div>
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Cek Ulang Paket Sudah Scan Gudang tapi Batal Telat / Gagal Scan Kurir
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600">
+                Jika paket sudah telanjur discan kita lalu notif batal baru masuk (atau tidak ter-scan oleh kurir pickup &gt;4 jam), sistem mendeteksinya otomatis dan mendorong paket batal masuk antrian <strong>Validasi Fisik (Merah → Hijau)</strong>.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={recheckingLive || !canWrite}
+                onClick={handleRecheckLateCancelsLive}
+                className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-extrabold shadow-sm disabled:opacity-60 transition-colors"
+              >
+                <RefreshCw className={`w-4 h-4 ${recheckingLive ? 'animate-spin' : ''}`} />
+                {recheckingLive
+                  ? 'Mengecek Live ke TikTok...'
+                  : 'Cek Ulang Batal Telat ke TikTok Live'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeSection('validasi')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+              >
+                <ScanBarcode className="w-4 h-4 text-emerald-400" />
+                Buka Validasi Merah → Hijau
+              </button>
+            </div>
+          </div>
+
+          {/* KPI Filter Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => setLateFilter('all')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                lateFilter === 'all'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <div className="text-xs font-bold opacity-80">Total Perlu Dicek Ulang</div>
+              <p className="mt-1 text-3xl font-black tabular-nums">{summary.late_cancel_count}</p>
+              <p className="text-[11px] opacity-75 mt-0.5">Gabungan batal telat + belum scan kurir</p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLateFilter('late_cancel')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                lateFilter === 'late_cancel'
+                  ? 'bg-rose-600 text-white border-rose-700'
+                  : 'bg-rose-50/70 border-rose-200 text-rose-950 hover:border-rose-400'
+              }`}
+            >
+              <div className="text-xs font-bold flex items-center gap-1.5">
+                <Ban className="w-4 h-4" />
+                Batal Telat (Terkonfirmasi)
+              </div>
+              <p className="mt-1 text-3xl font-black tabular-nums">
+                {summary.late_cancel_confirmed ?? 0}
+              </p>
+              <p className="text-[11px] opacity-80 mt-0.5">
+                Sudah scan gudang lalu batal — wajib tarik &amp; scan fisik
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLateFilter('courier_not_picked_up')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                lateFilter === 'courier_not_picked_up'
+                  ? 'bg-amber-600 text-white border-amber-700'
+                  : 'bg-amber-50/70 border-amber-200 text-amber-950 hover:border-amber-400'
+              }`}
+            >
+              <div className="text-xs font-bold flex items-center gap-1.5">
+                <Clock className="w-4 h-4" />
+                Belum Discan Kurir (&gt;4 Jam)
+              </div>
+              <p className="mt-1 text-3xl font-black tabular-nums">
+                {summary.courier_unscanned_count}
+              </p>
+              <p className="text-[11px] opacity-80 mt-0.5">
+                Rawan gagal scan pickup / paket tertinggal di gudang
+              </p>
+            </button>
+          </div>
+
+          {/* Tabel Daftar Cek Ulang */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            {filteredLateCancels.length === 0 ? (
+              <div className="py-14 px-4 text-center space-y-2">
+                <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
+                <p className="text-sm font-bold text-slate-800">
+                  Aman! Tidak ada paket Batal Telat atau Gagal Scan Kurir yang tertunda.
+                </p>
+                <p className="text-xs text-slate-500">
+                  Klik tombol &ldquo;Cek Ulang Batal Telat ke TikTok Live&rdquo; kapan saja setelah kurir selesai pickup.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="text-left px-4 py-3 font-bold">Jenis Peringatan</th>
+                      <th className="text-left px-4 py-3 font-bold">No. Resi &amp; Pesanan</th>
+                      <th className="text-left px-4 py-3 font-bold">Kurir &amp; Isi Paket</th>
+                      <th className="text-left px-4 py-3 font-bold">Scan Gudang</th>
+                      <th className="text-left px-4 py-3 font-bold">Status Validasi Fisik</th>
+                      <th className="text-right px-4 py-3 font-bold">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredLateCancels.map((row) => (
+                      <tr
+                        key={row.shipment_id}
+                        className={
+                          row.alert_type === 'late_cancel'
+                            ? 'bg-rose-50/70 hover:bg-rose-100/60 border-l-4 border-l-rose-600'
+                            : 'bg-amber-50/50 hover:bg-amber-100/50 border-l-4 border-l-amber-500'
+                        }
+                      >
+                        <td className="px-4 py-3">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold ${
+                              row.alert_type === 'late_cancel'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-amber-500 text-white'
+                            }`}
+                          >
+                            {row.alert_type === 'late_cancel' ? 'BATAL TELAT' : 'BELUM SCAN KURIR'}
+                          </span>
+                          <p className="text-[11px] text-slate-600 mt-1 max-w-xs">
+                            {row.alert_label}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-extrabold text-slate-900">
+                              {row.tracking_no}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(row.tracking_no)}
+                              className="p-1 rounded hover:bg-white text-slate-500"
+                              title="Salin resi"
+                            >
+                              {copiedText === row.tracking_no ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                          {row.order_no && (
+                            <p className="font-mono text-[11px] text-slate-500">#{row.order_no}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-bold text-slate-800">
+                            {row.courier}
+                          </span>
+                          <p className="text-[11px] text-slate-700 font-medium mt-1 max-w-xs truncate">
+                            {row.item_summary || '-'}
+                          </p>
+                          {row.customer_name && (
+                            <p className="text-[10.5px] text-slate-500">{row.customer_name}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-slate-800">
+                            {row.scanned_by || 'Tim Gudang'}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {row.hours_since_scan} jam lalu
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          {row.validation_color === 'green' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-600 text-white text-[11px] font-bold">
+                              🟢 HIJAU · Approved
+                            </span>
+                          ) : row.validation_color === 'red' ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-600 text-white text-[11px] font-bold">
+                              🔴 MERAH · Belum Scan Fisik
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-200 text-slate-700 text-[11px] font-semibold">
+                              Pantau Pickup Kurir
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setValCode(row.tracking_no);
+                              onChangeSection('validasi');
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold"
+                          >
+                            <ScanBarcode className="w-3.5 h-3.5" />
+                            Validasi Fisik
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================== */}
+      {/* SECTION 3: VALIDASI FISIK RETUR, PENGEMBALIAN & BATAL (MERAH->HIJAU) */}
+      {/* ================================================================== */}
+      {activeSection === 'validasi' && (
+        <div className="space-y-5">
+          {/* 4 KPI BESAR MERAH VS HIJAU */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => setValColorFilter('red')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                valColorFilter === 'red'
+                  ? 'bg-rose-600 text-white border-rose-700 shadow-md shadow-rose-600/20'
+                  : 'bg-rose-50 border-rose-300 text-rose-950 hover:border-rose-500'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-extrabold">
+                <span>🔴 MERAH · BELUM DATANG</span>
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <p className="mt-1.5 text-3xl font-black tabular-nums">
+                {summary.red_validation_count}
+              </p>
+              <p className="text-[11px] opacity-85 mt-0.5 tabular-nums">
+                Paket belum sampai kantor · Nilai {formatRupiah(summary.total_refund_at_risk_red)}
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setValColorFilter('green')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                valColorFilter === 'green'
+                  ? 'bg-emerald-600 text-white border-emerald-700 shadow-md shadow-emerald-600/20'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-950 hover:border-emerald-500'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-extrabold">
+                <span>🟢 HIJAU · APPROVED DATANG</span>
+                <CheckCircle2 className="w-4 h-4" />
+              </div>
+              <p className="mt-1.5 text-3xl font-black tabular-nums">
+                {summary.green_validation_count}
+              </p>
+              <p className="text-[11px] opacity-85 mt-0.5">
+                Hari ini approved: <strong>+{summary.green_today_count} paket</strong>
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setValColorFilter('batal_red')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                valColorFilter === 'batal_red'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white border-slate-200 text-slate-900 hover:border-rose-300'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-bold opacity-80">
+                <span>Batal / Gagal Kirim (Merah)</span>
+                <Package className="w-4 h-4 text-rose-500" />
+              </div>
+              <p className="mt-1.5 text-3xl font-black tabular-nums">{summary.red_batal_count}</p>
+              <p className="text-[11px] opacity-75 mt-0.5">
+                Retur Pembeli Merah: <strong>{summary.red_retur_count}</strong>
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setValColorFilter('overdue_red')}
+              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+                valColorFilter === 'overdue_red'
+                  ? 'bg-orange-600 text-white border-orange-700'
+                  : 'bg-orange-50/70 border-orange-200 text-orange-950 hover:border-orange-400'
+              }`}
+            >
+              <div className="flex items-center justify-between text-xs font-extrabold">
+                <span>🚨 Overdue &gt;7 Hari (Klaim)</span>
+                <ShieldAlert className="w-4 h-4" />
+              </div>
+              <p className="mt-1.5 text-3xl font-black tabular-nums">
+                {summary.red_overdue_7d_count}
+              </p>
+              <p className="text-[11px] opacity-80 mt-0.5">
+                Merah &gt;7 hari belum datang — segera klaim ekspedisi
+              </p>
+            </button>
+          </div>
+
+          {/* STASIUN SCANNER VALIDASI FISIK (SCAN = OTOMATIS APPROVE HIJAU!) */}
+          <div className="bg-white rounded-3xl border-2 border-emerald-600 shadow-sm overflow-hidden">
+            <div className="bg-gradient-to-r from-emerald-700 to-teal-700 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center">
+                  <ScanBarcode className="w-5 h-5 text-white" />
+                </span>
+                <div>
+                  <h2 className="text-sm sm:text-base font-extrabold">
+                    Scanner Validasi Fisik Paket Retur, Pengembalian &amp; Batal (Merah → Hijau)
+                  </h2>
+                  <p className="text-[11px] text-emerald-100">
+                    Tembak resi paket yang baru datang dari jasa kirim — jika cocok langsung <strong>OTOMATIS APPROVED HIJAU</strong> &amp; stok masuk! Yang belum datang tetap <strong>MERAH</strong>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFocusLock(!focusLock)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border ${
+                    focusLock
+                      ? 'bg-white text-emerald-800 border-white'
+                      : 'bg-white/15 text-white border-white/30'
+                  }`}
+                >
+                  {focusLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                  {focusLock ? 'Fokus Terkunci' : 'Fokus Bebas'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSoundEnabled(!soundEnabled)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border bg-white/15 text-white border-white/30"
+                >
+                  {soundEnabled ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  )}
+                  {soundEnabled ? 'Suara ON' : 'Mute'}
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Kondisi Barang + Auto Restock */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setValCondition('good')}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold border-2 transition-all ${
+                      valCondition === 'good'
+                        ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    Kondisi Bagus (Auto-Approve Hijau + Restock)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setValCondition('damaged')}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold border-2 transition-all ${
+                      valCondition === 'damaged'
+                        ? 'bg-orange-600 text-white border-orange-700 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-orange-50'
+                    }`}
+                  >
+                    <AlertTriangle className="w-4 h-4" />
+                    Barang Rusak / Cacat (Approve Hijau Tanpa Restock)
+                  </button>
+                </div>
+
+                {valCondition === 'good' && (
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={valAutoRestock}
+                      onChange={(e) => setValAutoRestock(e.target.checked)}
+                      className="w-4 h-4 rounded border-emerald-400 text-emerald-600"
+                    />
+                    <span>Otomatis tambah stok (+qty) saat scan</span>
+                  </label>
+                )}
+              </div>
+
+              {/* Input Scan Validasi Besar */}
+              <form onSubmit={handleSubmitValidation} className="flex flex-col md:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <ScanBarcode className="w-6 h-6 text-emerald-600 absolute left-4 top-1/2 -translate-y-1/2" />
+                  <input
+                    ref={valInputRef}
+                    value={valCode}
+                    onChange={(e) => setValCode(e.target.value)}
+                    disabled={!canWrite}
+                    autoComplete="off"
+                    placeholder="TEMBAK BARCODE RESI RETUR / RESI AWAL / NO. PESANAN PAKET YANG DATANG..."
+                    className="w-full pl-12 pr-28 py-4 rounded-2xl border-2 border-emerald-400 focus:border-emerald-600 focus:ring-4 focus:ring-emerald-100 text-base sm:text-lg font-mono font-bold uppercase tracking-wider bg-emerald-50/40 focus:bg-white outline-none transition-all"
+                  />
+                  {valQueueLen > 0 && (
+                    <span className="absolute right-3 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-xl bg-emerald-600 text-white text-xs font-bold animate-pulse">
+                      Antrian: {valQueueLen}
+                    </span>
+                  )}
+                </div>
+                <input
+                  value={valNote}
+                  onChange={(e) => setValNote(e.target.value)}
+                  placeholder="Catatan unboxing (opsional)"
+                  className="md:w-56 px-3.5 py-3 rounded-2xl border border-slate-200 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={!canWrite || !valCode.trim()}
+                  className="px-6 py-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-sm disabled:opacity-50 shrink-0"
+                >
+                  Approve Hijau
+                </button>
+              </form>
+
+              {/* Banner Hasil Scan Validasi Terakhir */}
+              {lastValidation && (
+                <div
+                  className={`rounded-2xl p-4 border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    lastValidation.result === 'approved_green'
+                      ? 'bg-emerald-600 text-white border-emerald-800 shadow-md shadow-emerald-600/20'
+                      : lastValidation.result === 'duplicate'
+                        ? 'bg-amber-100 text-amber-950 border-amber-400'
+                        : 'bg-rose-50 text-rose-900 border-rose-300'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    {lastValidation.result === 'approved_green' ? (
+                      <CheckCircle2 className="w-8 h-8 text-white shrink-0 mt-0.5" />
+                    ) : lastValidation.result === 'duplicate' ? (
+                      <AlertTriangle className="w-7 h-7 text-amber-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <XCircle className="w-7 h-7 text-rose-600 shrink-0 mt-0.5" />
+                    )}
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-base font-black">
+                          {lastValidation.result === 'approved_green'
+                            ? '🟢 APPROVED HIJAU — PAKET COCOK & DITERIMA!'
+                            : lastValidation.result === 'duplicate'
+                              ? 'SUDAH HIJAU SEBELUMNYA (ANTI DOUBLE RESTOCK)'
+                              : 'GAGAL VALIDASI'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-lg font-mono text-xs font-bold ${
+                            lastValidation.result === 'approved_green'
+                              ? 'bg-black/20 text-white'
+                              : 'bg-white text-slate-900 border border-slate-200'
+                          }`}
+                        >
+                          {lastValidation.tracking_no}
+                        </span>
+                        {lastValidation.restocked_qty > 0 && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-white text-emerald-800 text-xs font-black">
+                            +{lastValidation.restocked_qty} pcs Masuk Stok!
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`text-xs sm:text-sm font-semibold mt-0.5 ${
+                          lastValidation.result === 'approved_green'
+                            ? 'text-emerald-50'
+                            : 'text-slate-700'
+                        }`}
+                      >
+                        {lastValidation.message}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono opacity-80 shrink-0">{lastValidation.time}</span>
+                </div>
+              )}
+
+              {/* Bar Tarik Data & Upload Daftar Batal/Retur dari Marketplace */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncingReturns || !canWrite}
+                    onClick={handleSyncReturnsAndCancels}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 ${syncingReturns ? 'animate-spin' : ''}`} />
+                    {syncingReturns ? 'Menarik Data...' : 'Tarik Retur & Batal Live TikTok'}
+                  </button>
+
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleUploadCancelledExcel}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={importingList || !canWrite}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-800 text-xs font-bold disabled:opacity-60"
+                    title="Upload file Excel/CSV pesanan batal atau pengembalian yang didownload dari Shopee/TikTok/Lazada"
+                  >
+                    <UploadCloud className="w-3.5 h-3.5" />
+                    {importingList
+                      ? 'Mengimpor...'
+                      : 'Upload Excel Batal/Retur (Shopee/TikTok/Lazada)'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!canWrite}
+                    onClick={() => setShowPasteModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    Tempel Resi Batal
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleExportValidationExcel}
+                  disabled={(data?.validation_queue ?? []).length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Merah &amp; Hijau (.xlsx)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Filter & Daftar Paket MERAH vs HIJAU */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  {
+                    key: 'all' as const,
+                    label: `Semua (${(data?.validation_queue ?? []).length})`,
+                    cls: 'bg-slate-900 text-white',
+                  },
+                  {
+                    key: 'red' as const,
+                    label: `🔴 Merah Belum Datang (${summary.red_validation_count})`,
+                    cls: 'bg-rose-600 text-white',
+                  },
+                  {
+                    key: 'green' as const,
+                    label: `🟢 Hijau Approved (${summary.green_validation_count})`,
+                    cls: 'bg-emerald-600 text-white',
+                  },
+                  {
+                    key: 'batal_red' as const,
+                    label: `Batal/RTS Merah (${summary.red_batal_count})`,
+                    cls: 'bg-rose-800 text-white',
+                  },
+                  {
+                    key: 'retur_red' as const,
+                    label: `Retur Pembeli Merah (${summary.red_retur_count})`,
+                    cls: 'bg-orange-600 text-white',
+                  },
+                  {
+                    key: 'overdue_red' as const,
+                    label: `🚨 Overdue >7 Hr (${summary.red_overdue_7d_count})`,
+                    cls: 'bg-amber-600 text-white',
+                  },
+                ].map((f) => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    onClick={() => setValColorFilter(f.key)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                      valColorFilter === f.key
+                        ? f.cls
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative min-w-[240px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={valSearch}
+                  onChange={(e) => setValSearch(e.target.value)}
+                  placeholder="Cari resi, no. pesanan, pembeli, SKU..."
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white text-xs"
+                />
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="py-12 text-center text-xs text-slate-500">
+                Memuat daftar validasi retur &amp; paket batal...
+              </div>
+            ) : pagedValidation.length === 0 ? (
+              <div className="py-12 text-center text-xs text-slate-500">
+                Tidak ada paket pada filter ini.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="text-left px-4 py-3 font-bold">Status Warna</th>
+                      <th className="text-left px-4 py-3 font-bold">Resi &amp; No. Pesanan</th>
+                      <th className="text-left px-4 py-3 font-bold">Jenis &amp; Kurir</th>
+                      <th className="text-left px-4 py-3 font-bold">Barang / SKU &amp; Pembeli</th>
+                      <th className="text-right px-4 py-3 font-bold">Nilai</th>
+                      <th className="text-left px-4 py-3 font-bold">Validasi Fisik Kantor</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70">
+                    {pagedValidation.map((row) => {
+                      const isGreen = row.color_state === 'green';
+                      const isFresh = justApprovedId === row.id;
+                      const primaryTrack = row.return_tracking_no || row.original_tracking_no || '-';
+                      return (
+                        <tr
+                          key={row.id}
+                          className={`transition-colors ${
+                            isGreen
+                              ? `bg-emerald-50/90 hover:bg-emerald-100/80 border-l-4 border-l-emerald-600 ${
+                                  isFresh ? 'ring-2 ring-inset ring-emerald-500' : ''
+                                }`
+                              : 'bg-rose-50/90 hover:bg-rose-100/80 border-l-4 border-l-rose-600'
+                          }`}
+                        >
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {isGreen ? (
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-600 text-white text-[11px] font-black shadow-xs">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  HIJAU · APPROVED
+                                </span>
+                                <div className="text-[10.5px] font-bold text-emerald-800">
+                                  {row.status === 'valid_damaged'
+                                    ? 'Rusak (No Restock)'
+                                    : 'Bagus (+Restock)'}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-600 text-white text-[11px] font-black shadow-xs">
+                                  <AlertTriangle className="w-3.5 h-3.5" />
+                                  MERAH · BELUM DATANG
+                                </span>
+                                <div className="text-[10.5px] font-bold text-rose-800">
+                                  {row.is_overdue_7d
+                                    ? `🚨 Menunggu ${row.days_waiting} hari (Klaim!)`
+                                    : `Menunggu ${row.days_waiting} hari`}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-extrabold text-slate-900">
+                                {primaryTrack}
+                              </span>
+                              {primaryTrack !== '-' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(primaryTrack)}
+                                  className="p-0.5 rounded hover:bg-white text-slate-500"
+                                >
+                                  {copiedText === primaryTrack ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                            {row.return_tracking_no &&
+                              row.original_tracking_no &&
+                              row.return_tracking_no !== row.original_tracking_no && (
+                                <div className="text-[10.5px] font-mono text-slate-500">
+                                  Awal: {row.original_tracking_no}
+                                </div>
+                              )}
+                            <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                              Order #{row.order_no}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold uppercase">
+                                {row.channel}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  row.category === 'batal_gagal'
+                                    ? 'bg-rose-200 text-rose-900'
+                                    : 'bg-indigo-100 text-indigo-800'
+                                }`}
+                              >
+                                {row.category === 'batal_gagal' ? 'Batal / RTS' : 'Retur Pembeli'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-semibold text-slate-700 mt-1">
+                              {row.courier || '-'}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 max-w-xs">
+                            <div className="font-bold text-slate-900 truncate">
+                              {row.item_summary || `${row.qty}x ${row.sku}`}
+                            </div>
+                            <div className="text-[11px] text-slate-600 truncate">
+                              {row.buyer_username ? `👤 ${row.buyer_username} · ` : ''}
+                              {row.reason || '-'}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 text-right font-bold tabular-nums text-slate-900 whitespace-nowrap">
+                            {formatRupiah(Number(row.refund_amount || 0))}
+                          </td>
+
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {isGreen ? (
+                              <div className="text-[11px] text-emerald-900">
+                                <div className="font-bold">
+                                  ✓ {row.validated_by || row.received_by || 'Tim Gudang'}
+                                </div>
+                                <div className="text-emerald-700">
+                                  {row.office_scanned_at || row.arrived_at
+                                    ? formatTanggalID(row.office_scanned_at || row.arrived_at || '')
+                                    : 'Sudah Scan'}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-rose-800 font-semibold">
+                                Wajib scan barcode saat paket datang
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="p-3 border-t border-slate-100">
+              <TablePagination
+                totalItems={filteredValidation.length}
+                page={valPage}
+                pageSize={valPageSize}
+                onPageChange={setValPage}
+                onPageSizeChange={(n) => {
+                  setValPageSize(n);
+                  setValPage(1);
+                }}
+                itemLabel="paket"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tempel Daftar Resi Batal Manual */}
+      {showPasteModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 max-w-lg w-full p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Tempel Daftar Resi / No. Pesanan Batal
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Setiap resi baru langsung masuk daftar <strong>🔴 MERAH (Belum Datang)</strong> untuk divalidasi saat paket sampai.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPasteModal(false)}
+                className="p-1.5 rounded-xl hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 text-xs">
+              <span className="font-semibold text-slate-600">Channel:</span>
+              <select
+                value={pasteCancelChannel}
+                onChange={(e) => setPasteCancelChannel(e.target.value as Channel)}
+                className="px-2.5 py-1.5 rounded-xl border border-slate-200 font-semibold"
+              >
+                <option value="shopee">Shopee</option>
+                <option value="tiktok">TikTok Shop</option>
+                <option value="lazada">Lazada</option>
+              </select>
+            </div>
+
+            <textarea
+              rows={7}
+              value={pasteCancelText}
+              onChange={(e) => setPasteCancelText(e.target.value)}
+              placeholder={'Tempel 1 nomor resi atau no. pesanan per baris, contoh:\nJX4512345678\nSPXID061234567890\n583101234567890123'}
+              className="w-full p-3 rounded-2xl border border-slate-200 font-mono text-xs focus:ring-2 focus:ring-rose-200 focus:border-rose-400 outline-none"
+            />
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPasteModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={importingList || !pasteCancelText.trim()}
+                onClick={handleSubmitPasteCancelList}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold disabled:opacity-50"
+              >
+                {importingList ? 'Menyimpan...' : 'Masukkan ke Daftar Merah'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

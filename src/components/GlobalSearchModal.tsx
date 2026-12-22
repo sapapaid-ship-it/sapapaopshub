@@ -17,7 +17,9 @@ import type { GlobalSearchItem } from '@/app/api/search/route';
 
 const QUICK_ROUTES = [
   { label: 'Beranda & Action Center', href: '/' },
-  { label: 'Pesanan, Resi & Retur Kantor', href: '/resi' },
+  { label: 'Daftar Pesanan (Seller Center & Print Resi)', href: '/pesanan' },
+  { label: 'Resi & Scanner Gudang (Outbound, Batal Telat, Retur)', href: '/resi' },
+  { label: 'Validasi Fisik Retur & Batal (Merah → Hijau)', href: '/resi?tab=validasi' },
   { label: 'Master Produk, Edit Massal & Penjualan Produk', href: '/produk' },
   { label: 'Stok, Smart Restock PO & Opname', href: '/stok' },
   { label: 'Pembelian Konveksi (PDF Nota)', href: '/konveksi' },

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
@@ -42,6 +42,8 @@ export async function POST(req: NextRequest) {
     document_type?: 'SHIPPING_LABEL' | 'SHIPPING_LABEL_AND_PACKING_SLIP';
     document_size?: 'A6' | 'A5';
     handover_method?: 'PICKUP' | 'DROP_OFF';
+    sort_by_sku?: boolean;
+    include_picklist_cover?: boolean;
   };
   try {
     body = await req.json();
@@ -74,6 +76,8 @@ export async function POST(req: NextRequest) {
       : 'SHIPPING_LABEL';
   const docSize = body.document_size === 'A5' ? 'A5' : 'A6';
   const handoverMethod = body.handover_method === 'DROP_OFF' ? 'DROP_OFF' : 'PICKUP';
+  const sortBySku = body.sort_by_sku !== false;
+  const includePicklistCover = body.include_picklist_cover !== false;
 
   const { data: stores } = await supabase
     .from('marketplace_stores')
@@ -116,6 +120,15 @@ export async function POST(req: NextRequest) {
   }
 
   // Deduplikasi berdasarkan package_id (mendukung TikTok Combine Package / Gabung Paket agar label tidak tercetak ganda!)
+  interface PackageItemMeta {
+    sku: string;
+    product_name: string;
+    color: string;
+    size: string;
+    rack_location: string;
+    qty: number;
+  }
+
   const pkgMap = new Map<
     string,
     {
@@ -123,9 +136,88 @@ export async function POST(req: NextRequest) {
       orderNos: string[];
       liveStatus: string;
       trackingNo: string | null;
+      items: PackageItemMeta[];
+      sortKey: string;
+      isMultiSku: boolean;
     }
   >();
   const missingPkgOrders: string[] = [];
+
+  // Tarik item SKU, warna, size & lokasi rak dari DB agar resi bisa diurutkan otomatis per barang/warna/rak!
+  const dbOrderItemMap = new Map<string, PackageItemMeta[]>();
+  if (orderNos.length > 0) {
+    const { data: dbOrders } = await supabase
+      .from('orders')
+      .select('id, order_no')
+      .in('order_no', orderNos);
+    const ordIdToNo = new Map<string, string>();
+    const dbOrderIds: string[] = [];
+    for (const o of (dbOrders ?? []) as Array<{ id: string; order_no: string }>) {
+      ordIdToNo.set(String(o.id), String(o.order_no));
+      dbOrderIds.push(String(o.id));
+    }
+    if (dbOrderIds.length > 0) {
+      const { data: oiRows } = await supabase
+        .from('order_items')
+        .select('order_id, variant_id, sku, product_name, qty')
+        .in('order_id', dbOrderIds);
+      const variantIds = Array.from(
+        new Set(
+          (oiRows ?? [])
+            .map((r: { variant_id?: string | null }) => r.variant_id)
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      const variantMap = new Map<
+        string,
+        { sku: string; color: string; size: string; rack_location: string; product_name: string }
+      >();
+      if (variantIds.length > 0) {
+        const { data: vRows } = await supabase
+          .from('product_variants')
+          .select('id, sku, color, size, rack_location, products(name)')
+          .in('id', variantIds);
+        for (const v of (vRows ?? []) as Array<{
+          id: string;
+          sku?: string | null;
+          color?: string | null;
+          size?: string | null;
+          rack_location?: string | null;
+          products?: { name?: string | null } | Array<{ name?: string | null }> | null;
+        }>) {
+          const prodObj = Array.isArray(v.products) ? v.products[0] : v.products;
+          variantMap.set(String(v.id), {
+            sku: String(v.sku || '').trim(),
+            color: String(v.color || '').trim(),
+            size: String(v.size || '').trim(),
+            rack_location: String(v.rack_location || '').trim(),
+            product_name: String(prodObj?.name || '').trim(),
+          });
+        }
+      }
+      for (const oi of (oiRows ?? []) as Array<{
+        order_id: string;
+        variant_id?: string | null;
+        sku?: string | null;
+        product_name?: string | null;
+        qty?: number | null;
+      }>) {
+        const ono = ordIdToNo.get(String(oi.order_id));
+        if (!ono) continue;
+        const v = oi.variant_id ? variantMap.get(String(oi.variant_id)) : undefined;
+        const list = dbOrderItemMap.get(ono) ?? [];
+        list.push({
+          sku: String(v?.sku || oi.sku || 'UNKNOWN').trim().toUpperCase(),
+          product_name: String(v?.product_name || oi.product_name || oi.sku || 'Produk').trim(),
+          color: v?.color || '',
+          size: v?.size || '',
+          rack_location: v?.rack_location || '',
+          qty: Math.max(1, Number(oi.qty || 1)),
+        });
+        dbOrderItemMap.set(ono, list);
+      }
+    }
+  }
 
   for (const ord of liveOrders) {
     const oid = String(ord.id || ord.order_id || '').trim();
@@ -139,20 +231,83 @@ export async function POST(req: NextRequest) {
       if (oid) missingPkgOrders.push(oid);
       continue;
     }
+
+    // Ambil rincian item (prioritas DB agar punya lokasi rak & warna rapi, fallback ke line_items live TikTok)
+    let orderItems: PackageItemMeta[] = oid ? [...(dbOrderItemMap.get(oid) ?? [])] : [];
+    if (orderItems.length === 0 && Array.isArray(ord.line_items)) {
+      const groupedLive = new Map<string, PackageItemMeta>();
+      for (const li of ord.line_items as Array<Record<string, unknown>>) {
+        const sku = String(li.seller_sku || li.sku_name || 'UNKNOWN').trim().toUpperCase();
+        const skuName = String(li.sku_name || '').trim();
+        const prodName = String(li.product_name || sku).trim();
+        const key = `${sku}|${skuName}`;
+        const prev = groupedLive.get(key);
+        if (prev) {
+          prev.qty += 1;
+        } else {
+          groupedLive.set(key, {
+            sku,
+            product_name: prodName,
+            color: skuName,
+            size: '',
+            rack_location: '',
+            qty: 1,
+          });
+        }
+      }
+      orderItems = Array.from(groupedLive.values());
+    }
+
     const existing = pkgMap.get(pkgId);
     if (existing) {
       if (oid && !existing.orderNos.includes(oid)) existing.orderNos.push(oid);
+      existing.items.push(...orderItems);
     } else {
       pkgMap.set(pkgId, {
         packageId: pkgId,
         orderNos: oid ? [oid] : [],
         liveStatus: st,
         trackingNo: trk,
+        items: orderItems,
+        sortKey: '',
+        isMultiSku: false,
       });
     }
   }
 
-  const packages = Array.from(pkgMap.values());
+  // Hitung sortKey per paket: Single-SKU terurut (Rak -> Produk -> Warna -> Size -> SKU -> Qty), lalu Multi-SKU di akhir!
+  const packages = Array.from(pkgMap.values()).map((pkg) => {
+    const mergedItemsMap = new Map<string, PackageItemMeta>();
+    for (const it of pkg.items) {
+      const k = `${it.sku}|${it.color}|${it.size}`;
+      const prev = mergedItemsMap.get(k);
+      if (prev) prev.qty += it.qty;
+      else mergedItemsMap.set(k, { ...it });
+    }
+    const items = Array.from(mergedItemsMap.values()).sort((a, b) =>
+      `${a.rack_location}|${a.product_name}|${a.color}|${a.size}|${a.sku}`.localeCompare(
+        `${b.rack_location}|${b.product_name}|${b.color}|${b.size}|${b.sku}`,
+        'id',
+        { numeric: true }
+      )
+    );
+    const isMultiSku = items.length > 1;
+    const first = items[0];
+    const totalQty = items.reduce((s, x) => s + x.qty, 0);
+    const sortKey = first
+      ? `${isMultiSku ? '1' : '0'}|${(first.rack_location || 'ZZZ').toUpperCase()}|${first.product_name.toUpperCase()}|${first.color.toUpperCase()}|${first.size.toUpperCase()}|${first.sku}|${String(totalQty).padStart(3, '0')}|${pkg.packageId}`
+      : `2|ZZZ|${pkg.packageId}`;
+    return {
+      ...pkg,
+      items,
+      isMultiSku,
+      sortKey,
+    };
+  });
+
+  if (sortBySku) {
+    packages.sort((a, b) => a.sortKey.localeCompare(b.sortKey, 'id', { numeric: true }));
+  }
   const results: PackageActionResult[] = [];
   let arrangedCount = 0;
   let scopeMissingForShip = false;
@@ -275,6 +430,8 @@ export async function POST(req: NextRequest) {
   const mergedPdf = await PDFDocument.create();
   let mergedCount = 0;
   let totalPages = 0;
+  let picklistCoverPages = 0;
+  const mergedPackages: typeof packages = [];
   const pdfDocUrls: Array<{ package_id: string; order_nos: string[]; doc_url: string }> = [];
 
   for (let i = 0; i < packages.length; i += 6) {
@@ -348,6 +505,7 @@ export async function POST(req: NextRequest) {
             totalPages += 1;
           }
           mergedCount += 1;
+          mergedPackages.push(item.pkg);
           if (item.docUrl) {
             pdfDocUrls.push({
               package_id: item.pkg.packageId,
@@ -402,6 +560,202 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // Susun ringkasan Picklist Ambil Rak berdasarkan paket yang berhasil digabung (terurut sama persis dengan urutan resi!)
+  const picklistMap = new Map<
+    string,
+    {
+      sku: string;
+      product_name: string;
+      color: string;
+      size: string;
+      rack_location: string;
+      total_qty: number;
+      package_count: number;
+    }
+  >();
+  for (const pkg of mergedPackages) {
+    const seenSkuInPkg = new Set<string>();
+    for (const it of pkg.items) {
+      const k = `${it.rack_location}|${it.sku}|${it.color}|${it.size}`;
+      const prev = picklistMap.get(k);
+      if (prev) {
+        prev.total_qty += it.qty;
+        if (!seenSkuInPkg.has(k)) {
+          prev.package_count += 1;
+          seenSkuInPkg.add(k);
+        }
+      } else {
+        picklistMap.set(k, {
+          sku: it.sku,
+          product_name: it.product_name,
+          color: it.color,
+          size: it.size,
+          rack_location: it.rack_location,
+          total_qty: it.qty,
+          package_count: 1,
+        });
+        seenSkuInPkg.add(k);
+      }
+    }
+  }
+  const picklistSummary = Array.from(picklistMap.values());
+
+  // Tambahkan Halaman Sampul Picklist Ambil Rak (A6 100x150mm) di halaman depan PDF agar tim gudang langsung ambil barang per SKU/Warna!
+  const safeAscii = (s: string) =>
+    String(s || '')
+      .replace(/[^\x20-\x7E]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  if (mergedCount > 0 && includePicklistCover && picklistSummary.length > 0) {
+    try {
+      const fontBold = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
+      const fontReg = await mergedPdf.embedFont(StandardFonts.Helvetica);
+      const pageW = docSize === 'A5' ? 419.53 : 283.46;
+      const pageH = docSize === 'A5' ? 595.28 : 425.2;
+      const rowsPerPage = docSize === 'A5' ? 24 : 15;
+      const totalPcs = picklistSummary.reduce((s, r) => s + r.total_qty, 0);
+      const wibNow = new Date(Date.now() + 7 * 3600 * 1000)
+        .toISOString()
+        .replace('T', ' ')
+        .slice(0, 16);
+
+      const coverChunks: Array<typeof picklistSummary> = [];
+      for (let i = 0; i < picklistSummary.length; i += rowsPerPage) {
+        coverChunks.push(picklistSummary.slice(i, i + rowsPerPage));
+      }
+
+      for (let cIdx = 0; cIdx < coverChunks.length; cIdx++) {
+        const pg = mergedPdf.insertPage(cIdx, [pageW, pageH]);
+        picklistCoverPages += 1;
+        totalPages += 1;
+
+        // Header bar gelap
+        pg.drawRectangle({
+          x: 0,
+          y: pageH - 42,
+          width: pageW,
+          height: 42,
+          color: rgb(0.06, 0.09, 0.16),
+        });
+        pg.drawText('PICKLIST AMBIL RAK - SAPAPA', {
+          x: 12,
+          y: pageH - 19,
+          size: 10.5,
+          font: fontBold,
+          color: rgb(1, 1, 1),
+        });
+        pg.drawText(
+          safeAscii(
+            `${wibNow} WIB | ${mergedCount} Pkt | ${totalPcs} Pcs${sortBySku ? ' | URUT SKU' : ''} (${cIdx + 1}/${coverChunks.length})`
+          ),
+          {
+            x: 12,
+            y: pageH - 33,
+            size: 7.2,
+            font: fontReg,
+            color: rgb(0.82, 0.86, 0.94),
+          }
+        );
+
+        // Column headers
+        let y = pageH - 56;
+        pg.drawText('BARANG / SKU / WARNA', {
+          x: 12,
+          y,
+          size: 7.5,
+          font: fontBold,
+          color: rgb(0.25, 0.3, 0.4),
+        });
+        pg.drawText('RAK', {
+          x: pageW - 92,
+          y,
+          size: 7.5,
+          font: fontBold,
+          color: rgb(0.25, 0.3, 0.4),
+        });
+        pg.drawText('QTY', {
+          x: pageW - 46,
+          y,
+          size: 7.5,
+          font: fontBold,
+          color: rgb(0.25, 0.3, 0.4),
+        });
+        y -= 5;
+        pg.drawLine({
+          start: { x: 10, y },
+          end: { x: pageW - 10, y },
+          thickness: 0.8,
+          color: rgb(0.75, 0.78, 0.84),
+        });
+        y -= 13;
+
+        for (const row of coverChunks[cIdx]) {
+          const titleLine = safeAscii(row.sku).slice(0, 28);
+          const subParts = [row.product_name, row.color, row.size]
+            .map((x) => safeAscii(x))
+            .filter(Boolean)
+            .join(' / ');
+          const subLine = subParts.slice(0, 34);
+          const rackTxt = safeAscii(row.rack_location || '-').slice(0, 9);
+
+          pg.drawText(`[ ] ${titleLine}`, {
+            x: 12,
+            y,
+            size: 8,
+            font: fontBold,
+            color: rgb(0.06, 0.09, 0.16),
+          });
+          pg.drawText(rackTxt, {
+            x: pageW - 92,
+            y,
+            size: 7.5,
+            font: fontReg,
+            color: rgb(0.2, 0.25, 0.35),
+          });
+          pg.drawText(`${row.total_qty} pcs`, {
+            x: pageW - 48,
+            y,
+            size: 8.5,
+            font: fontBold,
+            color: rgb(0.06, 0.09, 0.16),
+          });
+
+          y -= 9;
+          pg.drawText(safeAscii(`${subLine} (${row.package_count} pkt)`).slice(0, 42), {
+            x: 24,
+            y,
+            size: 6.5,
+            font: fontReg,
+            color: rgb(0.4, 0.45, 0.55),
+          });
+          y -= 4;
+          pg.drawLine({
+            start: { x: 10, y },
+            end: { x: pageW - 10, y },
+            thickness: 0.35,
+            color: rgb(0.88, 0.9, 0.94),
+          });
+          y -= 10;
+        }
+
+        // Footer
+        pg.drawText(
+          safeAscii('Urutan label resi di halaman berikutnya 100% mengikuti urutan SKU di atas.'),
+          {
+            x: 12,
+            y: 12,
+            size: 6.5,
+            font: fontReg,
+            color: rgb(0.35, 0.4, 0.5),
+          }
+        );
+      }
+    } catch {
+      // Tetap lanjutkan PDF label utama bila cover gagal dirender
+    }
+  }
+
   const skippedCount = results.filter((r) => !r.label_ok).length;
   let pdfBase64: string | null = null;
   if (mergedCount > 0) {
@@ -412,8 +766,8 @@ export async function POST(req: NextRequest) {
   await logActivity(user, {
     module: 'fulfillment',
     action: 'tiktok_print_official_labels',
-    summary: `Cetak Label Resi Resmi TikTok (${docSize} ${docType}): ${mergedCount} paket digabung (${totalPages} halaman), ${skippedCount} dilewati.`,
-    metadata: { mergedCount, totalPages, skippedCount, arrangedCount },
+    summary: `Cetak Label Resi Resmi TikTok (${docSize} ${docType}${sortBySku ? ' · Urut SKU/Warna' : ''}): ${mergedCount} paket digabung (${totalPages} halaman), ${skippedCount} dilewati.`,
+    metadata: { mergedCount, totalPages, skippedCount, arrangedCount, sortBySku, picklistCoverPages },
   });
 
   const labelTypeText =
@@ -423,6 +777,9 @@ export async function POST(req: NextRequest) {
     action,
     document_type: docType,
     document_size: docSize,
+    sort_by_sku: sortBySku,
+    picklist_cover_pages: picklistCoverPages,
+    picklist_summary: picklistSummary,
     arranged_count: arrangedCount,
     merged_count: mergedCount,
     total_pages: totalPages,
@@ -433,7 +790,7 @@ export async function POST(req: NextRequest) {
     results,
     message:
       mergedCount > 0
-        ? `Berhasil menggabungkan ${mergedCount} ${labelTypeText} TikTok (${docSize} Thermal, ${totalPages} hal.)${skippedCount > 0 ? ` · ${skippedCount} paket dilewati` : ''}.`
+        ? `Berhasil menggabungkan ${mergedCount} ${labelTypeText} TikTok (${docSize} Thermal${sortBySku ? ' · TERURUT per Barang/Warna/SKU' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Ambil Rak` : ''}, total ${totalPages} hal.)${skippedCount > 0 ? ` · ${skippedCount} paket dilewati` : ''}.`
         : results[0]?.error ||
           'Belum ada label resmi yang siap dicetak pada pesanan terpilih (pastikan status sudah Siap Pickup / Awaiting Collection).',
   });

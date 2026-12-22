@@ -46,7 +46,9 @@ import TablePagination from '@/components/TablePagination';
 import PaketHarianRekapPanel from '@/components/sheets/PaketHarianRekapPanel';
 import ReturanValidPanel from '@/components/sheets/ReturanValidPanel';
 import StasiunScannerKantor from '@/components/sheets/StasiunScannerKantor';
-import DaftarPesananSellerCenter from '@/components/orders/DaftarPesananSellerCenter';
+import WarehouseScannerHub, {
+  HubSection,
+} from '@/components/resi/WarehouseScannerHub';
 import {
   ArrivalStatus,
   Channel,
@@ -235,9 +237,51 @@ interface ReturnScanLogItem {
 }
 
 export default function ResiPage() {
-  const [tab, setTab] = useState<
-    'orders' | 'scanner' | 'shipments' | 'returns' | 'paket_harian' | 'returan_valid'
-  >('orders');
+  type ResiTab =
+    | 'outbound'
+    | 'batal_telat'
+    | 'validasi'
+    | 'scanner'
+    | 'shipments'
+    | 'returns'
+    | 'paket_harian'
+    | 'returan_valid';
+
+  const [tab, setTab] = useState<ResiTab>('outbound');
+  const [hubSummary, setHubSummary] = useState<{
+    outbound_today: number;
+    late_cancel_count: number;
+    red_validation_count: number;
+    green_today_count: number;
+  } | null>(null);
+
+  const selectTab = (next: ResiTab) => {
+    setTab(next);
+    setFeedback(null);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', next);
+      window.history.replaceState({}, '', url.toString());
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const raw = new URLSearchParams(window.location.search).get('tab');
+    const validTabs: ResiTab[] = [
+      'outbound',
+      'batal_telat',
+      'validasi',
+      'scanner',
+      'shipments',
+      'returns',
+      'paket_harian',
+      'returan_valid',
+    ];
+    if (raw && validTabs.includes(raw as ResiTab)) {
+      setTab(raw as ResiTab);
+    }
+  }, []);
   const [shipments, setShipments] = useState<ShipmentRow[]>([]);
   const [returns, setReturns] = useState<ReturnRow[]>([]);
   const [summary, setSummary] = useState<ResiSummary | null>(null);
@@ -1821,114 +1865,156 @@ export default function ResiPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">
-            Resi Terkirim &amp; Tracking Kedatangan Retur
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-[11px] font-bold mb-1.5">
+            <ScanBarcode className="w-3.5 h-3.5 text-emerald-400" />
+            Stasiun Gudang · Terpisah &amp; 100% Terintegrasi dengan Pesanan
+          </div>
+          <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+            Resi &amp; Scanner Gudang (Outbound, Batal Telat &amp; Validasi Retur)
           </h1>
           <p className="text-sm text-slate-500">
-            Rapid Batch Scan USB/Bulk Paste, auto-deteksi ekspedisi &amp; jenis
-            resi, serta pelacakan status kurir.{isDemo && ' (Mode Demo)'}
+            Scan paket keluar dengan deteksi batal live, radar gagal scan kurir, dan validasi kedatangan retur/batal <strong>Merah → Hijau</strong> otomatis.{isDemo && ' (Mode Demo)'}
           </p>
         </div>
 
-        {canWriteResi && (
-          <button
-            onClick={handleSyncTracking}
-            disabled={syncing}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Link
+            href="/pesanan"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors"
           >
-            <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-            Sync Status Kurir
-          </button>
-        )}
+            <ShoppingBag className="w-4 h-4" />
+            Daftar Pesanan &amp; Print Resi Urut SKU
+          </Link>
+          {canWriteResi && (
+            <button
+              onClick={handleSyncTracking}
+              disabled={syncing}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
+              Sync Status Kurir
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Tabs */}
+      {/* Tabs Alur Kerja Gudang Utama + Rekap */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         <button
-          onClick={() => {
-            setTab('orders');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-all ${
-            tab === 'orders'
-              ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/20'
-              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <ShoppingBag className="w-4 h-4" />
-          Daftar Pesanan (Seller Center)
-        </button>
-        <button
-          onClick={() => {
-            setTab('scanner');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-all ${
-            tab === 'scanner'
+          onClick={() => selectTab('outbound')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+            tab === 'outbound'
               ? 'bg-slate-900 text-white shadow-sm'
               : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Zap className="w-4 h-4" />
-          Stasiun Scanner Kantor (Keluar &amp; Masuk)
+          <ScanBarcode className="w-4 h-4 text-emerald-400" />
+          <span>1. Scan Resi Terkirim</span>
+          {hubSummary && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
+                tab === 'outbound' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-800'
+              }`}
+            >
+              {hubSummary.outbound_today}
+            </span>
+          )}
         </button>
+
         <button
-          onClick={() => {
-            setTab('shipments');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+          onClick={() => selectTab('batal_telat')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+            tab === 'batal_telat'
+              ? 'bg-amber-600 text-white shadow-sm'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-amber-50/70'
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4" />
+          <span>2. Cek Batal Telat Kurir</span>
+          {hubSummary && hubSummary.late_cancel_count > 0 && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
+                tab === 'batal_telat' ? 'bg-white text-amber-800' : 'bg-amber-600 text-white'
+              }`}
+            >
+              {hubSummary.late_cancel_count}
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => selectTab('validasi')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+            tab === 'validasi'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-emerald-50/70'
+          }`}
+        >
+          <PackageCheck className="w-4 h-4" />
+          <span>3. Validasi Retur &amp; Batal (Merah → Hijau)</span>
+          {hubSummary && (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
+                hubSummary.red_validation_count > 0
+                  ? tab === 'validasi'
+                    ? 'bg-rose-500 text-white'
+                    : 'bg-rose-600 text-white'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {hubSummary.red_validation_count} Merah
+            </span>
+          )}
+        </button>
+
+        <button
+          onClick={() => selectTab('shipments')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'shipments'
               ? 'bg-indigo-600 text-white shadow-xs'
               : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <ScanBarcode className="w-4 h-4" />
-          Resi Terkirim (Rapid Scan &amp; Rekap)
+          <Layers className="w-4 h-4" />
+          Riwayat &amp; Bulk Resi
         </button>
+
         <button
-          onClick={() => {
-            setTab('returns');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
-            tab === 'returns'
+          onClick={() => selectTab('scanner')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
+            tab === 'scanner'
               ? 'bg-indigo-600 text-white shadow-xs'
               : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <PackageCheck className="w-4 h-4" />
-          Cek Kedatangan Resi Retur
+          <Zap className="w-4 h-4" />
+          Scanner F1–F4 Klasik
         </button>
+
         <button
-          onClick={() => {
-            setTab('paket_harian');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+          onClick={() => selectTab('paket_harian')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'paket_harian'
               ? 'bg-indigo-600 text-white shadow-xs'
               : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Layers className="w-4 h-4" />
-          Data Total Paket &amp; Dashboard
+          <Truck className="w-4 h-4" />
+          Rekap Paket Harian
         </button>
+
         <button
-          onClick={() => {
-            setTab('returan_valid');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+          onClick={() => selectTab('returan_valid')}
+          className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'returan_valid'
               ? 'bg-indigo-600 text-white shadow-xs'
               : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
           <ShieldCheck className="w-4 h-4" />
-          Returan Valid &amp; Rekap SKU
+          Rekap Returan Valid &amp; SKU
         </button>
       </div>
 
@@ -1951,12 +2037,22 @@ export default function ResiPage() {
         </div>
       )}
 
-      {/* TAB 0: DAFTAR PESANAN ALA SELLER CENTER (PERLU DIKIRIM / DIKIRIM / SELESAI / RETUR / BATAL) */}
-      {tab === 'orders' && (
-        <DaftarPesananSellerCenter
+      {/* TAB 1–3: WAREHOUSE SCANNER HUB TERINTEGRASI (OUTBOUND / BATAL TELAT / VALIDASI MERAH->HIJAU) */}
+      {(tab === 'outbound' || tab === 'batal_telat' || tab === 'validasi') && (
+        <WarehouseScannerHub
+          activeSection={tab as HubSection}
+          onChangeSection={(sec) => selectTab(sec)}
+          operatorName={scannedBy}
           canWrite={canWriteResi}
-          onOpenScanner={() => setTab('scanner')}
-          onOpenReturns={() => setTab('returns')}
+          onSummaryChange={(s) =>
+            setHubSummary({
+              outbound_today: s.outbound_today,
+              late_cancel_count: s.late_cancel_count,
+              red_validation_count: s.red_validation_count,
+              green_today_count: s.green_today_count,
+            })
+          }
+          onMutated={() => loadResi(false)}
         />
       )}
 
