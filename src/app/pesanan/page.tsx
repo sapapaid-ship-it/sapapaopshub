@@ -7,9 +7,6 @@ import {
   ShoppingBag,
   ScanBarcode,
   AlertTriangle,
-  CheckCircle2,
-  ArrowRight,
-  Printer,
   PackageCheck,
 } from 'lucide-react';
 import { fetchSessionMe } from '@/lib/client-cache';
@@ -124,83 +121,6 @@ export default function PesananPage() {
                   : 'Semua Hijau'}
               </span>
             )}
-          </Link>
-        </div>
-      </div>
-
-      {/* Strip Alur Kerja Gudang 4 Langkah Terintegrasi */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 p-3 shadow-xs">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-          <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-indigo-50/90 border border-indigo-200">
-            <span className="w-6 h-6 rounded-lg bg-indigo-600 text-white font-black flex items-center justify-center shrink-0">
-              1
-            </span>
-            <div className="min-w-0">
-              <div className="font-bold text-indigo-950 flex items-center gap-1">
-                <Printer className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                <span className="truncate">Print Resi Urut SKU/Warna</span>
-              </div>
-              <p className="text-[11px] text-indigo-700 truncate">
-                Otomatis terkelompok per barang &amp; rak (aktif di sini)
-              </p>
-            </div>
-          </div>
-
-          <Link
-            href="/resi?tab=outbound"
-            className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200/80 transition-colors"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-6 h-6 rounded-lg bg-slate-800 text-white font-black flex items-center justify-center shrink-0">
-                2
-              </span>
-              <div className="min-w-0">
-                <div className="font-bold text-slate-900 truncate">Scan Outbound Packing</div>
-                <p className="text-[11px] text-slate-500 truncate">
-                  Alarm otomatis jika paket dibatalkan
-                </p>
-              </div>
-            </div>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          </Link>
-
-          <Link
-            href="/resi?tab=batal_telat"
-            className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 hover:bg-amber-50/70 border border-slate-200/80 hover:border-amber-200 transition-colors"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-6 h-6 rounded-lg bg-amber-600 text-white font-black flex items-center justify-center shrink-0">
-                3
-              </span>
-              <div className="min-w-0">
-                <div className="font-bold text-slate-900 truncate">Cek Batal Telat Kurir</div>
-                <p className="text-[11px] text-slate-500 truncate">
-                  Deteksi gagal scan pickup jasa kirim
-                </p>
-              </div>
-            </div>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          </Link>
-
-          <Link
-            href="/resi?tab=validasi"
-            className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 hover:bg-emerald-50/70 border border-slate-200/80 hover:border-emerald-200 transition-colors"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0">
-                4
-              </span>
-              <div className="min-w-0">
-                <div className="font-bold text-slate-900 flex items-center gap-1 truncate">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Validasi Fisik (Merah → Hijau)</span>
-                </div>
-                <p className="text-[11px] text-slate-500 truncate">
-                  Scan retur &amp; gagal datang = auto approve
-                </p>
-              </div>
-            </div>
-            <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           </Link>
         </div>
       </div>

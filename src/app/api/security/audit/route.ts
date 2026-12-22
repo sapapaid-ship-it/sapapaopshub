@@ -95,12 +95,19 @@ export async function GET() {
     },
   ];
 
-  const criticalCount = checks.filter((c) => !c.ok && c.severity === 'critical').length;
+  const checksWithStatus = checks.map((c) => ({
+    ...c,
+    status: c.ok ? 'pass' : c.severity,
+  }));
+  const passedCount = checksWithStatus.filter((c) => c.ok).length;
+  const criticalCount = checksWithStatus.filter((c) => !c.ok && c.severity === 'critical').length;
   return NextResponse.json({
     ok: true,
-    score: Math.round((checks.filter((c) => c.ok).length / checks.length) * 100),
+    score: Math.round((passedCount / checksWithStatus.length) * 100),
+    passed_count: passedCount,
+    total_checks: checksWithStatus.length,
     critical_count: criticalCount,
     connected_stores: connectedStoresCount,
-    checks,
+    checks: checksWithStatus,
   });
 }

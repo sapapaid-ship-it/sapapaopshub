@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { Download, RefreshCw, TrendingUp } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 
@@ -81,8 +80,9 @@ export default function NetMarginStoresPanel() {
     loadData();
   }, [loadData]);
 
-  function handleExport() {
+  async function handleExport() {
     if (!data) return;
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(
       wb,

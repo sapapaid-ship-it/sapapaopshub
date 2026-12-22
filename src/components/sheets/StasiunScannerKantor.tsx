@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   ScanBarcode,
   ArrowUpRight,
@@ -540,7 +539,8 @@ export default function StasiunScannerKantor({
     };
   }, [shipments, returns, today, sessionAddedOutbound, sessionAddedRts, sessionAddedCustomer]);
 
-  function handleExportTodaySheet() {
+  async function handleExportTodaySheet() {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
     // Sheet 1: Format Kolom Per Ekspedisi persis Sheet Scan Resi Harian SAPAPA

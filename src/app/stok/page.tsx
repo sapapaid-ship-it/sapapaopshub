@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   Plus,
   Search,
@@ -20,10 +21,22 @@ import { formatRupiah } from '@/lib/format';
 import { escapeHtml } from '@/lib/number-parser';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import TablePagination from '@/components/TablePagination';
-import SmartRestockTab from '@/components/SmartRestockTab';
-import StockOpnameTab from '@/components/StockOpnameTab';
-import StockPeriodRekapPanel from '@/components/sheets/StockPeriodRekapPanel';
-import RestockMultiStorPanel from '@/components/sheets/RestockMultiStorPanel';
+const SmartRestockTab = dynamic(() => import('@/components/SmartRestockTab'), {
+  ssr: false,
+  loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Smart Restock…</div>,
+});
+const StockOpnameTab = dynamic(() => import('@/components/StockOpnameTab'), {
+  ssr: false,
+  loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Stock Opname…</div>,
+});
+const StockPeriodRekapPanel = dynamic(
+  () => import('@/components/sheets/StockPeriodRekapPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Rekap Periode…</div> }
+);
+const RestockMultiStorPanel = dynamic(
+  () => import('@/components/sheets/RestockMultiStorPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Multi-Stor…</div> }
+);
 import {
   InventoryMovementRow,
   ProductVariantWithProduct,

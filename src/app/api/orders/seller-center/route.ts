@@ -208,25 +208,35 @@ export async function GET(req: NextRequest) {
     { data: profilesRaw },
   ] = await Promise.all([
     fetchAllRows<OrderDbRow>(
-      (from, to) =>
-        supabase
+      (from, to) => {
+        let qOrd = supabase
           .from('orders')
           .select(
             'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
           )
           .order('created_at', { ascending: false })
-          .range(from, to),
+          .order('id', { ascending: false })
+          .range(from, to);
+        if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
+        if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
+        if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
+        return qOrd;
+      },
       { pageSize: 1000, maxRows: 5000 }
     ),
     fetchAllRows<ShipmentDbRow>(
-      (from, to) =>
-        supabase
+      (from, to) => {
+        let qShp = supabase
           .from('shipments')
           .select(
             'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
           )
           .not('order_no', 'is', null)
-          .range(from, to),
+          .order('id', { ascending: false })
+          .range(from, to);
+        if (channel !== 'all') qShp = qShp.eq('channel', channel);
+        return qShp;
+      },
       { pageSize: 1000, maxRows: 6000 }
     ),
     fetchAllRows<ReturnDbRow>(
@@ -237,6 +247,7 @@ export async function GET(req: NextRequest) {
             'id, return_no, order_no, channel, sku, qty, original_tracking_no, return_tracking_no, courier, reason, status, return_kind, marketplace_status, arrival_status, office_scanned, refund_amount, buyer_username, item_summary, created_at'
           )
           .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
           .range(from, to),
       { pageSize: 1000, maxRows: 3000 }
     ),
@@ -910,7 +921,7 @@ export async function GET(req: NextRequest) {
     total: stageFiltered.length,
     page,
     limit,
-  });
+  }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } });
 }
 
 export async function PATCH(req: NextRequest) {

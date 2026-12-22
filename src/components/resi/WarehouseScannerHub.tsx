@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import * as XLSX from 'xlsx';
 import {
   ScanBarcode,
   AlertTriangle,
@@ -697,6 +696,7 @@ export default function WarehouseScannerHub({
     setImportingList(true);
     setToast(null);
     try {
+      const XLSX = await import('xlsx');
       const ab = await file.arrayBuffer();
       const wb = XLSX.read(ab, { type: 'array' });
       const firstSheet = wb.Sheets[wb.SheetNames[0]];
@@ -822,9 +822,10 @@ export default function WarehouseScannerHub({
     }
   }
 
-  function handleExportValidationExcel() {
+  async function handleExportValidationExcel() {
     const rows = data?.validation_queue ?? [];
     if (rows.length === 0) return;
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const mapRow = (r: ValidationQueueRow) => ({
       Warna_Status: r.color_state === 'green' ? 'HIJAU (APPROVED DATANG)' : 'MERAH (BELUM DATANG)',

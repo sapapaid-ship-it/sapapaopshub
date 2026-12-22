@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import DashboardInsightsPanel from '@/components/DashboardInsightsPanel';
@@ -126,11 +126,16 @@ export default function DashboardPage() {
     }
   }
 
+  const dashAbortRef = useRef<AbortController | null>(null);
+
   async function loadDashboard(
     sDate = startDate,
     eDate = endDate,
     store = selectedStore
   ) {
+    dashAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    dashAbortRef.current = ctrl;
     const qs = new URLSearchParams({
       start_date: sDate,
       end_date: eDate,
@@ -146,16 +151,20 @@ export default function DashboardPage() {
     }
 
     try {
-      const res = await fetch(`/api/dashboard?${qs}`, { cache: 'no-store' });
+      const res = await fetch(`/api/dashboard?${qs}`, {
+        cache: 'no-store',
+        signal: ctrl.signal,
+      });
       const json = await res.json();
       if (json.ok) {
         setData(json);
         setClientCache(cacheKey, json);
       }
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       console.error(err);
     } finally {
-      setLoading(false);
+      if (dashAbortRef.current === ctrl) setLoading(false);
     }
   }
 
@@ -385,7 +394,7 @@ export default function DashboardPage() {
             <div className="bg-white rounded-2xl p-5 border border-slate-200">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
-                  Omzet Bersih Hari Ini
+                  Omzet Bersih ({activePreset === 'today' ? 'Hari Ini' : activePreset === 'yesterday' ? 'Kemarin' : activePreset === '7d' ? '7 Hari' : activePreset === 'month' ? 'Bulan Ini' : 'Periode'})
                 </span>
                 <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
                   <Wallet className="w-5 h-5" aria-hidden="true" />
@@ -747,7 +756,7 @@ export default function DashboardPage() {
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
             <ShoppingBag className="w-5 h-5 text-indigo-600" />
-            Performa Per Channel Hari Ini
+            Performa Per Channel ({activePreset === 'today' ? 'Hari Ini' : activePreset === 'yesterday' ? 'Kemarin' : activePreset === '7d' ? '7 Hari Terakhir' : activePreset === 'month' ? 'Bulan Ini' : 'Periode Terpilih'})
           </h2>
         </div>
 
@@ -936,7 +945,11 @@ export default function DashboardPage() {
                       {item.min_stock_alert} pcs
                     </td>
                     <td className="px-5 py-3 text-right font-medium text-slate-800">
-                      {formatRupiah(item.harga_fix)}
+                      {Number(item.harga_fix || 0) > 0 ? (
+                        formatRupiah(item.harga_fix)
+                      ) : (
+                        <span className="text-xs text-slate-400">Belum diset</span>
+                      )}
                     </td>
                   </tr>
                 ))

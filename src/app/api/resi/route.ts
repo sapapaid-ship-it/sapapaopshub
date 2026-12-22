@@ -91,7 +91,7 @@ function isValidTrackingFormat(tn: string): boolean {
   return true;
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -107,17 +107,29 @@ export async function GET() {
     });
   }
 
+  const sp = req.nextUrl.searchParams;
+  const fetchAllHistory = sp.get('all') === '1';
+  const daysWindow = Math.min(365, Math.max(7, Number(sp.get('days') || 30)));
+  const sinceIso = new Date(Date.now() - daysWindow * 86400 * 1000).toISOString();
+
   const [shipRes, retRes, sumRes] = await Promise.all([
     fetchAllRows<Record<string, unknown>>(
-      (from, to) =>
-        supabase
+      (from, to) => {
+        let q = supabase
           .from('shipments')
-          .select('*')
+          .select(
+            'id, tracking_no, order_no, channel, store_name, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, notes, courier_last_status, courier_last_location, courier_last_checked_at, is_pinned, issue_tag, created_at'
+          )
           .order('is_pinned', { ascending: false })
           .order('shipped_at', { ascending: false })
           .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
+          .range(from, to);
+        if (!fetchAllHistory) {
+          q = q.gte('created_at', sinceIso);
+        }
+        return q;
+      },
+      { pageSize: 1000, maxRows: fetchAllHistory ? 5000 : 2500 }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -127,7 +139,7 @@ export async function GET() {
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
+      { pageSize: 1000, maxRows: 3000 }
     ),
     supabase.from('v_resi_summary').select('*').maybeSingle(),
   ]);
@@ -167,7 +179,7 @@ export async function GET() {
     orderChunks.map((chunk) =>
       supabase
         .from('orders')
-        .select('order_no, customer_name, notes, order_items(sku, product_name, qty)')
+        .select('order_no, customer_name, order_items(sku, product_name, qty)')
         .in('order_no', chunk)
     )
   );
@@ -215,20 +227,23 @@ export async function GET() {
     };
   });
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    shipments: enrichedShipments,
-    returns: retRes.data ?? [],
-    summary: sumRes.data ?? {
-      total_resi_hari_ini: 0,
-      resi_per_kurir: {},
-      retur_belum_datang: 0,
-      retur_sudah_datang_pending: 0,
-      retur_overdue_7d: 0,
-      retur_klaim: 0,
+  return NextResponse.json(
+    {
+      ok: true,
+      is_demo: false,
+      shipments: enrichedShipments,
+      returns: retRes.data ?? [],
+      summary: sumRes.data ?? {
+        total_resi_hari_ini: 0,
+        resi_per_kurir: {},
+        retur_belum_datang: 0,
+        retur_sudah_datang_pending: 0,
+        retur_overdue_7d: 0,
+        retur_klaim: 0,
+      },
     },
-  });
+    { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } }
+  );
 }
 
 export async function POST(req: NextRequest) {

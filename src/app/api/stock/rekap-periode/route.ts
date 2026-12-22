@@ -68,6 +68,7 @@ export async function GET(req: NextRequest) {
           .from('product_variants')
           .select('id, sku, color, size, hpp, stock_qty, products(name)')
           .order('sku', { ascending: true })
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 5000 }
     ),
@@ -80,9 +81,10 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('inventory_movements')
-          .select('variant_id, movement_type, qty_change, created_at')
+          .select('id, variant_id, movement_type, qty_change, created_at')
           .gte('created_at', `${startDate}T00:00:00+07:00`)
           .lte('created_at', `${endDate}T23:59:59+07:00`)
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 25000 }
     ),
@@ -94,10 +96,11 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('orders')
-          .select('channel, status, order_items(variant_id, sku, qty)')
+          .select('id, channel, status, order_items(variant_id, sku, qty)')
           .gte('order_date', startDate)
           .lte('order_date', endDate)
           .neq('status', 'cancelled')
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 20000 }
     ),
@@ -110,10 +113,11 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('returns')
-          .select('variant_id, sku, qty, status')
+          .select('id, variant_id, sku, qty, status')
           .gte('created_at', `${startDate}T00:00:00+07:00`)
           .lte('created_at', `${endDate}T23:59:59+07:00`)
           .neq('status', 'rejected')
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 10000 }
     ),

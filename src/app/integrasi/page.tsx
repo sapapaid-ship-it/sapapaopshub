@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   Plug,
   RefreshCw,
@@ -20,8 +21,14 @@ import {
   Power,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
-import CatalogFuzzyAuditPanel from '@/components/sheets/CatalogFuzzyAuditPanel';
-import TikTokMarketingAdsCard from '@/components/integrasi/TikTokMarketingAdsCard';
+const CatalogFuzzyAuditPanel = dynamic(
+  () => import('@/components/sheets/CatalogFuzzyAuditPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Audit Katalog…</div> }
+);
+const TikTokMarketingAdsCard = dynamic(
+  () => import('@/components/integrasi/TikTokMarketingAdsCard'),
+  { ssr: false }
+);
 
 interface StoreItem {
   id: string;
@@ -176,35 +183,68 @@ export default function IntegrasiPage() {
   const [matrixPage, setMatrixPage] = useState(1);
   const [matrixPageSize, setMatrixPageSize] = useState(50);
 
-  const loadAll = useCallback(async () => {
+  const [mapsLoaded, setMapsLoaded] = useState(false);
+  const [logsLoaded, setLogsLoaded] = useState(false);
+
+  const loadStoresOnly = useCallback(async () => {
     setLoading(true);
     try {
-      const [storesRes, mapsRes, logsRes] = await Promise.all([
-        fetch('/api/integrasi/stores').then((r) => r.json()),
-        fetch('/api/integrasi/sku-mappings').then((r) => r.json()),
-        fetch('/api/integrasi/sync?limit=80').then((r) => r.json()),
-      ]);
-
-      setMigrationRequired(
-        Boolean(storesRes.migration_required || mapsRes.migration_required || logsRes.migration_required)
-      );
+      const storesRes = await fetch('/api/integrasi/stores').then((r) => r.json());
+      setMigrationRequired(Boolean(storesRes.migration_required));
       if (storesRes.ok) {
         setStores(storesRes.stores ?? []);
         setDetectedStores(storesRes.detected_stores ?? []);
       }
-      if (mapsRes.ok) {
-        setMappings(mapsRes.mappings ?? []);
-        setVariants(mapsRes.variants ?? []);
-      }
-      if (logsRes.ok) {
-        setLogs(logsRes.logs ?? []);
-      }
     } catch {
-      setFeedback({ type: 'error', text: 'Gagal memuat data integrasi omnichannel.' });
+      setFeedback({ type: 'error', text: 'Gagal memuat data toko omnichannel.' });
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const loadMappings = useCallback(async () => {
+    try {
+      const mapsRes = await fetch('/api/integrasi/sku-mappings').then((r) => r.json());
+      if (mapsRes.migration_required) setMigrationRequired(true);
+      if (mapsRes.ok) {
+        setMappings(mapsRes.mappings ?? []);
+        setVariants(mapsRes.variants ?? []);
+        setMapsLoaded(true);
+      }
+    } catch {
+      // Abaikan
+    }
+  }, []);
+
+  const loadLogs = useCallback(async () => {
+    try {
+      const logsRes = await fetch('/api/integrasi/sync?limit=80').then((r) => r.json());
+      if (logsRes.migration_required) setMigrationRequired(true);
+      if (logsRes.ok) {
+        setLogs(logsRes.logs ?? []);
+        setLogsLoaded(true);
+      }
+    } catch {
+      // Abaikan
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    await loadStoresOnly();
+    const tasks: Promise<void>[] = [];
+    if (mapsLoaded) tasks.push(loadMappings());
+    if (logsLoaded) tasks.push(loadLogs());
+    if (tasks.length > 0) await Promise.all(tasks);
+  }, [loadStoresOnly, loadMappings, loadLogs, mapsLoaded, logsLoaded]);
+
+  useEffect(() => {
+    if ((tab === 'mappings' || tab === 'matrix') && !mapsLoaded) {
+      loadMappings();
+    }
+    if (tab === 'logs' && !logsLoaded) {
+      loadLogs();
+    }
+  }, [tab, mapsLoaded, logsLoaded, loadMappings, loadLogs]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -224,8 +264,8 @@ export default function IntegrasiPage() {
         });
       }
     }
-    loadAll();
-  }, [loadAll]);
+    loadStoresOnly();
+  }, [loadStoresOnly]);
 
   function copyText(key: string, value: string) {
     navigator.clipboard.writeText(value);
@@ -993,7 +1033,7 @@ export default function IntegrasiPage() {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className={`grid grid-cols-1 gap-4 ${stores.length > 1 ? 'lg:grid-cols-2' : ''}`}>
               {stores.map((st) => (
                 <div
                   key={st.id}

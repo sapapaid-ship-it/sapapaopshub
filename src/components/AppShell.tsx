@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -24,12 +25,16 @@ import {
   PackageCheck,
   Headphones,
   ShoppingBag,
+  Sparkles,
+  Menu,
+  X,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import { getPermissionKeyForPath, PermissionKey } from '@/lib/permissions-catalog';
 import { clearSessionCache, fetchSessionMe } from '@/lib/client-cache';
-import AssistantChatbox from './AssistantChatbox';
-import GlobalSearchModal from './GlobalSearchModal';
+
+const AssistantChatbox = dynamic(() => import('./AssistantChatbox'), { ssr: false });
+const GlobalSearchModal = dynamic(() => import('./GlobalSearchModal'), { ssr: false });
 
 interface NavItem {
   permKey: PermissionKey;
@@ -214,6 +219,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
   const [todayLabel, setTodayLabel] = useState('');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [assistantMounted, setAssistantMounted] = useState(false);
+
+  const openAssistant = () => {
+    if (!assistantMounted) {
+      setAssistantMounted(true);
+    } else {
+      window.dispatchEvent(new CustomEvent('sapapa:open-assistant'));
+    }
+  };
 
   useEffect(() => {
     setTodayLabel(
@@ -256,7 +271,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     ? user.role === 'owner'
       ? NAV_ITEMS
       : NAV_ITEMS.filter((item) => userPerms.includes(item.permKey))
-    : NAV_ITEMS;
+    : NAV_ITEMS.filter((item) => item.href === '/' || item.href === pathname);
+
+  const MOBILE_PRIMARY_HREFS = ['/', '/pesanan', '/resi', '/produk'];
+  const mobilePrimaryNav = visibleNav
+    .filter((item) => MOBILE_PRIMARY_HREFS.includes(item.href))
+    .slice(0, 4);
 
   const requiredPerm = getPermissionKeyForPath(pathname);
   const isAccessDenied = Boolean(
@@ -411,6 +431,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            onClick={openAssistant}
+            aria-label="Buka Asisten AI"
+            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-indigo-600/90 text-white hover:bg-indigo-500 transition-colors duration-150"
+          >
+            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+            AI
+          </button>
+          <button
+            type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
             aria-label="Buka pencarian cepat"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-100 hover:bg-white/20 transition-colors duration-150"
@@ -462,6 +491,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 Ctrl&nbsp;K
               </kbd>
             </button>
+            <button
+              type="button"
+              onClick={openAssistant}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold shadow-xs transition-colors duration-150"
+              title="Buka Asisten AI SAPAPA (tidak menutupi tombol di pojok bawah)"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-indigo-300" aria-hidden="true" />
+              <span>Asisten AI</span>
+            </button>
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-700">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
               Toko Aktif
@@ -510,35 +548,116 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* Bottom Nav Mobile — Crisp White + Indigo Active Indicator */}
+      {/* Bottom Nav Mobile — 4 Menu Inti + Drawer Semua Menu (bersih, tidak overflow horizontal) */}
       <nav
         aria-label="Navigasi bawah mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 flex overflow-x-auto pb-safe print:hidden"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 pb-safe print:hidden"
       >
-        {visibleNav.map((item) => {
+        {mobilePrimaryNav.map((item) => {
           const Icon = item.icon;
           const active = pathname === item.href;
           return (
             <Link
               key={item.href}
               href={item.href}
+              onClick={() => setMobileMenuOpen(false)}
               aria-current={active ? 'page' : undefined}
-              className={`flex-1 min-w-[66px] min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
+              className={`min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
                 active
                   ? 'text-indigo-600 font-bold border-t-2 border-indigo-600'
                   : 'text-slate-400 font-medium hover:text-slate-700'
               }`}
             >
               <Icon className="w-5 h-5 mb-0.5" aria-hidden="true" />
-              <span>{item.shortLabel}</span>
+              <span className="truncate max-w-full px-1">{item.shortLabel}</span>
             </Link>
           );
         })}
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen((v) => !v)}
+          className={`min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
+            mobileMenuOpen
+              ? 'text-indigo-600 font-bold border-t-2 border-indigo-600'
+              : 'text-slate-500 font-medium hover:text-slate-800'
+          }`}
+        >
+          {mobileMenuOpen ? (
+            <X className="w-5 h-5 mb-0.5" aria-hidden="true" />
+          ) : (
+            <Menu className="w-5 h-5 mb-0.5" aria-hidden="true" />
+          )}
+          <span>Menu</span>
+        </button>
       </nav>
-      {/* Modal Global Search (mounted sekali untuk Desktop Ctrl+K & Mobile Header) */}
+
+      {/* Drawer Semua Menu Mobile */}
+      {mobileMenuOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-xs flex items-end print:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <div
+            className="w-full max-h-[78vh] overflow-y-auto bg-white rounded-t-3xl p-4 pb-20 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <span className="text-sm font-bold text-slate-900">Semua Menu SAPAPA</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {SECTION_ORDER.map((section) => {
+              const items = visibleNav.filter((item) => item.section === section);
+              if (items.length === 0) return null;
+              return (
+                <div key={section} className="space-y-1.5">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1">
+                    {section}
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {items.map((item) => {
+                      const Icon = item.icon;
+                      const active = pathname === item.href;
+                      return (
+                        <Link
+                          key={item.href}
+                          href={item.href}
+                          onClick={() => setMobileMenuOpen(false)}
+                          className={`flex items-center gap-2 px-3 py-2.5 rounded-xl border text-xs font-semibold ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-slate-50 text-slate-700 border-slate-200/80'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Modal Global Search (lazy loaded, dipicu dari Topbar / Ctrl+K) */}
       <GlobalSearchModal hideTrigger />
-      {/* Floating Agent Chatbox untuk Bantuan Pekerja */}
-      <AssistantChatbox userName={user?.full_name} role={user?.role} />
+      {/* Asisten AI Chatbox (lazy mounted & bebas floating pill agar tidak menutupi tombol aksi!) */}
+      {assistantMounted && (
+        <AssistantChatbox
+          userName={user?.full_name}
+          role={user?.role}
+          hideFloatingButton
+          initialOpen
+        />
+      )}
     </div>
   );
 }

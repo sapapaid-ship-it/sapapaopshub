@@ -1447,7 +1447,7 @@ export default function UploadExcelPage() {
           <strong>Foto Buku Catatan Restock (AI OCR)</strong>.
         </div>
         <Link
-          href="/resi"
+          href="/pesanan"
           className="inline-flex items-center gap-1 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
         >
           Buka Pesanan Live

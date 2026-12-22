@@ -1,7 +1,6 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   UploadCloud,
   CheckCircle2,
@@ -111,6 +110,7 @@ export default function CatalogFuzzyAuditPanel({
   async function handleFileUpload(file: File) {
     setFeedback(null);
     try {
+      const XLSX = await import('xlsx');
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: 'array', raw: true });
       const ws = wb.Sheets[wb.SheetNames[0]];
@@ -263,7 +263,8 @@ export default function CatalogFuzzyAuditPanel({
     });
   }, [rows, filterStatus, search]);
 
-  function handleExportExcel() {
+  async function handleExportExcel() {
+    const XLSX = await import('xlsx');
     const ws = XLSX.utils.json_to_sheet(
       filtered.map((r) => ({
         Marketplace: r.channel.toUpperCase(),

@@ -1,10 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import { parseIdNumber } from '@/lib/number-parser';
 import TablePagination from '@/components/TablePagination';
-import SalesMatrixGilfanPanel from '@/components/sheets/SalesMatrixGilfanPanel';
+const SalesMatrixGilfanPanel = dynamic(
+  () => import('@/components/sheets/SalesMatrixGilfanPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Matriks Penjualan…</div> }
+);
 import {
   Calculator,
   Plus,
@@ -37,8 +41,14 @@ import {
   MarketplaceFeeSetting,
   ProductVariantWithProduct,
 } from '@/lib/types';
-import ProductSalesTab from '@/components/ProductSalesTab';
-import SkuProfitAnalyticsPanel from '@/components/produk/SkuProfitAnalyticsPanel';
+const ProductSalesTab = dynamic(() => import('@/components/ProductSalesTab'), {
+  ssr: false,
+  loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Data Penjualan…</div>,
+});
+const SkuProfitAnalyticsPanel = dynamic(
+  () => import('@/components/produk/SkuProfitAnalyticsPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Analisa Profit SKU…</div> }
+);
 
 interface DraftVariant {
   sku: string;

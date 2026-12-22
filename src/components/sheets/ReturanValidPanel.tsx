@@ -1,7 +1,6 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -293,7 +292,8 @@ export default function ReturanValidPanel({
     }
   }
 
-  function handleExportCrossMatchExcel() {
+  async function handleExportCrossMatchExcel() {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(
       wb,
@@ -420,7 +420,8 @@ export default function ReturanValidPanel({
     };
   }, [returns, matrixMonth, onlyNeedsAction]);
 
-  function handleExportSkuMatrixExcel() {
+  async function handleExportSkuMatrixExcel() {
+    const XLSX = await import('xlsx');
     const ws = XLSX.utils.json_to_sheet(
       analytics.skuRows.map((r, i) => ({
         No: i + 1,

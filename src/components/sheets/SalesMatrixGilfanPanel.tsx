@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   Calculator,
@@ -173,8 +172,9 @@ export default function SalesMatrixGilfanPanel() {
     };
   }, [filteredRows, gilfanWeek, adminAffPct, gilfanAdsCost, gilfanOpsCost]);
 
-  function handleExportExcel() {
+  async function handleExportExcel() {
     if (!data) return;
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     if (subMode === 'matrix') {
       const sheetRows = filteredRows.map((r, i) => {

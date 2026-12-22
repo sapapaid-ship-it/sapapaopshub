@@ -78,9 +78,10 @@ export async function GET() {
     supabase
       .from('ad_spends')
       .select('*, products(name)')
+      .gte('ad_date', `${monthPrefix}-01`)
       .order('ad_date', { ascending: false })
       .order('created_at', { ascending: false })
-      .limit(150),
+      .limit(1000),
     supabase
       .from('marketplace_fee_settings')
       .select('*')
@@ -93,7 +94,7 @@ export async function GET() {
           .gte('order_date', `${monthPrefix}-01`)
           .neq('status', 'cancelled')
           .order('order_date', { ascending: false })
-          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
           .range(from, to),
       { pageSize: 1000, maxRows: 5000 }
     ),
@@ -340,7 +341,7 @@ export async function GET() {
     actual_tiktok_telemetry: actualTiktokTelemetry,
     order_margin_preview: orderMarginPreview,
     daily_extra_ads_config: dailyExtraCfg,
-  });
+  }, { headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=60' } });
 }
 
 export async function POST(req: NextRequest) {

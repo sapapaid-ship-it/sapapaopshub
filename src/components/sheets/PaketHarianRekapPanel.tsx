@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   CalendarDays,
   Download,
@@ -188,8 +187,9 @@ export default function PaketHarianRekapPanel({
     }
   }
 
-  function handleExportExcel() {
+  async function handleExportExcel() {
     if (!data) return;
+    const XLSX = await import('xlsx');
     const rows = data.daily_calendar.map((d) => {
       const obj: Record<string, string | number> = { Tanggal: d.date, Sumber: d.source };
       for (const col of data.courier_columns) {

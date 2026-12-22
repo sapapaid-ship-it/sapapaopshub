@@ -31,32 +31,62 @@ export async function GET() {
     });
   }
 
-  let variantsRes = await fetchAllRows<Record<string, unknown>>((from, to) =>
-    supabase
-      .from('product_variants')
-      .select(
+  const [variantsInitialRes, movRes] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select(
+          `
+          id,
+          product_id,
+          sku,
+          color,
+          size,
+          hpp,
+          harga_fix,
+          harga_reseller,
+          stock_qty,
+          min_stock_alert,
+          rack_location,
+          products!inner (
+            name,
+            category,
+            is_active
+          )
         `
-        id,
-        product_id,
-        sku,
-        color,
-        size,
-        hpp,
-        harga_fix,
-        harga_reseller,
-        stock_qty,
-        min_stock_alert,
-        rack_location,
-        products!inner (
-          name,
-          category,
-          is_active
         )
-      `
-      )
-      .order('sku', { ascending: true })
-      .range(from, to)
-  );
+        .order('sku', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
+    canEditStock
+      ? supabase
+          .from('inventory_movements')
+          .select(
+            `
+            id,
+            variant_id,
+            movement_type,
+            qty_change,
+            reference_type,
+            reference_id,
+            notes,
+            created_by,
+            created_at,
+            product_variants (
+              sku,
+              color,
+              size,
+              products ( name )
+            )
+          `
+          )
+          .order('created_at', { ascending: false })
+          .limit(40)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  let variantsRes = variantsInitialRes;
 
   // Fallback aman bila migration_omnichannel_v4.sql (kolom rack_location) belum dijalankan
   if (variantsRes.error && variantsRes.error.message.toLowerCase().includes('rack_location')) {
@@ -83,35 +113,10 @@ export async function GET() {
         `
         )
         .order('sku', { ascending: true })
+        .order('id', { ascending: true })
         .range(from, to)
     );
   }
-
-  const movRes = canEditStock
-    ? await supabase
-        .from('inventory_movements')
-        .select(
-          `
-          id,
-          variant_id,
-          movement_type,
-          qty_change,
-          reference_type,
-          reference_id,
-          notes,
-          created_by,
-          created_at,
-          product_variants (
-            sku,
-            color,
-            size,
-            products ( name )
-          )
-        `
-        )
-        .order('created_at', { ascending: false })
-        .limit(40)
-    : { data: [], error: null };
 
   if (variantsRes.error) {
     return NextResponse.json(
@@ -171,7 +176,7 @@ export async function GET() {
     can_edit_stock: canEditStock,
     variants,
     movements: canEditStock ? movements : [],
-  });
+  }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } });
 }
 
 export async function POST(req: NextRequest) {

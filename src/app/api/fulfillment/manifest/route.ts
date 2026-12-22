@@ -65,12 +65,17 @@ export async function GET(req: NextRequest) {
     new Set(rows.map((r) => String(r.order_no || '').trim()).filter(Boolean))
   );
   const custByOrderNo = new Map<string, string>();
+  const ordChunks: string[][] = [];
   for (let i = 0; i < orderNos.length; i += 200) {
-    const { data: ordRows } = await supabase
-      .from('orders')
-      .select('order_no, customer_name')
-      .in('order_no', orderNos.slice(i, i + 200));
-    for (const o of (ordRows ?? []) as Array<{ order_no?: string; customer_name?: string | null }>) {
+    ordChunks.push(orderNos.slice(i, i + 200));
+  }
+  const ordResults = await Promise.all(
+    ordChunks.map((chunk) =>
+      supabase.from('orders').select('order_no, customer_name').in('order_no', chunk)
+    )
+  );
+  for (const res of ordResults) {
+    for (const o of (res.data ?? []) as Array<{ order_no?: string; customer_name?: string | null }>) {
       if (o.order_no && o.customer_name) custByOrderNo.set(o.order_no, o.customer_name);
     }
   }

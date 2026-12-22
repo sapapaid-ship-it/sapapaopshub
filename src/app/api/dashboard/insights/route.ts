@@ -131,17 +131,24 @@ export async function GET(req: NextRequest) {
       })
     : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
-  const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>((from, to) => {
-    let q = supabase
-      .from('order_items')
-      .select('id, sku, product_name, qty, orders!inner(order_no, store_name, order_date, status)')
-      .is('variant_id', null)
-      .neq('orders.status', 'cancelled')
-      .order('id', { ascending: false })
-      .range(from, to);
-    if (hasStoreFilter) q = q.eq('orders.store_name', storeFilter);
-    return q;
-  });
+  const unregCutoffDate = new Date(Date.now() - 60 * 86400 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>(
+    (from, to) => {
+      let q = supabase
+        .from('order_items')
+        .select('id, sku, product_name, qty, orders!inner(order_no, store_name, order_date, status)')
+        .is('variant_id', null)
+        .neq('orders.status', 'cancelled')
+        .gte('orders.order_date', unregCutoffDate)
+        .order('id', { ascending: false })
+        .range(from, to);
+      if (hasStoreFilter) q = q.eq('orders.store_name', storeFilter);
+      return q;
+    },
+    { pageSize: 1000, maxRows: 3000 }
+  );
 
   const [
     unscannedReturnsRes,
@@ -426,5 +433,5 @@ export async function GET(req: NextRequest) {
             sumAds === 0 || (breakEvenRoas > 0 && actualRoas >= breakEvenRoas),
         }
       : null,
-  });
+  }, { headers: { 'Cache-Control': 'private, max-age=20, stale-while-revalidate=60' } });
 }

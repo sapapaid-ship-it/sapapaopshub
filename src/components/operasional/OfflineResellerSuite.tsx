@@ -1,7 +1,6 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   Calendar,
   CheckCircle2,
@@ -596,11 +595,12 @@ export default function OfflineResellerSuite({
   }
 
   // ---- Export Excel Multi-Sheet (.xlsx) ----
-  function handleExportExcel() {
+  async function handleExportExcel() {
     if (filteredOrders.length === 0) {
       onError('Tidak ada data nota untuk di-export ke Excel.');
       return;
     }
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
     const notaSheetData = filteredOrders.map((o) => ({

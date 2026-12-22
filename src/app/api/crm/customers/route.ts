@@ -47,8 +47,9 @@ export async function GET() {
     }>((from, to) =>
       supabase
         .from('orders')
-        .select('order_no, customer_name, customer_phone, channel, gross_amount, order_date, status, notes')
+        .select('id, order_no, customer_name, customer_phone, channel, gross_amount, order_date, status, notes')
         .order('order_date', { ascending: false })
+        .order('id', { ascending: false })
         .range(from, to)
     ),
     fetchAllRows<{
@@ -63,7 +64,8 @@ export async function GET() {
     }>((from, to) =>
       supabase
         .from('returns')
-        .select('buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+        .select('id, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+        .order('id', { ascending: false })
         .range(from, to)
     ),
   ]);

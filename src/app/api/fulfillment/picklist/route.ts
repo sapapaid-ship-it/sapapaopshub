@@ -92,13 +92,20 @@ export async function GET(req: NextRequest) {
   const orderNoById = new Map<string, string>();
   const customerNameByOrderNo = new Map<string, string>();
 
+  const ordChunks: string[][] = [];
   for (let i = 0; i < uniqueOrderNos.length; i += 200) {
-    const chunk = uniqueOrderNos.slice(i, i + 200);
-    const { data: ordRows } = await supabase
-      .from('orders')
-      .select('id, order_no, customer_name')
-      .in('order_no', chunk);
-    for (const o of (ordRows ?? []) as Array<{ id: string; order_no: string; customer_name?: string | null }>) {
+    ordChunks.push(uniqueOrderNos.slice(i, i + 200));
+  }
+  const ordResList = await Promise.all(
+    ordChunks.map((chunk) =>
+      supabase
+        .from('orders')
+        .select('id, order_no, customer_name')
+        .in('order_no', chunk)
+    )
+  );
+  for (const res of ordResList) {
+    for (const o of (res.data ?? []) as Array<{ id: string; order_no: string; customer_name?: string | null }>) {
       orderIdByNo.set(o.order_no, o.id);
       orderNoById.set(o.id, o.order_no);
       if (o.customer_name) customerNameByOrderNo.set(o.order_no, o.customer_name);
@@ -111,14 +118,20 @@ export async function GET(req: NextRequest) {
     Array<{ variant_id: string | null; sku: string; product_name: string; qty: number }>
   >();
 
+  const itemChunks: string[][] = [];
   for (let i = 0; i < orderIds.length; i += 200) {
-    const chunk = orderIds.slice(i, i + 200);
-    const { data: items } = await supabase
-      .from('order_items')
-      .select('order_id, variant_id, sku, product_name, qty')
-      .in('order_id', chunk);
-
-    for (const it of (items ?? []) as Array<{
+    itemChunks.push(orderIds.slice(i, i + 200));
+  }
+  const itemResList = await Promise.all(
+    itemChunks.map((chunk) =>
+      supabase
+        .from('order_items')
+        .select('order_id, variant_id, sku, product_name, qty')
+        .in('order_id', chunk)
+    )
+  );
+  for (const res of itemResList) {
+    for (const it of (res.data ?? []) as Array<{
       order_id: string;
       variant_id: string | null;
       sku: string;

@@ -441,5 +441,5 @@ export async function GET(req: NextRequest) {
     profit_today: canSeeFinance ? profitPeriod : undefined,
     profit_month: canSeeFinance ? profitMonth : undefined,
     monthly_target_omzet: canSeeFinance ? monthlyTargetOmzet : undefined,
-  });
+  }, { headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=45' } });
 }

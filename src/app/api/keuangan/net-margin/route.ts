@@ -99,9 +99,10 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('orders')
-          .select('channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+          .select('id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
           .gte('order_date', startDate)
           .lte('order_date', endDate)
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 25000 }
     ),
@@ -114,10 +115,11 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('returns')
-          .select('channel, refund_amount, compensation_amount, status')
+          .select('id, channel, refund_amount, compensation_amount, status')
           .gte('created_at', `${startDate}T00:00:00+07:00`)
           .lte('created_at', `${endDate}T23:59:59+07:00`)
           .neq('status', 'rejected')
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 10000 }
     ),
@@ -129,9 +131,10 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('ad_spends')
-          .select('platform, store_name, spend_amount')
+          .select('id, platform, store_name, spend_amount')
           .gte('ad_date', startDate)
           .lte('ad_date', endDate)
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 10000 }
     ),
@@ -142,9 +145,10 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('hosts_affiliates')
-          .select('base_fee, commission_amount')
+          .select('id, base_fee, commission_amount')
           .gte('session_date', startDate)
           .lte('session_date', endDate)
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 5000 }
     ),
@@ -156,10 +160,11 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('cashflow')
-          .select('category, description, amount')
+          .select('id, category, description, amount')
           .eq('flow_type', 'out')
           .gte('flow_date', startDate)
           .lte('flow_date', endDate)
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 10000 }
     ),

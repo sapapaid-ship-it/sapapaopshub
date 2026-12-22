@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { Download, RefreshCw } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
 import TablePagination from '@/components/TablePagination';
@@ -88,8 +87,9 @@ export default function StockPeriodRekapPanel() {
   const paged =
     pageSize > 0 ? filtered.slice((page - 1) * pageSize, page * pageSize) : filtered;
 
-  function handleExport() {
+  async function handleExport() {
     if (!data) return;
+    const XLSX = await import('xlsx');
     const rows = filtered.map((r) => ({
       SKU: r.sku,
       'Nama Barang': r.product_name,

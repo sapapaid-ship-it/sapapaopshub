@@ -87,11 +87,21 @@ function renderFormattedText(text: string) {
 export default function AssistantChatbox({
   userName,
   role,
+  hideFloatingButton = false,
+  initialOpen = false,
 }: {
   userName?: string;
   role?: UserRole;
+  hideFloatingButton?: boolean;
+  initialOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initialOpen);
+
+  useEffect(() => {
+    const onOpen = () => setOpen(true);
+    window.addEventListener('sapapa:open-assistant', onOpen);
+    return () => window.removeEventListener('sapapa:open-assistant', onOpen);
+  }, []);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -336,7 +346,7 @@ export default function AssistantChatbox({
             </button>
           </form>
         </div>
-      ) : (
+      ) : hideFloatingButton ? null : (
         <button
           type="button"
           onClick={() => setOpen(true)}

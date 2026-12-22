@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   FileText,
   Scale,
@@ -13,7 +14,10 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
-import NetMarginStoresPanel from '@/components/sheets/NetMarginStoresPanel';
+const NetMarginStoresPanel = dynamic(
+  () => import('@/components/sheets/NetMarginStoresPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Net Margin…</div> }
+);
 import {
   BalanceSheetGroup,
   BalanceSheetItem,
@@ -434,12 +438,21 @@ export default function KeuanganPage() {
                       {pct !== null && (
                         <span
                           className={`px-1.5 py-0.5 rounded font-bold ${
-                            isPositive
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : 'bg-rose-50 text-rose-700'
+                            Math.abs(pct) > 999
+                              ? 'bg-indigo-50 text-indigo-700'
+                              : isPositive
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-rose-50 text-rose-700'
                           }`}
+                          title={Math.abs(pct) > 999 ? `Perubahan aktual: ${pct > 0 ? '+' : ''}${pct}% (basis bulan lalu sangat kecil)` : undefined}
                         >
-                          {pct > 0 ? `+${pct}%` : `${pct}%`}
+                          {Math.abs(pct) > 999
+                            ? pct > 0
+                              ? 'Data Baru (>999%)'
+                              : '<-999%'
+                            : pct > 0
+                              ? `+${pct}%`
+                              : `${pct}%`}
                         </span>
                       )}
                     </div>

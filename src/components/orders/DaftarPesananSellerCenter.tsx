@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Search,
   RefreshCw,
@@ -327,9 +327,11 @@ export default function DaftarPesananSellerCenter({
   >('SHIPPING_LABEL');
   const [sortResiBySku, setSortResiBySku] = useState(true);
   const [includePicklistCover, setIncludePicklistCover] = useState(true);
+  const [showMonitoringDetails, setShowMonitoringDetails] = useState(false);
   const [shippingActionBusy, setShippingActionBusy] = useState<
     'print' | 'arrange' | null
   >(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -340,6 +342,9 @@ export default function DaftarPesananSellerCenter({
   }, [search]);
 
   const loadOrders = useCallback(async () => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setLoading(true);
     try {
       const qs = new URLSearchParams({
@@ -353,13 +358,16 @@ export default function DaftarPesananSellerCenter({
       });
       const res = await fetch(`/api/orders/seller-center?${qs.toString()}`, {
         cache: 'no-store',
+        signal: ctrl.signal,
       });
       const json = (await res.json()) as SellerCenterResponse;
       if (json.ok) {
         setData(json);
       }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
     } finally {
-      setLoading(false);
+      if (abortRef.current === ctrl) setLoading(false);
     }
   }, [stage, channel, courier, payment, debouncedSearch, page, pageSize]);
 
@@ -809,8 +817,81 @@ export default function DaftarPesananSellerCenter({
         </div>
       </div>
 
-      {/* PANEL MONITORING RINCI: OMZET DI PERJALANAN & VALIDASI FISIK RETUR/GAGAL */}
+      {/* PANEL MONITORING RINCI (RINGKAS 1 BARIS BY DEFAULT AGAR PESANAN LANGSUNG TERLIHAT!) */}
       {data?.in_transit_summary && (
+        <div className="space-y-3">
+          <div className="bg-white rounded-2xl border border-slate-200/90 px-4 py-2.5 shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setStage('dikirim');
+                  setPage(1);
+                }}
+                className="inline-flex items-center gap-1.5 hover:text-sky-700"
+              >
+                <Navigation className="w-3.5 h-3.5 text-sky-600" />
+                <span className="text-slate-500 font-medium">Di Jalan:</span>
+                <strong className="text-slate-900 tabular-nums">
+                  {formatRupiah(data.in_transit_summary.dikirim.omzet)}
+                </strong>
+                <span className="text-[11px] text-sky-700 font-semibold">
+                  ({data.in_transit_summary.dikirim.count} pkt)
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setStage('perlu_dikirim');
+                  setPage(1);
+                }}
+                className="inline-flex items-center gap-1.5 hover:text-amber-700"
+              >
+                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                <span className="text-slate-500 font-medium">Siap Kirim:</span>
+                <strong className="text-slate-900 tabular-nums">
+                  {formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)}
+                </strong>
+                <span className="text-[11px] text-amber-700 font-semibold">
+                  ({data.in_transit_summary.perlu_dikirim.count} pkt)
+                </span>
+              </button>
+
+              {onOpenReturns && (
+                <button
+                  type="button"
+                  onClick={onOpenReturns}
+                  className="inline-flex items-center gap-1.5 hover:underline"
+                  title="Mencakup pengajuan retur pada order selesai + batal RTS yang belum discan fisik di kantor"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-rose-600" />
+                  <span className="text-slate-500 font-medium">Antrian Fisik Retur/RTS:</span>
+                  <strong className="text-rose-700 tabular-nums">
+                    {data.return_validation_summary?.need_physical_scan ?? 0} Merah
+                  </strong>
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowMonitoringDetails((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold shrink-0"
+            >
+              {showMonitoringDetails ? (
+                <>
+                  Ringkas Monitoring <ChevronUp className="w-3.5 h-3.5" />
+                </>
+              ) : (
+                <>
+                  Detail COD, Kurir &amp; Retur <ChevronDown className="w-3.5 h-3.5" />
+                </>
+              )}
+            </button>
+          </div>
+
+          {showMonitoringDetails && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
           {/* Omzet Sedang di Perjalanan (Dikirim) */}
           <div className="xl:col-span-5 bg-white rounded-2xl border border-sky-200/90 p-4 shadow-xs space-y-3">
@@ -1010,6 +1091,8 @@ export default function DaftarPesananSellerCenter({
             </div>
           </div>
         </div>
+          )}
+        </div>
       )}
 
       {/* Tab Status Horizontal ala Seller Center */}
@@ -1134,16 +1217,6 @@ export default function DaftarPesananSellerCenter({
                 <RotateCcw className={`w-3.5 h-3.5 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'returns' ? 'Sync Retur…' : 'Sync Retur & Gagal'}
               </button>
-              {onOpenScanner && (
-                <button
-                  type="button"
-                  onClick={onOpenScanner}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
-                >
-                  <ScanBarcode className="w-3.5 h-3.5" />
-                  Scan Resi
-                </button>
-              )}
               <button
                 type="button"
                 onClick={handleExportExcel}
