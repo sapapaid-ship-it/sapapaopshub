@@ -2,6 +2,8 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { detectCourier } from './courier-detector';
 import { getTodayDateWIB } from './format';
 import {
+  fetchShopeeAdsDailyPerformance,
+  fetchShopeeAdsTotalBalance,
   fetchShopeeEscrowDetail,
   fetchShopeeItemBaseInfo,
   fetchShopeeItemListPage,
@@ -1147,7 +1149,13 @@ export async function syncShopeeOrdersForStore(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
   lookbackDays = 7,
-  options?: { skipReconcile?: boolean; maxPages?: number }
+  options?: {
+    skipReconcile?: boolean;
+    maxPages?: number;
+    timeFromSec?: number;
+    timeToSec?: number;
+    skipEscrowFetch?: boolean;
+  }
 ): Promise<ShopeeSyncSummary> {
   const ready = await ensureFreshShopeeStore(supabase, store);
   if (!ready.ok) {
@@ -1164,9 +1172,11 @@ export async function syncShopeeOrdersForStore(
   }
 
   const safeDays = Math.min(14, Math.max(1, Math.floor(lookbackDays || 7)));
-  const timeTo = Math.floor(Date.now() / 1000);
-  const timeFrom = timeTo - safeDays * 24 * 3600;
-  const maxPages = Math.min(10, Math.max(1, options?.maxPages ?? 6));
+  const timeTo = options?.timeToSec ? Math.floor(options.timeToSec) : Math.floor(Date.now() / 1000);
+  const timeFrom = options?.timeFromSec
+    ? Math.floor(options.timeFromSec)
+    : timeTo - safeDays * 24 * 3600;
+  const maxPages = Math.min(25, Math.max(1, options?.maxPages ?? 6));
 
   const allOrderSns: string[] = [];
   let cursor: string | undefined;
@@ -1231,7 +1241,9 @@ export async function syncShopeeOrdersForStore(
     }
 
     const trackingMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawOrders);
-    upsertSummary = await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawOrders, trackingMap);
+    upsertSummary = await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawOrders, trackingMap, {
+      skipEscrowFetch: Boolean(options?.skipEscrowFetch),
+    });
   }
 
   if (upsertSummary.ok && !options?.skipReconcile) {
@@ -2166,5 +2178,193 @@ export async function syncShopeeReturnsAndFailedPackages(
     returns_updated: returnsUpdated,
     rts_cancelled_inserted: rtsCancelledInserted,
     pending_physical_validation: pendingPhysical ?? 0,
+  };
+}
+
+// ============================================================================
+// SHOPEE ADS REAL-TIME API V2 SYNC -> `ad_spends` (`platform = 'shopee_ads'`)
+// ============================================================================
+
+export interface ShopeeAdsSyncSummary {
+  ok: boolean;
+  days_synced: number;
+  rows_upserted: number;
+  total_spend_rp: number;
+  total_broad_gmv_rp: number;
+  today_spend_rp: number;
+  today_gmv_rp: number;
+  avg_roas: number;
+  ads_balance_rp: number;
+  error?: string;
+}
+
+function isoToDmy(iso: string): string {
+  const [y, m, d] = iso.split('-');
+  return `${d}-${m}-${y}`;
+}
+
+/**
+ * Tarik Biaya Iklan Shopee REAL-TIME harian (`/api/v2/ads/get_all_cpc_ads_daily_performance`
+ * & saldo `/api/v2/ads/get_total_balance`) lalu simpan secara idempoten ke tabel `ad_spends`.
+ */
+export async function syncShopeeAdsPerformance(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  daysBack = 14
+): Promise<ShopeeAdsSyncSummary> {
+  const ready = await ensureFreshShopeeStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      days_synced: 0,
+      rows_upserted: 0,
+      total_spend_rp: 0,
+      total_broad_gmv_rp: 0,
+      today_spend_rp: 0,
+      today_gmv_rp: 0,
+      avg_roas: 0,
+      ads_balance_rp: 0,
+      error: ready.error,
+    };
+  }
+
+  const todayIso = getTodayDateWIB();
+  const safeDays = Math.min(60, Math.max(1, Math.floor(daysBack || 14)));
+  const endMs = Date.parse(`${todayIso}T00:00:00Z`);
+
+  // Pecah menjadi potongan maks 28 hari agar 100% aman dari batas rentang Shopee Ads API
+  const ranges: Array<{ startDmy: string; endDmy: string }> = [];
+  let cursorEndMs = endMs;
+  let remaining = safeDays;
+  while (remaining > 0) {
+    const span = Math.min(28, remaining);
+    const startIso = new Date(cursorEndMs - (span - 1) * 86400 * 1000).toISOString().slice(0, 10);
+    const endIso = new Date(cursorEndMs).toISOString().slice(0, 10);
+    ranges.push({ startDmy: isoToDmy(startIso), endDmy: isoToDmy(endIso) });
+    cursorEndMs -= span * 86400 * 1000;
+    remaining -= span;
+  }
+
+  const [balRes, ...perfResults] = await Promise.all([
+    fetchShopeeAdsTotalBalance({ store: ready.store }),
+    ...ranges.map((rng) =>
+      fetchShopeeAdsDailyPerformance({
+        store: ready.store,
+        startDateDmy: rng.startDmy,
+        endDateDmy: rng.endDmy,
+      })
+    ),
+  ]);
+
+  const byDate = new Map<
+    string,
+    {
+      iso_date: string;
+      expense: number;
+      broad_gmv: number;
+      direct_gmv: number;
+      broad_roas: number;
+      clicks: number;
+      broad_order: number;
+    }
+  >();
+  let firstErr = '';
+  for (const pr of perfResults) {
+    if (!pr.ok) {
+      if (!firstErr) firstErr = pr.error || 'Error Shopee Ads API';
+      continue;
+    }
+    for (const r of pr.rows) {
+      byDate.set(r.iso_date, r);
+    }
+  }
+
+  if (byDate.size === 0 && firstErr) {
+    return {
+      ok: false,
+      days_synced: 0,
+      rows_upserted: 0,
+      total_spend_rp: 0,
+      total_broad_gmv_rp: 0,
+      today_spend_rp: 0,
+      today_gmv_rp: 0,
+      avg_roas: 0,
+      ads_balance_rp: balRes.ok ? balRes.total_balance : 0,
+      error: firstErr,
+    };
+  }
+
+  const rows = Array.from(byDate.values()).sort((a, b) => a.iso_date.localeCompare(b.iso_date));
+  const batchKeys = rows.map((r) => `shopee_ads_daily_${r.iso_date}`);
+
+  const { data: existingRows } =
+    batchKeys.length > 0
+      ? await supabase
+          .from('ad_spends')
+          .select('id, settlement_batch_key, spend_amount, notes')
+          .in('settlement_batch_key', batchKeys)
+      : { data: [] };
+
+  const existingByKey = new Map(
+    (existingRows ?? []).map((x) => [
+      String(x.settlement_batch_key),
+      { id: String(x.id), spend_amount: Number(x.spend_amount || 0), notes: String(x.notes || '') },
+    ])
+  );
+
+  let rowsUpserted = 0;
+  let totalSpend = 0;
+  let totalGmv = 0;
+  let todaySpend = 0;
+  let todayGmv = 0;
+
+  for (const r of rows) {
+    totalSpend += r.expense;
+    totalGmv += r.broad_gmv;
+    if (r.iso_date === todayIso) {
+      todaySpend = r.expense;
+      todayGmv = r.broad_gmv;
+    }
+    if (r.expense <= 0) continue;
+
+    const batchKey = `shopee_ads_daily_${r.iso_date}`;
+    const noteText = `Auto-sync Shopee Ads API v2 · GMV Rp ${r.broad_gmv.toLocaleString('id-ID')} · ROAS ${r.broad_roas.toFixed(2)}x · ${r.broad_order} order · ${r.clicks.toLocaleString('id-ID')} klik`;
+    const ex = existingByKey.get(batchKey);
+    if (ex) {
+      if (ex.spend_amount !== r.expense || ex.notes !== noteText) {
+        await supabase
+          .from('ad_spends')
+          .update({
+            spend_amount: r.expense,
+            campaign_name: `Shopee Ads Real-Time (${r.iso_date})`,
+            notes: noteText,
+          })
+          .eq('id', ex.id);
+        rowsUpserted += 1;
+      }
+    } else {
+      const { error: insErr } = await supabase.from('ad_spends').insert({
+        ad_date: r.iso_date,
+        platform: 'shopee_ads',
+        store_name: ready.store.store_name,
+        campaign_name: `Shopee Ads Real-Time (${r.iso_date})`,
+        spend_amount: r.expense,
+        settlement_batch_key: batchKey,
+        notes: noteText,
+      });
+      if (!insErr) rowsUpserted += 1;
+    }
+  }
+
+  return {
+    ok: true,
+    days_synced: rows.length,
+    rows_upserted: rowsUpserted,
+    total_spend_rp: totalSpend,
+    total_broad_gmv_rp: totalGmv,
+    today_spend_rp: todaySpend,
+    today_gmv_rp: todayGmv,
+    avg_roas: totalSpend > 0 ? Number((totalGmv / totalSpend).toFixed(2)) : 0,
+    ads_balance_rp: balRes.ok ? balRes.total_balance : 0,
   };
 }

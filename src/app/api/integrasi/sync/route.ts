@@ -14,6 +14,7 @@ import {
   syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
 import {
+  syncShopeeAdsPerformance,
   syncShopeeFinanceSettlements,
   syncShopeeOrdersForStore,
   syncShopeeProductsToOpsHub,
@@ -183,21 +184,28 @@ export async function POST(req: NextRequest) {
 
       if (hasLiveCreds && store.channel === 'shopee') {
         const syncRes = await syncShopeeOrdersForStore(supabase, store, 7);
-        const retRes =
+        const [retRes, adsRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
-            ? await syncShopeeReturnsAndFailedPackages(supabase, store, 14)
-            : null;
+            ? await Promise.all([
+                syncShopeeReturnsAndFailedPackages(supabase, store, 14),
+                syncShopeeAdsPerformance(supabase, store, 14).catch(() => null),
+              ])
+            : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
         const escSuffix =
           syncRes.escrow_enriched && syncRes.escrow_enriched > 0
-            ? ` · Escrow Aktual: ${syncRes.escrow_enriched} order (harga & potongan presisi)`
+            ? ` · Escrow Aktual: ${syncRes.escrow_enriched} order`
+            : '';
+        const adsSuffix =
+          adsRes && adsRes.ok
+            ? ` · Shopee Ads Hari Ini: Rp ${adsRes.today_spend_rp.toLocaleString('id-ID')} (ROAS ${adsRes.avg_roas}x, Saldo Rp ${adsRes.ads_balance_rp.toLocaleString('id-ID')})`
             : '';
         const retSuffix =
           retRes && retRes.ok
             ? ` · Retur/Gagal: ${retRes.returns_inserted + retRes.rts_cancelled_inserted} baru (${retRes.pending_physical_validation} menunggu scan fisik).`
             : '';
         const note = syncRes.ok
-          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${escSuffix}${retSuffix}`
+          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${escSuffix}${adsSuffix}${retSuffix}`
           : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
 
         await supabase
@@ -498,10 +506,17 @@ export async function POST(req: NextRequest) {
       }
 
       if (hasLiveCreds && store.channel === 'shopee') {
-        const finRes = await syncShopeeFinanceSettlements(supabase, store, 120);
+        const [finRes, adsRes] = await Promise.all([
+          syncShopeeFinanceSettlements(supabase, store, 150),
+          syncShopeeAdsPerformance(supabase, store, 30).catch(() => null),
+        ]);
         const status = finRes.ok ? 'success' : 'failed';
+        const adsSuffix =
+          adsRes && adsRes.ok
+            ? ` · Shopee Ads Real-Time (${adsRes.days_synced} hari): Total Rp ${adsRes.total_spend_rp.toLocaleString('id-ID')} (Hari ini Rp ${adsRes.today_spend_rp.toLocaleString('id-ID')}, ROAS ${adsRes.avg_roas}x, Saldo Rp ${adsRes.ads_balance_rp.toLocaleString('id-ID')})`
+            : '';
         const note = finRes.ok
-          ? `Sync Escrow Biaya Aktual Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, termasuk Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).`
+          ? `Sync Escrow & Ads Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).${adsSuffix}`
           : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
 
         await supabase

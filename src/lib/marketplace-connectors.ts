@@ -1281,6 +1281,142 @@ export async function downloadShopeeShippingDocument(params: {
   return { ok: true, pdfBytes: bytes };
 }
 
+/**
+ * GET /api/v2/ads/get_total_balance — saldo iklan Shopee real-time (Rp).
+ */
+export async function fetchShopeeAdsTotalBalance(params: {
+  store: MarketplaceStoreRecord;
+}): Promise<{ ok: boolean; total_balance: number; data_timestamp?: number; error?: string }> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, total_balance: 0, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/ads/get_total_balance';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: { total_balance?: number; data_timestamp?: number };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      total_balance: 0,
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    total_balance: Math.round(Number(payload.response?.total_balance || 0)),
+    data_timestamp: Number(payload.response?.data_timestamp || 0),
+  };
+}
+
+export interface ShopeeAdsDailyRow {
+  date: string; // DD-MM-YYYY dari Shopee
+  iso_date: string; // YYYY-MM-DD
+  impression: number;
+  clicks: number;
+  ctr: number;
+  direct_order: number;
+  broad_order: number;
+  direct_gmv: number;
+  broad_gmv: number;
+  expense: number;
+  direct_roas: number;
+  broad_roas: number;
+}
+
+/**
+ * GET /api/v2/ads/get_all_cpc_ads_daily_performance — performa & biaya iklan Shopee CPC harian real-time.
+ * Format tanggal Shopee: DD-MM-YYYY (rentang maks ~31 hari per panggilan).
+ */
+export async function fetchShopeeAdsDailyPerformance(params: {
+  store: MarketplaceStoreRecord;
+  startDateDmy: string;
+  endDateDmy: string;
+}): Promise<{ ok: boolean; rows: ShopeeAdsDailyRow[]; error?: string }> {
+  const { store, startDateDmy, endDateDmy } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, rows: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/ads/get_all_cpc_ads_daily_performance';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    start_date: startDateDmy,
+    end_date: endDateDmy,
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: Array<Record<string, unknown>>;
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      rows: [],
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  const rows: ShopeeAdsDailyRow[] = (Array.isArray(payload.response) ? payload.response : [])
+    .map((r) => {
+      const rawDate = String(r.date || '').trim();
+      const parts = rawDate.split('-');
+      const isoDate =
+        parts.length === 3 && parts[2].length === 4
+          ? `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`
+          : rawDate;
+      return {
+        date: rawDate,
+        iso_date: isoDate,
+        impression: Math.round(Number(r.impression || 0)),
+        clicks: Math.round(Number(r.clicks || 0)),
+        ctr: Number(r.ctr || 0),
+        direct_order: Math.round(Number(r.direct_order || 0)),
+        broad_order: Math.round(Number(r.broad_order || 0)),
+        direct_gmv: Math.round(Number(r.direct_gmv || 0)),
+        broad_gmv: Math.round(Number(r.broad_gmv || 0)),
+        expense: Math.round(Number(r.expense || 0)),
+        direct_roas: Number(r.direct_roas || 0),
+        broad_roas: Number(r.broad_roas || 0),
+      };
+    })
+    .filter((r) => /^\d{4}-\d{2}-\d{2}$/.test(r.iso_date));
+  return { ok: true, rows };
+}
+
 // ============================================================================
 // 3. TIKTOK SHOP OPEN API (v202309 Global/ROW Indonesia — HMAC-SHA256)
 // ============================================================================
