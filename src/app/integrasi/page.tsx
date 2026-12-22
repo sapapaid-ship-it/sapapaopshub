@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 import CatalogFuzzyAuditPanel from '@/components/sheets/CatalogFuzzyAuditPanel';
+import TikTokMarketingAdsCard from '@/components/integrasi/TikTokMarketingAdsCard';
 
 interface StoreItem {
   id: string;
@@ -679,6 +680,9 @@ export default function IntegrasiPage() {
       {/* TAB 1: STORES & OAUTH */}
       {tab === 'stores' && (
         <div className="space-y-5">
+          {/* TikTok Marketing API — Biaya Ads Real-Time (GMV Max & Ads Manager) */}
+          <TikTokMarketingAdsCard onSynced={loadAll} />
+
           {/* Detected stores shortcut */}
           {detectedStores.length > 0 && (
             <div className="bg-[#F4F2ED] border border-[#E6E3DC] rounded-2xl p-4">

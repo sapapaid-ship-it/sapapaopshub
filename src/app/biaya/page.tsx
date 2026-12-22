@@ -435,20 +435,32 @@ export default function BiayaPage() {
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl p-4">
             <div className="text-xs sm:text-sm text-indigo-950">
-              <strong>Auto-Sync Biaya Ads GMV Max + Tambahan Ads Harian:</strong> Potongan GMV Max
-              ditarik otomatis dari TikTok Finance API, digabung otomatis dengan{' '}
-              <strong>Tambahan Biaya Ads Harian (Top-Up / Ads Manager)</strong> dan langsung
-              diterapkan ke margin setiap pesanan.
+              <strong>Auto-Sync Biaya Ads GMV Max + Real-Time TikTok Marketing API:</strong> Potongan
+              GMV Max ditarik otomatis dari TikTok Finance API; untuk menarik{' '}
+              <strong>spend Ads hari ini secara real-time</strong>, hubungkan{' '}
+              <Link href="/integrasi" className="underline font-bold text-indigo-700">
+                TikTok Marketing API di menu Integrasi
+              </Link>{' '}
+              (selama belum OAuth, sistem memakai target harian Rp 1,5 jt–2,0 jt/hari di bawah).
             </div>
-            <button
-              type="button"
-              onClick={handleSyncLiveAdsAndFees}
-              disabled={syncingAds}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs shrink-0 disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingAds ? 'animate-spin' : ''}`} />
-              {syncingAds ? 'Menarik Ads Live...' : 'Sync Biaya & Ads Live'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Link
+                href="/integrasi"
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-300"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Hubungkan Ads Real-Time
+              </Link>
+              <button
+                type="button"
+                onClick={handleSyncLiveAdsAndFees}
+                disabled={syncingAds}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingAds ? 'animate-spin' : ''}`} />
+                {syncingAds ? 'Menarik Ads Live...' : 'Sync Biaya & Ads Live'}
+              </button>
+            </div>
           </div>
 
           {/* Pengaturan Biaya Ads Harian Otomatis (Kisaran Rp 1.500.000 - Rp 2.000.000/hari) */}

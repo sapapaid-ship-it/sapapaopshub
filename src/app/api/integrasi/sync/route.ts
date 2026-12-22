@@ -23,6 +23,7 @@ import {
   ensureFreshShopeeStore,
   syncShopeeOrdersForStore,
 } from '@/lib/shopee-order-sync';
+import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
 
 export const maxDuration = 60;
 
@@ -274,7 +275,7 @@ export async function POST(req: NextRequest) {
         const pullRes = await syncTikTokStockToOpsHub(supabase, store);
         const status = pullRes.ok ? 'success' : 'failed';
         const note = pullRes.ok
-          ? `Tarik stok & harga live TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok & ${pullRes.prices_updated} harga jual diperbarui, ${pullRes.mappings_linked} SKU ID ditautkan).`
+          ? `Tarik stok & harga live TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok & ${pullRes.prices_updated} harga jual diperbarui, ${pullRes.products_created} produk & ${pullRes.variants_created} varian baru otomatis diimpor, ${pullRes.mappings_linked} SKU ID ditautkan).`
           : `Tarik stok TikTok gagal: ${pullRes.error || 'Error API'}`;
 
         await supabase
@@ -335,9 +336,17 @@ export async function POST(req: NextRequest) {
 
       if (hasLiveCreds && store.channel === 'tiktok') {
         const finRes = await syncTikTokFinanceSettlements(supabase, store, 5);
+        const rtAdsRes = await syncTikTokMarketingAdsRealtime(supabase, {
+          daysBack: 7,
+          storeName: store.store_name,
+        }).catch(() => null);
+        const rtSuffix =
+          rtAdsRes && rtAdsRes.ok
+            ? ` · Ads Real-Time Hari Ini: Rp ${rtAdsRes.today_spend_rp.toLocaleString('id-ID')}`
+            : '';
         const status = finRes.ok ? 'success' : 'failed';
         const note = finRes.ok
-          ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.`
+          ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.${rtSuffix}`
           : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
 
         await supabase

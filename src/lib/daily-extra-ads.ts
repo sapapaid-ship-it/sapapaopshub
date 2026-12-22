@@ -135,19 +135,32 @@ export async function syncDailyExtraAdsSpend(
   }
 
   // Ambil total GMV Max Settlement per tanggal untuk mode `total_target` agar tidak melebihi target harian
+  // Sekaligus cek tanggal yang sudah memiliki data Real-Time TikTok Marketing API (prioritas tertinggi!)
   const gmvMaxByDate = new Map<string, number>();
-  const { data: gmvRows } = await supabase
-    .from('ad_spends')
-    .select('ad_date, spend_amount')
-    .eq('platform', 'tiktok_ads')
-    .ilike('settlement_batch_key', 'tiktok_gmv_max_%')
-    .gte('ad_date', startWindow);
+  const realtimeApiDates = new Set<string>();
+  const [{ data: gmvRows }, { data: rtRows }] = await Promise.all([
+    supabase
+      .from('ad_spends')
+      .select('ad_date, spend_amount')
+      .eq('platform', 'tiktok_ads')
+      .ilike('settlement_batch_key', 'tiktok_gmv_max_%')
+      .gte('ad_date', startWindow),
+    supabase
+      .from('ad_spends')
+      .select('ad_date')
+      .eq('platform', 'tiktok_ads')
+      .ilike('settlement_batch_key', 'tiktok_marketing_api_%')
+      .gte('ad_date', startWindow),
+  ]);
   for (const g of (gmvRows ?? []) as Array<{ ad_date?: string; spend_amount?: number }>) {
     if (!g.ad_date) continue;
     gmvMaxByDate.set(g.ad_date, (gmvMaxByDate.get(g.ad_date) || 0) + Number(g.spend_amount || 0));
   }
+  for (const r of (rtRows ?? []) as Array<{ ad_date?: string }>) {
+    if (r.ad_date) realtimeApiDates.add(String(r.ad_date));
+  }
 
-  // Bersihkan baris auto-sync lama di jendela 10 hari yang tanggalnya tidak lagi masuk activeDates
+  // Bersihkan baris auto-sync lama di jendela 10 hari yang tanggalnya tidak lagi masuk activeDates atau sudah punya data real-time
   let removed = 0;
   if (!options?.targetDates || options.targetDates.length === 0) {
     const { data: existingWindowExtras } = await supabase
@@ -156,14 +169,17 @@ export async function syncDailyExtraAdsSpend(
       .ilike('settlement_batch_key', 'daily_extra_ads_tiktok_%')
       .gte('ad_date', startWindow);
     for (const row of (existingWindowExtras ?? []) as Array<{ id: string; ad_date: string }>) {
-      if (!activeDates.has(String(row.ad_date))) {
+      const d = String(row.ad_date);
+      if (!activeDates.has(d) || realtimeApiDates.has(d)) {
         await supabase.from('ad_spends').delete().eq('id', row.id);
         removed += 1;
       }
     }
   }
 
-  const sortedDates = Array.from(activeDates).sort();
+  const sortedDates = Array.from(activeDates)
+    .filter((dt) => !realtimeApiDates.has(dt))
+    .sort();
   let upserted = 0;
   const storeName = options?.storeName || 'TikTok SAPAPA';
 
