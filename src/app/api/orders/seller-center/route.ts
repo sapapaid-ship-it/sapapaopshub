@@ -226,7 +226,9 @@ export async function GET(req: NextRequest) {
   const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 30)));
   const todayWib = getTodayDateWIB();
 
-  const cacheKey = `seller-center:${channel}:${dateFrom}:${dateTo}`;
+  const respCacheKey = `seller-center:resp:${isOwner ? 1 : 0}:${stage}:${channel}:${courierFilter}:${paymentFilter}:${printStatusFilter}:${subStatusFilter}:${contentFilter}:${sortMode}:${dateFrom}:${dateTo}:${q}:${page}:${limit}`;
+  const responseBody = await getOrComputeCached(respCacheKey, 15_000, async () => {
+    const cacheKey = `seller-center:${channel}:${dateFrom}:${dateTo}`;
   const {
     orders,
     shipments,
@@ -1063,81 +1065,86 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  return NextResponse.json({
-    ok: true,
-    can_see_profit: isOwner,
-    orders: enriched,
-    counts,
-    summary: {
-      total_omzet: isOwner ? totalOmzet : 0,
-      total_admin_fee: isOwner ? totalAdminFee : 0,
-      total_affiliate_fee: isOwner ? totalAffiliateFee : 0,
-      avg_affiliate_pct:
-        isOwner && totalOmzet > 0
-          ? Number(((totalAffiliateFee / totalOmzet) * 100).toFixed(2))
-          : 0,
-      avg_fee_pct: isOwner ? avgFeePct : 0,
-      total_net_settlement: isOwner ? totalNetSettlement : 0,
-      total_hpp: isOwner ? totalHpp : 0,
-      total_ads: isOwner ? totalAds : 0,
-      acos_pct: isOwner ? acosPct : 0,
-      roas: isOwner ? roas : 0,
-      est_profit: isOwner ? estProfit : 0,
-      net_profit_after_ads: isOwner ? netProfitAfterAds : 0,
-      margin_after_ads_pct: isOwner ? marginAfterAdsPct : 0,
-      total_orders: stageFiltered.length,
-    },
-    in_transit_summary: {
-      perlu_dikirim: isOwner
-        ? perluSummary
-        : {
-            ...perluSummary,
-            omzet: 0,
-            cod_omzet: 0,
-            non_cod_omzet: 0,
-            est_net_cair: 0,
-            est_profit_after_ads: 0,
-          },
-      dikirim: {
-        ...(isOwner
-          ? dikirimSummary
+    return {
+      ok: true,
+      can_see_profit: isOwner,
+      orders: enriched,
+      counts,
+      summary: {
+        total_omzet: isOwner ? totalOmzet : 0,
+        total_admin_fee: isOwner ? totalAdminFee : 0,
+        total_affiliate_fee: isOwner ? totalAffiliateFee : 0,
+        avg_affiliate_pct:
+          isOwner && totalOmzet > 0
+            ? Number(((totalAffiliateFee / totalOmzet) * 100).toFixed(2))
+            : 0,
+        avg_fee_pct: isOwner ? avgFeePct : 0,
+        total_net_settlement: isOwner ? totalNetSettlement : 0,
+        total_hpp: isOwner ? totalHpp : 0,
+        total_ads: isOwner ? totalAds : 0,
+        acos_pct: isOwner ? acosPct : 0,
+        roas: isOwner ? roas : 0,
+        est_profit: isOwner ? estProfit : 0,
+        net_profit_after_ads: isOwner ? netProfitAfterAds : 0,
+        margin_after_ads_pct: isOwner ? marginAfterAdsPct : 0,
+        total_orders: stageFiltered.length,
+      },
+      in_transit_summary: {
+        perlu_dikirim: isOwner
+          ? perluSummary
           : {
-              ...dikirimSummary,
+              ...perluSummary,
               omzet: 0,
               cod_omzet: 0,
               non_cod_omzet: 0,
               est_net_cair: 0,
               est_profit_after_ads: 0,
-            }),
-        by_courier: isOwner
-          ? Array.from(dikirimByCourier.values()).sort((a, b) => b.omzet - a.omzet)
-          : Array.from(dikirimByCourier.values())
-              .map((c) => ({ ...c, omzet: 0 }))
-              .sort((a, b) => b.count - a.count),
+            },
+        dikirim: {
+          ...(isOwner
+            ? dikirimSummary
+            : {
+                ...dikirimSummary,
+                omzet: 0,
+                cod_omzet: 0,
+                non_cod_omzet: 0,
+                est_net_cair: 0,
+                est_profit_after_ads: 0,
+              }),
+          by_courier: isOwner
+            ? Array.from(dikirimByCourier.values()).sort((a, b) => b.omzet - a.omzet)
+            : Array.from(dikirimByCourier.values())
+                .map((c) => ({ ...c, omzet: 0 }))
+                .sort((a, b) => b.count - a.count),
+        },
+        total_berlangsung_omzet: isOwner ? perluSummary.omzet + dikirimSummary.omzet : 0,
+        total_berlangsung_cair: isOwner
+          ? perluSummary.est_net_cair + dikirimSummary.est_net_cair
+          : 0,
       },
-      total_berlangsung_omzet: isOwner ? perluSummary.omzet + dikirimSummary.omzet : 0,
-      total_berlangsung_cair: isOwner
-        ? perluSummary.est_net_cair + dikirimSummary.est_net_cair
-        : 0,
-    },
-    return_validation_summary: {
-      total_returns: filteredReturns.length,
-      need_physical_scan: needPhysicalScan,
-      scanned_need_restock: scannedNeedRestock,
-      validated_restock: validatedRestock,
-      rts_cancelled_count: rtsCancelledCount,
-      total_refund_at_risk: isOwner ? totalRefundAtRisk : 0,
-    },
-    pending_physical_returns: pendingPhysicalReturns,
-    print_counts: printCounts,
-    sub_status_counts: subStatusCounts,
-    content_counts: contentCounts,
-    couriers: Array.from(couriersSet).sort(),
-    stores: Array.from(storesSet).sort(),
-    total: stageFiltered.length,
-    page,
-    limit,
-  }, { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } });
+      return_validation_summary: {
+        total_returns: filteredReturns.length,
+        need_physical_scan: needPhysicalScan,
+        scanned_need_restock: scannedNeedRestock,
+        validated_restock: validatedRestock,
+        rts_cancelled_count: rtsCancelledCount,
+        total_refund_at_risk: isOwner ? totalRefundAtRisk : 0,
+      },
+      pending_physical_returns: pendingPhysicalReturns,
+      print_counts: printCounts,
+      sub_status_counts: subStatusCounts,
+      content_counts: contentCounts,
+      couriers: Array.from(couriersSet).sort(),
+      stores: Array.from(storesSet).sort(),
+      total: stageFiltered.length,
+      page,
+      limit,
+    };
+  });
+
+  return NextResponse.json(responseBody, {
+    headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
+  });
 }
 
 export async function PATCH(req: NextRequest) {

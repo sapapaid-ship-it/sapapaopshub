@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
@@ -50,35 +51,54 @@ export async function GET() {
     });
   }
 
-  const [varRes, retRes, hostRes, cfRes, resOrdersRes] = await Promise.all([
-    fetchAllRows<Record<string, unknown>>((from, to) =>
-      supabase
-        .from('product_variants')
-        .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
-        .order('sku', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, to)
+  const payload = await getOrComputeCached(
+    `operations:${isOwner ? 1 : 0}:${canSeeOpsAll ? 1 : 0}:${role === 'admin_cs' ? 1 : 0}`,
+    30_000,
+    async () => {
+      const [varRes, retRes, hostRes, cfRes, resOrdersRes] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, sku, color, size, hpp, harga_fix, harga_reseller, stock_qty, products(name)')
+          .order('sku', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000, initialParallel: true }
     ),
-    supabase
-      .from('returns')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(40),
-    supabase
-      .from('hosts_affiliates')
-      .select('*')
-      .order('session_date', { ascending: false })
-      .limit(40),
-    supabase
-      .from('cashflow')
-      .select('*')
-      .order('flow_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(50),
-    supabase
-      .from('orders')
-      .select(
-        `
+    role === 'admin_cs'
+      ? Promise.resolve({ data: [] as Record<string, unknown>[], error: null })
+      : supabase
+          .from('returns')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(40),
+    canSeeOpsAll
+      ? supabase
+          .from('hosts_affiliates')
+          .select('*')
+          .order('session_date', { ascending: false })
+          .limit(100)
+      : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+    canSeeOpsAll
+      ? fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('cashflow')
+              .select('id, flow_date, flow_type, category, channel, amount, description, reference_id, created_at')
+              .order('flow_date', { ascending: false })
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        )
+      : Promise.resolve({ data: [] as Record<string, unknown>[], error: null }),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('orders')
+          .select(
+            `
         id,
         order_no,
         order_date,
@@ -99,12 +119,15 @@ export async function GET() {
           product_variants ( color, size )
         )
       `
-      )
-      .eq('channel', 'reseller')
-      .neq('status', 'cancelled')
-      .order('order_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(1000),
+          )
+          .eq('channel', 'reseller')
+          .neq('status', 'cancelled')
+          .order('order_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000, initialParallel: true }
+    ),
   ]);
 
   const rawResOrders = (resOrdersRes.data ?? []) as Array<Record<string, unknown>>;
@@ -114,16 +137,22 @@ export async function GET() {
 
   const paidByOrderNo = new Map<string, number>();
   if (resOrderNos.length > 0) {
-    // Chunk query cashflow agar aman meskipun order_no > 200 baris
-    const chunkSize = 150;
-    for (let i = 0; i < resOrderNos.length; i += chunkSize) {
-      const slice = resOrderNos.slice(i, i + chunkSize);
-      const { data: resCf } = await supabase
-        .from('cashflow')
-        .select('reference_id, amount')
-        .eq('channel', 'reseller')
-        .eq('flow_type', 'in')
-        .in('reference_id', slice);
+    // Paralelkan query cashflow per chunk 150 agar jauh lebih cepat
+    const chunks: string[][] = [];
+    for (let i = 0; i < resOrderNos.length; i += 150) {
+      chunks.push(resOrderNos.slice(i, i + 150));
+    }
+    const resCfList = await Promise.all(
+      chunks.map((slice) =>
+        supabase
+          .from('cashflow')
+          .select('reference_id, amount')
+          .eq('channel', 'reseller')
+          .eq('flow_type', 'in')
+          .in('reference_id', slice)
+      )
+    );
+    for (const { data: resCf } of resCfList) {
       for (const c of (resCf ?? []) as Array<{ reference_id?: string; amount?: number }>) {
         const ref = String(c.reference_id || '');
         if (!ref) continue;
@@ -210,16 +239,22 @@ export async function GET() {
     };
   });
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    role,
-    can_manage_all: canSeeOpsAll,
-    variants,
-    returns: role === 'admin_cs' ? [] : retRes.data ?? [],
-    hosts: canSeeOpsAll ? hostRes.data ?? [] : [],
-    cashflow: canSeeOpsAll ? cfRes.data ?? [] : [],
-    reseller_orders: resellerOrders,
+      return {
+        ok: true,
+        is_demo: false,
+        role,
+        can_manage_all: canSeeOpsAll,
+        variants,
+        returns: role === 'admin_cs' ? [] : retRes.data ?? [],
+        hosts: canSeeOpsAll ? hostRes.data ?? [] : [],
+        cashflow: canSeeOpsAll ? cfRes.data ?? [] : [],
+        reseller_orders: resellerOrders,
+      };
+    }
+  );
+
+  return NextResponse.json(payload, {
+    headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
   });
 }
 
@@ -242,6 +277,7 @@ export async function POST(req: NextRequest) {
   }
 
   const type = body.type as string;
+  const canManageOpsAll = role === 'owner' || role === 'admin_keuangan';
   if (
     role === 'admin_cs' &&
     type !== 'reseller_order' &&
@@ -252,6 +288,13 @@ export async function POST(req: NextRequest) {
       { status: 403 }
     );
   }
+  if ((type === 'create_cashflow' || type === 'create_host') && !canManageOpsAll) {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Hanya Owner & Admin Keuangan yang dapat mencatat Kas/Host.' },
+      { status: 403 }
+    );
+  }
+  invalidateServerCache('operations:');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -752,17 +795,29 @@ export async function POST(req: NextRequest) {
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('payroll:');
     return NextResponse.json({ ok: true, message: 'Sesi host/affiliate berhasil dicatat.' });
   }
 
-  // 4. Catat Kas Masuk / Keluar
+  // 4. Catat Kas Masuk / Keluar (Validasi ketat nominal > 0)
   if (type === 'create_cashflow') {
+    const cfAmount = Math.round(Number(body.amount || 0));
+    if (!Number.isFinite(cfAmount) || cfAmount <= 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Nominal transaksi kas harus lebih besar dari Rp 0.' },
+        { status: 400 }
+      );
+    }
+    const flowType = body.flow_type === 'out' ? 'out' : 'in';
     const { error } = await supabase.from('cashflow').insert({
       flow_date: String(body.flow_date || getTodayDateWIB()),
-      flow_type: String(body.flow_type || 'in'),
+      flow_type: flowType,
       category: String(body.category || 'Operasional'),
       channel: String(body.channel || 'general'),
-      amount: Number(body.amount || 0),
+      amount: cfAmount,
       description: String(body.description || ''),
     });
 
@@ -773,9 +828,12 @@ export async function POST(req: NextRequest) {
       module: 'keuangan',
       action: 'create_cashflow',
       target_id: String(body.category || 'Operasional'),
-      summary: `Catat kas ${body.flow_type === 'out' ? 'KELUAR' : 'MASUK'} Rp ${Number(body.amount || 0).toLocaleString('id-ID')} (${body.category || 'Operasional'})`,
-      metadata: { flow_type: body.flow_type, amount: Number(body.amount || 0) },
+      summary: `Catat kas ${flowType === 'out' ? 'KELUAR' : 'MASUK'} Rp ${cfAmount.toLocaleString('id-ID')} (${body.category || 'Operasional'})`,
+      metadata: { flow_type: flowType, amount: cfAmount },
     });
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('keuangan:');
     return NextResponse.json({ ok: true, message: 'Transaksi kas berhasil dicatat.' });
   }
 
@@ -785,6 +843,9 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang'], 'operasional');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('operations:');
+  invalidateServerCache('stock:');
+  invalidateServerCache('resi:');
 
   let body: { return_id?: string; status?: ReturnStatus; validated_by?: string };
   try {

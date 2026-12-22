@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission, requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { detectCourier } from '@/lib/courier-detector';
 import {
   canonicalizeTrackingForCourier,
@@ -135,243 +136,258 @@ export async function GET(req: NextRequest) {
   }
 
   const summaryOnly = req.nextUrl.searchParams.get('summary_only') === '1';
+  const isOwner = auth.user.role === 'owner';
   const todayWib = getTodayDateWIB();
   const sevenDaysAgoIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
-  const cacheHeaders = { 'Cache-Control': 'private, max-age=5, stale-while-revalidate=15' };
+  const cacheHeaders = { 'Cache-Control': 'private, no-store', Vary: 'Cookie' };
 
-  // FAST PATH untuk badge header (?summary_only=1): hemat query & payload ~10x lebih cepat!
+  // FAST PATH untuk badge header (?summary_only=1) — dengan 20s server TTL cache & parallel pagination!
   if (summaryOnly) {
-    const [{ data: shipLite }, { data: retLite }] = await Promise.all([
-      fetchAllRows<{
-        id: string;
-        tracking_no: string;
-        order_no: string | null;
-        delivery_status: string;
-        shipped_at: string | null;
-        scanned_by: string | null;
-        courier_last_status: string | null;
-        issue_tag: string | null;
-        created_at: string;
-      }>((from, to) =>
-        supabase
-          .from('shipments')
-          .select(
-            'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
-          )
-          .gte('created_at', sevenDaysAgoIso)
-          .order('id', { ascending: false })
-          .range(from, to)
-      ),
-      fetchAllRows<{
-        id: string;
-        return_no: string;
-        order_no: string;
-        reason: string | null;
-        refund_amount: number | null;
-        original_tracking_no: string | null;
-        return_tracking_no: string | null;
-        arrival_status: string;
-        arrived_at: string | null;
-        return_kind: string | null;
-        office_scanned: boolean | null;
-        office_scanned_at: string | null;
-        created_at: string;
-      }>((from, to) =>
-        supabase
-          .from('returns')
-          .select(
-            'id, return_no, order_no, reason, refund_amount, original_tracking_no, return_tracking_no, arrival_status, arrived_at, return_kind, office_scanned, office_scanned_at, created_at'
-          )
-          .order('id', { ascending: false })
-          .range(from, to)
-      ),
-    ]);
+    const summaryData = await getOrComputeCached(`resi:workflow:summary:${todayWib}`, 20_000, async () => {
+      const [{ data: shipLite }, { data: retLite }] = await Promise.all([
+        fetchAllRows<{
+          id: string;
+          tracking_no: string;
+          order_no: string | null;
+          delivery_status: string;
+          shipped_at: string | null;
+          scanned_by: string | null;
+          courier_last_status: string | null;
+          issue_tag: string | null;
+          created_at: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
+              )
+              .gte('created_at', sevenDaysAgoIso)
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          id: string;
+          return_no: string;
+          order_no: string;
+          reason: string | null;
+          refund_amount: number | null;
+          original_tracking_no: string | null;
+          return_tracking_no: string | null;
+          arrival_status: string;
+          arrived_at: string | null;
+          return_kind: string | null;
+          office_scanned: boolean | null;
+          office_scanned_at: string | null;
+          created_at: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('returns')
+              .select(
+                'id, return_no, order_no, reason, refund_amount, original_tracking_no, return_tracking_no, arrival_status, arrived_at, return_kind, office_scanned, office_scanned_at, created_at'
+              )
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        ),
+      ]);
 
-    // Hanya cek status order untuk shipment yang discan staf gudang (jauh lebih sedikit dari total shipment!)
-    const staffOrderNos = Array.from(
-      new Set(
-        shipLite
-          .filter((s) => isStaffScanned(s.scanned_by) && s.order_no)
-          .map((s) => String(s.order_no))
-      )
-    );
-    const cancelledOrdSet = new Set<string>();
-    const staffChunks: string[][] = [];
-    for (let i = 0; i < staffOrderNos.length; i += 200) {
-      staffChunks.push(staffOrderNos.slice(i, i + 200));
-    }
-    const staffOrdResults = await Promise.all(
-      staffChunks.map((chunk) =>
-        supabase
-          .from('orders')
-          .select('order_no, status')
-          .in('order_no', chunk)
-          .eq('status', 'cancelled')
-      )
-    );
-    for (const res of staffOrdResults) {
-      for (const o of (res.data ?? []) as Array<{ order_no: string }>) {
-        cancelledOrdSet.add(String(o.order_no));
+      const staffOrderNos = Array.from(
+        new Set(
+          shipLite
+            .filter((s) => isStaffScanned(s.scanned_by) && s.order_no)
+            .map((s) => String(s.order_no))
+        )
+      );
+      const cancelledOrdSet = new Set<string>();
+      const staffChunks: string[][] = [];
+      for (let i = 0; i < staffOrderNos.length; i += 200) {
+        staffChunks.push(staffOrderNos.slice(i, i + 200));
       }
-    }
-
-    const greenOrdSet = new Set<string>();
-    let redCount = 0;
-    let redBatal = 0;
-    let redRetur = 0;
-    let redOverdue7d = 0;
-    let greenCount = 0;
-    let greenToday = 0;
-    let refundAtRisk = 0;
-    const nowMs = Date.now();
-
-    for (const r of retLite) {
-      const green = isRowGreen(r);
-      if (green) {
-        greenCount += 1;
-        if (r.order_no) greenOrdSet.add(r.order_no);
-        if (toWibYmd(r.office_scanned_at || r.arrived_at) === todayWib) greenToday += 1;
-      } else {
-        redCount += 1;
-        if (classifyReturnCategory(r) === 'batal_gagal') redBatal += 1;
-        else redRetur += 1;
-        const createdMs = r.created_at ? new Date(r.created_at).getTime() : nowMs;
-        if (Math.floor((nowMs - createdMs) / 86400000) >= 7) redOverdue7d += 1;
-        refundAtRisk += Number(r.refund_amount || 0);
-      }
-    }
-
-    let outboundToday = 0;
-    let lateCancelConfirmed = 0;
-    let courierUnscanned = 0;
-    for (const s of shipLite) {
-      const isCancelledOrd = Boolean(s.order_no && cancelledOrdSet.has(s.order_no));
-      const shipYmd = toWibYmd(s.shipped_at || s.created_at);
-      if (
-        s.delivery_status !== 'pending_scan' &&
-        shipYmd === todayWib &&
-        s.delivery_status !== 'cancelled' &&
-        !isCancelledOrd
-      ) {
-        outboundToday += 1;
-      }
-      const staff = isStaffScanned(s.scanned_by);
-      const issueLower = String(s.issue_tag || '').toLowerCase();
-      const isLateCancel =
-        (staff && (s.delivery_status === 'cancelled' || isCancelledOrd)) ||
-        issueLower.includes('batal telat') ||
-        issueLower.includes('gagal scan kurir') ||
-        issueLower.includes('stop! batal');
-      if (isLateCancel) {
-        if (!(s.order_no && greenOrdSet.has(s.order_no))) lateCancelConfirmed += 1;
-        continue;
-      }
-      if (staff && s.delivery_status === 'shipped') {
-        const scanMs = s.shipped_at ? new Date(s.shipped_at).getTime() : 0;
-        const hrs = scanMs > 0 ? (nowMs - scanMs) / 3600000 : 0;
-        const lastSt = String(s.courier_last_status || '').toUpperCase();
-        if (
-          hrs >= 4 &&
-          (lastSt === '' ||
-            lastSt.includes('AWAITING_COLLECTION') ||
-            lastSt.includes('AWAITING_SHIPMENT') ||
-            lastSt.includes('BELUM DISCAN KURIR') ||
-            lastSt.includes('MENUNGGU PICKUP'))
-        ) {
-          courierUnscanned += 1;
+      const staffOrdResults = await Promise.all(
+        staffChunks.map((chunk) =>
+          supabase
+            .from('orders')
+            .select('order_no, status')
+            .in('order_no', chunk)
+            .eq('status', 'cancelled')
+        )
+      );
+      for (const res of staffOrdResults) {
+        for (const o of (res.data ?? []) as Array<{ order_no: string }>) {
+          cancelledOrdSet.add(String(o.order_no));
         }
       }
-    }
+
+      const greenOrdSet = new Set<string>();
+      let redCount = 0;
+      let redBatal = 0;
+      let redRetur = 0;
+      let redOverdue7d = 0;
+      let greenCount = 0;
+      let greenToday = 0;
+      let refundAtRisk = 0;
+      const nowMs = Date.now();
+
+      for (const r of retLite) {
+        const green = isRowGreen(r);
+        if (green) {
+          greenCount += 1;
+          if (r.order_no) greenOrdSet.add(r.order_no);
+          if (toWibYmd(r.office_scanned_at || r.arrived_at) === todayWib) greenToday += 1;
+        } else {
+          redCount += 1;
+          if (classifyReturnCategory(r) === 'batal_gagal') redBatal += 1;
+          else redRetur += 1;
+          const createdMs = r.created_at ? new Date(r.created_at).getTime() : nowMs;
+          if (Math.floor((nowMs - createdMs) / 86400000) >= 7) redOverdue7d += 1;
+          refundAtRisk += Number(r.refund_amount || 0);
+        }
+      }
+
+      let outboundToday = 0;
+      let lateCancelConfirmed = 0;
+      let courierUnscanned = 0;
+      for (const s of shipLite) {
+        const isCancelledOrd = Boolean(s.order_no && cancelledOrdSet.has(s.order_no));
+        const shipYmd = toWibYmd(s.shipped_at || s.created_at);
+        if (
+          s.delivery_status !== 'pending_scan' &&
+          shipYmd === todayWib &&
+          s.delivery_status !== 'cancelled' &&
+          !isCancelledOrd
+        ) {
+          outboundToday += 1;
+        }
+        const staff = isStaffScanned(s.scanned_by);
+        const issueLower = String(s.issue_tag || '').toLowerCase();
+        const isLateCancel =
+          (staff && (s.delivery_status === 'cancelled' || isCancelledOrd)) ||
+          issueLower.includes('batal telat') ||
+          issueLower.includes('gagal scan kurir') ||
+          issueLower.includes('stop! batal');
+        if (isLateCancel) {
+          if (!(s.order_no && greenOrdSet.has(s.order_no))) lateCancelConfirmed += 1;
+          continue;
+        }
+        if (staff && s.delivery_status === 'shipped') {
+          const scanMs = s.shipped_at ? new Date(s.shipped_at).getTime() : 0;
+          const hrs = scanMs > 0 ? (nowMs - scanMs) / 3600000 : 0;
+          const lastSt = String(s.courier_last_status || '').toUpperCase();
+          if (
+            hrs >= 4 &&
+            (lastSt === '' ||
+              lastSt.includes('AWAITING_COLLECTION') ||
+              lastSt.includes('AWAITING_SHIPMENT') ||
+              lastSt.includes('BELUM DISCAN KURIR') ||
+              lastSt.includes('MENUNGGU PICKUP'))
+          ) {
+            courierUnscanned += 1;
+          }
+        }
+      }
+
+      return {
+        outbound_today: outboundToday,
+        late_cancel_count: lateCancelConfirmed + courierUnscanned,
+        late_cancel_confirmed: lateCancelConfirmed,
+        courier_unscanned_count: courierUnscanned,
+        red_validation_count: redCount,
+        red_batal_count: redBatal,
+        red_retur_count: redRetur,
+        red_overdue_7d_count: redOverdue7d,
+        green_validation_count: greenCount,
+        green_today_count: greenToday,
+        total_refund_at_risk_red: Math.round(refundAtRisk),
+      };
+    });
 
     return NextResponse.json(
       {
         ok: true,
-        summary: {
-          outbound_today: outboundToday,
-          late_cancel_count: lateCancelConfirmed + courierUnscanned,
-          late_cancel_confirmed: lateCancelConfirmed,
-          courier_unscanned_count: courierUnscanned,
-          red_validation_count: redCount,
-          red_batal_count: redBatal,
-          red_retur_count: redRetur,
-          red_overdue_7d_count: redOverdue7d,
-          green_validation_count: greenCount,
-          green_today_count: greenToday,
-          total_refund_at_risk_red: Math.round(refundAtRisk),
-        },
+        summary: isOwner
+          ? summaryData
+          : { ...summaryData, total_refund_at_risk_red: 0 },
       },
       { headers: cacheHeaders }
     );
   }
 
-  // Muat shipments 7 hari terakhir + semua returns secara paralel (deterministik order by id)
-  const [{ data: recentShipments }, { data: allReturns }] = await Promise.all([
-    fetchAllRows<{
-      id: string;
-      tracking_no: string;
-      order_no: string | null;
-      channel: string;
-      courier: string | null;
-      delivery_status: string;
-      shipped_at: string | null;
-      scanned_by: string | null;
-      item_summary: string | null;
-      order_note: string | null;
-      courier_last_status: string | null;
-      courier_last_checked_at: string | null;
-      is_pinned: boolean | null;
-      issue_tag: string | null;
-      created_at: string;
-    }>((from, to) =>
-      supabase
-        .from('shipments')
-        .select(
-          'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
-        )
-        .gte('created_at', sevenDaysAgoIso)
-        .order('shipped_at', { ascending: false })
-        .order('id', { ascending: false })
-        .range(from, to)
-    ),
-    fetchAllRows<{
-      id: string;
-      return_no: string;
-      order_no: string;
-      channel: string;
-      variant_id: string | null;
-      sku: string;
-      qty: number;
-      reason: string | null;
-      status: string;
-      refund_amount: number | null;
-      original_tracking_no: string | null;
-      return_tracking_no: string | null;
-      courier: string | null;
-      arrival_status: string;
-      arrived_at: string | null;
-      received_by: string | null;
-      validated_by: string | null;
-      validated_at: string | null;
-      unboxing_note: string | null;
-      return_kind: string | null;
-      marketplace_status: string | null;
-      item_summary: string | null;
-      buyer_username: string | null;
-      office_scanned: boolean | null;
-      office_scanned_at: string | null;
-      source_format: string | null;
-      created_at: string;
-    }>((from, to) =>
-      supabase
-        .from('returns')
-        .select(
-          'id, return_no, order_no, channel, variant_id, sku, qty, reason, status, refund_amount, original_tracking_no, return_tracking_no, courier, arrival_status, arrived_at, received_by, validated_by, validated_at, unboxing_note, return_kind, marketplace_status, item_summary, buyer_username, office_scanned, office_scanned_at, source_format, created_at'
-        )
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false })
-        .range(from, to)
-    ),
-  ]);
+  const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 20_000, async () => {
+    // Muat shipments 7 hari terakhir + semua returns secara paralel penuh (initialParallel: true)
+    const [{ data: recentShipments }, { data: allReturns }] = await Promise.all([
+      fetchAllRows<{
+        id: string;
+        tracking_no: string;
+        order_no: string | null;
+        channel: string;
+        courier: string | null;
+        delivery_status: string;
+        shipped_at: string | null;
+        scanned_by: string | null;
+        item_summary: string | null;
+        order_note: string | null;
+        courier_last_status: string | null;
+        courier_last_checked_at: string | null;
+        is_pinned: boolean | null;
+        issue_tag: string | null;
+        created_at: string;
+      }>(
+        (from, to) =>
+          supabase
+            .from('shipments')
+            .select(
+              'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
+            )
+            .gte('created_at', sevenDaysAgoIso)
+            .order('shipped_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+      ),
+      fetchAllRows<{
+        id: string;
+        return_no: string;
+        order_no: string;
+        channel: string;
+        variant_id: string | null;
+        sku: string;
+        qty: number;
+        reason: string | null;
+        status: string;
+        refund_amount: number | null;
+        original_tracking_no: string | null;
+        return_tracking_no: string | null;
+        courier: string | null;
+        arrival_status: string;
+        arrived_at: string | null;
+        received_by: string | null;
+        validated_by: string | null;
+        validated_at: string | null;
+        unboxing_note: string | null;
+        return_kind: string | null;
+        marketplace_status: string | null;
+        item_summary: string | null;
+        buyer_username: string | null;
+        office_scanned: boolean | null;
+        office_scanned_at: string | null;
+        source_format: string | null;
+        created_at: string;
+      }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select(
+              'id, return_no, order_no, channel, variant_id, sku, qty, reason, status, refund_amount, original_tracking_no, return_tracking_no, courier, arrival_status, arrived_at, received_by, validated_by, validated_at, unboxing_note, return_kind, marketplace_status, item_summary, buyer_username, office_scanned, office_scanned_at, source_format, created_at'
+            )
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+    ]);
 
   // Tarik status & customer_name dari tabel orders secara PARALEL (gelombang 6 chunk -> 8x lebih cepat!)
   const shipOrderNos = Array.from(
@@ -616,25 +632,21 @@ export async function GET(req: NextRequest) {
     (x) => x.alert_type === 'courier_not_picked_up'
   ).length;
 
-  const summary = {
-    outbound_today: outboundTodayCount,
-    late_cancel_count: lateCancelCount + courierUnscannedCount,
-    late_cancel_confirmed: lateCancelCount,
-    courier_unscanned_count: courierUnscannedCount,
-    red_validation_count: redCount,
-    red_batal_count: redBatalCount,
-    red_retur_count: redReturCount,
-    red_overdue_7d_count: redOverdue7d,
-    green_validation_count: greenCount,
-    green_today_count: greenTodayCount,
-    total_refund_at_risk_red: Math.round(totalRefundAtRiskRed),
-  };
+    const summary = {
+      outbound_today: outboundTodayCount,
+      late_cancel_count: lateCancelCount + courierUnscannedCount,
+      late_cancel_confirmed: lateCancelCount,
+      courier_unscanned_count: courierUnscannedCount,
+      red_validation_count: redCount,
+      red_batal_count: redBatalCount,
+      red_retur_count: redReturCount,
+      red_overdue_7d_count: redOverdue7d,
+      green_validation_count: greenCount,
+      green_today_count: greenTodayCount,
+      total_refund_at_risk_red: Math.round(totalRefundAtRiskRed),
+    };
 
-  if (summaryOnly) {
-    return NextResponse.json({ ok: true, summary });
-  }
-
-  // Urutkan daftar validasi: MERAH (belum datang) di atas, lalu HIJAU (baru di-approve) di bawah!
+    // Urutkan daftar validasi: MERAH (belum datang) di atas, lalu HIJAU (baru di-approve) di bawah!
   const redRows = validationRows
     .filter((r) => r.color_state === 'red')
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
@@ -647,8 +659,7 @@ export async function GET(req: NextRequest) {
     })
     .slice(0, 250);
 
-  return NextResponse.json(
-    {
+    return {
       ok: true,
       is_demo: false,
       summary,
@@ -659,9 +670,21 @@ export async function GET(req: NextRequest) {
       },
       late_cancels: lateCancels.slice(0, 200),
       validation_queue: [...redRows, ...greenRows],
-    },
-    { headers: cacheHeaders }
-  );
+    };
+  });
+
+  if (!isOwner) {
+    return NextResponse.json(
+      {
+        ...fullPayload,
+        summary: { ...fullPayload.summary, total_refund_at_risk_red: 0 },
+        validation_queue: fullPayload.validation_queue.map((r) => ({ ...r, refund_amount: 0 })),
+      },
+      { headers: cacheHeaders }
+    );
+  }
+
+  return NextResponse.json(fullPayload, { headers: cacheHeaders });
 }
 
 // ============================================================================
@@ -676,6 +699,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('resi:workflow:');
+  invalidateServerCache('resi:paket-rekap:');
+  invalidateServerCache('seller-center:');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

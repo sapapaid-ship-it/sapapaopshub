@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
@@ -183,37 +185,115 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // 1. Ambil seluruh master product_variants (paginasi 1000) untuk mapping produk, stok, & fallback HPP
-  interface VariantLookup {
-    id: string;
-    product_id: string;
-    sku: string;
-    product_name: string;
-    category: string;
-    color: string;
-    size: string;
-    hpp: number;
-    packing_cost: number;
-    stock_qty: number;
-  }
-
-  const variantById = new Map<string, VariantLookup>();
-  const variantBySku = new Map<string, VariantLookup>();
-  const stockByProductName = new Map<string, number>();
-
-  for (let from = 0; ; from += 1000) {
-    const { data, error } = await supabase
-      .from('product_variants')
-      .select(
-        'id, product_id, sku, color, size, hpp, packing_cost, stock_qty, products!inner(name, category)'
-      )
-      .order('id', { ascending: true })
-      .range(from, from + 999);
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+  const cacheKey = `produk:penjualan:${startDate}:${endDate}:${channelFilter}:${storeFilter}:${groupBy}`;
+  const computed = await getOrComputeCached(cacheKey, 45_000, async () => {
+    // 1. Ambil seluruh product_variants, orders + embedded order_items, dan returns SECARA PARALEL PENUH (zero 260-chunk waterfall!)
+    interface VariantLookup {
+      id: string;
+      product_id: string;
+      sku: string;
+      product_name: string;
+      category: string;
+      color: string;
+      size: string;
+      hpp: number;
+      packing_cost: number;
+      stock_qty: number;
     }
-    if (!data || data.length === 0) break;
-    for (const raw of data as Array<Record<string, unknown>>) {
+
+    interface RawOrderItem {
+      order_id: string;
+      variant_id: string | null;
+      sku: string;
+      product_name: string;
+      qty: number;
+      unit_price: number;
+      unit_hpp: number;
+      subtotal: number;
+    }
+
+    interface OrderMeta {
+      id: string;
+      order_no: string;
+      channel: Channel;
+      store_name: string | null;
+      gross_amount: number;
+      admin_fee: number;
+      net_amount: number;
+      total_hpp: number;
+    }
+
+    const [variantsRes, ordersRes, returnsRes] = await Promise.all([
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('product_variants')
+            .select(
+              'id, product_id, sku, color, size, hpp, packing_cost, stock_qty, products!inner(name, category)'
+            )
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, initialParallel: true }
+      ),
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) => {
+          let q = supabase
+            .from('orders')
+            .select(
+              'id, order_no, channel, store_name, gross_amount, admin_fee, net_amount, total_hpp, order_items(variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal)'
+            )
+            .neq('status', 'cancelled')
+            .gte('order_date', startDate)
+            .lte('order_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to);
+
+          if (
+            channelFilter !== 'all' &&
+            ['shopee', 'tiktok', 'lazada', 'reseller'].includes(channelFilter)
+          ) {
+            q = q.eq('channel', channelFilter);
+          }
+          if (storeFilter !== '' && storeFilter !== 'all') {
+            q = q.eq('store_name', storeFilter);
+          }
+          return q;
+        },
+        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+      ),
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) => {
+          let q = supabase
+            .from('returns')
+            .select('order_no, sku, variant_id, qty')
+            .neq('status', 'rejected')
+            .gte('created_at', `${startDate}T00:00:00+07:00`)
+            .order('id', { ascending: true })
+            .range(from, to);
+          if (
+            channelFilter !== 'all' &&
+            ['shopee', 'tiktok', 'lazada', 'reseller'].includes(channelFilter)
+          ) {
+            q = q.eq('channel', channelFilter);
+          }
+          return q;
+        },
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+    ]);
+
+    if (variantsRes.error) {
+      return { ok: false as const, error: variantsRes.error.message };
+    }
+    if (ordersRes.error) {
+      return { ok: false as const, error: ordersRes.error.message };
+    }
+
+    const variantById = new Map<string, VariantLookup>();
+    const variantBySku = new Map<string, VariantLookup>();
+    const stockByProductName = new Map<string, number>();
+
+    for (const raw of variantsRes.data ?? []) {
       const prod = raw.products as { name?: string; category?: string } | null;
       const pname = String(prod?.name || '-').trim();
       const lookup: VariantLookup = {
@@ -235,116 +315,34 @@ export async function GET(req: NextRequest) {
         (stockByProductName.get(pname.toLowerCase()) || 0) + lookup.stock_qty
       );
     }
-    if (data.length < 1000) break;
-  }
 
-  // 2. Ambil daftar toko unik & seluruh orders dalam rentang tanggal (paginasi 1000)
-  interface OrderMeta {
-    id: string;
-    order_no: string;
-    channel: Channel;
-    store_name: string | null;
-    gross_amount: number;
-    admin_fee: number;
-    net_amount: number;
-    total_hpp: number;
-  }
+    const ordersList: OrderMeta[] = [];
+    const storeSet = new Set<string>(DEFAULT_STORES);
+    const itemsByOrderId = new Map<string, RawOrderItem[]>();
+    const orderNoSet = new Set<string>();
 
-  const ordersList: OrderMeta[] = [];
-  const storeSet = new Set<string>(DEFAULT_STORES);
-
-  for (let from = 0; ; from += 1000) {
-    let q = supabase
-      .from('orders')
-      .select('id, order_no, channel, store_name, gross_amount, admin_fee, net_amount, total_hpp')
-      .neq('status', 'cancelled')
-      .gte('order_date', startDate)
-      .lte('order_date', endDate)
-      .order('id', { ascending: true })
-      .range(from, from + 999);
-
-    if (channelFilter !== 'all' && ['shopee', 'tiktok', 'lazada', 'reseller'].includes(channelFilter)) {
-      q = q.eq('channel', channelFilter);
-    }
-    if (storeFilter !== '' && storeFilter !== 'all') {
-      q = q.eq('store_name', storeFilter);
-    }
-
-    const { data, error } = await q;
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-    }
-    if (!data || data.length === 0) break;
-    for (const o of data as Array<Record<string, unknown>>) {
+    for (const o of ordersRes.data ?? []) {
+      const oid = String(o.id);
+      const ono = String(o.order_no || '');
       const sn = o.store_name ? String(o.store_name).trim() : null;
       if (sn) storeSet.add(sn);
+      if (ono) orderNoSet.add(ono);
       ordersList.push({
-        id: String(o.id),
-        order_no: String(o.order_no || ''),
-        channel: (String(o.channel || 'shopee') as Channel),
+        id: oid,
+        order_no: ono,
+        channel: String(o.channel || 'shopee') as Channel,
         store_name: sn,
         gross_amount: Number(o.gross_amount || 0),
         admin_fee: Number(o.admin_fee || 0),
         net_amount: Number(o.net_amount || 0),
         total_hpp: Number(o.total_hpp || 0),
       });
-    }
-    if (data.length < 1000) break;
-  }
 
-  const orderById = new Map<string, OrderMeta>();
-  const orderIds: string[] = [];
-  const orderNos: string[] = [];
-  for (const o of ordersList) {
-    orderById.set(o.id, o);
-    orderIds.push(o.id);
-    if (o.order_no) orderNos.push(o.order_no);
-  }
-
-  // 3. Ambil order_items untuk seluruh order_id dalam periode (chunk 200)
-  interface RawOrderItem {
-    order_id: string;
-    variant_id: string | null;
-    sku: string;
-    product_name: string;
-    qty: number;
-    unit_price: number;
-    unit_hpp: number;
-    subtotal: number;
-  }
-
-  // 3 & 4. Ambil order_items & returns secara paralel (gelombang 5 chunk sekaligus)
-  const itemsByOrderId = new Map<string, RawOrderItem[]>();
-  const returnQtyBySku = new Map<string, number>();
-  const returnQtyByProduct = new Map<string, number>();
-
-  // Chunk kecil (50 order_id per batch) agar order multi-item tidak pernah menabrak batas 1.000 baris PostgREST
-  const orderIdChunks: string[][] = [];
-  for (let i = 0; i < orderIds.length; i += 50) {
-    orderIdChunks.push(orderIds.slice(i, i + 50));
-  }
-  const orderNoChunks: string[][] = [];
-  for (let i = 0; i < orderNos.length; i += 200) {
-    orderNoChunks.push(orderNos.slice(i, i + 200));
-  }
-
-  for (let i = 0; i < orderIdChunks.length; i += 5) {
-    const wave = orderIdChunks.slice(i, i + 5);
-    const results = await Promise.all(
-      wave.map((chunk) =>
-        supabase
-          .from('order_items')
-          .select('order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
-          .in('order_id', chunk)
-      )
-    );
-    for (const res of results) {
-      if (res.error) {
-        return NextResponse.json({ ok: false, error: res.error.message }, { status: 500 });
-      }
-      for (const raw of (res.data ?? []) as Array<Record<string, unknown>>) {
-        const oid = String(raw.order_id);
-        const item: RawOrderItem = {
+      const rawItems = Array.isArray(o.order_items)
+        ? (o.order_items as Array<Record<string, unknown>>)
+        : [];
+      if (rawItems.length > 0) {
+        const mappedItems: RawOrderItem[] = rawItems.map((raw) => ({
           order_id: oid,
           variant_id: raw.variant_id ? String(raw.variant_id) : null,
           sku: String(raw.sku || 'UNKNOWN').trim().toUpperCase(),
@@ -353,44 +351,32 @@ export async function GET(req: NextRequest) {
           unit_price: Number(raw.unit_price || 0),
           unit_hpp: Number(raw.unit_hpp || 0),
           subtotal: Number(raw.subtotal || 0),
-        };
-        const arr = itemsByOrderId.get(oid) ?? [];
-        arr.push(item);
-        itemsByOrderId.set(oid, arr);
+        }));
+        itemsByOrderId.set(oid, mappedItems);
       }
     }
-  }
 
-  for (let i = 0; i < orderNoChunks.length; i += 5) {
-    const wave = orderNoChunks.slice(i, i + 5);
-    const results = await Promise.all(
-      wave.map((chunk) =>
-        supabase
-          .from('returns')
-          .select('sku, variant_id, qty')
-          .in('order_no', chunk)
-      )
-    );
-    for (const res of results) {
-      for (const r of (res.data ?? []) as Array<Record<string, unknown>>) {
-        const rSku = String(r.sku || '').trim().toUpperCase();
-        const rQty = Math.max(1, Number(r.qty || 1));
-        const matchedVar =
-          (r.variant_id ? variantById.get(String(r.variant_id)) : undefined) ||
-          (rSku ? variantBySku.get(rSku) : undefined);
-        const canonSku = matchedVar?.sku || rSku;
-        if (canonSku) {
-          returnQtyBySku.set(canonSku, (returnQtyBySku.get(canonSku) || 0) + rQty);
-        }
-        if (matchedVar?.product_name) {
-          const pk = matchedVar.product_name.toLowerCase();
-          returnQtyByProduct.set(pk, (returnQtyByProduct.get(pk) || 0) + rQty);
-        }
+    const returnQtyBySku = new Map<string, number>();
+    const returnQtyByProduct = new Map<string, number>();
+    for (const r of returnsRes.data ?? []) {
+      const rOrdNo = String(r.order_no || '').trim();
+      if (orderNoSet.size > 0 && rOrdNo && !orderNoSet.has(rOrdNo)) continue;
+      const rSku = String(r.sku || '').trim().toUpperCase();
+      const rQty = Math.max(1, Number(r.qty || 1));
+      const matchedVar =
+        (r.variant_id ? variantById.get(String(r.variant_id)) : undefined) ||
+        (rSku ? variantBySku.get(rSku) : undefined);
+      const canonSku = matchedVar?.sku || rSku;
+      if (canonSku) {
+        returnQtyBySku.set(canonSku, (returnQtyBySku.get(canonSku) || 0) + rQty);
+      }
+      if (matchedVar?.product_name) {
+        const pk = matchedVar.product_name.toLowerCase();
+        returnQtyByProduct.set(pk, (returnQtyByProduct.get(pk) || 0) + rQty);
       }
     }
-  }
 
-  // 5. Agregasi penjualan per produk induk atau per SKU
+    // 5. Agregasi penjualan per produk induk atau per SKU
   interface AggBucket {
     key: string;
     product_name: string;
@@ -619,30 +605,36 @@ export async function GET(req: NextRequest) {
   const totalReturnQty = rows.reduce((s, r) => s + r.return_qty, 0);
   const topByProfit = [...rows].sort((a, b) => b.estimasi_profit - a.estimasi_profit)[0];
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    start_date: startDate,
-    end_date: endDate,
-    channel: channelFilter,
-    store: storeFilter,
-    group_by: groupBy,
-    stores: Array.from(storeSet).sort(),
-    summary: {
-      total_products_sold: rows.length,
-      total_orders: ordersList.length,
-      total_qty: totalQty,
-      total_omzet: totalOmzet,
-      total_admin_fee: totalAdminFee,
-      total_dana_bersih: totalDanaBersih,
-      total_hpp: totalHpp,
-      total_profit: totalProfit,
-      avg_margin_pct:
-        totalOmzet > 0 ? Number(((totalProfit / totalOmzet) * 100).toFixed(1)) : 0,
-      total_return_qty: totalReturnQty,
-      top_qty_product: rows[0]?.product_name ?? '-',
-      top_profit_product: topByProfit?.product_name ?? '-',
-    },
-    rows,
+    return {
+      ok: true as const,
+      is_demo: false,
+      start_date: startDate,
+      end_date: endDate,
+      channel: channelFilter,
+      store: storeFilter,
+      group_by: groupBy,
+      stores: Array.from(storeSet).sort(),
+      summary: {
+        total_products_sold: rows.length,
+        total_orders: ordersList.length,
+        total_qty: totalQty,
+        total_omzet: totalOmzet,
+        total_admin_fee: totalAdminFee,
+        total_dana_bersih: totalDanaBersih,
+        total_hpp: totalHpp,
+        total_profit: totalProfit,
+        avg_margin_pct:
+          totalOmzet > 0 ? Number(((totalProfit / totalOmzet) * 100).toFixed(1)) : 0,
+        total_return_qty: totalReturnQty,
+        top_qty_product: rows[0]?.product_name ?? '-',
+        top_profit_product: topByProfit?.product_name ?? '-',
+      },
+      rows,
+    };
   });
+
+  if (!computed.ok) {
+    return NextResponse.json({ ok: false, error: computed.error }, { status: 500 });
+  }
+  return NextResponse.json(computed);
 }

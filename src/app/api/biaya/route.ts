@@ -358,10 +358,6 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
-  invalidateServerCache('biaya:');
-  invalidateServerCache('keuangan:');
-  invalidateServerCache('dashboard:');
-  invalidateServerCache('seller-center:');
 
   let body: {
     action?: string;
@@ -406,6 +402,12 @@ export async function POST(req: NextRequest) {
       summary: `Set Biaya Ads Harian TikTok (${modeLabel}) Rp ${saved.tiktok_daily_extra_ads.toLocaleString('id-ID')}/hari (${syncRes.dates_synced.length} hari aktif disinkronkan)`,
       metadata: { ...saved, ...syncRes },
     });
+    invalidateServerCache('biaya:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('seller-center:');
+    invalidateServerCache('produk:');
     return NextResponse.json({
       ok: true,
       daily_extra_ads_config: saved,
@@ -450,6 +452,12 @@ export async function POST(req: NextRequest) {
     summary: `Catat biaya iklan ${body.platform || 'shopee_ads'} Rp ${spend.toLocaleString('id-ID')} (${body.campaign_name || 'Campaign'})`,
     metadata: { platform: body.platform, spend_amount: spend },
   });
+  invalidateServerCache('biaya:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('produk:');
 
   return NextResponse.json({
     ok: true,
@@ -460,10 +468,6 @@ export async function POST(req: NextRequest) {
 export async function PUT(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
-  invalidateServerCache('biaya:');
-  invalidateServerCache('keuangan:');
-  invalidateServerCache('dashboard:');
-  invalidateServerCache('seller-center:');
 
   let body: {
     channel?: string;
@@ -506,6 +510,13 @@ export async function PUT(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+
+  invalidateServerCache('biaya:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('produk:');
 
   return NextResponse.json({
     ok: true,

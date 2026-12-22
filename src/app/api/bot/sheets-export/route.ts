@@ -45,7 +45,7 @@ export async function GET(req: NextRequest) {
           .order('sku', { ascending: true })
           .order('id', { ascending: true })
           .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 10000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
           .order('order_date', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 50000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
           .order('shipped_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 50000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -82,7 +82,7 @@ export async function GET(req: NextRequest) {
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 20000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>

@@ -95,6 +95,7 @@ function isValidTrackingFormat(tn: string): boolean {
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
 
@@ -235,12 +236,16 @@ export async function GET(req: NextRequest) {
     };
   });
 
+  const safeReturns = isOwner
+    ? (retRes.data ?? [])
+    : (retRes.data ?? []).map((r: Record<string, unknown>) => ({ ...r, refund_amount: 0 }));
+
   return NextResponse.json(
     {
       ok: true,
       is_demo: false,
       shipments: enrichedShipments,
-      returns: retRes.data ?? [],
+      returns: safeReturns,
       summary: sumRes.data ?? {
         total_resi_hari_ini: 0,
         resi_per_kurir: {},
@@ -250,7 +255,7 @@ export async function GET(req: NextRequest) {
         retur_klaim: 0,
       },
     },
-    { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } }
+    { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
   );
 }
 
@@ -1925,6 +1930,10 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('resi:');
+  invalidateServerCache('paket-rekap:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('dashboard:');
 
   let body: {
     action?: 'bulk_correct';
@@ -2233,6 +2242,7 @@ export async function DELETE(req: NextRequest) {
   // STRICT OWNER-ONLY: Tanpa parameter permission ke-2 sehingga HANYA role 'owner' yang diizinkan
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache();
 
   let body: {
     shipment_id?: string;

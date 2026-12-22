@@ -33,18 +33,46 @@
   --color-indigo-900: #151413;
   --color-indigo-950: #0C0C0B;
 
-  /* Muted Charcoal-Plum untuk violet/fuchsia/purple agar tidak neon */
+  /* Muted Charcoal-Plum untuk violet/fuchsia/purple/pink agar tidak neon */
   --color-violet-50: #F5F3EF;
   --color-violet-100: #EAE6DE;
   --color-violet-200: #D7D1C5;
+  --color-violet-300: #C2BBA9;
+  --color-violet-400: #8D8679;
+  --color-violet-500: #4A4741;
   --color-violet-600: #2C2A27;
   --color-violet-700: #1F1E1C;
   --color-violet-800: #181715;
+  --color-violet-900: #11100F;
 
   --color-fuchsia-50: #F5F3EF;
   --color-fuchsia-100: #EBE7E0;
+  --color-fuchsia-200: #DCD6CA;
+  --color-fuchsia-300: #C6BFB1;
+  --color-fuchsia-400: #8E887B;
+  --color-fuchsia-500: #666157;
   --color-fuchsia-600: #524F48;
   --color-fuchsia-700: #3D3B36;
+  --color-fuchsia-800: #2A2825;
+  --color-fuchsia-900: #1A1917;
+
+  --color-purple-50: #F5F3EF;
+  --color-purple-100: #ECE8E0;
+  --color-purple-200: #DCD6CA;
+  --color-purple-300: #C5BEB0;
+  --color-purple-400: #8B8579;
+  --color-purple-500: #5E5A52;
+  --color-purple-600: #45423C;
+  --color-purple-700: #33312C;
+  --color-purple-800: #23211E;
+  --color-purple-900: #161513;
+
+  --color-pink-50: #F6F3EF;
+  --color-pink-100: #EEEAE2;
+  --color-pink-200: #DFD9CE;
+  --color-pink-600: #5B574F;
+  --color-pink-700: #43403A;
+  --color-pink-800: #2F2D29;
 
   /* Warm Stone Neutral Scale (lebih hangat & lembut di mata daripada abu kebiruan) */
   --color-slate-50: #F8F6F2;

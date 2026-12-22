@@ -267,7 +267,7 @@ async function tryLiveLookup(
       .slice(0, 8)
       .map(
         (r) =>
-          `- \`${r.return_tracking_no || r.order_no}\` (${String(r.channel).toUpperCase()}) — MP: *${r.marketplace_status}* (${formatRupiah(Number(r.refund_amount || 0))})`
+          `- \`${r.return_tracking_no || r.order_no}\` (${String(r.channel).toUpperCase()}) — MP: *${r.marketplace_status}*${canSeeFinance ? ` (${formatRupiah(Number(r.refund_amount || 0))})` : ''}`
       );
     return `**Radar Selisih Klaim Retur (${discrepancies.length} paket — MP klaim selesai tapi belum scan kantor):**\n${lines.join('\n')}\n\nBuka **/resi → Tab Retur → klik kartu Selisih Klaim** untuk export Excel bahan banding.`;
   }
@@ -401,13 +401,14 @@ async function tryGeminiReply(
       (liveContext ? `Data live dari database:\n${liveContext}\n\n` : '') +
       `Pertanyaan pekerja: ${message}`;
 
-    const models = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+    const models = ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
     for (const model of models) {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
           }),

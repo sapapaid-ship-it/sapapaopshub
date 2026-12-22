@@ -148,9 +148,7 @@ export async function GET(req: NextRequest) {
           })
         : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
-      const unregCutoffDate = new Date(Date.now() - 60 * 86400 * 1000)
-        .toISOString()
-        .slice(0, 10);
+      const unregCutoffDate = shiftDateYmd(today, -60);
       const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>(
         (from, to) => {
           let q = supabase
@@ -391,7 +389,7 @@ export async function GET(req: NextRequest) {
           tracking_no: r.return_tracking_no,
           channel: r.channel,
           marketplace_status: r.marketplace_status,
-          refund_amount: Number(r.refund_amount || 0),
+          refund_amount: isOwner ? Number(r.refund_amount || 0) : 0,
         })),
       },
       negative_settlements: {

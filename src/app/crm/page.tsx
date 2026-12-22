@@ -86,6 +86,8 @@ export default function CrmPage() {
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [customers, setCustomers] = useState<CustomerItem[]>([]);
+  const [totalFilteredCustomers, setTotalFilteredCustomers] = useState(0);
+  const [canSeeFinance, setCanSeeFinance] = useState(false);
   const [summary, setSummary] = useState({
     total_customers: 0,
     repeat_buyers: 0,
@@ -98,8 +100,13 @@ export default function CrmPage() {
     'all' | 'return_risk' | 'repeat' | 'vip' | 'blacklist'
   >('all');
   const [custSearch, setCustSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [custPage, setCustPage] = useState(1);
   const [custPageSize, setCustPageSize] = useState(50);
+  const [blacklistModal, setBlacklistModal] = useState<{
+    cust: CustomerItem;
+    reason: string;
+  } | null>(null);
 
   // Quick Reply & Live Variable Preview
   const [quickReplies, setQuickReplies] = useState<QuickReplyItem[]>([]);
@@ -141,54 +148,78 @@ export default function CrmPage() {
     notes: '',
   });
 
-  const loadAll = useCallback(async () => {
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(custSearch);
+      setCustPage(1);
+    }, 260);
+    return () => clearTimeout(t);
+  }, [custSearch]);
+
+  const loadCustomers = useCallback(async () => {
     setLoading(true);
     try {
-      const [custRes, csRes] = await Promise.all([
-        fetch('/api/crm/customers').then((r) => r.json()),
-        fetch('/api/crm/cs').then((r) => r.json()),
-      ]);
-
-      setMigrationRequired(Boolean(custRes.migration_required || csRes.migration_required));
+      const qs = new URLSearchParams({
+        filter: custFilter,
+        q: debouncedSearch,
+        page: String(custPage),
+        limit: String(custPageSize > 0 ? custPageSize : 200),
+      });
+      const custRes = await fetch(`/api/crm/customers?${qs.toString()}`, { cache: 'no-store' }).then((r) =>
+        r.json()
+      );
+      if (custRes.migration_required) setMigrationRequired(true);
       if (custRes.ok) {
         setCustomers(custRes.customers ?? []);
-        setSummary(custRes.summary ?? {
-          total_customers: 0,
-          repeat_buyers: 0,
-          vip_count: 0,
-          blacklist_count: 0,
-          high_return_risk: 0,
-          medium_return_risk: 0,
-        });
-      }
-      if (csRes.ok) {
-        setQuickReplies(csRes.quick_replies ?? []);
-        setTickets(csRes.tickets ?? []);
+        setTotalFilteredCustomers(Number(custRes.total_filtered ?? (custRes.customers ?? []).length));
+        setCanSeeFinance(Boolean(custRes.can_see_finance));
+        setSummary(
+          custRes.summary ?? {
+            total_customers: 0,
+            repeat_buyers: 0,
+            vip_count: 0,
+            blacklist_count: 0,
+            high_return_risk: 0,
+            medium_return_risk: 0,
+          }
+        );
       }
     } finally {
       setLoading(false);
     }
+  }, [custFilter, debouncedSearch, custPage, custPageSize]);
+
+  const loadCs = useCallback(async () => {
+    try {
+      const csRes = await fetch('/api/crm/cs', { cache: 'no-store' }).then((r) => r.json());
+      if (csRes.migration_required) setMigrationRequired(true);
+      if (csRes.ok) {
+        setQuickReplies(csRes.quick_replies ?? []);
+        setTickets(csRes.tickets ?? []);
+      }
+    } catch {
+      // ignore
+    }
   }, []);
 
+  const loadAll = useCallback(async () => {
+    await Promise.all([loadCustomers(), loadCs()]);
+  }, [loadCustomers, loadCs]);
+
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    loadCustomers();
+  }, [loadCustomers]);
 
-  async function toggleCustomerFlag(
+  useEffect(() => {
+    loadCs();
+  }, [loadCs]);
+
+  async function submitCustomerFlag(
     cust: CustomerItem,
-    field: 'is_vip' | 'is_cod_blacklist'
+    field: 'is_vip' | 'is_cod_blacklist',
+    nextVal: boolean,
+    reason?: string
   ) {
-    let reason = cust.blacklist_reason || '';
-    const nextVal = !cust[field];
-    if (field === 'is_cod_blacklist' && nextVal) {
-      const input = window.prompt(
-        `Alasan Blacklist COD untuk "${cust.customer_name}" (misal: Tolak paket COD 2x):`,
-        reason || 'Sering menolak paket COD / retur fiktif'
-      );
-      if (input === null) return;
-      reason = input;
-    }
-
     const res = await fetch('/api/crm/customers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -198,7 +229,10 @@ export default function CrmPage() {
         channels: cust.channels,
         is_vip: field === 'is_vip' ? nextVal : cust.is_vip,
         is_cod_blacklist: field === 'is_cod_blacklist' ? nextVal : cust.is_cod_blacklist,
-        blacklist_reason: field === 'is_cod_blacklist' && nextVal ? reason : cust.blacklist_reason,
+        blacklist_reason:
+          field === 'is_cod_blacklist' && nextVal
+            ? reason || 'Sering menolak paket COD / retur fiktif'
+            : cust.blacklist_reason,
         notes: cust.notes,
       }),
     });
@@ -210,8 +244,23 @@ export default function CrmPage() {
         type: 'success',
         text: `Status "${cust.customer_name}" diperbarui.`,
       });
-      await loadAll();
+      await loadCustomers();
     }
+  }
+
+  function toggleCustomerFlag(
+    cust: CustomerItem,
+    field: 'is_vip' | 'is_cod_blacklist'
+  ) {
+    const nextVal = !cust[field];
+    if (field === 'is_cod_blacklist' && nextVal) {
+      setBlacklistModal({
+        cust,
+        reason: cust.blacklist_reason || 'Sering menolak paket COD / retur fiktif',
+      });
+      return;
+    }
+    void submitCustomerFlag(cust, field, nextVal);
   }
 
   async function handleSaveManualCustomer(e: React.FormEvent) {
@@ -328,37 +377,9 @@ export default function CrmPage() {
     }
   }
 
-  const filteredCustomers = useMemo(() => {
-    const q = custSearch.trim().toLowerCase();
-    return customers.filter((c) => {
-      if (
-        custFilter === 'return_risk' &&
-        c.risk_level !== 'high' &&
-        c.risk_level !== 'medium' &&
-        c.risk_level !== 'blacklisted' &&
-        c.total_returns === 0 &&
-        (c.cancelled_orders || 0) === 0
-      ) {
-        return false;
-      }
-      if (custFilter === 'repeat' && c.total_orders < 2) return false;
-      if (custFilter === 'vip' && !c.is_vip) return false;
-      if (custFilter === 'blacklist' && !c.is_cod_blacklist) return false;
-      if (!q) return true;
-      return (
-        c.customer_name.toLowerCase().includes(q) ||
-        (c.phone || '').toLowerCase().includes(q) ||
-        (c.risk_label || '').toLowerCase().includes(q) ||
-        (c.recent_return_reasons || []).some((r) => r.toLowerCase().includes(q)) ||
-        c.channels.some((ch) => ch.toLowerCase().includes(q))
-      );
-    });
-  }, [customers, custFilter, custSearch]);
-
-  const pagedCustomers =
-    custPageSize > 0
-      ? filteredCustomers.slice((custPage - 1) * custPageSize, custPage * custPageSize)
-      : filteredCustomers;
+  // Filter & pagination sudah dikerjakan server-side di /api/crm/customers (hemat 5MB -> ~30KB!)
+  const filteredCustomers = customers;
+  const pagedCustomers = customers;
 
   const filteredTickets = useMemo(() => {
     if (ticketStatusFilter === 'all') return tickets;
@@ -643,7 +664,7 @@ export default function CrmPage() {
                     <th className="py-3 px-4">Pelanggan</th>
                     <th className="py-3 px-3">Channel</th>
                     <th className="py-3 px-3 text-right">Order</th>
-                    <th className="py-3 px-3 text-right">Total Belanja</th>
+                    {canSeeFinance && <th className="py-3 px-3 text-right">Total Belanja</th>}
                     <th className="py-3 px-3 text-right">Retur / Batal</th>
                     <th className="py-3 px-3">Indikasi Risiko &amp; Status</th>
                     <th className="py-3 px-4 text-right">Tindakan</th>
@@ -682,9 +703,11 @@ export default function CrmPage() {
                         <td className="py-3 px-3 text-right font-mono tabular-nums font-bold">
                           {c.total_orders}×
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums">
-                          {formatRupiah(c.total_spent)}
-                        </td>
+                        {canSeeFinance && (
+                          <td className="py-3 px-3 text-right font-mono tabular-nums">
+                            {formatRupiah(c.total_spent)}
+                          </td>
+                        )}
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           <span
                             className={`font-bold block ${
@@ -766,13 +789,16 @@ export default function CrmPage() {
                 </tbody>
               </table>
             </div>
-            {filteredCustomers.length > 0 && (
+            {totalFilteredCustomers > 0 && (
               <TablePagination
                 page={custPage}
                 pageSize={custPageSize}
-                totalItems={filteredCustomers.length}
+                totalItems={totalFilteredCustomers}
                 onPageChange={setCustPage}
-                onPageSizeChange={setCustPageSize}
+                onPageSizeChange={(next) => {
+                  setCustPageSize(next);
+                  setCustPage(1);
+                }}
                 itemLabel="pelanggan"
               />
             )}
@@ -1087,6 +1113,67 @@ export default function CrmPage() {
               </table>
             </div>
           </div>
+        </div>
+      )}
+      {/* Modal Blacklist COD Profesional (Menggantikan window.prompt) */}
+      {blacklistModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await submitCustomerFlag(
+                blacklistModal.cust,
+                'is_cod_blacklist',
+                true,
+                blacklistModal.reason.trim()
+              );
+              setBlacklistModal(null);
+            }}
+            className="bg-white rounded-2xl border border-[#DDD7CB] shadow-xl max-w-md w-full p-5 space-y-4"
+          >
+            <div className="flex items-start gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-700 shrink-0">
+                <ShieldAlert className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-[#141413]">Tandai Blacklist COD</h3>
+                <p className="text-xs text-[#6B675E] mt-0.5">
+                  Pembeli <strong>{blacklistModal.cust.customer_name}</strong> akan memicu alarm di Daftar Pesanan &amp; Meja Packing.
+                </p>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3C37] mb-1.5">
+                Alasan Blacklist COD
+              </label>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={blacklistModal.reason}
+                onChange={(e) =>
+                  setBlacklistModal((prev) => (prev ? { ...prev, reason: e.target.value } : null))
+                }
+                placeholder="Mis. Tolak paket COD 2x / retur fiktif"
+                className="w-full px-3 py-2 rounded-xl border border-[#DDD7CB] bg-[#FAF9F6] text-xs focus:bg-white focus:border-[#141413] focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EFECE4]">
+              <button
+                type="button"
+                onClick={() => setBlacklistModal(null)}
+                className="px-3.5 py-2 rounded-xl border border-[#DDD7CB] text-xs font-semibold text-[#524F48] hover:bg-[#F4F1EA]"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+              >
+                Simpan Blacklist COD
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

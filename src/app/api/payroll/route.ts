@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 
@@ -101,51 +102,57 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const [usersRes, attRes, shipRes, retRes, hostRes] = await Promise.all([
-    supabase
-      .from('app_users')
-      .select('username, full_name, role, is_active')
-      .eq('is_active', true),
-    fetchAllRows<{ employee_name?: string; role?: string; attendance_date?: string; shift_status?: string }>(
-      (from, to) =>
-        supabase
-          .from('attendances')
-          .select('id, employee_name, role, attendance_date, shift_status')
-          .gte('attendance_date', startDate)
-          .lte('attendance_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to)
-    ),
-    fetchAllRows<{ scanned_by?: string }>((from, to) =>
+  const payload = await getOrComputeCached(`payroll:${isOwner ? 1 : 0}:${month}`, 45_000, async () => {
+    const [usersRes, attRes, shipRes, retRes, hostRes] = await Promise.all([
       supabase
-        .from('shipments')
-        .select('id, scanned_by')
-        .gte('shipped_at', startIsoWib)
-        .lte('shipped_at', endIsoWib)
-        .order('id', { ascending: true })
-        .range(from, to)
-    ),
-    fetchAllRows<{ received_by?: string }>((from, to) =>
-      supabase
-        .from('returns')
-        .select('id, received_by')
-        .eq('arrival_status', 'sudah_datang')
-        .gte('arrived_at', startIsoWib)
-        .lte('arrived_at', endIsoWib)
-        .order('id', { ascending: true })
-        .range(from, to)
-    ),
-    isOwner
-      ? supabase
-          .from('hosts_affiliates')
-          .select(
-            'name, handle, role, session_hours, content_uploaded_count, base_fee, sales_generated, commission_amount, status'
-          )
-          .gte('session_date', startDate)
-          .lte('session_date', endDate)
-          .limit(1000)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+        .from('app_users')
+        .select('username, full_name, role, is_active')
+        .eq('is_active', true),
+      fetchAllRows<{ employee_name?: string; role?: string; attendance_date?: string; shift_status?: string }>(
+        (from, to) =>
+          supabase
+            .from('attendances')
+            .select('id, employee_name, role, attendance_date, shift_status')
+            .gte('attendance_date', startDate)
+            .lte('attendance_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+      fetchAllRows<{ scanned_by?: string }>(
+        (from, to) =>
+          supabase
+            .from('shipments')
+            .select('id, scanned_by')
+            .gte('shipped_at', startIsoWib)
+            .lte('shipped_at', endIsoWib)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+      ),
+      fetchAllRows<{ received_by?: string }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select('id, received_by')
+            .eq('arrival_status', 'sudah_datang')
+            .gte('arrived_at', startIsoWib)
+            .lte('arrived_at', endIsoWib)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+      isOwner
+        ? supabase
+            .from('hosts_affiliates')
+            .select(
+              'name, handle, role, session_hours, content_uploaded_count, base_fee, sales_generated, commission_amount, status'
+            )
+            .gte('session_date', startDate)
+            .lte('session_date', endDate)
+            .limit(1000)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
 
   const empMap = new Map<string, EmployeePayrollRow>();
   const ensureEmp = (name: string, role = 'staff', username: string | null = null) => {
@@ -202,11 +209,26 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  for (const s of (shipRes.data ?? []) as Array<{ scanned_by: string | null }>) {
-    if (!s.scanned_by) continue;
-    const row = ensureEmp(s.scanned_by, 'admin_gudang');
-    if (row) row.scanned_shipments_count += 1;
-  }
+    const SYSTEM_SCANNERS = new Set([
+      '',
+      'api_tiktok',
+      'api_shopee',
+      'api_lazada',
+      'system',
+      'sync',
+      'tiktok_sync',
+      'shopee_sync',
+      'import_excel',
+    ]);
+    for (const s of (shipRes.data ?? []) as Array<{ scanned_by: string | null }>) {
+      const sb = String(s.scanned_by || '').trim();
+      const low = sb.toLowerCase();
+      if (!sb || SYSTEM_SCANNERS.has(low) || low.startsWith('api_') || low.startsWith('auto_')) {
+        continue;
+      }
+      const row = ensureEmp(sb, 'admin_gudang');
+      if (row) row.scanned_shipments_count += 1;
+    }
 
   for (const r of (retRes.data ?? []) as Array<{ received_by: string | null }>) {
     if (!r.received_by) continue;
@@ -261,12 +283,15 @@ export async function GET(req: NextRequest) {
     (a, b) => b.total_payout - a.total_payout
   );
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    month,
-    is_owner: isOwner,
-    employees,
-    hosts,
+    return {
+      ok: true,
+      is_demo: false,
+      month,
+      is_owner: isOwner,
+      employees,
+      hosts,
+    };
   });
+
+  return NextResponse.json(payload);
 }

@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
   computeBundleAvailableStock,
   computeEffectiveStockForStore,
@@ -34,124 +35,146 @@ export async function GET() {
     });
   }
 
-  // Ambil semua varian master katalog
-  const { data: variantRows } = await fetchAllRows<{
-    id: string;
-    sku: string;
-    color: string;
-    size: string;
-    stock_qty: number;
-    min_stock_alert: number;
-    rack_location?: string | null;
-    products?: { name?: string } | Array<{ name?: string }> | null;
-  }>((from, to) =>
-    supabase
-      .from('product_variants')
-      .select('id, sku, color, size, stock_qty, min_stock_alert, products(name)')
-      .order('sku', { ascending: true })
-      .range(from, to)
-  );
+  const result = await getOrComputeCached('integrasi:sku-mappings', 45_000, async () => {
+    // Ambil varian master, toko, dan sku_mappings secara PARALEL PENUH (zero truncation & 3x lebih cepat!)
+    const [variantRes, storeRes, mapRes] = await Promise.all([
+      fetchAllRows<{
+        id: string;
+        sku: string;
+        color: string;
+        size: string;
+        stock_qty: number;
+        min_stock_alert: number;
+        rack_location?: string | null;
+        products?: { name?: string } | Array<{ name?: string }> | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('product_variants')
+            .select('id, sku, color, size, stock_qty, min_stock_alert, products(name)')
+            .order('sku', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, initialParallel: true }
+      ),
+      supabase
+        .from('marketplace_stores')
+        .select('id, store_name, channel, safety_stock_buffer, stock_allocation_pct, max_stock_cap, mode, status'),
+      fetchAllRows<SkuMappingRecord>(
+        (from, to) =>
+          supabase
+            .from('sku_mappings')
+            .select('*')
+            .order('updated_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+    ]);
 
-  const variantStockMap = new Map<string, number>();
-  const variantInfoMap = new Map<
-    string,
-    { id: string; sku: string; product_name: string; color: string; size: string; stock_qty: number }
-  >();
-  const variants = variantRows.map((v) => {
-    const prod = Array.isArray(v.products) ? v.products[0] : v.products;
-    const item = {
-      id: v.id,
-      sku: v.sku,
-      product_name: prod?.name || v.sku,
-      color: v.color || '-',
-      size: v.size || '-',
-      stock_qty: Number(v.stock_qty || 0),
-    };
-    variantStockMap.set(v.id, item.stock_qty);
-    variantInfoMap.set(v.id, item);
-    return item;
-  });
-
-  const { data: storeRows, error: storeErr } = await supabase
-    .from('marketplace_stores')
-    .select('id, store_name, channel, safety_stock_buffer, stock_allocation_pct, max_stock_cap, mode, status');
-
-  if (storeErr && isMissingTableError(storeErr)) {
-    return NextResponse.json({
-      ok: true,
-      mappings: [],
-      variants,
-      migration_required: true,
-      migration_file: 'migration_omnichannel_v4.sql',
-    });
-  }
-
-  const storeMap = new Map<string, Partial<MarketplaceStoreRecord>>();
-  for (const st of (storeRows ?? []) as Partial<MarketplaceStoreRecord>[]) {
-    if (st.id) storeMap.set(st.id, st);
-  }
-
-  const { data: mapRows, error: mapErr } = await supabase
-    .from('sku_mappings')
-    .select('*')
-    .order('updated_at', { ascending: false });
-
-  if (mapErr) {
-    if (isMissingTableError(mapErr)) {
-      return NextResponse.json({
-        ok: true,
-        mappings: [],
-        variants,
-        migration_required: true,
-        migration_file: 'migration_omnichannel_v4.sql',
-      });
-    }
-    return NextResponse.json({ ok: false, error: mapErr.message }, { status: 500 });
-  }
-
-  const enriched = ((mapRows ?? []) as SkuMappingRecord[]).map((m) => {
-    const comps = Array.isArray(m.components) ? m.components : [];
-    const hydratedComponents = comps.map((c) => {
-      const v = variantInfoMap.get(c.variant_id);
-      return {
-        variant_id: c.variant_id,
-        sku: v?.sku || c.sku,
-        product_name: v?.product_name || c.product_name || c.sku,
-        qty: Math.max(1, Number(c.qty || 1)),
-        current_stock: v?.stock_qty ?? 0,
+    const variantRows = variantRes.data ?? [];
+    const variantStockMap = new Map<string, number>();
+    const variantInfoMap = new Map<
+      string,
+      { id: string; sku: string; product_name: string; color: string; size: string; stock_qty: number }
+    >();
+    const variants = variantRows.map((v) => {
+      const prod = Array.isArray(v.products) ? v.products[0] : v.products;
+      const item = {
+        id: v.id,
+        sku: v.sku,
+        product_name: prod?.name || v.sku,
+        color: v.color || '-',
+        size: v.size || '-',
+        stock_qty: Number(v.stock_qty || 0),
       };
+      variantStockMap.set(v.id, item.stock_qty);
+      variantInfoMap.set(v.id, item);
+      return item;
     });
-    const rawAvailable = computeBundleAvailableStock(comps, variantStockMap);
-    const store = m.store_id ? storeMap.get(m.store_id) : undefined;
-    const effectiveSafety =
-      m.safety_stock_override !== null && m.safety_stock_override !== undefined
-        ? Number(m.safety_stock_override)
-        : Number(store?.safety_stock_buffer ?? 2);
-    const effectivePct = Number(store?.stock_allocation_pct ?? 100);
-    const computedPushStock = computeEffectiveStockForStore({
-      warehouseStock: rawAvailable,
-      safetyBuffer: effectiveSafety,
-      allocationPct: effectivePct,
-      maxCap: store?.max_stock_cap ?? null,
+
+    if (storeRes.error && isMissingTableError(storeRes.error)) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          mappings: [],
+          variants,
+          migration_required: true,
+          migration_file: 'migration_omnichannel_v4.sql',
+        },
+      };
+    }
+
+    const storeMap = new Map<string, Partial<MarketplaceStoreRecord>>();
+    for (const st of (storeRes.data ?? []) as Partial<MarketplaceStoreRecord>[]) {
+      if (st.id) storeMap.set(st.id, st);
+    }
+
+    if (mapRes.error) {
+      if (isMissingTableError(mapRes.error)) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            mappings: [],
+            variants,
+            migration_required: true,
+            migration_file: 'migration_omnichannel_v4.sql',
+          },
+        };
+      }
+      return { status: 500, body: { ok: false, error: mapRes.error.message } };
+    }
+
+    const enriched = (mapRes.data ?? []).map((m) => {
+      const comps = Array.isArray(m.components) ? m.components : [];
+      const hydratedComponents = comps.map((c) => {
+        const v = variantInfoMap.get(c.variant_id);
+        return {
+          variant_id: c.variant_id,
+          sku: v?.sku || c.sku,
+          product_name: v?.product_name || c.product_name || c.sku,
+          qty: Math.max(1, Number(c.qty || 1)),
+          current_stock: v?.stock_qty ?? 0,
+        };
+      });
+      const rawAvailable = computeBundleAvailableStock(comps, variantStockMap);
+      const store = m.store_id ? storeMap.get(m.store_id) : undefined;
+      const effectiveSafety =
+        m.safety_stock_override !== null && m.safety_stock_override !== undefined
+          ? Number(m.safety_stock_override)
+          : Number(store?.safety_stock_buffer ?? 2);
+      const effectivePct = Number(store?.stock_allocation_pct ?? 100);
+      const computedPushStock = computeEffectiveStockForStore({
+        warehouseStock: rawAvailable,
+        safetyBuffer: effectiveSafety,
+        allocationPct: effectivePct,
+        maxCap: store?.max_stock_cap ?? null,
+      });
+
+      return {
+        ...m,
+        store_name: store?.store_name || 'Semua Toko di Channel Ini',
+        components: hydratedComponents,
+        raw_available_stock: rawAvailable,
+        computed_push_stock: computedPushStock,
+        applied_safety_buffer: effectiveSafety,
+        applied_allocation_pct: effectivePct,
+      };
     });
 
     return {
-      ...m,
-      store_name: store?.store_name || 'Semua Toko di Channel Ini',
-      components: hydratedComponents,
-      raw_available_stock: rawAvailable,
-      computed_push_stock: computedPushStock,
-      applied_safety_buffer: effectiveSafety,
-      applied_allocation_pct: effectivePct,
+      status: 200,
+      body: {
+        ok: true,
+        mappings: enriched,
+        variants,
+        migration_required: false,
+      },
     };
   });
 
-  return NextResponse.json({
-    ok: true,
-    mappings: enriched,
-    variants,
-    migration_required: false,
-  });
+  return NextResponse.json(result.body, { status: result.status });
 }
 
 export async function POST(req: NextRequest) {

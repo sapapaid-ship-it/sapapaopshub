@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
 
 export async function GET(req: NextRequest) {
-  const auth = await requirePermission('dashboard');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const { searchParams } = new URL(req.url);
@@ -51,7 +52,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requirePermission('keuangan');
+  const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { month?: string; target_omzet?: number; set_as_default?: boolean };
@@ -108,6 +109,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
   await logActivity(auth.user, {
     module: 'keuangan',
     action: 'set_monthly_target',

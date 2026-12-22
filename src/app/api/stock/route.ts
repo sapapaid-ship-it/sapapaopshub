@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { logActivity } from '@/lib/activity-logger';
@@ -32,12 +33,17 @@ export async function GET() {
     });
   }
 
-  const [variantsInitialRes, movRes] = await Promise.all([
-    fetchAllRows<Record<string, unknown>>((from, to) =>
-      supabase
-        .from('product_variants')
-        .select(
-          `
+  const computed = await getOrComputeCached(
+    `stock:list:${canSeeHpp ? 1 : 0}:${canEditStock ? 1 : 0}`,
+    30_000,
+    async () => {
+      const [variantsInitialRes, movRes] = await Promise.all([
+        fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select(
+                `
           id,
           product_id,
           sku,
@@ -55,16 +61,17 @@ export async function GET() {
             is_active
           )
         `
-        )
-        .order('sku', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, to)
-    ),
-    canEditStock
-      ? supabase
-          .from('inventory_movements')
-          .select(
-            `
+              )
+              .order('sku', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        ),
+        canEditStock
+          ? supabase
+              .from('inventory_movements')
+              .select(
+                `
             id,
             variant_id,
             movement_type,
@@ -81,21 +88,21 @@ export async function GET() {
               products ( name )
             )
           `
-          )
-          .order('created_at', { ascending: false })
-          .limit(40)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+              )
+              .order('created_at', { ascending: false })
+              .limit(40)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
 
-  let variantsRes = variantsInitialRes;
+      let variantsRes = variantsInitialRes;
 
-  // Fallback aman bila migration_omnichannel_v4.sql (kolom rack_location) belum dijalankan
-  if (variantsRes.error && variantsRes.error.message.toLowerCase().includes('rack_location')) {
-    variantsRes = await fetchAllRows<Record<string, unknown>>((from, to) =>
-      supabase
-        .from('product_variants')
-        .select(
-          `
+      if (variantsRes.error && variantsRes.error.message.toLowerCase().includes('rack_location')) {
+        variantsRes = await fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select(
+                `
           id,
           product_id,
           sku,
@@ -112,72 +119,79 @@ export async function GET() {
             is_active
           )
         `
-        )
-        .order('sku', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, to)
-    );
+              )
+              .order('sku', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        );
+      }
+
+      if (variantsRes.error) {
+        return { ok: false as const, error: variantsRes.error.message };
+      }
+
+      const variants = variantsRes.data.map((v: Record<string, unknown>) => {
+        const prod = v.products as { name: string; category: string } | null;
+        return {
+          id: v.id,
+          product_id: v.product_id,
+          sku: v.sku,
+          color: v.color,
+          size: v.size,
+          hpp: canSeeHpp ? Number(v.hpp) : 0,
+          harga_fix: Number(v.harga_fix),
+          harga_reseller: Number(v.harga_reseller),
+          stock_qty: Number(v.stock_qty),
+          min_stock_alert: Number(v.min_stock_alert),
+          rack_location: v.rack_location ? String(v.rack_location) : null,
+          product_name: prod?.name ?? '-',
+          category: prod?.category ?? 'Fashion',
+        };
+      });
+
+      const movements = (movRes.data ?? []).map((m: Record<string, unknown>) => {
+        const pv = m.product_variants as {
+          sku?: string;
+          color?: string;
+          size?: string;
+          products?: { name?: string };
+        } | null;
+        return {
+          id: m.id,
+          variant_id: m.variant_id,
+          sku: pv?.sku ?? '-',
+          product_name: pv?.products?.name
+            ? `${pv.products.name} (${pv.color}/${pv.size})`
+            : '-',
+          movement_type: m.movement_type,
+          qty_change: Number(m.qty_change),
+          reference_type: m.reference_type,
+          reference_id: m.reference_id,
+          notes: m.notes,
+          created_by: m.created_by,
+          created_at: m.created_at,
+        };
+      });
+
+      return {
+        ok: true as const,
+        is_demo: false,
+        role,
+        can_see_hpp: canSeeHpp,
+        can_edit_stock: canEditStock,
+        variants,
+        movements: canEditStock ? movements : [],
+      };
+    }
+  );
+
+  if (!computed.ok) {
+    return NextResponse.json({ ok: false, error: computed.error }, { status: 500 });
   }
-
-  if (variantsRes.error) {
-    return NextResponse.json(
-      { ok: false, error: variantsRes.error.message },
-      { status: 500 }
-    );
-  }
-
-  const variants = variantsRes.data.map((v: Record<string, unknown>) => {
-    const prod = v.products as { name: string; category: string } | null;
-    return {
-      id: v.id,
-      product_id: v.product_id,
-      sku: v.sku,
-      color: v.color,
-      size: v.size,
-      hpp: canSeeHpp ? Number(v.hpp) : 0,
-      harga_fix: Number(v.harga_fix),
-      harga_reseller: Number(v.harga_reseller),
-      stock_qty: Number(v.stock_qty),
-      min_stock_alert: Number(v.min_stock_alert),
-      rack_location: v.rack_location ? String(v.rack_location) : null,
-      product_name: prod?.name ?? '-',
-      category: prod?.category ?? 'Fashion',
-    };
+  return NextResponse.json(computed, {
+    headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' },
   });
-
-  const movements = (movRes.data ?? []).map((m: Record<string, unknown>) => {
-    const pv = m.product_variants as {
-      sku?: string;
-      color?: string;
-      size?: string;
-      products?: { name?: string };
-    } | null;
-    return {
-      id: m.id,
-      variant_id: m.variant_id,
-      sku: pv?.sku ?? '-',
-      product_name: pv?.products?.name
-        ? `${pv.products.name} (${pv.color}/${pv.size})`
-        : '-',
-      movement_type: m.movement_type,
-      qty_change: Number(m.qty_change),
-      reference_type: m.reference_type,
-      reference_id: m.reference_id,
-      notes: m.notes,
-      created_by: m.created_by,
-      created_at: m.created_at,
-    };
-  });
-
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    role,
-    can_see_hpp: canSeeHpp,
-    can_edit_stock: canEditStock,
-    variants,
-    movements: canEditStock ? movements : [],
-  }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } });
 }
 
 export async function POST(req: NextRequest) {
@@ -193,6 +207,10 @@ export async function POST(req: NextRequest) {
       { status: 403 }
     );
   }
+  invalidateServerCache('stock:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('operations:');
+  invalidateServerCache('dashboard:');
   let body: {
     action?: 'create_product_variant' | 'stock_in';
     product_name?: string;
@@ -392,6 +410,9 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   const auth = await requirePermission('stok');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('stock:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('operations:');
   const role = auth.user.role;
   const isOwner = role === 'owner';
   const canEditStock =

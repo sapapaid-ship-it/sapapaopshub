@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
@@ -22,7 +23,8 @@ export async function GET() {
     });
   }
 
-  const variantSelectCols = `
+  const computed = await getOrComputeCached('produk:catalog:all', 30_000, async () => {
+    const variantSelectCols = `
         id,
         product_id,
         sku,
@@ -44,72 +46,61 @@ export async function GET() {
         )
       `;
 
-  // Jalankan halaman pertama product_variants & fee_settings secara paralel
-  const [firstPageRes, feeRes] = await Promise.all([
-    supabase
-      .from('product_variants')
-      .select(variantSelectCols)
-      .order('sku', { ascending: true })
-      .range(0, 999),
-    supabase
-      .from('marketplace_fee_settings')
-      .select('*')
-      .order('channel', { ascending: true }),
-  ]);
+    const [variantsRes, feeRes] = await Promise.all([
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('product_variants')
+            .select(variantSelectCols)
+            .order('sku', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, initialParallel: true }
+      ),
+      supabase
+        .from('marketplace_fee_settings')
+        .select('*')
+        .order('channel', { ascending: true }),
+    ]);
 
-  if (firstPageRes.error) {
-    return NextResponse.json({ ok: false, error: firstPageRes.error.message }, { status: 500 });
-  }
-
-  const allVariantsData: Record<string, unknown>[] = [
-    ...((firstPageRes.data ?? []) as Record<string, unknown>[]),
-  ];
-
-  if (allVariantsData.length === 1000) {
-    for (let from = 1000; ; from += 1000) {
-      const { data, error } = await supabase
-        .from('product_variants')
-        .select(variantSelectCols)
-        .order('sku', { ascending: true })
-        .range(from, from + 999);
-
-      if (error) {
-        return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-      }
-      if (!data || data.length === 0) break;
-      allVariantsData.push(...(data as Record<string, unknown>[]));
-      if (data.length < 1000) break;
+    if (variantsRes.error) {
+      return { ok: false as const, error: variantsRes.error.message };
     }
-  }
 
-  const variants = allVariantsData.map((v: Record<string, unknown>) => {
-    const prod = v.products as { name: string; category: string } | null;
+    const variants = (variantsRes.data ?? []).map((v: Record<string, unknown>) => {
+      const prod = v.products as { name: string; category: string } | null;
+      return {
+        id: v.id,
+        product_id: v.product_id,
+        sku: v.sku,
+        color: v.color,
+        size: v.size,
+        hpp: Number(v.hpp),
+        packing_cost: Number(v.packing_cost ?? 0),
+        harga_jual_shopee: Number(v.harga_jual_shopee ?? v.harga_fix ?? 0),
+        harga_jual_tiktok: Number(v.harga_jual_tiktok ?? v.harga_fix ?? 0),
+        harga_jual_lazada: Number(v.harga_jual_lazada ?? v.harga_fix ?? 0),
+        harga_fix: Number(v.harga_fix),
+        harga_reseller: Number(v.harga_reseller),
+        stock_qty: Number(v.stock_qty),
+        min_stock_alert: Number(v.min_stock_alert),
+        product_name: prod?.name ?? '-',
+        category: prod?.category ?? 'Fashion',
+      };
+    });
+
     return {
-      id: v.id,
-      product_id: v.product_id,
-      sku: v.sku,
-      color: v.color,
-      size: v.size,
-      hpp: Number(v.hpp),
-      packing_cost: Number(v.packing_cost ?? 0),
-      harga_jual_shopee: Number(v.harga_jual_shopee ?? v.harga_fix ?? 0),
-      harga_jual_tiktok: Number(v.harga_jual_tiktok ?? v.harga_fix ?? 0),
-      harga_jual_lazada: Number(v.harga_jual_lazada ?? v.harga_fix ?? 0),
-      harga_fix: Number(v.harga_fix),
-      harga_reseller: Number(v.harga_reseller),
-      stock_qty: Number(v.stock_qty),
-      min_stock_alert: Number(v.min_stock_alert),
-      product_name: prod?.name ?? '-',
-      category: prod?.category ?? 'Fashion',
+      ok: true as const,
+      is_demo: false,
+      variants,
+      fee_settings: feeRes.data?.length ? feeRes.data : DEMO_FEE_SETTINGS,
     };
   });
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    variants,
-    fee_settings: feeRes.data?.length ? feeRes.data : DEMO_FEE_SETTINGS,
-  });
+  if (!computed.ok) {
+    return NextResponse.json({ ok: false, error: computed.error }, { status: 500 });
+  }
+  return NextResponse.json(computed);
 }
 
 interface VariantInput {
@@ -131,6 +122,9 @@ interface VariantInput {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('produk:');
+  invalidateServerCache('stock:');
+  invalidateServerCache('operations:');
 
   let body: {
     product_name?: string;
@@ -269,6 +263,9 @@ interface BulkRowUpdate {
 export async function PATCH(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('produk:');
+  invalidateServerCache('stock:');
+  invalidateServerCache('operations:');
 
   let body: Partial<VariantInput> & {
     variant_id?: string;

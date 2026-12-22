@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'rekonsiliasi');
@@ -39,72 +40,77 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    // 1. Batches
-    let batchQuery = supabase
-      .from('settlement_batches')
-      .select('*')
-      .order('period_end', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(50);
-    if (channel !== 'all') batchQuery = batchQuery.eq('channel', channel);
-    if (store !== 'all') batchQuery = batchQuery.eq('store_name', store);
+    const baseData = await getOrComputeCached(
+      `rekonsiliasi:${channel}:${store}`,
+      45_000,
+      async () => {
+        let batchQuery = supabase
+          .from('settlement_batches')
+          .select('*')
+          .order('period_end', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(50);
+        if (channel !== 'all') batchQuery = batchQuery.eq('channel', channel);
+        if (store !== 'all') batchQuery = batchQuery.eq('store_name', store);
 
-    // 2. Negative Alerts (Perlu Take Action — paginasi penuh agar KPI tidak terpotong!)
-    const alertPromise = fetchAllRows<Record<string, unknown>>(
-      (from, to) => {
-        let q = supabase
+        const alertPromise = fetchAllRows<Record<string, unknown>>(
+          (from, to) => {
+            let q = supabase
+              .from('settlement_items')
+              .select('*')
+              .eq('needs_action', true)
+              .order('action_status', { ascending: true })
+              .order('settlement_amount', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to);
+            if (channel !== 'all') q = q.eq('channel', channel);
+            if (store !== 'all') q = q.eq('store_name', store);
+            return q;
+          },
+          { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        );
+
+        let adjQuery = supabase
           .from('settlement_items')
           .select('*')
-          .eq('needs_action', true)
-          .order('action_status', { ascending: true })
-          .order('settlement_amount', { ascending: true })
-          .order('id', { ascending: true })
-          .range(from, to);
-        if (channel !== 'all') q = q.eq('channel', channel);
-        if (store !== 'all') q = q.eq('store_name', store);
-        return q;
-      },
-      { pageSize: 1000, maxRows: 5000 }
+          .in('category', ['adjustment', 'negative_refund'])
+          .order('transaction_date', { ascending: false })
+          .limit(500);
+        if (channel !== 'all') adjQuery = adjQuery.eq('channel', channel);
+        if (store !== 'all') adjQuery = adjQuery.eq('store_name', store);
+
+        const shpPromise = fetchAllRows<Record<string, unknown>>(
+          (from, to) => {
+            let q = supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, channel, store_name, courier, shipped_at, delivery_status, settlement_status, settled_amount, settled_at, settlement_note'
+              )
+              .order('shipped_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to);
+            if (channel !== 'all') q = q.eq('channel', channel);
+            if (store !== 'all') q = q.eq('store_name', store);
+            return q;
+          },
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        );
+
+        const [batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp] =
+          await Promise.all([
+            batchQuery,
+            alertPromise,
+            adjQuery,
+            shpPromise,
+            supabase.from('settlement_batches').select('store_name'),
+            supabase.from('shipments').select('store_name').limit(1000),
+          ]);
+
+        return { batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp };
+      }
     );
 
-    // 3. Penyesuaian & Retur Refund (Ada Alasan)
-    let adjQuery = supabase
-      .from('settlement_items')
-      .select('*')
-      .in('category', ['adjustment', 'negative_refund'])
-      .order('transaction_date', { ascending: false })
-      .limit(300);
-    if (channel !== 'all') adjQuery = adjQuery.eq('channel', channel);
-    if (store !== 'all') adjQuery = adjQuery.eq('store_name', store);
-
-    // 4. Shipments (Terkirim vs Dibayarkan — paginasi penuh hingga 5000 baris!)
-    const shpPromise = fetchAllRows<Record<string, unknown>>(
-      (from, to) => {
-        let q = supabase
-          .from('shipments')
-          .select(
-            'id, tracking_no, order_no, channel, store_name, courier, shipped_at, delivery_status, settlement_status, settled_amount, settled_at, settlement_note'
-          )
-          .order('shipped_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (channel !== 'all') q = q.eq('channel', channel);
-        if (store !== 'all') q = q.eq('store_name', store);
-        return q;
-      },
-      { pageSize: 1000, maxRows: 5000 }
-    );
-
-    // 5. Distinct stores across batches & shipments
-    const [batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp] =
-      await Promise.all([
-        batchQuery,
-        alertPromise,
-        adjQuery,
-        shpPromise,
-        supabase.from('settlement_batches').select('store_name'),
-        supabase.from('shipments').select('store_name').limit(1000),
-      ]);
+    const { batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp } = baseData;
 
     if (batchRes.error) {
       return NextResponse.json({
@@ -294,5 +300,7 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('rekonsiliasi:');
+  invalidateServerCache('dashboard-insights:');
   return NextResponse.json({ ok: true });
 }

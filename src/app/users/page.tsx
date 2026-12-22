@@ -66,6 +66,11 @@ export default function UsersPage() {
   );
   const [savingRoleSlug, setSavingRoleSlug] = useState<string | null>(null);
   const [applyingDefaults, setApplyingDefaults] = useState(false);
+  const [resetPwModal, setResetPwModal] = useState<{
+    id: number;
+    username: string;
+    password: string;
+  } | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -397,10 +402,10 @@ export default function UsersPage() {
               <input
                 type="password"
                 required
-                minLength={4}
+                minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Password (min 4 char)"
+                placeholder="Password (min. 6 karakter)"
                 className="px-3 py-2 rounded-xl border border-slate-200 text-sm"
               />
               <select
@@ -499,16 +504,10 @@ export default function UsersPage() {
                         </td>
                         <td className="px-4 py-3 text-right space-x-1.5 whitespace-nowrap">
                           <button
-                            onClick={() => {
-                              const newPwd = window.prompt(
-                                `Masukkan password baru untuk "${u.username}" (min 4 karakter):`
-                              );
-                              if (newPwd && newPwd.length >= 4) {
-                                handleUpdateUser(u.id, {
-                                  new_password: newPwd,
-                                });
-                              }
-                            }}
+                            type="button"
+                            onClick={() =>
+                              setResetPwModal({ id: u.id, username: u.username, password: '' })
+                            }
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border border-slate-200 text-slate-700 hover:bg-slate-50"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
@@ -840,6 +839,72 @@ export default function UsersPage() {
       )}
       {/* ==================== TAB 3: AUDIT LOG AKTIVITAS TIM ==================== */}
       {activeTab === 'logs' && <ActivityLogTab />}
+
+      {/* Modal Reset Password Terenkripsi (Menggantikan window.prompt teks terbuka) */}
+      {resetPwModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (resetPwModal.password.trim().length < 6) {
+                setFeedback({ type: 'error', text: 'Password baru minimal 6 karakter.' });
+                return;
+              }
+              await handleUpdateUser(resetPwModal.id, {
+                new_password: resetPwModal.password.trim(),
+              });
+              setResetPwModal(null);
+            }}
+            className="bg-white rounded-2xl border border-[#DDD7CB] shadow-xl max-w-sm w-full p-5 space-y-4"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#F4F1EA] flex items-center justify-center text-[#1C1B19]">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-[#1C1B19]">Reset Password Akun</h3>
+                <p className="text-[11px] text-[#6B675E]">
+                  Username: <strong className="font-mono">{resetPwModal.username}</strong>
+                </p>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3C37] mb-1.5">
+                Password Baru (min. 6 karakter)
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoFocus
+                autoComplete="new-password"
+                value={resetPwModal.password}
+                onChange={(e) =>
+                  setResetPwModal((prev) => (prev ? { ...prev, password: e.target.value } : null))
+                }
+                placeholder="Masukkan password kuat..."
+                className="w-full px-3 py-2 rounded-xl border border-[#DDD7CB] bg-[#FAF9F6] text-sm focus:bg-white focus:border-[#1C1B19] focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EFECE4]">
+              <button
+                type="button"
+                onClick={() => setResetPwModal(null)}
+                className="px-3.5 py-2 rounded-xl border border-[#DDD7CB] text-xs font-semibold text-[#524F48] hover:bg-[#F4F1EA]"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={resetPwModal.password.trim().length < 6}
+                className="px-4 py-2 rounded-xl bg-[#1C1B19] hover:bg-[#312F2B] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                Simpan Password
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

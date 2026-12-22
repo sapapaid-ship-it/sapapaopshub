@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
@@ -85,90 +86,91 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
-    fetchAllRows<{
-      channel: string;
-      store_name: string | null;
-      status: string;
-      gross_amount: number;
-      admin_fee: number;
-      net_amount: number;
-      total_hpp: number;
-      notes?: string | null;
-    }>(
-      (from, to) =>
-        supabase
-          .from('orders')
-          .select('id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
-          .gte('order_date', startDate)
-          .lte('order_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    fetchAllRows<{
-      channel: string;
-      refund_amount: number;
-      compensation_amount?: number | null;
-      status: string;
-    }>(
-      (from, to) =>
-        supabase
-          .from('returns')
-          .select('id, channel, refund_amount, compensation_amount, status')
-          .gte('created_at', `${startDate}T00:00:00+07:00`)
-          .lte('created_at', `${endDate}T23:59:59+07:00`)
-          .neq('status', 'rejected')
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
-    ),
-    fetchAllRows<{
-      platform: string;
-      store_name?: string | null;
-      spend_amount: number;
-    }>(
-      (from, to) =>
-        supabase
-          .from('ad_spends')
-          .select('id, platform, store_name, spend_amount')
-          .gte('ad_date', startDate)
-          .lte('ad_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
-    ),
-    fetchAllRows<{
-      base_fee: number;
-      commission_amount: number;
-    }>(
-      (from, to) =>
-        supabase
-          .from('hosts_affiliates')
-          .select('id, base_fee, commission_amount')
-          .gte('session_date', startDate)
-          .lte('session_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    fetchAllRows<{
-      category: string;
-      description: string | null;
-      amount: number;
-    }>(
-      (from, to) =>
-        supabase
-          .from('cashflow')
-          .select('id, category, description, amount')
-          .eq('flow_type', 'out')
-          .gte('flow_date', startDate)
-          .lte('flow_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
-    ),
-  ]);
+  const payload = await getOrComputeCached(`keuangan:net-margin:${month}`, 45_000, async () => {
+    const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+      fetchAllRows<{
+        channel: string;
+        store_name: string | null;
+        status: string;
+        gross_amount: number;
+        admin_fee: number;
+        net_amount: number;
+        total_hpp: number;
+        notes?: string | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('orders')
+            .select('id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+            .gte('order_date', startDate)
+            .lte('order_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+      ),
+      fetchAllRows<{
+        channel: string;
+        refund_amount: number;
+        compensation_amount?: number | null;
+        status: string;
+      }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select('id, channel, refund_amount, compensation_amount, status')
+            .gte('created_at', `${startDate}T00:00:00+07:00`)
+            .lte('created_at', `${endDate}T23:59:59+07:00`)
+            .neq('status', 'rejected')
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
+      fetchAllRows<{
+        platform: string;
+        store_name?: string | null;
+        spend_amount: number;
+      }>(
+        (from, to) =>
+          supabase
+            .from('ad_spends')
+            .select('id, platform, store_name, spend_amount')
+            .gte('ad_date', startDate)
+            .lte('ad_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
+      fetchAllRows<{
+        base_fee: number;
+        commission_amount: number;
+      }>(
+        (from, to) =>
+          supabase
+            .from('hosts_affiliates')
+            .select('id, base_fee, commission_amount')
+            .gte('session_date', startDate)
+            .lte('session_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000 }
+      ),
+      fetchAllRows<{
+        category: string;
+        description: string | null;
+        amount: number;
+      }>(
+        (from, to) =>
+          supabase
+            .from('cashflow')
+            .select('id, category, description, amount')
+            .eq('flow_type', 'out')
+            .gte('flow_date', startDate)
+            .lte('flow_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
+    ]);
 
   interface StoreMarginRow {
     key: string;
@@ -267,12 +269,18 @@ export async function GET(req: NextRequest) {
     row.refund_retur += netRefund;
   }
 
-  for (const a of adsRes.data ?? []) {
-    const plat = String(a.platform || '').toLowerCase();
-    const ch = plat.includes('tiktok') ? 'tiktok' : plat.includes('shopee') ? 'shopee' : 'shopee';
-    const row = ensureRow(ch, a.store_name);
-    row.biaya_iklan += Number(a.spend_amount || 0);
-  }
+    for (const a of adsRes.data ?? []) {
+      const plat = String(a.platform || '').toLowerCase();
+      const ch = plat.includes('tiktok')
+        ? 'tiktok'
+        : plat.includes('lazada')
+          ? 'lazada'
+          : plat.includes('shopee')
+            ? 'shopee'
+            : 'other';
+      const row = ensureRow(ch, a.store_name);
+      row.biaya_iklan += Number(a.spend_amount || 0);
+    }
 
   const stores = Array.from(map.values()).map((r) => {
     const totalAttempt = r.order_count + r.cancelled_count;
@@ -312,24 +320,27 @@ export async function GET(req: NextRequest) {
   const nilaiPaketBatal = stores.reduce((s, r) => s + r.cancelled_value, 0);
   const labaSetelahOpex = labaBersihMarketplace - opex.total;
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    month,
-    stores,
-    opex,
-    summary: {
-      omzet_kotor: omzetKotor,
-      potongan_marketplace: potonganMarketplace,
-      refund_retur: refundRetur,
-      hpp: hppTotal,
-      biaya_iklan: biayaIklan,
-      laba_bersih_marketplace: labaBersihMarketplace,
-      net_margin_pct: omzetKotor > 0 ? Number(((labaBersihMarketplace / omzetKotor) * 100).toFixed(1)) : 0,
-      paket_batal: paketBatal,
-      nilai_paket_batal: nilaiPaketBatal,
-      laba_bersih_setelah_opex: labaSetelahOpex,
-      net_margin_akhir_pct: omzetKotor > 0 ? Number(((labaSetelahOpex / omzetKotor) * 100).toFixed(1)) : 0,
-    },
+    return {
+      ok: true,
+      is_demo: false,
+      month,
+      stores,
+      opex,
+      summary: {
+        omzet_kotor: omzetKotor,
+        potongan_marketplace: potonganMarketplace,
+        refund_retur: refundRetur,
+        hpp: hppTotal,
+        biaya_iklan: biayaIklan,
+        laba_bersih_marketplace: labaBersihMarketplace,
+        net_margin_pct: omzetKotor > 0 ? Number(((labaBersihMarketplace / omzetKotor) * 100).toFixed(1)) : 0,
+        paket_batal: paketBatal,
+        nilai_paket_batal: nilaiPaketBatal,
+        laba_bersih_setelah_opex: labaSetelahOpex,
+        net_margin_akhir_pct: omzetKotor > 0 ? Number(((labaSetelahOpex / omzetKotor) * 100).toFixed(1)) : 0,
+      },
+    };
   });
+
+  return NextResponse.json(payload);
 }

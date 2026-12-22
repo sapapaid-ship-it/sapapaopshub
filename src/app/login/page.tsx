@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Lock,
@@ -12,6 +12,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { UserRole } from '@/lib/types';
+import { clearSessionCache } from '@/lib/client-cache';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -20,6 +21,17 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [isDemoEnv, setIsDemoEnv] = useState(false);
+
+  useEffect(() => {
+    document.title = 'Masuk — SAPAPA OPS HUB';
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((j) => {
+        if (j && j.supabase_connected === false) setIsDemoEnv(true);
+      })
+      .catch(() => {});
+  }, []);
 
   async function doLogin(payload: {
     username?: string;
@@ -38,7 +50,10 @@ export default function LoginPage() {
       if (!json.ok) {
         setError(json.error || 'Login gagal. Periksa kembali username dan password Anda.');
       } else {
-        router.push('/');
+        clearSessionCache();
+        const role = String(json.user?.role || '');
+        const landing = role === 'staff_packing' ? '/pesanan' : '/';
+        router.push(landing);
         router.refresh();
       }
     } catch {
@@ -160,39 +175,46 @@ export default function LoginPage() {
           </button>
         </form>
 
-        {/* Quick Demo Login */}
-        <div className="pt-4 border-t border-slate-200 space-y-2.5">
-          <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-slate-500">
-            <ShieldCheck className="w-4 h-4 text-slate-600" aria-hidden="true" />
-            <span>Login Cepat Mode Demo (Tanpa Supabase)</span>
+        {/* Quick Demo Login — hanya tampil saat Supabase belum terhubung (Mode Demo) */}
+        {isDemoEnv ? (
+          <div className="pt-4 border-t border-slate-200 space-y-2.5">
+            <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-slate-500">
+              <ShieldCheck className="w-4 h-4 text-slate-600" aria-hidden="true" />
+              <span>Login Cepat Mode Demo (Tanpa Supabase)</span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => doLogin({ demo_role: 'owner' })}
+                className="py-2 px-2 rounded-xl text-xs font-semibold bg-[#F4F2ED] text-[#141413] hover:bg-[#EAE6DD] border border-[#E6E3DC] transition-colors duration-150"
+              >
+                Owner
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => doLogin({ demo_role: 'admin_gudang' })}
+                className="py-2 px-2 rounded-xl text-xs font-semibold bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-200 transition-colors duration-150"
+              >
+                Admin Gudang
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => doLogin({ demo_role: 'admin_cs' })}
+                className="py-2 px-2 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 transition-colors duration-150"
+              >
+                Admin CS
+              </button>
+            </div>
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => doLogin({ demo_role: 'owner' })}
-              className="py-2 px-2 rounded-xl text-xs font-semibold bg-[#F4F2ED] text-[#141413] hover:bg-[#EAE6DD] border border-[#E6E3DC] transition-colors duration-150"
-            >
-              Owner
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => doLogin({ demo_role: 'admin_gudang' })}
-              className="py-2 px-2 rounded-xl text-xs font-semibold bg-amber-50 text-amber-900 hover:bg-amber-100 border border-amber-200 transition-colors duration-150"
-            >
-              Admin Gudang
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => doLogin({ demo_role: 'admin_cs' })}
-              className="py-2 px-2 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 transition-colors duration-150"
-            >
-              Admin CS
-            </button>
+        ) : (
+          <div className="pt-4 border-t border-slate-200/80 flex items-center justify-center gap-1.5 text-[11.5px] text-slate-500">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+            <span>Sesi terenkripsi HMAC-SHA256 · Akses berbasis Role SAPAPA.ID</span>
           </div>
-        </div>
+        )}
       </div>
     </main>
   );

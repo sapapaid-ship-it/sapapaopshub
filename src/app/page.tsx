@@ -488,9 +488,19 @@ export default function DashboardPage() {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {[
-            { title: 'Hari Ini', p: data?.profit_today },
+            {
+              title:
+                startDate === endDate
+                  ? startDate === getTodayDateWIB()
+                    ? 'Hari Ini'
+                    : `Tanggal ${startDate}`
+                  : `Periode ${startDate} s/d ${endDate}`,
+              p: data?.profit_today,
+            },
             { title: 'Bulan Ini (Akumulasi)', p: data?.profit_month },
-          ].map(({ title, p }) => (
+          ].map(({ title, p }) => {
+            const isLoss = (p?.profit_bersih_real ?? 0) < 0;
+            return (
             <div
               key={title}
               className="bg-white rounded-2xl p-5 border border-slate-200 space-y-3 tabular-nums"
@@ -543,17 +553,32 @@ export default function DashboardPage() {
                     </span>
                   )}
                 </div>
-                <div className="bg-emerald-50 rounded-xl p-2 border border-emerald-200">
-                  <span className="text-emerald-800 font-semibold block">
-                    Profit Bersih Real
+                <div
+                  className={`rounded-xl p-2 border ${
+                    isLoss
+                      ? 'bg-rose-50 border-rose-200'
+                      : 'bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  <span
+                    className={`font-semibold block ${
+                      isLoss ? 'text-rose-800' : 'text-emerald-800'
+                    }`}
+                  >
+                    {isLoss ? 'Rugi Bersih Real' : 'Profit Bersih Real'}
                   </span>
-                  <span className="font-bold text-emerald-700 text-sm">
+                  <span
+                    className={`font-bold text-sm ${
+                      isLoss ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
                     {formatRupiah(p?.profit_bersih_real ?? 0)}
                   </span>
                 </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Target Omzet Bulanan & Pace Harian */}

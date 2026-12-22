@@ -537,8 +537,18 @@ export default function KeuanganPage() {
                   <span>-{formatRupiah(income.biaya_operasional)}</span>
                 </div>
 
-                <div className="flex justify-between items-center font-bold text-base pt-3 mt-3 border-t-2 border-slate-300 bg-emerald-50 px-4 py-3 rounded-xl text-emerald-800">
-                  <span>(=) LABA BERSIH (NET PROFIT)</span>
+                <div
+                  className={`flex justify-between items-center font-bold text-base pt-3 mt-3 border-t-2 border-slate-300 px-4 py-3 rounded-xl ${
+                    income.laba_bersih < 0
+                      ? 'bg-rose-50 text-rose-800'
+                      : 'bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  <span>
+                    {income.laba_bersih < 0
+                      ? '(=) RUGI BERSIH (NET LOSS)'
+                      : '(=) LABA BERSIH (NET PROFIT)'}
+                  </span>
                   <div className="text-right">
                     <div>{formatRupiah(income.laba_bersih)}</div>
                     <div className="text-xs font-semibold">

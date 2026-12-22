@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 
 export const maxDuration = 60;
@@ -53,75 +54,79 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const [variantsRes, movRes, ordersRes, retRes] = await Promise.all([
-    fetchAllRows<{
-      id: string;
-      sku: string;
-      color: string;
-      size: string;
-      hpp: number;
-      stock_qty: number;
-      products?: { name?: string } | Array<{ name?: string }> | null;
-    }>(
-      (from, to) =>
-        supabase
-          .from('product_variants')
-          .select('id, sku, color, size, hpp, stock_qty, products(name)')
-          .order('sku', { ascending: true })
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    fetchAllRows<{
-      variant_id: string;
-      movement_type: string;
-      qty_change: number;
-      created_at: string;
-    }>(
-      (from, to) =>
-        supabase
-          .from('inventory_movements')
-          .select('id, variant_id, movement_type, qty_change, created_at')
-          .gte('created_at', `${startDate}T00:00:00+07:00`)
-          .lte('created_at', `${endDate}T23:59:59+07:00`)
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    fetchAllRows<{
-      channel: string;
-      status: string;
-      order_items?: Array<{ variant_id: string | null; sku: string; qty: number }> | null;
-    }>(
-      (from, to) =>
-        supabase
-          .from('orders')
-          .select('id, channel, status, order_items(variant_id, sku, qty)')
-          .gte('order_date', startDate)
-          .lte('order_date', endDate)
-          .neq('status', 'cancelled')
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 20000 }
-    ),
-    fetchAllRows<{
-      variant_id: string | null;
-      sku: string;
-      qty: number;
-      status: string;
-    }>(
-      (from, to) =>
-        supabase
-          .from('returns')
-          .select('id, variant_id, sku, qty, status')
-          .gte('created_at', `${startDate}T00:00:00+07:00`)
-          .lte('created_at', `${endDate}T23:59:59+07:00`)
-          .neq('status', 'rejected')
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
-    ),
-  ]);
+  const payload = await getOrComputeCached(
+    `stock:rekap:${canSeeHpp ? 1 : 0}:${startDate}:${endDate}`,
+    45_000,
+    async () => {
+      const [variantsRes, movRes, ordersRes, retRes] = await Promise.all([
+        fetchAllRows<{
+          id: string;
+          sku: string;
+          color: string;
+          size: string;
+          hpp: number;
+          stock_qty: number;
+          products?: { name?: string } | Array<{ name?: string }> | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select('id, sku, color, size, hpp, stock_qty, products(name)')
+              .order('sku', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          variant_id: string;
+          movement_type: string;
+          qty_change: number;
+          created_at: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('inventory_movements')
+              .select('id, variant_id, movement_type, qty_change, created_at')
+              .gte('created_at', `${startDate}T00:00:00+07:00`)
+              .lte('created_at', `${endDate}T23:59:59+07:00`)
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          channel: string;
+          status: string;
+          order_items?: Array<{ variant_id: string | null; sku: string; qty: number }> | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('orders')
+              .select('id, channel, status, order_items(variant_id, sku, qty)')
+              .gte('order_date', startDate)
+              .lte('order_date', endDate)
+              .neq('status', 'cancelled')
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          variant_id: string | null;
+          sku: string;
+          qty: number;
+          status: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('returns')
+              .select('id, variant_id, sku, qty, status')
+              .gte('created_at', `${startDate}T00:00:00+07:00`)
+              .lte('created_at', `${endDate}T23:59:59+07:00`)
+              .neq('status', 'rejected')
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        ),
+      ]);
 
   interface RekapRow {
     variant_id: string;
@@ -249,13 +254,17 @@ export async function GET(req: NextRequest) {
       b.total_keluar + b.masuk - (a.total_keluar + a.masuk) || a.sku.localeCompare(b.sku)
   );
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    start_date: startDate,
-    end_date: endDate,
-    can_see_hpp: canSeeHpp,
-    totals,
-    rows,
-  });
+      return {
+        ok: true,
+        is_demo: false,
+        start_date: startDate,
+        end_date: endDate,
+        can_see_hpp: canSeeHpp,
+        totals,
+        rows,
+      };
+    }
+  );
+
+  return NextResponse.json(payload);
 }

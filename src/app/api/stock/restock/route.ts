@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission, requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
@@ -98,73 +100,50 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // 1. Ambil seluruh varian & seluruh order non-cancel di periode windowDays secara paralel
-  const [variantsAll, ordersAll] = await Promise.all([
-    (async () => {
-      const acc: Array<Record<string, unknown>> = [];
-      for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase
-          .from('product_variants')
-          .select('id, sku, color, size, hpp, stock_qty, min_stock_alert, products!inner(name, category)')
-          .order('sku', { ascending: true })
-          .range(from, from + 999);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        acc.push(...(data as Array<Record<string, unknown>>));
-        if (data.length < 1000) break;
-      }
-      return acc;
-    })(),
-    (async () => {
-      const acc: string[] = [];
-      for (let from = 0; ; from += 1000) {
-        const { data, error } = await supabase
-          .from('orders')
-          .select('id')
-          .neq('status', 'cancelled')
-          .gte('order_date', startDate)
-          .lte('order_date', today)
-          .order('id', { ascending: true })
-          .range(from, from + 999);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        for (const o of data) acc.push(String(o.id));
-        if (data.length < 1000) break;
-      }
-      return acc;
-    })(),
-  ]).catch((err) => {
-    return [null, err] as const;
-  });
+  const cacheKey = `stock:restock:${canSeeHpp ? 1 : 0}:${windowDays}:${targetCoverDays}:${leadTimeDays}`;
+  const computed = await getOrComputeCached(cacheKey, 45_000, async () => {
+    // 1. Ambil seluruh varian & orders + embedded order_items SECARA PARALEL PENUH (zero 120-chunk waterfall & zero truncation!)
+    const [variantsRes, ordersRes] = await Promise.all([
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('product_variants')
+            .select('id, sku, color, size, hpp, stock_qty, min_stock_alert, products!inner(name, category)')
+            .order('sku', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, initialParallel: true }
+      ),
+      fetchAllRows<{
+        id: string;
+        order_items?: Array<{ variant_id?: string | null; sku?: string | null; qty?: number | null }> | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('orders')
+            .select('id, order_items(variant_id, sku, qty)')
+            .neq('status', 'cancelled')
+            .gte('order_date', startDate)
+            .lte('order_date', today)
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+      ),
+    ]);
 
-  if (variantsAll === null) {
-    return NextResponse.json(
-      { ok: false, error: (ordersAll as Error)?.message || 'Gagal memuat data restock.' },
-      { status: 500 }
-    );
-  }
+    if (variantsRes.error) {
+      return { ok: false as const, error: variantsRes.error.message };
+    }
+    if (ordersRes.error) {
+      return { ok: false as const, error: ordersRes.error.message };
+    }
 
-  const orderIds = ordersAll as string[];
-  const soldByVariantId = new Map<string, number>();
-  const soldByUnmatchedSku = new Map<string, number>();
+    const variantsAll = variantsRes.data ?? [];
+    const soldByVariantId = new Map<string, number>();
+    const soldByUnmatchedSku = new Map<string, number>();
 
-  const chunks: string[][] = [];
-  for (let i = 0; i < orderIds.length; i += 100) {
-    chunks.push(orderIds.slice(i, i + 100));
-  }
-  for (let i = 0; i < chunks.length; i += 5) {
-    const wave = chunks.slice(i, i + 5);
-    const resList = await Promise.all(
-      wave.map((chunk) =>
-        supabase
-          .from('order_items')
-          .select('variant_id, sku, qty')
-          .in('order_id', chunk)
-          .limit(1000)
-      )
-    );
-    for (const res of resList) {
-      for (const it of (res.data ?? []) as Array<Record<string, unknown>>) {
+    for (const ord of ordersRes.data ?? []) {
+      for (const it of ord.order_items ?? []) {
         const qty = Math.max(0, Number(it.qty || 0));
         if (it.variant_id) {
           const vid = String(it.variant_id);
@@ -177,81 +156,85 @@ export async function GET(req: NextRequest) {
         }
       }
     }
-  }
 
-  const rows: RestockPlanRow[] = variantsAll.map((v) => {
-    const prod = v.products as { name?: string; category?: string } | null;
-    const vid = String(v.id);
-    const sku = String(v.sku || '').trim().toUpperCase();
-    const hpp = canSeeHpp ? Number(v.hpp || 0) : 0;
-    const stockQty = Number(v.stock_qty || 0);
-    const minAlert = Number(v.min_stock_alert || 5);
-    const sold = (soldByVariantId.get(vid) || 0) + (soldByUnmatchedSku.get(sku) || 0);
-    const velocity = Number((sold / windowDays).toFixed(2));
-    const daysOfStock = velocity > 0 ? Number((stockQty / velocity).toFixed(1)) : null;
+    const rows: RestockPlanRow[] = variantsAll.map((v) => {
+      const prod = v.products as { name?: string; category?: string } | null;
+      const vid = String(v.id);
+      const sku = String(v.sku || '').trim().toUpperCase();
+      const hpp = canSeeHpp ? Number(v.hpp || 0) : 0;
+      const stockQty = Number(v.stock_qty || 0);
+      const minAlert = Number(v.min_stock_alert || 5);
+      const sold = (soldByVariantId.get(vid) || 0) + (soldByUnmatchedSku.get(sku) || 0);
+      const velocity = Number((sold / windowDays).toFixed(2));
+      const daysOfStock = velocity > 0 ? Number((stockQty / velocity).toFixed(1)) : null;
 
-    // Target stok = kebutuhan selama targetCoverDays (atau minimal 2x min_stock_alert jika stok <= minAlert)
-    const demandTarget =
-      velocity > 0
-        ? Math.ceil(velocity * targetCoverDays)
-        : stockQty <= minAlert
-          ? Math.max(minAlert * 2, 10)
-          : 0;
-    const recQty = Math.max(0, demandTarget - stockQty);
+      const demandTarget =
+        velocity > 0
+          ? Math.ceil(velocity * targetCoverDays)
+          : stockQty <= minAlert
+            ? Math.max(minAlert * 2, 10)
+            : 0;
+      const recQty = Math.max(0, demandTarget - stockQty);
 
-    let urgency: RestockPlanRow['urgency'] = 'belum_terjual';
-    if (velocity > 0) {
-      if ((daysOfStock ?? 999) <= leadTimeDays || stockQty <= minAlert) {
-        urgency = 'kritis';
-      } else if ((daysOfStock ?? 999) <= Math.max(leadTimeDays + 5, Math.round(targetCoverDays * 0.65))) {
+      let urgency: RestockPlanRow['urgency'] = 'belum_terjual';
+      if (velocity > 0) {
+        if ((daysOfStock ?? 999) <= leadTimeDays || stockQty <= minAlert) {
+          urgency = 'kritis';
+        } else if ((daysOfStock ?? 999) <= Math.max(leadTimeDays + 5, Math.round(targetCoverDays * 0.65))) {
+          urgency = 'segera';
+        } else {
+          urgency = 'aman';
+        }
+      } else if (stockQty <= minAlert) {
         urgency = 'segera';
-      } else {
-        urgency = 'aman';
       }
-    } else if (stockQty <= minAlert) {
-      urgency = 'segera';
-    }
+
+      return {
+        variant_id: vid,
+        sku,
+        product_name: String(prod?.name || '-'),
+        category: String(prod?.category || 'Fashion'),
+        color: String(v.color || '-'),
+        size: String(v.size || '-'),
+        hpp,
+        stock_qty: stockQty,
+        min_stock_alert: minAlert,
+        sold_in_window: sold,
+        daily_velocity: velocity,
+        days_of_stock: daysOfStock,
+        recommended_po_qty: recQty,
+        estimated_po_cost: Math.round(recQty * hpp),
+        urgency,
+      };
+    });
+
+    const urgencyOrder: Record<RestockPlanRow['urgency'], number> = {
+      kritis: 0,
+      segera: 1,
+      aman: 2,
+      belum_terjual: 3,
+    };
+    rows.sort(
+      (a, b) =>
+        urgencyOrder[a.urgency] - urgencyOrder[b.urgency] ||
+        b.sold_in_window - a.sold_in_window ||
+        a.stock_qty - b.stock_qty
+    );
 
     return {
-      variant_id: vid,
-      sku,
-      product_name: String(prod?.name || '-'),
-      category: String(prod?.category || 'Fashion'),
-      color: String(v.color || '-'),
-      size: String(v.size || '-'),
-      hpp,
-      stock_qty: stockQty,
-      min_stock_alert: minAlert,
-      sold_in_window: sold,
-      daily_velocity: velocity,
-      days_of_stock: daysOfStock,
-      recommended_po_qty: recQty,
-      estimated_po_cost: Math.round(recQty * hpp),
-      urgency,
+      ok: true as const,
+      is_demo: false,
+      window_days: windowDays,
+      cover_days: targetCoverDays,
+      lead_days: leadTimeDays,
+      rows,
     };
   });
 
-  const urgencyOrder: Record<RestockPlanRow['urgency'], number> = {
-    kritis: 0,
-    segera: 1,
-    aman: 2,
-    belum_terjual: 3,
-  };
-  rows.sort(
-    (a, b) =>
-      urgencyOrder[a.urgency] - urgencyOrder[b.urgency] ||
-      b.sold_in_window - a.sold_in_window ||
-      a.stock_qty - b.stock_qty
-  );
-
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    window_days: windowDays,
-    cover_days: targetCoverDays,
-    lead_days: leadTimeDays,
-    rows,
-  });
+  if (!computed.ok) {
+    return NextResponse.json({ ok: false, error: computed.error }, { status: 500 });
+  }
+  return NextResponse.json(computed);
 }
 
 // 1-Klik Buat Draft PO Konveksi dari Rekomendasi Smart Restock

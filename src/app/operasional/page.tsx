@@ -526,6 +526,7 @@ export default function OperasionalPage() {
               </select>
               <input
                 type="number"
+                min={1}
                 required
                 value={cfAmount}
                 onChange={(e) => setCfAmount(e.target.value)}

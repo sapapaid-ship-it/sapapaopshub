@@ -65,7 +65,6 @@ export async function POST(req: NextRequest) {
   }
   const roleInfo = await getRoleInfo(user.role);
   const isOwner = user.role === 'owner';
-  invalidateServerCache();
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -137,6 +136,7 @@ export async function POST(req: NextRequest) {
       { status: 403 }
     );
   }
+  invalidateServerCache();
   const targetStoreId = body.store_id ? String(body.store_id).trim() : null;
 
   let storeQuery = supabase.from('marketplace_stores').select('*');

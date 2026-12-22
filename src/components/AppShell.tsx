@@ -222,6 +222,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
   const [todayLabel, setTodayLabel] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [assistantMounted, setAssistantMounted] = useState(false);
@@ -241,6 +242,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         day: 'numeric',
         month: 'short',
         year: 'numeric',
+        timeZone: 'Asia/Jakarta',
       })
     );
   }, []);
@@ -255,13 +257,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     if (isPublicStandalonePage) return;
     let active = true;
     fetchSessionMe().then((u) => {
-      if (active && u) {
-        setUser(u);
-      }
+      if (!active) return;
+      if (u) setUser(u);
+      setSessionLoaded(true);
     });
     return () => {
       active = false;
     };
+  }, [pathname, isPublicStandalonePage]);
+
+  useEffect(() => {
+    if (isPublicStandalonePage) return;
+    const matched = NAV_ITEMS.find((item) => item.href === pathname);
+    document.title = matched ? `${matched.label} — SAPAPA OPS HUB` : 'SAPAPA OPS HUB';
   }, [pathname, isPublicStandalonePage]);
 
   async function handleLogout() {
@@ -556,6 +564,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                   </Link>
                 )}
               </div>
+            ) : !sessionLoaded && requiredPerm && OWNER_ONLY_PERMISSION_SET.has(requiredPerm) ? (
+              <div className="py-20 text-center text-xs font-medium text-[#706B61]">
+                Memverifikasi hak akses halaman…
+              </div>
             ) : (
               children
             )}
@@ -563,10 +575,10 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* Bottom Nav Mobile — 4 Menu Inti + Drawer Semua Menu (bersih, tidak overflow horizontal) */}
+      {/* Bottom Nav Mobile — Flex proporsional agar tidak menyisakan ruang kosong untuk role dengan <4 menu */}
       <nav
         aria-label="Navigasi bawah mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 pb-safe print:hidden"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 flex items-stretch pb-safe print:hidden"
       >
         {mobilePrimaryNav.map((item) => {
           const Icon = item.icon;
@@ -577,7 +589,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               href={item.href}
               onClick={() => setMobileMenuOpen(false)}
               aria-current={active ? 'page' : undefined}
-              className={`min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
+              className={`flex-1 min-w-0 min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
                 active
                   ? 'text-indigo-600 font-bold border-t-2 border-indigo-600'
                   : 'text-slate-400 font-medium hover:text-slate-700'
@@ -591,7 +603,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <button
           type="button"
           onClick={() => setMobileMenuOpen((v) => !v)}
-          className={`min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
+          className={`flex-1 min-w-0 min-h-[52px] flex flex-col items-center justify-center py-2 text-[11px] transition-colors duration-150 ${
             mobileMenuOpen
               ? 'text-indigo-600 font-bold border-t-2 border-indigo-600'
               : 'text-slate-500 font-medium hover:text-slate-800'
@@ -620,6 +632,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <span className="text-sm font-bold text-slate-900">Semua Menu SAPAPA</span>
               <button
                 type="button"
+                aria-label="Tutup menu"
                 onClick={() => setMobileMenuOpen(false)}
                 className="p-1.5 rounded-xl bg-slate-100 text-slate-600"
               >

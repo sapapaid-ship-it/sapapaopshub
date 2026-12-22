@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 
 export const maxDuration = 60;
@@ -40,60 +41,64 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const [variantsRes, ordersRes] = await Promise.all([
-    fetchAllRows<{
-      id: string;
-      sku: string;
-      color: string;
-      size: string;
-      hpp: number;
-      harga_jual_shopee: number;
-      harga_jual_tiktok: number;
-      harga_jual_lazada: number;
-      harga_fix: number;
-      harga_reseller: number;
-      stock_qty: number;
-      products?: { name?: string } | Array<{ name?: string }> | null;
-    }>(
-      (from, to) =>
-        supabase
-          .from('product_variants')
-          .select(
-            'id, sku, color, size, hpp, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, products(name)'
-          )
-          .order('sku', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    fetchAllRows<{
-      id: string;
-      order_date: string;
-      channel: string;
-      status: string;
-      order_items?: Array<{
-        sku: string;
-        product_name: string;
-        qty: number;
-        unit_price: number;
-        unit_hpp: number;
-      }> | null;
-    }>(
-      (from, to) => {
-        let q = supabase
-          .from('orders')
-          .select('id, order_date, channel, status, order_items(sku, product_name, qty, unit_price, unit_hpp)')
-          .gte('order_date', monthStart)
-          .lte('order_date', monthEnd)
-          .neq('status', 'cancelled')
-          .order('order_date', { ascending: true })
-          .order('id', { ascending: true })
-          .range(from, to);
-        if (channel !== 'all') q = q.eq('channel', channel);
-        return q;
-      },
-      { pageSize: 1000, maxRows: 20000 }
-    ),
-  ]);
+  const payload = await getOrComputeCached(
+    `produk:matrix-gilfan:${month}:${channel}`,
+    45_000,
+    async () => {
+      const [variantsRes, ordersRes] = await Promise.all([
+        fetchAllRows<{
+          id: string;
+          sku: string;
+          color: string;
+          size: string;
+          hpp: number;
+          harga_jual_shopee: number;
+          harga_jual_tiktok: number;
+          harga_jual_lazada: number;
+          harga_fix: number;
+          harga_reseller: number;
+          stock_qty: number;
+          products?: { name?: string } | Array<{ name?: string }> | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select(
+                'id, sku, color, size, hpp, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, products(name)'
+              )
+              .order('sku', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          id: string;
+          order_date: string;
+          channel: string;
+          status: string;
+          order_items?: Array<{
+            sku: string;
+            product_name: string;
+            qty: number;
+            unit_price: number;
+            unit_hpp: number;
+          }> | null;
+        }>(
+          (from, to) => {
+            let q = supabase
+              .from('orders')
+              .select('id, order_date, channel, status, order_items(sku, product_name, qty, unit_price, unit_hpp)')
+              .gte('order_date', monthStart)
+              .lte('order_date', monthEnd)
+              .neq('status', 'cancelled')
+              .order('order_date', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to);
+            if (channel !== 'all') q = q.eq('channel', channel);
+            return q;
+          },
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
+      ]);
 
   const variants = variantsRes.data ?? [];
   const orders = ordersRes.data ?? [];
@@ -225,18 +230,22 @@ export async function GET(req: NextRequest) {
     (a, b) => b.total_qty - a.total_qty || a.sku.localeCompare(b.sku)
   );
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    month,
-    channel,
-    days_in_month: daysInMonth,
-    catalog_health: {
-      total_skus: variants.length,
-      missing_hpp: missingHpp,
-      missing_shopee_price: missingShopee,
-      missing_tiktok_price: missingTiktok,
-    },
-    rows,
-  });
+      return {
+        ok: true,
+        is_demo: false,
+        month,
+        channel,
+        days_in_month: daysInMonth,
+        catalog_health: {
+          total_skus: variants.length,
+          missing_hpp: missingHpp,
+          missing_shopee_price: missingShopee,
+          missing_tiktok_price: missingTiktok,
+        },
+        rows,
+      };
+    }
+  );
+
+  return NextResponse.json(payload);
 }

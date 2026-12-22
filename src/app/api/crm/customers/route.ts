@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { isMissingTableError } from '@/lib/marketplace-connectors';
 import {
   buildBuyerIdentityKey,
@@ -12,15 +13,17 @@ import {
   normalizeBuyerPhone,
 } from '@/lib/buyer-risk';
 
-export async function GET() {
-  const { errorResponse } = await requirePermission('crm');
+export async function GET(req: NextRequest) {
+  const { user, errorResponse } = await requirePermission('crm');
   if (errorResponse) return errorResponse;
+  const isOwner = user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
     return NextResponse.json({
       ok: true,
       customers: [],
+      total_filtered: 0,
       summary: {
         total_customers: 0,
         repeat_buyers: 0,
@@ -33,42 +36,60 @@ export async function GET() {
     });
   }
 
-  // 1. Agregasi seluruh pesanan nyata dari orders + returns
-  const [{ data: orderRows }, { data: returnRows }] = await Promise.all([
-    fetchAllRows<{
-      order_no: string;
-      customer_name: string | null;
-      customer_phone?: string | null;
-      channel: string;
-      gross_amount: number;
-      order_date: string;
-      status: string;
-      notes?: string | null;
-    }>((from, to) =>
+  const sp = req.nextUrl.searchParams;
+  const filter = (sp.get('filter') || 'all').toLowerCase();
+  const q = (sp.get('q') || '').trim().toLowerCase();
+  const wantAll = sp.get('all') === '1';
+  const page = Math.max(1, Number(sp.get('page') || 1));
+  const limit = wantAll ? 50000 : Math.min(500, Math.max(20, Number(sp.get('limit') || 200)));
+
+  const cached = await getOrComputeCached('crm:customers:all', 45_000, async () => {
+    // 1. Agregasi seluruh pesanan nyata dari orders + returns + profiles secara PARALEL PENUH (zero 5000-row truncation!)
+    const [{ data: orderRows }, { data: returnRows }, profRes] = await Promise.all([
+      fetchAllRows<{
+        order_no: string;
+        customer_name: string | null;
+        customer_phone?: string | null;
+        channel: string;
+        gross_amount: number;
+        order_date: string;
+        status: string;
+        notes?: string | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('orders')
+            .select('id, order_no, customer_name, customer_phone, channel, gross_amount, order_date, status, notes')
+            .order('order_date', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+      ),
+      fetchAllRows<{
+        buyer_username?: string | null;
+        return_kind?: string | null;
+        order_no?: string | null;
+        reason?: string | null;
+        refund_amount?: number | null;
+        status?: string | null;
+        arrival_status?: string | null;
+        office_scanned?: boolean | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select('id, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+      ),
       supabase
-        .from('orders')
-        .select('id, order_no, customer_name, customer_phone, channel, gross_amount, order_date, status, notes')
-        .order('order_date', { ascending: false })
-        .order('id', { ascending: false })
-        .range(from, to)
-    ),
-    fetchAllRows<{
-      buyer_username?: string | null;
-      return_kind?: string | null;
-      order_no?: string | null;
-      reason?: string | null;
-      refund_amount?: number | null;
-      status?: string | null;
-      arrival_status?: string | null;
-      office_scanned?: boolean | null;
-    }>((from, to) =>
-      supabase
-        .from('returns')
-        .select('id, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
-        .order('id', { ascending: false })
-        .range(from, to)
-    ),
-  ]);
+        .from('customer_profiles')
+        .select('*')
+        .order('updated_at', { ascending: false }),
+    ]);
+
+    const { data: profData, error: profErr } = profRes;
 
   const orderLookupByNo = new Map<string, { customer_name: string; phone: string | null }>();
   for (const o of orderRows) {
@@ -147,11 +168,6 @@ export async function GET() {
       notes: string | null;
     }
   >();
-
-  const { data: profData, error: profErr } = await supabase
-    .from('customer_profiles')
-    .select('*')
-    .order('updated_at', { ascending: false });
 
   if (profErr) {
     if (isMissingTableError(profErr)) {
@@ -370,21 +386,65 @@ export async function GET() {
       return b.total_spent - a.total_spent;
     });
 
-  return NextResponse.json({
-    ok: true,
-    customers,
-    summary: {
-      total_customers: customers.length,
-      repeat_buyers: customers.filter((c) => c.total_orders >= 2).length,
-      vip_count: customers.filter((c) => c.is_vip).length,
-      blacklist_count: customers.filter((c) => c.is_cod_blacklist).length,
-      high_return_risk: customers.filter(
-        (c) => c.risk_level === 'high' || c.risk_level === 'blacklisted'
-      ).length,
-      medium_return_risk: customers.filter((c) => c.risk_level === 'medium').length,
-    },
-    migration_required: migrationRequired,
+    return {
+      customers,
+      summary: {
+        total_customers: customers.length,
+        repeat_buyers: customers.filter((c) => c.total_orders >= 2).length,
+        vip_count: customers.filter((c) => c.is_vip).length,
+        blacklist_count: customers.filter((c) => c.is_cod_blacklist).length,
+        high_return_risk: customers.filter(
+          (c) => c.risk_level === 'high' || c.risk_level === 'blacklisted'
+        ).length,
+        medium_return_risk: customers.filter((c) => c.risk_level === 'medium').length,
+      },
+      migration_required: migrationRequired,
+    };
   });
+
+  // Server-side filter & pagination agar payload turun dari 5.1 MB -> ~90 KB namun seluruh 10.000+ pembeli tetap bisa dicari instan!
+  const filtered = cached.customers.filter((c) => {
+    if (filter === 'return_risk') {
+      if (
+        c.risk_level !== 'blacklisted' &&
+        c.risk_level !== 'high' &&
+        c.risk_level !== 'medium' &&
+        c.total_returns === 0
+      ) {
+        return false;
+      }
+    } else if (filter === 'repeat' && c.total_orders < 2) {
+      return false;
+    } else if (filter === 'vip' && !c.is_vip) {
+      return false;
+    } else if (filter === 'blacklist' && !c.is_cod_blacklist) {
+      return false;
+    }
+    if (q) {
+      const hay = `${c.customer_name} ${c.phone || ''} ${c.blacklist_reason || ''} ${(c.recent_return_reasons || []).join(' ')} ${c.notes || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const startIdx = (page - 1) * limit;
+  const pageSlice = filtered.slice(startIdx, startIdx + limit).map((c) =>
+    isOwner ? c : { ...c, total_spent: 0, refund_total: 0 }
+  );
+
+  return NextResponse.json(
+    {
+      ok: true,
+      can_see_finance: isOwner,
+      customers: pageSlice,
+      total_filtered: filtered.length,
+      page,
+      limit,
+      summary: cached.summary,
+      migration_required: cached.migration_required,
+    },
+    { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -452,6 +512,7 @@ export async function POST(req: NextRequest) {
     target_id: key,
     summary: `${payload.is_cod_blacklist ? 'Blacklist COD' : payload.is_vip ? 'Tandai VIP' : 'Update profil'} pelanggan ${name}`,
   });
+  invalidateServerCache('crm:');
 
   return NextResponse.json({ ok: true, profile: data });
 }

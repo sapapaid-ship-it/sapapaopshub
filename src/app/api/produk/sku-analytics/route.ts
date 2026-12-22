@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import {
   buildEstimatedOrderFeeBreakdown,
@@ -151,78 +152,71 @@ export async function GET(req: NextRequest) {
     daysParam === 'all' ? 0 : Math.min(180, Math.max(1, Number(daysParam) || 30));
   const startDate = daysNum > 0 ? shiftDateYmd(todayWib, -(daysNum - 1)) : '';
 
-  const [ordersRes, variantsRes, returnsRes, feeRes, adsRes] = await Promise.all([
-    fetchAllRows<OrderRow>(
-      (from, to) => {
-        let q = supabase
-          .from('orders')
-          .select('id, order_no, channel, order_date, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
-          .neq('status', 'cancelled')
-          .order('order_date', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (startDate) q = q.gte('order_date', startDate);
-        if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
-        return q;
-      },
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    fetchAllRows<VariantRow>(
-      (from, to) =>
+  const payload = await getOrComputeCached(
+    `produk:sku-analytics:${daysParam}:${channelFilter}`,
+    45_000,
+    async () => {
+      const [ordersRes, variantsRes, returnsRes, feeRes, adsRes] = await Promise.all([
+        fetchAllRows<OrderRow & { order_items?: OrderItemRow[] | null }>(
+          (from, to) => {
+            let q = supabase
+              .from('orders')
+              .select(
+                'id, order_no, channel, order_date, status, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal)'
+              )
+              .neq('status', 'cancelled')
+              .order('order_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to);
+            if (startDate) q = q.gte('order_date', startDate);
+            if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
+            return q;
+          },
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
+        fetchAllRows<VariantRow>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, stock_qty, products(name, category)')
+              .order('id', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        ),
+        fetchAllRows<ReturnRow>(
+          (from, to) => {
+            let q = supabase
+              .from('returns')
+              .select('id, order_no, channel, sku, qty, refund_amount, status, return_kind, created_at')
+              .neq('status', 'rejected')
+              .order('id', { ascending: false })
+              .range(from, to);
+            if (startDate) q = q.gte('created_at', `${startDate}T00:00:00+07:00`);
+            if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
+            return q;
+          },
+          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+        ),
+        supabase.from('marketplace_fee_settings').select('*'),
         supabase
-          .from('product_variants')
-          .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, stock_qty, products(name, category)')
-          .order('id', { ascending: true })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    fetchAllRows<ReturnRow>(
-      (from, to) => {
-        let q = supabase
-          .from('returns')
-          .select('id, order_no, channel, sku, qty, refund_amount, status, return_kind, created_at')
-          .neq('status', 'rejected')
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (startDate) q = q.gte('created_at', `${startDate}T00:00:00+07:00`);
-        if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
-        return q;
-      },
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    supabase.from('marketplace_fee_settings').select('*'),
-    supabase
-      .from('ad_spends')
-      .select('ad_date, platform, spend_amount, settlement_batch_key')
-      .order('ad_date', { ascending: false })
-      .limit(300),
-  ]);
+          .from('ad_spends')
+          .select('ad_date, platform, spend_amount, settlement_batch_key')
+          .order('ad_date', { ascending: false })
+          .limit(300),
+      ]);
 
-  const orders = ordersRes.data ?? [];
-  const variants = variantsRes.data ?? [];
-  const returns = returnsRes.data ?? [];
+      const orders = ordersRes.data ?? [];
+      const variants = variantsRes.data ?? [];
+      const returns = returnsRes.data ?? [];
 
-  // Tarik seluruh order_items secara PARALEL (gelombang 6 chunk -> 5x lebih cepat dari loop serial!)
-  const orderIds = orders.map((o) => o.id);
-  const orderItems: OrderItemRow[] = [];
-  const itemChunks: string[][] = [];
-  for (let i = 0; i < orderIds.length; i += 300) {
-    itemChunks.push(orderIds.slice(i, i + 300));
-  }
-  for (let w = 0; w < itemChunks.length; w += 6) {
-    const wave = itemChunks.slice(w, w + 6);
-    const waveResults = await Promise.all(
-      wave.map((slice) =>
-        supabase
-          .from('order_items')
-          .select('id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
-          .in('order_id', slice)
-      )
-    );
-    for (const r of waveResults) {
-      if (r.data) orderItems.push(...(r.data as OrderItemRow[]));
-    }
-  }
+      const orderItems: OrderItemRow[] = [];
+      for (const o of orders) {
+        if (Array.isArray(o.order_items) && o.order_items.length > 0) {
+          for (const it of o.order_items) {
+            orderItems.push({ ...it, order_id: it.order_id || o.id });
+          }
+        }
+      }
 
   const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
   for (const fs of (feeRes.data ?? []) as ChannelFeeSettingRow[]) {
@@ -655,33 +649,39 @@ export async function GET(req: NextRequest) {
     .sort((a, b) => a.days_of_stock - b.days_of_stock || b.avg_daily_qty - a.avg_daily_qty)
     .slice(0, 10);
 
-  return NextResponse.json({
-    ok: true,
-    summary: {
-      period_label: daysNum > 0 ? `${daysNum} Hari Terakhir` : 'Semua Periode',
-      active_trading_days: activeTradingDays,
-      total_skus_catalog: variants.length,
-      total_skus_sold: soldItems.length,
-      total_qty_sold: totalQtySold,
-      total_omzet: totalOmzet,
-      total_marketplace_fees: totalFees,
-      total_hpp: totalHpp,
-      total_ads: totalAds,
-      total_return_value: totalReturnValue,
-      total_net_profit_after_ads: totalNetProfitAfterAds,
-      avg_margin_pct:
-        totalOmzet > 0
-          ? Number(((totalNetProfitAfterAds / totalOmzet) * 100).toFixed(1))
-          : 0,
-      star_skus_count: starCount,
-      high_return_skus_count: highReturnCount,
-      thin_margin_skus_count: thinMarginCount,
-      urgent_po_skus_count: urgentPoCount,
-      missing_hpp_sold_count: missingHppSoldCount,
-    },
-    top_profit_skus: topProfitSkus,
-    top_return_risk_skus: topReturnRiskSkus,
-    urgent_restock_skus: urgentRestockSkus,
-    items,
-  }, { headers: { 'Cache-Control': 'private, max-age=30, stale-while-revalidate=120' } });
+      return {
+        ok: true,
+        summary: {
+          period_label: daysNum > 0 ? `${daysNum} Hari Terakhir` : 'Semua Periode',
+          active_trading_days: activeTradingDays,
+          total_skus_catalog: variants.length,
+          total_skus_sold: soldItems.length,
+          total_qty_sold: totalQtySold,
+          total_omzet: totalOmzet,
+          total_marketplace_fees: totalFees,
+          total_hpp: totalHpp,
+          total_ads: totalAds,
+          total_return_value: totalReturnValue,
+          total_net_profit_after_ads: totalNetProfitAfterAds,
+          avg_margin_pct:
+            totalOmzet > 0
+              ? Number(((totalNetProfitAfterAds / totalOmzet) * 100).toFixed(1))
+              : 0,
+          star_skus_count: starCount,
+          high_return_skus_count: highReturnCount,
+          thin_margin_skus_count: thinMarginCount,
+          urgent_po_skus_count: urgentPoCount,
+          missing_hpp_sold_count: missingHppSoldCount,
+        },
+        top_profit_skus: topProfitSkus,
+        top_return_risk_skus: topReturnRiskSkus,
+        urgent_restock_skus: urgentRestockSkus,
+        items,
+      };
+    }
+  );
+
+  return NextResponse.json(payload, {
+    headers: { 'Cache-Control': 'private, max-age=30, stale-while-revalidate=120' },
+  });
 }

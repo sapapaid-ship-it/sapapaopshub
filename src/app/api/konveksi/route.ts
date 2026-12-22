@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
@@ -19,6 +20,7 @@ interface KonveksiItemInput {
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
 
   const sp = req.nextUrl.searchParams;
   const supplier = (sp.get('supplier') || 'all').trim();
@@ -87,13 +89,15 @@ export async function GET(req: NextRequest) {
     const [purchRes, allSuppRes, varRes] = await Promise.all([
       q,
       supabase.from('konveksi_purchases').select('supplier_name'),
-      fetchAllRows<Record<string, unknown>>((from, to) =>
-        supabase
-          .from('product_variants')
-          .select('id, sku, color, size, hpp, stock_qty, products(name)')
-          .order('sku', { ascending: true })
-          .order('id', { ascending: true })
-          .range(from, to)
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('product_variants')
+            .select('id, sku, color, size, hpp, stock_qty, products(name)')
+            .order('sku', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, initialParallel: true }
       ),
     ]);
 
@@ -159,7 +163,7 @@ export async function GET(req: NextRequest) {
         sku: String(v.sku || ''),
         color: String(v.color || '-'),
         size: String(v.size || 'All Size'),
-        hpp: Number(v.hpp || 0),
+        hpp: isOwner ? Number(v.hpp || 0) : 0,
         stock_qty: Number(v.stock_qty || 0),
         product_name: prod?.name || '-',
       };
@@ -383,8 +387,8 @@ export async function POST(req: NextRequest) {
         .eq('id', purchaseId);
     }
 
-    // 4. Opsional update HPP varian di master produk
-    if (updateHpp) {
+    // 4. Opsional update HPP varian di master produk (KHUSUS OWNER)
+    if (updateHpp && auth.user.role === 'owner') {
       const hppUpdates = cleanItems.filter(
         (it) => Boolean(it.variant_id) && it.unit_cost > 0
       );
@@ -409,6 +413,10 @@ export async function POST(req: NextRequest) {
           })
         : null;
 
+    invalidateServerCache('stock:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('produk:');
     await logActivity(auth.user, {
       module: 'konveksi',
       action: 'create_purchase',
@@ -632,6 +640,9 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
   return NextResponse.json({
     ok: true,
     message:
@@ -667,5 +678,9 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('stock:');
   return NextResponse.json({ ok: true });
 }
