@@ -88,6 +88,7 @@ export async function GET(req: NextRequest) {
         this_month: { from: monthStart, to: monthEnd, packages: 0, pcs: 0 },
       },
       missing_tracking_orders: 0,
+      pending_unshipped_packages: 0,
       by_marketplace: [],
       by_courier: [],
       daily_calendar: [],
@@ -100,6 +101,9 @@ export async function GET(req: NextRequest) {
       })),
     });
   }
+
+  const orderFetchStart = last7Start < monthStart ? last7Start : monthStart;
+  const orderFetchEnd = today > monthEnd ? today : monthEnd;
 
   // Ambil shipments & orders tahun berjalan (paginasi penuh) + history daily_package_recaps jika sudah migrasi
   const [shipRes, ordersMonthRes, historyRes] = await Promise.all([
@@ -136,8 +140,8 @@ export async function GET(req: NextRequest) {
         supabase
           .from('orders')
           .select('id, order_no, order_date, channel, status, order_items(qty)')
-          .gte('order_date', monthStart)
-          .lte('order_date', monthEnd)
+          .gte('order_date', orderFetchStart)
+          .lte('order_date', orderFetchEnd)
           .neq('status', 'cancelled')
           .order('order_date', { ascending: false })
           .order('id', { ascending: false })
@@ -151,8 +155,21 @@ export async function GET(req: NextRequest) {
       .lte('recap_date', yearEnd),
   ]);
 
-  const shipments = shipRes.data ?? [];
-  const ordersMonth = ordersMonthRes.data ?? [];
+  const allActiveShipments = shipRes.data ?? [];
+  // HANYA hitung paket yang benar-benar sudah dikirim / dipickup / selesai / retur (BUKAN `pending_scan` yang masih menunggu packing/pickup!)
+  const shipments = allActiveShipments.filter(
+    (s) =>
+      s.delivery_status === 'shipped' ||
+      s.delivery_status === 'delivered' ||
+      s.delivery_status === 'returned'
+  );
+  const pendingScanShipments = allActiveShipments.filter(
+    (s) => s.delivery_status === 'pending_scan'
+  );
+  const ordersWide = ordersMonthRes.data ?? [];
+  const ordersMonth = ordersWide.filter(
+    (o) => o.order_date >= monthStart && o.order_date <= monthEnd
+  );
   const historyRows =
     historyRes.error && isMissingTableError(historyRes.error)
       ? []
@@ -162,44 +179,66 @@ export async function GET(req: NextRequest) {
           total_paket?: number;
         }>);
 
-  // Map qty per order_no untuk hitung Pcs
+  // Map qty per order_no untuk hitung Pcs (mencakup bulan ini + 7 hari terakhir lintas bulan)
   const orderQtyMap = new Map<string, number>();
-  for (const ord of ordersMonth) {
+  for (const ord of ordersWide) {
     const pcs = Array.isArray(ord.order_items)
       ? ord.order_items.reduce((s, it) => s + Number(it.qty || 0), 0)
       : 1;
     orderQtyMap.set(ord.order_no, Math.max(1, pcs));
   }
 
-  // Hitung order bulan ini yang belum punya resi di shipments
-  const shippedOrderNos = new Set<string>();
-  for (const s of shipments) {
-    if (s.order_no) shippedOrderNos.add(s.order_no.trim());
+  // Hitung order bulan ini yang belum punya resi sama sekali di shipments (termasuk pending_scan sudah punya resi)
+  const trackedOrderNos = new Set<string>();
+  for (const s of allActiveShipments) {
+    if (s.order_no) trackedOrderNos.add(s.order_no.trim());
   }
   const missingTrackingOrders = ordersMonth.filter(
-    (o) => !shippedOrderNos.has(o.order_no.trim())
+    (o) => !trackedOrderNos.has(o.order_no.trim())
   ).length;
+  const pendingUnshippedPackages = pendingScanShipments.length;
 
-  // Map live shipments per tanggal -> counts per bucket ekspedisi & unik paket
+  // Map live shipments (terkirim aktual) per tanggal -> counts per bucket ekspedisi & unik paket
   const liveByDate = new Map<
     string,
-    { counts: Record<TotalPaketCourierKey, number>; total: number; pcs: number; uniqueKeys: Set<string> }
+    {
+      counts: Record<TotalPaketCourierKey, number>;
+      total: number;
+      pcs: number;
+      uniqueKeys: Set<string>;
+      channelCounts: Map<string, { pkg: number; pcs: number }>;
+      courierPcs: Record<TotalPaketCourierKey, number>;
+    }
   >();
   for (const s of shipments) {
     const d = toWibDateStr(s.shipped_at);
     if (!d) continue;
     let entry = liveByDate.get(d);
     if (!entry) {
-      entry = { counts: emptyCounts(), total: 0, pcs: 0, uniqueKeys: new Set() };
+      entry = {
+        counts: emptyCounts(),
+        total: 0,
+        pcs: 0,
+        uniqueKeys: new Set(),
+        channelCounts: new Map(),
+        courierPcs: emptyCounts(),
+      };
       liveByDate.set(d, entry);
     }
     const uniqKey = (s.order_no || s.tracking_no).trim();
     if (!entry.uniqueKeys.has(uniqKey)) {
       entry.uniqueKeys.add(uniqKey);
       const bucket = mapCourierToTotalPaketBucket(s.courier || detectCourier(s.tracking_no));
+      const pcs = s.order_no ? orderQtyMap.get(s.order_no) ?? 1 : 1;
+      const ch = String(s.channel || 'shopee').toLowerCase();
       entry.counts[bucket] += 1;
+      entry.courierPcs[bucket] += pcs;
       entry.total += 1;
-      entry.pcs += s.order_no ? orderQtyMap.get(s.order_no) ?? 1 : 1;
+      entry.pcs += pcs;
+      const chPrev = entry.channelCounts.get(ch) || { pkg: 0, pcs: 0 };
+      chPrev.pkg += 1;
+      chPrev.pcs += pcs;
+      entry.channelCounts.set(ch, chPrev);
     }
   }
 
@@ -312,36 +351,35 @@ export async function GET(req: NextRequest) {
     courierStats.set(col.key, { day_pkg: 0, day_pcs: 0, month_pkg: 0, month_pcs: 0 });
   }
 
-  for (const s of shipments) {
-    const d = toWibDateStr(s.shipped_at);
-    if (d < monthStart || d > monthEnd) continue;
-    const ch = String(s.channel || 'shopee').toLowerCase();
-    const bucket = mapCourierToTotalPaketBucket(s.courier || detectCourier(s.tracking_no));
-    const pcs = s.order_no ? orderQtyMap.get(s.order_no) ?? 1 : 1;
-
-    const mRow = mpStats.get(ch);
-    if (mRow) {
-      mRow.month_pkg += 1;
-      mRow.month_pcs += pcs;
-      if (d === selectedDate) {
-        mRow.day_pkg += 1;
-        mRow.day_pcs += pcs;
-      }
-    }
-    const cRow = courierStats.get(bucket);
-    if (cRow) {
-      cRow.month_pkg += 1;
-      cRow.month_pcs += pcs;
-      if (d === selectedDate) {
-        cRow.day_pkg += 1;
-        cRow.day_pcs += pcs;
-      }
-    }
-  }
-
-  // Fallback jika tanggal dipilih/bulan ini pakai history recap
+  // Agregasi Marketplace & Ekspedisi 100% konsisten & ter-deduplikasi dari `dailyCalendar` + `liveByDate`
   for (const row of dailyCalendar) {
-    if (row.source === 'history') {
+    if (row.source === 'live') {
+      const lv = liveByDate.get(row.date);
+      if (!lv) continue;
+      for (const [ch, stats] of lv.channelCounts.entries()) {
+        const mRow = mpStats.get(ch);
+        if (mRow) {
+          mRow.month_pkg += stats.pkg;
+          mRow.month_pcs += stats.pcs;
+          if (row.date === selectedDate) {
+            mRow.day_pkg += stats.pkg;
+            mRow.day_pcs += stats.pcs;
+          }
+        }
+      }
+      for (const col of TOTAL_PAKET_COURIER_COLUMNS) {
+        const pkg = lv.counts[col.key] || 0;
+        const pcs = lv.courierPcs[col.key] || 0;
+        if (pkg <= 0) continue;
+        const cRow = courierStats.get(col.key)!;
+        cRow.month_pkg += pkg;
+        cRow.month_pcs += pcs;
+        if (row.date === selectedDate) {
+          cRow.day_pkg += pkg;
+          cRow.day_pcs += pcs;
+        }
+      }
+    } else if (row.source === 'history') {
       for (const col of TOTAL_PAKET_COURIER_COLUMNS) {
         const val = row.counts[col.key] || 0;
         if (val <= 0) continue;
@@ -371,6 +409,7 @@ export async function GET(req: NextRequest) {
       this_month: { from: monthStart, to: monthEnd, ...sumPeriod(monthStart, monthEnd) },
     },
     missing_tracking_orders: missingTrackingOrders,
+    pending_unshipped_packages: pendingUnshippedPackages,
     by_marketplace: channels.map((ch) => ({
       channel: ch.key,
       label: ch.label,

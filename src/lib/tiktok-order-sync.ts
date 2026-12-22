@@ -50,6 +50,14 @@ function toWibDate(unixSec: unknown): string {
   return wib.toISOString().slice(0, 10);
 }
 
+function toIsoFromUnix(unixSec: unknown): string | null {
+  const n = Number(unixSec || 0);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const ms = n > 1e12 ? n : n * 1000;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 /**
  * Pastikan access_token TikTok segar (auto-refresh bila tinggal < 1 jam)
  * dan `shop_id` berisi `shop_cipher` valid dari `/authorization/202309/shops`.
@@ -167,6 +175,8 @@ interface PreparedTikTokOrder {
   isCancelled: boolean;
   targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
+  shippedAtIso: string;
+  hasRealShipTimestamp: boolean;
   customerName: string;
   customerPhone: string | null;
   orderNote: string;
@@ -257,6 +267,17 @@ export async function upsertTikTokOrdersIntoOpsHub(
             ? 'shipped'
             : 'pending_scan';
     const orderDate = toWibDate(raw.create_time);
+    const realShipIso =
+      targetDeliveryStatus === 'shipped' || targetDeliveryStatus === 'delivered'
+        ? toIsoFromUnix(raw.collection_time) ||
+          toIsoFromUnix(raw.rts_time) ||
+          toIsoFromUnix(raw.paid_time) ||
+          toIsoFromUnix(raw.create_time)
+        : toIsoFromUnix(raw.rts_time) ||
+          toIsoFromUnix(raw.paid_time) ||
+          toIsoFromUnix(raw.create_time);
+    const hasRealShipTimestamp = Boolean(realShipIso);
+    const shippedAtIso = realShipIso || `${orderDate}T12:00:00+07:00`;
     const recipient = (raw.recipient_address ?? {}) as Record<string, unknown>;
     const customerName = String(
       recipient.name || raw.buyer_username || 'Customer TikTok Shop'
@@ -388,6 +409,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
       isCancelled,
       targetDeliveryStatus,
       orderDate,
+      shippedAtIso,
+      hasRealShipTimestamp,
       customerName,
       customerPhone,
       orderNote,
@@ -422,34 +445,37 @@ export async function upsertTikTokOrdersIntoOpsHub(
   // 2. BATCH SELECT existing orders (chunks of 200)
   const existingOrderMap = new Map<
     string,
-    { id: string; status: string; admin_fee: number; notes: string | null }
+    { id: string; status: string; admin_fee: number; total_hpp: number; notes: string | null }
   >();
   const allOrderNos = preparedList.map((p) => p.orderNo);
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const chunk = allOrderNos.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('orders')
-      .select('id, order_no, status, admin_fee, notes')
+      .select('id, order_no, status, admin_fee, total_hpp, notes')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
       existingOrderMap.set(String(r.order_no), {
         id: String(r.id),
         status: String(r.status),
         admin_fee: Number(r.admin_fee || 0),
+        total_hpp: Number(r.total_hpp || 0),
         notes: r.notes ? String(r.notes) : null,
       });
     }
   }
 
-  // 3. BATCH INSERT new orders + order_items, dan update order existing yang belum punya rincian biaya / berubah batal
+  // 3. BATCH INSERT new orders + order_items, dan update order existing yang belum punya rincian biaya / HPP / berubah batal
   const newOrderPrepared = preparedList.filter((p) => !existingOrderMap.has(p.orderNo));
   const existingFeeBackfillList = preparedList.filter((p) => {
     const ex = existingOrderMap.get(p.orderNo);
     if (!ex) return false;
     const decoded = decodeOrderNotesWithFees(ex.notes);
     // Jangan timpa order yang sudah punya settlement aktual dari Finance API!
-    if (decoded.breakdown?.source === 'actual_settlement') return false;
-    return !decoded.breakdown || ex.admin_fee === 0;
+    if (decoded.breakdown?.source === 'actual_settlement') {
+      return ex.total_hpp === 0 && p.totalHpp > 0;
+    }
+    return !decoded.breakdown || ex.admin_fee === 0 || (ex.total_hpp === 0 && p.totalHpp > 0);
   });
   const cancelOrderIds = preparedList
     .filter((p) => {
@@ -509,17 +535,21 @@ export async function upsertTikTokOrdersIntoOpsHub(
     for (let i = 0; i < existingFeeBackfillList.length; i += 20) {
       const batch = existingFeeBackfillList.slice(i, i + 20);
       await Promise.all(
-        batch.map((p) =>
-          supabase
-            .from('orders')
-            .update({
-              gross_amount: p.grossAmount,
-              admin_fee: p.adminFee,
-              net_amount: p.netAmount,
-              notes: p.encodedNoteWithFees,
-            })
-            .eq('id', existingOrderMap.get(p.orderNo)!.id)
-        )
+        batch.map((p) => {
+          const ex = existingOrderMap.get(p.orderNo)!;
+          const decoded = decodeOrderNotesWithFees(ex.notes);
+          const patch: Record<string, unknown> = {};
+          if (decoded.breakdown?.source !== 'actual_settlement') {
+            patch.gross_amount = p.grossAmount;
+            patch.admin_fee = p.adminFee;
+            patch.net_amount = p.netAmount;
+            patch.notes = p.encodedNoteWithFees;
+          }
+          if (ex.total_hpp === 0 && p.totalHpp > 0) {
+            patch.total_hpp = p.totalHpp;
+          }
+          return supabase.from('orders').update(patch).eq('id', ex.id);
+        })
       );
     }
   }
@@ -552,6 +582,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
     tracking_no: string;
     order_no: string | null;
     delivery_status: string;
+    shipped_at: string | null;
+    scanned_by: string | null;
     item_summary: string | null;
     store_name: string | null;
   };
@@ -562,7 +594,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allTrackVariants.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name')
+      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name')
       .in('tracking_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -570,6 +602,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
         delivery_status: String(r.delivery_status),
+        shipped_at: r.shipped_at ? String(r.shipped_at) : null,
+        scanned_by: r.scanned_by ? String(r.scanned_by) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
       };
@@ -582,7 +616,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allOrderNosForShip.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name')
+      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -590,6 +624,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
         delivery_status: String(r.delivery_status),
+        shipped_at: r.shipped_at ? String(r.shipped_at) : null,
+        scanned_by: r.scanned_by ? String(r.scanned_by) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
       };
@@ -598,7 +634,6 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
   }
 
-  const nowIso = new Date().toISOString();
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
   const claimedTrackings = new Set<string>();
@@ -642,7 +677,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         channel: 'tiktok',
         courier: p.courier,
         delivery_status: p.targetDeliveryStatus,
-        shipped_at: nowIso,
+        shipped_at: p.shippedAtIso,
         scanned_by: 'api_tiktok',
         store_name: store.store_name,
         item_summary: p.itemSummary || null,
@@ -679,6 +714,17 @@ export async function upsertTikTokOrdersIntoOpsHub(
         existingShip.delivery_status === 'pending_scan'
       ) {
         shipPatch.delivery_status = 'shipped';
+      }
+      // Untuk resi yang berasal dari sync API (bukan scan scanner kantor), selaraskan `shipped_at` ke waktu pickup/kirim aktual TikTok
+      if (
+        (!existingShip.scanned_by || existingShip.scanned_by === 'api_tiktok') &&
+        p.hasRealShipTimestamp
+      ) {
+        const curMs = existingShip.shipped_at ? new Date(existingShip.shipped_at).getTime() : 0;
+        const targetMs = new Date(p.shippedAtIso).getTime();
+        if (Number.isFinite(targetMs) && (!curMs || Math.abs(curMs - targetMs) > 3600 * 1000)) {
+          shipPatch.shipped_at = p.shippedAtIso;
+        }
       }
       if (Object.keys(shipPatch).length > 0) {
         patchTasks.push({ id: existingShip.id, patch: shipPatch });
@@ -734,7 +780,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
           channel: 'tiktok',
           courier: p.courier || 'TikTok Logistics',
           delivery_status: p.targetDeliveryStatus,
-          shipped_at: nowIso,
+          shipped_at: p.shippedAtIso,
           scanned_by: 'api_tiktok',
           store_name: store.store_name,
           item_summary: p.itemSummary || null,
@@ -1516,7 +1562,7 @@ export interface TikTokFinanceSyncSummary {
 export async function syncTikTokFinanceSettlements(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
-  statementLimit = 5
+  statementLimit = 10
 ): Promise<TikTokFinanceSyncSummary> {
   const ready = await ensureFreshTikTokStore(supabase, store);
   if (!ready.ok) {
@@ -1567,7 +1613,7 @@ export async function syncTikTokFinanceSettlements(
     let stmtGmvAds = 0;
 
     let pageToken: string | undefined;
-    for (let page = 0; page < 6; page++) {
+    for (let page = 0; page < 10; page++) {
       const txRes = await fetchTikTokStatementTransactions({
         store: ready.store,
         statementId: stmtId,

@@ -39,6 +39,7 @@ interface PaketRekapResponse {
     this_month: { from: string; to: string; packages: number; pcs: number };
   };
   missing_tracking_orders: number;
+  pending_unshipped_packages?: number;
   by_marketplace: Array<{
     channel: string;
     label: string;
@@ -378,18 +379,20 @@ export default function PaketHarianRekapPanel({
             ))}
             <div
               className={`rounded-2xl border p-3.5 ${
-                data.missing_tracking_orders > 0
+                (data.pending_unshipped_packages ?? 0) + data.missing_tracking_orders > 0
                   ? 'border-amber-300 bg-amber-50 text-amber-950'
                   : 'border-[#E6E3DC] bg-white text-[#141413]'
               }`}
             >
               <p className="text-[10px] font-semibold uppercase tracking-wider text-amber-800 flex items-center gap-1">
-                <AlertTriangle className="w-3 h-3" /> Order Belum Ada Resi
+                <AlertTriangle className="w-3 h-3" /> Antrian Belum Kirim
               </p>
               <p className="text-2xl font-bold font-mono tabular-nums mt-1">
-                {data.missing_tracking_orders.toLocaleString('id-ID')}
+                {((data.pending_unshipped_packages ?? 0) + data.missing_tracking_orders).toLocaleString('id-ID')}
               </p>
-              <p className="text-[11px] text-amber-800 mt-0.5">pesanan bulan {data.month}</p>
+              <p className="text-[11px] text-amber-800 mt-0.5 tabular-nums">
+                Siap Pickup: {(data.pending_unshipped_packages ?? 0).toLocaleString('id-ID')} · Belum Resi: {data.missing_tracking_orders.toLocaleString('id-ID')}
+              </p>
             </div>
           </div>
 
@@ -520,7 +523,7 @@ export default function PaketHarianRekapPanel({
                 </h3>
               </div>
               <span className="text-[11px] text-[#6B675E]">
-                Otomatis menggabungkan Scan Resi Live + Riwayat Impor Sheet Data Total Paket
+                Hanya paket terkirim / sudah pickup kurir (antrian Perlu Dikirim &amp; batal tidak ikut terhitung)
               </span>
             </div>
             <div className="overflow-x-auto">
