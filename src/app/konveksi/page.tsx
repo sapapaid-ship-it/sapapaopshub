@@ -207,6 +207,33 @@ export default function KonveksiPage() {
     fetchData();
   }, [fetchData]);
 
+  // Auto-prefill item PO jika dibuka dari tombol "Buat PO Konveksi" di Analisa Profit SKU (/produk)
+  const [prefilledFromUrl, setPrefilledFromUrl] = useState(false);
+  useEffect(() => {
+    if (prefilledFromUrl || variants.length === 0 || typeof window === 'undefined') return;
+    const sp = new URLSearchParams(window.location.search);
+    const poSku = (sp.get('po_sku') || '').trim();
+    const poQty = Math.max(1, Math.floor(Number(sp.get('po_qty') || 24)));
+    if (!poSku) return;
+    const matched = variants.find(
+      (v) => v.sku.trim().toLowerCase() === poSku.toLowerCase()
+    );
+    setShowForm(true);
+    setItems([
+      {
+        variant_id: matched?.id ?? null,
+        sku: matched?.sku || poSku,
+        item_name: matched?.product_name || poSku,
+        color: matched?.color || '-',
+        size: matched?.size || 'All Size',
+        qty: poQty,
+        unit_cost: Number(matched?.hpp || 0),
+      },
+    ]);
+    setNotes(`Restock dari Analisa Profit SKU (${poSku}, saran ${poQty} pcs)`);
+    setPrefilledFromUrl(true);
+  }, [variants, prefilledFromUrl]);
+
   // Kalkulasi form otomatis
   const totalQtyForm = items.reduce((s, i) => s + Math.max(0, Number(i.qty || 0)), 0);
   const subtotalForm = items.reduce(

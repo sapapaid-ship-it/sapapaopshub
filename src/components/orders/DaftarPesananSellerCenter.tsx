@@ -320,6 +320,12 @@ export default function DaftarPesananSellerCenter({
   const [updatingOrder, setUpdatingOrder] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [labelDocType, setLabelDocType] = useState<
+    'SHIPPING_LABEL' | 'SHIPPING_LABEL_AND_PACKING_SLIP'
+  >('SHIPPING_LABEL');
+  const [shippingActionBusy, setShippingActionBusy] = useState<
+    'print' | 'arrange' | null
+  >(null);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -422,6 +428,68 @@ export default function DaftarPesananSellerCenter({
       }
     } finally {
       setUpdatingOrder(null);
+    }
+  }
+
+  async function handleTikTokFulfillmentAction(
+    action: 'print_labels' | 'arrange_shipment',
+    targetOrders: SellerOrderCard[]
+  ) {
+    const ttOrderNos = targetOrders
+      .filter((o) => o.channel === 'tiktok' && /^\d{8,}$/.test(o.order_no))
+      .map((o) => o.order_no);
+    if (ttOrderNos.length === 0) {
+      setToast({
+        type: 'error',
+        text: 'Pilih minimal 1 pesanan TikTok Shop terlebih dahulu.',
+      });
+      return;
+    }
+    setShippingActionBusy(action === 'print_labels' ? 'print' : 'arrange');
+    setToast(null);
+    try {
+      const res = await fetch('/api/fulfillment/tiktok-ship', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          order_nos: ttOrderNos,
+          document_type: labelDocType,
+          document_size: 'A6',
+          handover_method: 'PICKUP',
+        }),
+      });
+      const json = await res.json();
+      if (json.ok && json.pdf_base64) {
+        const binary = atob(json.pdf_base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener,noreferrer');
+        setToast({
+          type: 'success',
+          text: json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`,
+        });
+      } else if (json.ok) {
+        setToast({
+          type: 'success',
+          text: json.message || 'Atur Pengiriman TikTok selesai.',
+        });
+        await loadOrders();
+      } else {
+        setToast({
+          type: 'error',
+          text: json.message || json.error || 'Gagal memproses Fulfillment TikTok.',
+        });
+      }
+    } catch {
+      setToast({
+        type: 'error',
+        text: 'Terjadi kesalahan jaringan saat menghubungi API Fulfillment TikTok.',
+      });
+    } finally {
+      setShippingActionBusy(null);
     }
   }
 
@@ -1091,6 +1159,65 @@ export default function DaftarPesananSellerCenter({
               </label>
 
               <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={labelDocType}
+                  onChange={(e) =>
+                    setLabelDocType(
+                      e.target.value === 'SHIPPING_LABEL_AND_PACKING_SLIP'
+                        ? 'SHIPPING_LABEL_AND_PACKING_SLIP'
+                        : 'SHIPPING_LABEL'
+                    )
+                  }
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700"
+                  title="Format Label Resmi Thermal TikTok"
+                >
+                  <option value="SHIPPING_LABEL">Label Resi A6 (100×150mm)</option>
+                  <option value="SHIPPING_LABEL_AND_PACKING_SLIP">Resi + Packing Slip A6</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={shippingActionBusy !== null}
+                  onClick={() =>
+                    handleTikTokFulfillmentAction(
+                      'print_labels',
+                      selectedOrdersOnPage.length > 0
+                        ? selectedOrdersOnPage
+                        : (data?.orders ?? []).filter((o) => o.channel === 'tiktok').slice(0, 20)
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                  title="Gabungkan & cetak PDF Label Resi Resmi J&T/GTL langsung dari TikTok API (Thermal 100x150mm)"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  {shippingActionBusy === 'print'
+                    ? 'Menggabungkan PDF...'
+                    : selectedOrdersOnPage.length > 0
+                      ? `Cetak Resi Resmi TikTok (${selectedOrdersOnPage.length})`
+                      : 'Cetak Resi Resmi (20 Teratas)'}
+                </button>
+                {canWrite && (stage === 'perlu_dikirim' || stage === 'semua') && (
+                  <button
+                    type="button"
+                    disabled={shippingActionBusy !== null}
+                    onClick={() =>
+                      handleTikTokFulfillmentAction(
+                        'arrange_shipment',
+                        selectedOrdersOnPage.length > 0
+                          ? selectedOrdersOnPage
+                          : (data?.orders ?? [])
+                              .filter((o) => o.channel === 'tiktok' && o.stage === 'perlu_dikirim')
+                              .slice(0, 20)
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                    title="Request Pickup massal ke TikTok Fulfillment API untuk pesanan Menunggu Pengiriman"
+                  >
+                    <Truck className="w-3.5 h-3.5" />
+                    {shippingActionBusy === 'arrange'
+                      ? 'Mengatur Pickup...'
+                      : 'Atur Pengiriman (Pickup)'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1120,8 +1247,8 @@ export default function DaftarPesananSellerCenter({
                 >
                   <Printer className="w-3.5 h-3.5" />
                   {selectedOrdersOnPage.length > 0
-                    ? `Print Pesanan Terpilih (${selectedOrdersOnPage.length})`
-                    : `Print 10 Pesanan Teratas`}
+                    ? `Slip Internal (${selectedOrdersOnPage.length})`
+                    : `Slip Internal (10)`}
                 </button>
               </div>
             </div>
@@ -1577,6 +1704,19 @@ export default function DaftarPesananSellerCenter({
                             )}
                           </button>
                         )}
+                        {ord.channel === 'tiktok' &&
+                          (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
+                            <button
+                              type="button"
+                              disabled={shippingActionBusy !== null}
+                              onClick={() => handleTikTokFulfillmentAction('print_labels', [ord])}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50"
+                              title="Cetak PDF Label Resi Resmi TikTok (Thermal A6 100x150mm)"
+                            >
+                              <Printer className="w-3 h-3" />
+                              Resi Resmi A6
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => handlePrintOrders([ord])}
@@ -1584,7 +1724,7 @@ export default function DaftarPesananSellerCenter({
                           title="Cetak slip pesanan & packing"
                         >
                           <Printer className="w-3 h-3" />
-                          Print
+                          Slip
                         </button>
                         {canWrite && ord.stage === 'perlu_dikirim' && (
                           <button

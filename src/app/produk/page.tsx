@@ -25,6 +25,7 @@ import {
   UploadCloud,
   BarChart3,
   Package,
+  TrendingUp,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -37,6 +38,7 @@ import {
   ProductVariantWithProduct,
 } from '@/lib/types';
 import ProductSalesTab from '@/components/ProductSalesTab';
+import SkuProfitAnalyticsPanel from '@/components/produk/SkuProfitAnalyticsPanel';
 
 interface DraftVariant {
   sku: string;
@@ -89,7 +91,7 @@ interface InlineEditDraft {
 type BulkAdjustMode = 'set' | 'delta_rp' | 'delta_pct';
 
 export default function ProdukMarginPage() {
-  const [activeTab, setActiveTab] = useState<'master' | 'sales' | 'matrix_gilfan'>('master');
+  const [activeTab, setActiveTab] = useState<'master' | 'sku_profit' | 'sales' | 'matrix_gilfan'>('master');
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [feeSettings, setFeeSettings] = useState<Record<Channel, MarketplaceFeeSetting>>(
     DEFAULT_MARKETPLACE_FEES
@@ -930,6 +932,21 @@ export default function ProdukMarginPage() {
         <button
           type="button"
           onClick={() => {
+            setActiveTab('sku_profit');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            activeTab === 'sku_profit'
+              ? 'bg-emerald-600 text-white shadow-xs'
+              : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-50'
+          }`}
+        >
+          <TrendingUp className="w-4 h-4" />
+          Analisa Profit SKU &amp; Forecast PO
+        </button>
+        <button
+          type="button"
+          onClick={() => {
             setActiveTab('sales');
             setFeedback(null);
           }}
@@ -959,7 +976,9 @@ export default function ProdukMarginPage() {
         </button>
       </div>
 
-      {activeTab === 'sales' ? (
+      {activeTab === 'sku_profit' ? (
+        <SkuProfitAnalyticsPanel />
+      ) : activeTab === 'sales' ? (
         <ProductSalesTab />
       ) : activeTab === 'matrix_gilfan' ? (
         <SalesMatrixGilfanPanel />

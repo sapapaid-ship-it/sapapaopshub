@@ -1383,6 +1383,189 @@ export async function fetchTikTokReturnsPage(params: {
 }
 
 /**
+ * GET /fulfillment/202309/packages/{package_id}/handover_time_slots — cek slot pickup/dropoff kurir TikTok.
+ */
+export async function fetchTikTokPackageHandoverSlots(params: {
+  store: MarketplaceStoreRecord;
+  packageId: string;
+}): Promise<{
+  ok: boolean;
+  can_pickup: boolean;
+  can_drop_off: boolean;
+  pickup_slots: Array<{ start_time: number; end_time: number; available: boolean }>;
+  code?: number;
+  scope_missing?: boolean;
+  error?: string;
+}> {
+  const { store, packageId } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      can_pickup: false,
+      can_drop_off: false,
+      pickup_slots: [],
+      error: 'Kredensial / shop_cipher TikTok belum lengkap.',
+    };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/fulfillment/202309/packages/${encodeURIComponent(packageId)}/handover_time_slots`;
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    shop_cipher: store.shop_id,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+    method: 'GET',
+    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      can_pickup?: boolean;
+      can_drop_off?: boolean;
+      pickup_slots?: Array<{ start_time?: number; end_time?: number; available?: boolean }>;
+    };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      can_pickup: false,
+      can_drop_off: false,
+      pickup_slots: [],
+      code: payload.code,
+      scope_missing: payload.code === 105005 || res.status === 401,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    can_pickup: Boolean(payload.data?.can_pickup),
+    can_drop_off: Boolean(payload.data?.can_drop_off),
+    pickup_slots: (payload.data?.pickup_slots ?? []).map((s) => ({
+      start_time: Number(s.start_time || 0),
+      end_time: Number(s.end_time || 0),
+      available: s.available !== false,
+    })),
+  };
+}
+
+/**
+ * POST /fulfillment/202309/packages/{package_id}/ship — Atur Pengiriman (Request Pickup / Drop-Off) TikTok Shop.
+ */
+export async function shipTikTokPackage(params: {
+  store: MarketplaceStoreRecord;
+  packageId: string;
+  handoverMethod: 'PICKUP' | 'DROP_OFF';
+  pickupSlot?: { start_time: number; end_time: number } | null;
+}): Promise<{
+  ok: boolean;
+  code?: number;
+  scope_missing?: boolean;
+  error?: string;
+}> {
+  const { store, packageId, handoverMethod, pickupSlot } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/fulfillment/202309/packages/${encodeURIComponent(packageId)}/ship`;
+  const bodyObj: Record<string, unknown> = {
+    handover_method: handoverMethod,
+  };
+  if (handoverMethod === 'PICKUP' && pickupSlot && pickupSlot.start_time > 0 && pickupSlot.end_time > 0) {
+    bodyObj.pickup_slot = {
+      start_time: pickupSlot.start_time,
+      end_time: pickupSlot.end_time,
+    };
+  }
+  const rawBody = JSON.stringify(bodyObj);
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    shop_cipher: store.shop_id,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+    rawBody,
+  });
+  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+    body: rawBody,
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      code: payload.code,
+      scope_missing: payload.code === 105005 || res.status === 401,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, code: 0 };
+}
+
+/**
+ * GET /fulfillment/202309/packages/{package_id}/shipping_documents — Unduh URL PDF Label Resi Resmi TikTok (Thermal A6 100x150mm / A5).
+ */
+export async function fetchTikTokShippingDocument(params: {
+  store: MarketplaceStoreRecord;
+  packageId: string;
+  documentType?: 'SHIPPING_LABEL' | 'SHIPPING_LABEL_AND_PACKING_SLIP';
+  documentSize?: 'A6' | 'A5';
+}): Promise<{
+  ok: boolean;
+  doc_url?: string;
+  code?: number;
+  scope_missing?: boolean;
+  error?: string;
+}> {
+  const { store, packageId } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/fulfillment/202309/packages/${encodeURIComponent(packageId)}/shipping_documents`;
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    document_size: params.documentSize || 'A6',
+    document_type: params.documentType || 'SHIPPING_LABEL',
+    shop_cipher: store.shop_id,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+    method: 'GET',
+    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { doc_url?: string };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0) || !payload.data?.doc_url) {
+    return {
+      ok: false,
+      code: payload.code,
+      scope_missing: payload.code === 105005 || res.status === 401,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    doc_url: String(payload.data.doc_url),
+    code: 0,
+  };
+}
+
+/**
  * Helper aman deteksi error tabel Supabase belum dibuat (`42P01` / `PGRST205`).
  */
 export function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
