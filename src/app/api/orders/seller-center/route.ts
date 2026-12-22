@@ -566,13 +566,27 @@ export async function GET(req: NextRequest) {
           }, 0) || 1
         : 1;
       const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
-      const printInfo: OrderPrintInfo = printStatusMap.get(o.order_no.trim()) ?? {
-        is_printed: false,
-        printed_at: null,
-        printed_by: null,
-        print_count: 0,
-        doc_type: null,
-      };
+      const storedPrint = printStatusMap.get(o.order_no.trim());
+      const inferredShippedPrinted =
+        !storedPrint &&
+        (computedStage === 'dikirim' || computedStage === 'selesai' || computedStage === 'retur');
+      const printInfo: OrderPrintInfo = storedPrint
+        ? storedPrint
+        : inferredShippedPrinted
+          ? {
+              is_printed: true,
+              printed_at: ship?.shipped_at || o.created_at || null,
+              printed_by: 'Sudah Terkirim',
+              print_count: 1,
+              doc_type: 'label',
+            }
+          : {
+              is_printed: false,
+              printed_at: null,
+              printed_by: null,
+              print_count: 0,
+              doc_type: null,
+            };
       const hasRealTracking = Boolean(
         ship?.tracking_no &&
           !ship.tracking_no.startsWith('ORD-') &&
@@ -1059,12 +1073,82 @@ export async function PATCH(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
-    action?: 'update_stage' | 'mark_printed' | 'mark_unprinted';
+    action?: 'update_stage' | 'mark_printed' | 'mark_unprinted' | 'mark_all_ready_pickup_printed';
     order_no?: string;
     order_nos?: string[];
+    channel?: string;
     doc_type?: PrintDocType;
     target_stage?: 'perlu_dikirim' | 'dikirim' | 'selesai' | 'retur' | 'dibatalkan';
   };
+
+  // Aksi 1-klik: Samakan baseline — tandai semua pesanan "Siap Pickup (Ada Resi)" yang belum diprint sebagai Sudah Diprint
+  if (body.action === 'mark_all_ready_pickup_printed') {
+    const chFilter = String(body.channel || 'all').toLowerCase();
+    const [{ data: pendingShips }, currentPrintMap] = await Promise.all([
+      fetchAllRows<{ order_no: string | null; tracking_no: string | null; channel: string }>(
+        (from, to) => {
+          let q = supabase
+            .from('shipments')
+            .select('order_no, tracking_no, channel')
+            .eq('delivery_status', 'pending_scan')
+            .not('order_no', 'is', null)
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (chFilter !== 'all') q = q.eq('channel', chFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 5000 }
+      ),
+      getOrderPrintStatusMap(supabase),
+    ]);
+
+    const readyOrderNos = Array.from(
+      new Set(
+        (pendingShips ?? [])
+          .filter((s) => {
+            const trk = String(s.tracking_no || '').trim();
+            const ono = String(s.order_no || '').trim();
+            return (
+              Boolean(ono) &&
+              Boolean(trk) &&
+              !trk.startsWith('ORD-') &&
+              !trk.startsWith('TT-') &&
+              !currentPrintMap.has(ono)
+            );
+          })
+          .map((s) => String(s.order_no).trim())
+      )
+    );
+
+    if (readyOrderNos.length === 0) {
+      return NextResponse.json({
+        ok: true,
+        action: 'mark_all_ready_pickup_printed',
+        updated: 0,
+        message: 'Semua pesanan Siap Pickup (Ada Resi) sudah berstatus Sudah Diprint.',
+      });
+    }
+
+    const res = await markOrdersPrinted(supabase, {
+      orderNos: readyOrderNos,
+      printedBy: `${user.full_name || user.username} (Sync Seller Center)`,
+      docType: 'manual',
+    });
+
+    await logActivity(user, {
+      module: 'resi',
+      action: 'mark_all_ready_pickup_printed',
+      summary: `Samakan baseline print: menandai ${res.updated} pesanan Siap Pickup (Ada Resi) sebagai Sudah Diprint`,
+      metadata: { updated: res.updated, channel: chFilter },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      action: 'mark_all_ready_pickup_printed',
+      updated: res.updated,
+      message: `Baseline disamakan! ${res.updated} pesanan Siap Pickup (Ada Resi) kini ditandai Sudah Diprint — pesanan baru selanjutnya otomatis masuk Belum Diprint.`,
+    });
+  }
 
   // Aksi baru: Tandai Sudah Diprint / Reset Belum Diprint (Single & Massal)
   if (body.action === 'mark_printed' || body.action === 'mark_unprinted') {

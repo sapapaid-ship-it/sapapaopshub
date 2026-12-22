@@ -491,6 +491,37 @@ export default function DaftarPesananSellerCenter({
     }
   }
 
+  async function handleSyncBaselineReadyPickupPrinted() {
+    const ok = window.confirm(
+      `Samakan status print dengan TikTok/Shopee Seller Center?\n\nSeluruh pesanan "Siap Pickup (Ada Resi)" yang belum tercatat akan ditandai Sudah Diprint sekaligus. Pesanan baru yang masuk setelah ini akan otomatis tampil Belum Diprint.`
+    );
+    if (!ok) return;
+    setMarkingPrintBusy(true);
+    setToast(null);
+    try {
+      const res = await fetch('/api/orders/seller-center', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'mark_all_ready_pickup_printed',
+          channel,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({
+          type: 'success',
+          text: json.message || 'Baseline print berhasil disamakan.',
+        });
+        await loadOrders();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal menyamakan status print.' });
+      }
+    } finally {
+      setMarkingPrintBusy(false);
+    }
+  }
+
   async function handleUpdateStage(
     orderNo: string,
     targetStage: Exclude<StageKey, 'semua'>
@@ -1313,6 +1344,20 @@ export default function DaftarPesananSellerCenter({
                       </button>
                     );
                   })}
+                  {canWrite &&
+                    subStatusCounts.awaiting_collection > 0 &&
+                    printCounts.unprinted > 0 && (
+                      <button
+                        type="button"
+                        disabled={markingPrintBusy}
+                        onClick={handleSyncBaselineReadyPickupPrinted}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                        title="Tandai sekaligus semua pesanan Siap Pickup (yang sudah punya resi) sebagai Sudah Diprint agar sinkron dengan resi yang terlanjur dicetak di Seller Center"
+                      >
+                        <PrinterCheck className="w-3.5 h-3.5" />
+                        Samakan &quot;Siap Pickup&quot; = Sudah Print
+                      </button>
+                    )}
                 </>
               )}
             </div>
@@ -1957,11 +2002,9 @@ export default function DaftarPesananSellerCenter({
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200"
                               >
                                 <PrinterCheck className="w-3 h-3" />
-                                Sudah Diprint
-                                {printedTimeShort ? ` · ${printedTimeShort}` : ''}
-                                {(ord.print_info?.print_count ?? 1) > 1
-                                  ? ` (${ord.print_info?.print_count}x)`
-                                  : ''}
+                                {ord.print_info?.printed_by === 'Sudah Terkirim'
+                                  ? 'Sudah Diprint (Terkirim)'
+                                  : `Sudah Diprint${printedTimeShort ? ` · ${printedTimeShort}` : ''}${(ord.print_info?.print_count ?? 1) > 1 ? ` (${ord.print_info?.print_count}x)` : ''}`}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
