@@ -3,6 +3,7 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
   DEMO_BALANCE_SHEET_ITEMS,
   DEMO_INCOME_STATEMENT,
@@ -59,37 +60,46 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const [invRes, bsRes, allMonthsRes, konvDebtRes, mpRecRes] = await Promise.all([
-    supabase.from('v_inventory_valuation').select('*').maybeSingle(),
-    supabase
-      .from('balance_sheet_items')
-      .select('*')
-      .order('group_type', { ascending: true })
-      .order('id', { ascending: true }),
-    supabase.from('v_monthly_income_statement').select('*'),
-    fetchAllRows<{ remaining_amount?: number }>((from, to) =>
-      supabase
-        .from('konveksi_purchases')
-        .select('id, remaining_amount')
-        .in('payment_status', ['unpaid', 'partial'])
-        .order('id', { ascending: true })
-        .range(from, to)
-    ),
-    (async () => {
-      const { data } = await fetchAllRows<{ net_amount?: number }>((from, to) =>
+  const { invRes, bsRes, allMonthsRes, konvDebtRes, mpRecRes } = await getOrComputeCached(
+    'keuangan:base',
+    30_000,
+    async () => {
+      const [iRes, bRes, mRes, kRes, recRes] = await Promise.all([
+        supabase.from('v_inventory_valuation').select('*').maybeSingle(),
         supabase
-          .from('orders')
-          .select('id, net_amount')
-          .neq('status', 'cancelled')
-          .in('channel', ['shopee', 'tiktok', 'lazada'])
-          .eq('settlement_status', 'unpaid')
-          .order('id', { ascending: true })
-          .range(from, to)
-      );
-      const totalRec = data.reduce((s, r) => s + Number(r.net_amount || 0), 0);
-      return { totalRec: Math.round(totalRec), countOrders: data.length };
-    })(),
-  ]);
+          .from('balance_sheet_items')
+          .select('*')
+          .order('group_type', { ascending: true })
+          .order('id', { ascending: true }),
+        supabase.from('v_monthly_income_statement').select('*'),
+        fetchAllRows<{ remaining_amount?: number }>((from, to) =>
+          supabase
+            .from('konveksi_purchases')
+            .select('id, remaining_amount')
+            .in('payment_status', ['unpaid', 'partial'])
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        (async () => {
+          const { data } = await fetchAllRows<{ net_amount?: number }>(
+            (from, to) =>
+              supabase
+                .from('orders')
+                .select('id, net_amount')
+                .neq('status', 'cancelled')
+                .in('channel', ['shopee', 'tiktok', 'lazada'])
+                .eq('settlement_status', 'unpaid')
+                .order('id', { ascending: true })
+                .range(from, to),
+            { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          );
+          const totalRec = data.reduce((s, r) => s + Number(r.net_amount || 0), 0);
+          return { totalRec: Math.round(totalRec), countOrders: data.length };
+        })(),
+      ]);
+      return { invRes: iRes, bsRes: bRes, allMonthsRes: mRes, konvDebtRes: kRes, mpRecRes: recRes };
+    }
+  );
 
   const konvRows = (konvDebtRes.error ? [] : konvDebtRes.data ?? []) as Array<{
     remaining_amount?: number;
@@ -342,6 +352,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('keuangan:');
 
   let body: {
     id?: number;
@@ -416,6 +427,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('keuangan:');
 
   const id = req.nextUrl.searchParams.get('id');
   if (!id) {

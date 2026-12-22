@@ -10,6 +10,7 @@ import {
   upsertTikTokOrdersIntoOpsHub,
 } from '@/lib/tiktok-order-sync';
 import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -124,6 +125,7 @@ export async function POST(req: NextRequest) {
             fresh.store,
             detailRes.orders
           );
+          invalidateServerCache();
           itemsProcessed = Math.max(1, upsertRes.orders_upserted + upsertRes.shipments_upserted);
           const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
             sourceStore: fresh.store,

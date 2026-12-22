@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
@@ -74,40 +75,50 @@ export async function GET() {
     });
   }
 
-  const [adsRes, feeRes, ordersMonthRes, settledTtRes, dailyExtraCfg] = await Promise.all([
-    supabase
-      .from('ad_spends')
-      .select('*, products(name)')
-      .gte('ad_date', `${monthPrefix}-01`)
-      .order('ad_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(1000),
-    supabase
-      .from('marketplace_fee_settings')
-      .select('*')
-      .order('channel', { ascending: true }),
-    fetchAllRows<OrderForBiaya>(
-      (from, to) =>
+  const { adsRes, feeRes, ordersMonthRes, settledTtRes, dailyExtraCfg } =
+    await getOrComputeCached(`biaya:${monthPrefix}`, 30_000, async () => {
+      const [aRes, fRes, oRes, stRes, cfg] = await Promise.all([
+        supabase
+          .from('ad_spends')
+          .select('*, products(name)')
+          .gte('ad_date', `${monthPrefix}-01`)
+          .order('ad_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(1000),
+        supabase
+          .from('marketplace_fee_settings')
+          .select('*')
+          .order('channel', { ascending: true }),
+        fetchAllRows<OrderForBiaya>(
+          (from, to) =>
+            supabase
+              .from('orders')
+              .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+              .gte('order_date', `${monthPrefix}-01`)
+              .neq('status', 'cancelled')
+              .order('order_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
         supabase
           .from('orders')
-          .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
-          .gte('order_date', `${monthPrefix}-01`)
+          .select('notes')
+          .eq('channel', 'tiktok')
           .neq('status', 'cancelled')
+          .ilike('notes', '%"s":"a"%')
           .order('order_date', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    supabase
-      .from('orders')
-      .select('notes')
-      .eq('channel', 'tiktok')
-      .neq('status', 'cancelled')
-      .ilike('notes', '%"s":"a"%')
-      .order('order_date', { ascending: false })
-      .limit(600),
-    getDailyExtraAdsConfig(supabase),
-  ]);
+          .limit(600),
+        getDailyExtraAdsConfig(supabase),
+      ]);
+      return {
+        adsRes: aRes,
+        feeRes: fRes,
+        ordersMonthRes: oRes,
+        settledTtRes: stRes,
+        dailyExtraCfg: cfg,
+      };
+    });
 
   if (adsRes.error) {
     return NextResponse.json({ ok: false, error: adsRes.error.message }, { status: 500 });
@@ -347,6 +358,10 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('biaya:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('seller-center:');
 
   let body: {
     action?: string;
@@ -445,6 +460,10 @@ export async function POST(req: NextRequest) {
 export async function PUT(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('biaya:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('seller-center:');
 
   let body: {
     channel?: string;

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
@@ -102,55 +103,7 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const trendOrdersPromise = isOwner
-    ? fetchAllRows<Record<string, unknown>>((from, to) => {
-        let q = supabase
-          .from('orders')
-          .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
-          .neq('status', 'cancelled')
-          .gte('order_date', trendStart)
-          .lte('order_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to);
-        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-        return q;
-      })
-    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
-
-  const trendAdsPromise = isOwner
-    ? fetchAllRows<Record<string, unknown>>((from, to) => {
-        let q = supabase
-          .from('ad_spends')
-          .select('id, ad_date, spend_amount, store_name')
-          .gte('ad_date', trendStart)
-          .lte('ad_date', endDate)
-          .order('id', { ascending: true })
-          .range(from, to);
-        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-        return q;
-      })
-    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
-
-  const unregCutoffDate = new Date(Date.now() - 60 * 86400 * 1000)
-    .toISOString()
-    .slice(0, 10);
-  const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>(
-    (from, to) => {
-      let q = supabase
-        .from('order_items')
-        .select('id, sku, product_name, qty, orders!inner(order_no, store_name, order_date, status)')
-        .is('variant_id', null)
-        .neq('orders.status', 'cancelled')
-        .gte('orders.order_date', unregCutoffDate)
-        .order('id', { ascending: false })
-        .range(from, to);
-      if (hasStoreFilter) q = q.eq('orders.store_name', storeFilter);
-      return q;
-    },
-    { pageSize: 1000, maxRows: 3000 }
-  );
-
-  const [
+  const {
     unscannedReturnsRes,
     negSettlementRes,
     konveksiDueRes,
@@ -159,47 +112,114 @@ export async function GET(req: NextRequest) {
     trendOrdersRes,
     trendAdsRes,
     trendHostRes,
-  ] = await Promise.all([
-    supabase
-      .from('returns')
-      .select(
-        'id, order_no, return_tracking_no, channel, marketplace_status, refund_amount, created_at'
-      )
-      .eq('arrival_status', 'belum_datang')
-      .order('created_at', { ascending: false })
-      .limit(400),
-    canSeeRekonsiliasi
-      ? supabase
-          .from('settlement_items')
-          .select('id, order_no, channel, store_name, settlement_amount, reason_detail, transaction_date')
-          .eq('needs_action', true)
-          .in('action_status', ['open', 'investigating'])
-          .order('settlement_amount', { ascending: true })
-          .limit(200)
-      : Promise.resolve({ data: [], error: null }),
-    canSeeKonveksi
-      ? supabase
-          .from('konveksi_purchases')
-          .select('id, po_number, supplier_name, due_date, remaining_amount, payment_status')
-          .in('payment_status', ['unpaid', 'partial'])
-          .not('due_date', 'is', null)
-          .lte('due_date', dueSoonLimit)
-          .order('due_date', { ascending: true })
-          .limit(50)
-      : Promise.resolve({ data: [], error: null }),
-    supabase.from('v_low_stock_alerts').select('*').limit(15),
-    unregisteredOrderItemsPromise,
-    trendOrdersPromise,
-    trendAdsPromise,
-    isOwner && !hasStoreFilter
-      ? supabase
-          .from('hosts_affiliates')
-          .select('session_date, base_fee, commission_amount')
-          .gte('session_date', trendStart)
-          .lte('session_date', endDate)
-          .limit(1000)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+  } = await getOrComputeCached(
+    `dashboard-insights:${isOwner ? '1' : '0'}:${canSeeKonveksi ? '1' : '0'}:${canSeeRekonsiliasi ? '1' : '0'}:${trendStart}:${endDate}:${storeFilter}`,
+    30_000,
+    async () => {
+      const trendOrdersPromise = isOwner
+        ? fetchAllRows<Record<string, unknown>>(
+            (from, to) => {
+              let q = supabase
+                .from('orders')
+                .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
+                .neq('status', 'cancelled')
+                .gte('order_date', trendStart)
+                .lte('order_date', endDate)
+                .order('id', { ascending: true })
+                .range(from, to);
+              if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+              return q;
+            },
+            { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          )
+        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
+
+      const trendAdsPromise = isOwner
+        ? fetchAllRows<Record<string, unknown>>((from, to) => {
+            let q = supabase
+              .from('ad_spends')
+              .select('id, ad_date, spend_amount, store_name')
+              .gte('ad_date', trendStart)
+              .lte('ad_date', endDate)
+              .order('id', { ascending: true })
+              .range(from, to);
+            if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+            return q;
+          })
+        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
+
+      const unregCutoffDate = new Date(Date.now() - 60 * 86400 * 1000)
+        .toISOString()
+        .slice(0, 10);
+      const unregisteredOrderItemsPromise = fetchAllRows<Record<string, unknown>>(
+        (from, to) => {
+          let q = supabase
+            .from('order_items')
+            .select('id, sku, product_name, qty, orders!inner(order_no, store_name, order_date, status)')
+            .is('variant_id', null)
+            .neq('orders.status', 'cancelled')
+            .gte('orders.order_date', unregCutoffDate)
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('orders.store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 3000 }
+      );
+
+      const [uRet, negSet, konvDue, lowStk, unregOi, tOrd, tAds, tHost] = await Promise.all([
+        supabase
+          .from('returns')
+          .select(
+            'id, order_no, return_tracking_no, channel, marketplace_status, refund_amount, created_at'
+          )
+          .eq('arrival_status', 'belum_datang')
+          .order('created_at', { ascending: false })
+          .limit(400),
+        canSeeRekonsiliasi
+          ? supabase
+              .from('settlement_items')
+              .select('id, order_no, channel, store_name, settlement_amount, reason_detail, transaction_date')
+              .eq('needs_action', true)
+              .in('action_status', ['open', 'investigating'])
+              .order('settlement_amount', { ascending: true })
+              .limit(200)
+          : Promise.resolve({ data: [], error: null }),
+        canSeeKonveksi
+          ? supabase
+              .from('konveksi_purchases')
+              .select('id, po_number, supplier_name, due_date, remaining_amount, payment_status')
+              .in('payment_status', ['unpaid', 'partial'])
+              .not('due_date', 'is', null)
+              .lte('due_date', dueSoonLimit)
+              .order('due_date', { ascending: true })
+              .limit(50)
+          : Promise.resolve({ data: [], error: null }),
+        supabase.from('v_low_stock_alerts').select('*').limit(15),
+        unregisteredOrderItemsPromise,
+        trendOrdersPromise,
+        trendAdsPromise,
+        isOwner && !hasStoreFilter
+          ? supabase
+              .from('hosts_affiliates')
+              .select('session_date, base_fee, commission_amount')
+              .gte('session_date', trendStart)
+              .lte('session_date', endDate)
+              .limit(1000)
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      return {
+        unscannedReturnsRes: uRet,
+        negSettlementRes: negSet,
+        konveksiDueRes: konvDue,
+        lowStockRes: lowStk,
+        unregisteredOrderItemsRes: unregOi,
+        trendOrdersRes: tOrd,
+        trendAdsRes: tAds,
+        trendHostRes: tHost,
+      };
+    }
+  );
 
   // 1. Selisih Klaim Retur (marketplace klaim selesai / hilang-rusak tapi belum discan fisik kantor)
   const rawReturns = (unscannedReturnsRes.data ?? []) as Array<Record<string, unknown>>;

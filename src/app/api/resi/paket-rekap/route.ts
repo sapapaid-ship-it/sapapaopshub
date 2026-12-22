@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { logActivity } from '@/lib/activity-logger';
 import { getTodayDateWIB } from '@/lib/format';
 import {
@@ -105,55 +106,61 @@ export async function GET(req: NextRequest) {
   const orderFetchStart = last7Start < monthStart ? last7Start : monthStart;
   const orderFetchEnd = today > monthEnd ? today : monthEnd;
 
-  // Ambil shipments & orders tahun berjalan (paginasi penuh) + history daily_package_recaps jika sudah migrasi
-  const [shipRes, ordersMonthRes, historyRes] = await Promise.all([
-    fetchAllRows<{
-      id: string;
-      tracking_no: string;
-      order_no: string | null;
-      channel: string;
-      courier: string;
-      shipped_at: string;
-      delivery_status: string;
-    }>(
-      (from, to) =>
+  const { shipRes, ordersMonthRes, historyRes } = await getOrComputeCached(
+    `paket-rekap:${yearStr}:${orderFetchStart}:${orderFetchEnd}`,
+    45_000,
+    async () => {
+      const [sRes, oRes, hRes] = await Promise.all([
+        fetchAllRows<{
+          id: string;
+          tracking_no: string;
+          order_no: string | null;
+          channel: string;
+          courier: string;
+          shipped_at: string;
+          delivery_status: string;
+        }>(
+          (from, to) =>
+            supabase
+              .from('shipments')
+              .select('id, tracking_no, order_no, channel, courier, shipped_at, delivery_status')
+              .gte('shipped_at', `${yearStart}T00:00:00+07:00`)
+              .lte('shipped_at', `${yearEnd}T23:59:59+07:00`)
+              .neq('delivery_status', 'cancelled')
+              .order('shipped_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
+        fetchAllRows<{
+          id: string;
+          order_no: string;
+          order_date: string;
+          channel: string;
+          status: string;
+          order_items?: Array<{ qty: number }> | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('orders')
+              .select('id, order_no, order_date, channel, status, order_items(qty)')
+              .gte('order_date', orderFetchStart)
+              .lte('order_date', orderFetchEnd)
+              .neq('status', 'cancelled')
+              .order('order_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        ),
         supabase
-          .from('shipments')
-          .select('id, tracking_no, order_no, channel, courier, shipped_at, delivery_status')
-          .gte('shipped_at', `${yearStart}T00:00:00+07:00`)
-          .lte('shipped_at', `${yearEnd}T23:59:59+07:00`)
-          .neq('delivery_status', 'cancelled')
-          .order('shipped_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    fetchAllRows<{
-      id: string;
-      order_no: string;
-      order_date: string;
-      channel: string;
-      status: string;
-      order_items?: Array<{ qty: number }> | null;
-    }>(
-      (from, to) =>
-        supabase
-          .from('orders')
-          .select('id, order_no, order_date, channel, status, order_items(qty)')
-          .gte('order_date', orderFetchStart)
-          .lte('order_date', orderFetchEnd)
-          .neq('status', 'cancelled')
-          .order('order_date', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 25000 }
-    ),
-    supabase
-      .from('daily_package_recaps')
-      .select('*')
-      .gte('recap_date', yearStart)
-      .lte('recap_date', yearEnd),
-  ]);
+          .from('daily_package_recaps')
+          .select('*')
+          .gte('recap_date', yearStart)
+          .lte('recap_date', yearEnd),
+      ]);
+      return { shipRes: sRes, ordersMonthRes: oRes, historyRes: hRes };
+    }
+  );
 
   const allActiveShipments = shipRes.data ?? [];
   // HANYA hitung paket yang benar-benar sudah dikirim / dipickup / selesai / retur (BUKAN `pending_scan` yang masih menunggu packing/pickup!)
@@ -430,6 +437,8 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('paket-rekap:');
+  invalidateServerCache('resi:');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

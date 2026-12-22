@@ -15,6 +15,58 @@ import {
   upsertTikTokOrdersIntoOpsHub,
 } from '@/lib/tiktok-order-sync';
 import { markOrdersPrinted } from '@/lib/order-print-status';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
+
+const DEFAULT_UNBOXING_TITLE = 'PERHATIAN — WAJIB VIDEO UNBOXING';
+const DEFAULT_UNBOXING_TEXT =
+  'Rekam VIDEO UNBOXING utuh tanpa jeda/edit dari awal buka paket hingga label resi & isi terlihat jelas. Komplain kekurangan/kerusakan tanpa video unboxing tidak dapat diproses. Terima kasih — SAPAPA.ID';
+
+function safePdfAscii(s: string): string {
+  return String(s || '')
+    .replace(/[—–]/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wrapPdfLines(
+  text: string,
+  font: { widthOfTextAtSize: (t: string, size: number) => number },
+  fontSize: number,
+  maxWidth: number,
+  maxLines: number
+): string[] {
+  const words = safePdfAscii(text).split(' ').filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    const candidate = current ? `${current} ${w}` : w;
+    if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      current = w;
+      if (lines.length >= maxLines - 1) {
+        // Sisa kata taruh di baris terakhir (dipotong rapi bila terlalu panjang)
+        continue;
+      }
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length > maxLines) {
+    const kept = lines.slice(0, maxLines);
+    let last = kept[maxLines - 1];
+    while (last.length > 4 && font.widthOfTextAtSize(`${last}...`, fontSize) > maxWidth) {
+      last = last.slice(0, -1).trimEnd();
+    }
+    kept[maxLines - 1] = `${last}...`;
+    return kept;
+  }
+  return lines;
+}
 
 export const maxDuration = 60;
 
@@ -45,6 +97,9 @@ export async function POST(req: NextRequest) {
     handover_method?: 'PICKUP' | 'DROP_OFF';
     sort_by_sku?: boolean;
     include_picklist_cover?: boolean;
+    include_unboxing_notice?: boolean;
+    unboxing_title?: string;
+    unboxing_text?: string;
     mark_printed?: boolean;
   };
   try {
@@ -80,6 +135,11 @@ export async function POST(req: NextRequest) {
   const handoverMethod = body.handover_method === 'DROP_OFF' ? 'DROP_OFF' : 'PICKUP';
   const sortBySku = body.sort_by_sku !== false;
   const includePicklistCover = body.include_picklist_cover !== false;
+  const includeUnboxingNotice = body.include_unboxing_notice !== false;
+  const unboxingTitle =
+    safePdfAscii(body.unboxing_title || '').slice(0, 64) || DEFAULT_UNBOXING_TITLE;
+  const unboxingText =
+    safePdfAscii(body.unboxing_text || '').slice(0, 320) || DEFAULT_UNBOXING_TEXT;
 
   const { data: stores } = await supabase
     .from('marketplace_stores')
@@ -430,6 +490,8 @@ export async function POST(req: NextRequest) {
 
   // 3. Cetak & Gabungkan Label Resi Resmi TikTok (Thermal A6 100x150mm / A5) menjadi 1 file PDF!
   const mergedPdf = await PDFDocument.create();
+  const stampFontBold = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
+  const stampFontReg = await mergedPdf.embedFont(StandardFonts.Helvetica);
   let mergedCount = 0;
   let totalPages = 0;
   let picklistCoverPages = 0;
@@ -502,9 +564,165 @@ export async function POST(req: NextRequest) {
         try {
           const srcDoc = await PDFDocument.load(item.buf);
           const pages = await mergedPdf.copyPages(srcDoc, srcDoc.getPageIndices());
-          for (const pg of pages) {
+          const skuSummaryLine = safePdfAscii(
+            item.pkg.items
+              .map((it) => `${it.qty}x ${it.sku}${it.color ? ` (${it.color}${it.size ? `/${it.size}` : ''})` : ''}`)
+              .join(', ')
+          );
+          for (let pgIdx = 0; pgIdx < pages.length; pgIdx += 1) {
+            const pg = pages[pgIdx];
             mergedPdf.addPage(pg);
             totalPages += 1;
+
+            // Tempelkan kotak Custom Resi "WAJIB VIDEO UNBOXING" pada ruang kosong bawah halaman label pertama
+            if (includeUnboxingNotice && pgIdx === 0) {
+              try {
+                const pw = pg.getWidth();
+                const ph = pg.getHeight();
+                const scaleX = pw / 298;
+                const scaleY = ph / 420;
+                const marginX = Math.round(16 * scaleX);
+                const boxW = pw - marginX * 2;
+
+                if (docType === 'SHIPPING_LABEL_AND_PACKING_SLIP') {
+                  // Format Resi + Packing Slip: ruang kosong tersedia rapi di margin paling bawah (y = 5..33 pt)
+                  const boxH = Math.round(28 * scaleY);
+                  const boxY = Math.round(5 * scaleY);
+                  pg.drawRectangle({
+                    x: marginX,
+                    y: boxY,
+                    width: boxW,
+                    height: boxH,
+                    color: rgb(1, 1, 1),
+                    borderColor: rgb(0, 0, 0),
+                    borderWidth: 1,
+                  });
+                  const compactTitleSize = Math.max(5.8, 6.2 * scaleY);
+                  const compactBodySize = Math.max(5.1, 5.4 * scaleY);
+                  pg.drawText(safePdfAscii(unboxingTitle).slice(0, 56), {
+                    x: marginX + 5,
+                    y: boxY + boxH - Math.round(8.5 * scaleY),
+                    size: compactTitleSize,
+                    font: stampFontBold,
+                    color: rgb(0, 0, 0),
+                  });
+                  const bodyLines = wrapPdfLines(
+                    unboxingText,
+                    stampFontReg,
+                    compactBodySize,
+                    boxW - 10,
+                    2
+                  );
+                  let lineY = boxY + boxH - Math.round(16 * scaleY);
+                  for (const ln of bodyLines) {
+                    pg.drawText(ln, {
+                      x: marginX + 5,
+                      y: lineY,
+                      size: compactBodySize,
+                      font: stampFontReg,
+                      color: rgb(0, 0, 0),
+                    });
+                    lineY -= Math.round(7.2 * scaleY);
+                  }
+                } else {
+                  // Format SHIPPING_LABEL (J&T / GTL / dll): ruang kosong luas di bagian bawah (y = 12..126 pt)
+                  // 1) Baris ringkas isi paket/SKU tepat di atas kotak unboxing (membantu packer terutama pada label GTL!)
+                  if (skuSummaryLine) {
+                    const totalPcsPkg = item.pkg.items.reduce((s, it) => s + it.qty, 0);
+                    const isiFontSize = Math.max(6.4, 6.8 * scaleY);
+                    const isiPrefix = `ISI (${totalPcsPkg} pcs): `;
+                    let isiText = `${isiPrefix}${skuSummaryLine}`;
+                    while (
+                      isiText.length > 16 &&
+                      stampFontBold.widthOfTextAtSize(isiText, isiFontSize) > boxW
+                    ) {
+                      isiText = `${isiText.slice(0, -4).trimEnd()}...`;
+                    }
+                    pg.drawText(isiText, {
+                      x: marginX,
+                      y: Math.round(115 * scaleY),
+                      size: isiFontSize,
+                      font: stampFontBold,
+                      color: rgb(0, 0, 0),
+                    });
+                  }
+
+                  // 2) Kotak tegas monokrom (thermal-printer friendly) "WAJIB VIDEO UNBOXING"
+                  const boxY = Math.round(14 * scaleY);
+                  const boxH = Math.round(94 * scaleY);
+                  const headerH = Math.round(20 * scaleY);
+
+                  pg.drawRectangle({
+                    x: marginX,
+                    y: boxY,
+                    width: boxW,
+                    height: boxH,
+                    color: rgb(1, 1, 1),
+                    borderColor: rgb(0, 0, 0),
+                    borderWidth: 1.4,
+                  });
+                  pg.drawRectangle({
+                    x: marginX,
+                    y: boxY + boxH - headerH,
+                    width: boxW,
+                    height: headerH,
+                    color: rgb(0, 0, 0),
+                  });
+
+                  const titleSize = Math.max(7.6, 8.2 * scaleY);
+                  const cleanTitle = safePdfAscii(unboxingTitle);
+                  const titleW = stampFontBold.widthOfTextAtSize(cleanTitle, titleSize);
+                  const titleX = Math.max(marginX + 6, marginX + (boxW - titleW) / 2);
+                  pg.drawText(cleanTitle, {
+                    x: titleX,
+                    y: boxY + boxH - headerH + Math.round(6.2 * scaleY),
+                    size: titleSize,
+                    font: stampFontBold,
+                    color: rgb(1, 1, 1),
+                  });
+
+                  const bodySize = Math.max(7.0, 7.6 * scaleY);
+                  const bodyLines = wrapPdfLines(
+                    unboxingText,
+                    stampFontReg,
+                    bodySize,
+                    boxW - 16,
+                    5
+                  );
+                  let curY = boxY + boxH - headerH - Math.round(14 * scaleY);
+                  for (const ln of bodyLines) {
+                    pg.drawText(ln, {
+                      x: marginX + 8,
+                      y: curY,
+                      size: bodySize,
+                      font: stampFontReg,
+                      color: rgb(0, 0, 0),
+                    });
+                    curY -= Math.round(11.2 * scaleY);
+                  }
+
+                  // Garis tipis + catatan kaki kecil
+                  pg.drawLine({
+                    start: { x: marginX + 8, y: boxY + Math.round(15 * scaleY) },
+                    end: { x: marginX + boxW - 8, y: boxY + Math.round(15 * scaleY) },
+                    thickness: 0.6,
+                    color: rgb(0.25, 0.25, 0.25),
+                  });
+                  const footTxt = 'Tunjukkan label resi & segel paket sebelum membuka — SAPAPA.ID';
+                  const footSize = Math.max(6.0, 6.4 * scaleY);
+                  const footW = stampFontBold.widthOfTextAtSize(footTxt, footSize);
+                  pg.drawText(footTxt, {
+                    x: Math.max(marginX + 6, marginX + (boxW - footW) / 2),
+                    y: boxY + Math.round(5.5 * scaleY),
+                    size: footSize,
+                    font: stampFontBold,
+                    color: rgb(0, 0, 0),
+                  });
+                }
+              } catch {
+                // Tetap pertahankan halaman resi asli bila overlay gagal
+              }
+            }
           }
           mergedCount += 1;
           mergedPackages.push(item.pkg);
@@ -776,6 +994,7 @@ export async function POST(req: NextRequest) {
           docType: 'label',
         });
         markedPrintedCount = markRes.updated;
+        invalidateServerCache('seller-center:');
       }
     }
   }

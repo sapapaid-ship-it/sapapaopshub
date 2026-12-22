@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import {
   buildEstimatedOrderFeeBreakdown,
@@ -225,71 +226,91 @@ export async function GET(req: NextRequest) {
   const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 30)));
   const todayWib = getTodayDateWIB();
 
-  const [
-    { data: orders },
-    { data: shipments },
-    { data: returns },
-    { data: feeSettingsRaw },
-    { data: adsRows },
-    { data: profilesRaw },
+  const cacheKey = `seller-center:${channel}:${dateFrom}:${dateTo}`;
+  const {
+    orders,
+    shipments,
+    returns,
+    feeSettingsRaw,
+    adsRows,
+    profilesRaw,
     printStatusMap,
-  ] = await Promise.all([
-    fetchAllRows<OrderDbRow>(
-      (from, to) => {
-        let qOrd = supabase
-          .from('orders')
-          .select(
-            'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
-          )
-          .order('order_date', { ascending: false })
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
-        if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
-        if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
-        return qOrd;
-      },
-      { pageSize: 1000, maxRows: 20000 }
-    ),
-    fetchAllRows<ShipmentDbRow>(
-      (from, to) => {
-        let qShp = supabase
-          .from('shipments')
-          .select(
-            'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
-          )
-          .not('order_no', 'is', null)
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (channel !== 'all') qShp = qShp.eq('channel', channel);
-        return qShp;
-      },
-      { pageSize: 1000, maxRows: 20000 }
-    ),
-    fetchAllRows<ReturnDbRow>(
-      (from, to) =>
-        supabase
-          .from('returns')
-          .select(
-            'id, return_no, order_no, channel, sku, qty, original_tracking_no, return_tracking_no, courier, reason, status, return_kind, marketplace_status, arrival_status, office_scanned, refund_amount, buyer_username, item_summary, created_at'
-          )
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
-    ),
-    supabase.from('marketplace_fee_settings').select('*'),
-    supabase
-      .from('ad_spends')
-      .select('ad_date, platform, spend_amount, settlement_batch_key')
-      .order('ad_date', { ascending: false })
-      .limit(300),
-    supabase
-      .from('customer_profiles')
-      .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
-    getOrderPrintStatusMap(supabase),
-  ]);
+  } = await getOrComputeCached(cacheKey, 45_000, async () => {
+    const [
+      { data: ordData },
+      { data: shipData },
+      { data: retData },
+      { data: feeData },
+      { data: adsData },
+      { data: profData },
+      printMap,
+    ] = await Promise.all([
+      fetchAllRows<OrderDbRow>(
+        (from, to) => {
+          let qOrd = supabase
+            .from('orders')
+            .select(
+              'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
+            )
+            .order('order_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
+          if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
+          if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
+          return qOrd;
+        },
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+      ),
+      fetchAllRows<ShipmentDbRow>(
+        (from, to) => {
+          let qShp = supabase
+            .from('shipments')
+            .select(
+              'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
+            )
+            .not('order_no', 'is', null)
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (channel !== 'all') qShp = qShp.eq('channel', channel);
+          return qShp;
+        },
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+      ),
+      fetchAllRows<ReturnDbRow>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select(
+              'id, return_no, order_no, channel, sku, qty, original_tracking_no, return_tracking_no, courier, reason, status, return_kind, marketplace_status, arrival_status, office_scanned, refund_amount, buyer_username, item_summary, created_at'
+            )
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000 }
+      ),
+      supabase.from('marketplace_fee_settings').select('*'),
+      supabase
+        .from('ad_spends')
+        .select('ad_date, platform, spend_amount, settlement_batch_key')
+        .order('ad_date', { ascending: false })
+        .limit(300),
+      supabase
+        .from('customer_profiles')
+        .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
+      getOrderPrintStatusMap(supabase),
+    ]);
+    return {
+      orders: ordData,
+      shipments: shipData,
+      returns: retData,
+      feeSettingsRaw: feeData,
+      adsRows: adsData,
+      profilesRaw: profData,
+      printStatusMap: printMap,
+    };
+  });
 
   const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
   for (const fs of (feeSettingsRaw ?? []) as ChannelFeeSettingRow[]) {
@@ -1179,6 +1200,7 @@ export async function PATCH(req: NextRequest) {
       summary: `Samakan baseline print: menandai ${res.updated} pesanan Siap Pickup (Ada Resi) sebagai Sudah Diprint`,
       metadata: { updated: res.updated, channel: chFilter },
     });
+    invalidateServerCache('seller-center:');
 
     return NextResponse.json({
       ok: true,
@@ -1220,6 +1242,7 @@ export async function PATCH(req: NextRequest) {
         summary: `Menandai ${res.updated} pesanan sebagai SUDAH DIPRINT (${body.doc_type || 'manual'})`,
         metadata: { count: res.updated, doc_type: body.doc_type || 'manual' },
       });
+      invalidateServerCache('seller-center:');
       return NextResponse.json({
         ok: true,
         action: 'mark_printed',
@@ -1237,6 +1260,7 @@ export async function PATCH(req: NextRequest) {
       summary: `Reset ${targetNos.length} pesanan kembali ke BELUM DIPRINT`,
       metadata: { count: res.updated },
     });
+    invalidateServerCache('seller-center:');
     return NextResponse.json({
       ok: true,
       action: 'mark_unprinted',
@@ -1312,6 +1336,9 @@ export async function PATCH(req: NextRequest) {
     target_id: orderNo,
     summary: `Mengubah status pesanan ${orderNo} -> ${target.replace('_', ' ')}`,
   });
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('paket-rekap:');
+  invalidateServerCache('resi:');
 
   return NextResponse.json({ ok: true, order_no: orderNo, stage: target });
 }

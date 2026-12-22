@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import {
   DEMO_CASHFLOW,
@@ -116,76 +117,12 @@ export async function GET(req: NextRequest) {
   const startIsoWib = `${startDate}T00:00:00+07:00`;
   const endIsoWib = `${endDate}T23:59:59.999+07:00`;
   const hasStoreFilter = storeFilter !== '' && storeFilter !== 'all';
-
-  // Query orders & shipments dengan paginasi penuh agar >1.000 transaksi tidak terpotong PostgREST
-  const ordersPeriodPromise = fetchAllRows<Record<string, unknown>>((from, to) => {
-    let q = supabase
-      .from('orders')
-      .select(
-        'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
-      )
-      .neq('status', 'cancelled')
-      .gte('order_date', startDate)
-      .lte('order_date', endDate)
-      .order('id', { ascending: true })
-      .range(from, to);
-    if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-    return q;
-  });
-
-  const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
-    (from, to) => {
-      let q = supabase
-        .from('shipments')
-        .select('id, courier, store_name')
-        .gte('shipped_at', startIsoWib)
-        .lte('shipped_at', endIsoWib)
-        .order('id', { ascending: true })
-        .range(from, to);
-      if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-      return q;
-    }
-  );
-
-  let adsPeriodQuery = supabase
-    .from('ad_spends')
-    .select('spend_amount, store_name')
-    .gte('ad_date', startDate)
-    .lte('ad_date', endDate);
-  if (hasStoreFilter) {
-    adsPeriodQuery = adsPeriodQuery.eq('store_name', storeFilter);
-  }
-
   const [mY, mM] = monthPrefix.split('-').map(Number);
   const lastDay = mY && mM ? new Date(Date.UTC(mY, mM, 0)).getUTCDate() : 31;
   const monthStartDate = `${monthPrefix}-01`;
   const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
 
-  const monthOrdersPromise = canSeeFinance
-    ? fetchAllRows<Record<string, unknown>>((from, to) => {
-        let q = supabase
-          .from('orders')
-          .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
-          .neq('status', 'cancelled')
-          .gte('order_date', monthStartDate)
-          .lte('order_date', monthEndDate)
-          .order('id', { ascending: true })
-          .range(from, to);
-        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-        return q;
-      })
-    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
-
-  let monthAdsQuery = supabase
-    .from('ad_spends')
-    .select('spend_amount, store_name')
-    .gte('ad_date', monthStartDate)
-    .lte('ad_date', monthEndDate);
-  if (hasStoreFilter) {
-    monthAdsQuery = monthAdsQuery.eq('store_name', storeFilter);
-  }
-
-  const [
+  const {
     ordersPeriodRes,
     lowStockRes,
     returnsRes,
@@ -199,46 +136,151 @@ export async function GET(req: NextRequest) {
     monthHostsRes,
     baseStores,
     targetSettingsRes,
-  ] = await Promise.all([
-    ordersPeriodPromise,
-    supabase.from('v_low_stock_alerts').select('*').limit(20),
-    supabase
-      .from('returns')
-      .select('id', { count: 'exact', head: true })
-      .eq('status', 'pending'),
-    supabase
-      .from('cashflow')
-      .select('*')
-      .gte('flow_date', startDate)
-      .lte('flow_date', endDate)
-      .order('flow_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(5),
-    supabase.from('v_resi_summary').select('*').maybeSingle(),
-    shipRangePromise,
-    adsPeriodQuery,
-    supabase
-      .from('hosts_affiliates')
-      .select('base_fee, commission_amount')
-      .gte('session_date', startDate)
-      .lte('session_date', endDate),
-    monthOrdersPromise,
-    canSeeFinance ? monthAdsQuery : Promise.resolve({ data: [], error: null }),
-    canSeeFinance && !hasStoreFilter
-      ? supabase
+  } = await getOrComputeCached(
+    `dashboard:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
+    30_000,
+    async () => {
+      // Query orders & shipments dengan paginasi paralel penuh agar >1.000 transaksi tetap kencang
+      const ordersPeriodPromise = fetchAllRows<Record<string, unknown>>(
+        (from, to) => {
+          let q = supabase
+            .from('orders')
+            .select(
+              'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
+            )
+            .neq('status', 'cancelled')
+            .gte('order_date', startDate)
+            .lte('order_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 25000 }
+      );
+
+      const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
+        (from, to) => {
+          let q = supabase
+            .from('shipments')
+            .select('id, courier, store_name')
+            .gte('shipped_at', startIsoWib)
+            .lte('shipped_at', endIsoWib)
+            .order('id', { ascending: true })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 25000 }
+      );
+
+      let adsPeriodQuery = supabase
+        .from('ad_spends')
+        .select('spend_amount, store_name')
+        .gte('ad_date', startDate)
+        .lte('ad_date', endDate);
+      if (hasStoreFilter) {
+        adsPeriodQuery = adsPeriodQuery.eq('store_name', storeFilter);
+      }
+
+      const monthOrdersPromise = canSeeFinance
+        ? fetchAllRows<Record<string, unknown>>(
+            (from, to) => {
+              let q = supabase
+                .from('orders')
+                .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
+                .neq('status', 'cancelled')
+                .gte('order_date', monthStartDate)
+                .lte('order_date', monthEndDate)
+                .order('id', { ascending: true })
+                .range(from, to);
+              if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+              return q;
+            },
+            { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          )
+        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
+
+      let monthAdsQuery = supabase
+        .from('ad_spends')
+        .select('spend_amount, store_name')
+        .gte('ad_date', monthStartDate)
+        .lte('ad_date', monthEndDate);
+      if (hasStoreFilter) {
+        monthAdsQuery = monthAdsQuery.eq('store_name', storeFilter);
+      }
+
+      const [
+        oPer,
+        lowS,
+        retR,
+        cfR,
+        resiB,
+        shpR,
+        adsP,
+        hPer,
+        mOrd,
+        mAds,
+        mHost,
+        bSt,
+        tSet,
+      ] = await Promise.all([
+        ordersPeriodPromise,
+        supabase.from('v_low_stock_alerts').select('*').limit(20),
+        supabase
+          .from('returns')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'pending'),
+        supabase
+          .from('cashflow')
+          .select('*')
+          .gte('flow_date', startDate)
+          .lte('flow_date', endDate)
+          .order('flow_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(5),
+        supabase.from('v_resi_summary').select('*').maybeSingle(),
+        shipRangePromise,
+        adsPeriodQuery,
+        supabase
           .from('hosts_affiliates')
           .select('base_fee, commission_amount')
-          .gte('session_date', monthStartDate)
-          .lte('session_date', monthEndDate)
-      : Promise.resolve({ data: [], error: null }),
-    getCachedStores(supabase),
-    canSeeFinance
-      ? supabase
-          .from('app_settings')
-          .select('key, value')
-          .in('key', [`MONTHLY_OMZET_TARGET_${monthPrefix}`, 'MONTHLY_OMZET_TARGET_DEFAULT'])
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+          .gte('session_date', startDate)
+          .lte('session_date', endDate),
+        monthOrdersPromise,
+        canSeeFinance ? monthAdsQuery : Promise.resolve({ data: [], error: null }),
+        canSeeFinance && !hasStoreFilter
+          ? supabase
+              .from('hosts_affiliates')
+              .select('base_fee, commission_amount')
+              .gte('session_date', monthStartDate)
+              .lte('session_date', monthEndDate)
+          : Promise.resolve({ data: [], error: null }),
+        getCachedStores(supabase),
+        canSeeFinance
+          ? supabase
+              .from('app_settings')
+              .select('key, value')
+              .in('key', [`MONTHLY_OMZET_TARGET_${monthPrefix}`, 'MONTHLY_OMZET_TARGET_DEFAULT'])
+          : Promise.resolve({ data: [], error: null }),
+      ]);
+      return {
+        ordersPeriodRes: oPer,
+        lowStockRes: lowS,
+        returnsRes: retR,
+        cashflowRes: cfR,
+        resiBaseRes: resiB,
+        shipRangeRes: shpR,
+        adsPeriodRes: adsP,
+        hostsPeriodRes: hPer,
+        monthOrdersRes: mOrd,
+        monthAdsRes: mAds,
+        monthHostsRes: mHost,
+        baseStores: bSt,
+        targetSettingsRes: tSet,
+      };
+    }
+  );
 
   if (ordersPeriodRes.error) {
     return NextResponse.json(

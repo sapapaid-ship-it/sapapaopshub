@@ -351,7 +351,39 @@ export default function DaftarPesananSellerCenter({
   >('SHIPPING_LABEL');
   const [sortResiBySku, setSortResiBySku] = useState(true);
   const [includePicklistCover, setIncludePicklistCover] = useState(true);
+  const [includeUnboxingNotice, setIncludeUnboxingNotice] = useState(true);
+  const [unboxingTitle, setUnboxingTitle] = useState('PERHATIAN — WAJIB VIDEO UNBOXING');
+  const [unboxingText, setUnboxingText] = useState(
+    'Rekam VIDEO UNBOXING utuh tanpa jeda/edit dari awal buka paket hingga label resi & isi terlihat jelas. Komplain kekurangan/kerusakan tanpa video unboxing tidak dapat diproses. Terima kasih — SAPAPA.ID'
+  );
+  const [showCustomResiModal, setShowCustomResiModal] = useState(false);
   const [showMonitoringDetails, setShowMonitoringDetails] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('sapapa_custom_resi_unboxing_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved) as {
+          enabled?: boolean;
+          title?: string;
+          text?: string;
+        };
+        if (typeof parsed.enabled === 'boolean') setIncludeUnboxingNotice(parsed.enabled);
+        if (parsed.title) setUnboxingTitle(parsed.title);
+        if (parsed.text) setUnboxingText(parsed.text);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  function saveCustomResiPrefs(next: { enabled: boolean; title: string; text: string }) {
+    try {
+      localStorage.setItem('sapapa_custom_resi_unboxing_v1', JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [shippingActionBusy, setShippingActionBusy] = useState<
     'print' | 'arrange' | null
   >(null);
@@ -578,6 +610,9 @@ export default function DaftarPesananSellerCenter({
           handover_method: 'PICKUP',
           sort_by_sku: sortResiBySku,
           include_picklist_cover: includePicklistCover,
+          include_unboxing_notice: includeUnboxingNotice,
+          unboxing_title: unboxingTitle,
+          unboxing_text: unboxingText,
         }),
       });
       const json = await res.json();
@@ -705,6 +740,15 @@ export default function DaftarPesananSellerCenter({
             </div>
           </div>
 
+          ${
+            includeUnboxingNotice
+              ? `<div class="unboxing-box">
+            <div class="unboxing-hdr">${escapeHtml(unboxingTitle)}</div>
+            <div class="unboxing-body">${escapeHtml(unboxingText)}</div>
+          </div>`
+              : ''
+          }
+
           <div class="checkbar">
             <span>[ &nbsp; ] Cek Warna &amp; Size</span>
             <span>[ &nbsp; ] Cek Qty (${ord.total_qty} pcs)</span>
@@ -744,6 +788,9 @@ export default function DaftarPesananSellerCenter({
         .totals{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px}
         .totals div{display:flex;justify-content:space-between;padding:2px 0;font-size:11px}
         .totals .net{border-top:1px solid #cbd5e1;margin-top:4px;padding-top:4px;font-size:12px;color:#047857}
+        .unboxing-box{margin-top:10px;border:1.5px solid #0f172a;border-radius:6px;overflow:hidden}
+        .unboxing-hdr{background:#0f172a;color:#fff;font-weight:800;font-size:10px;text-align:center;padding:4px 8px;letter-spacing:0.4px}
+        .unboxing-body{padding:6px 10px;font-size:10.5px;line-height:1.4;color:#0f172a;text-align:center}
         .checkbar{margin-top:10px;padding-top:8px;border-top:1px dashed #cbd5e1;display:flex;justify-content:space-between;font-size:10px;font-weight:600;color:#334155;flex-wrap:wrap;gap:6px}
         @media print{body{background:#fff;padding:0}.slip{margin-bottom:12px}}
       </style></head><body>${cardsHtml}<script>window.print();</script></body></html>`);
@@ -1697,6 +1744,38 @@ export default function DaftarPesananSellerCenter({
                   />
                   <span>Urut per SKU/Warna + Picklist Rak</span>
                 </label>
+                <label
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-[#F4F1EA] text-[11px] font-semibold text-[#2D2A26] cursor-pointer select-none"
+                  title="Tambahkan kotak teks WAJIB VIDEO UNBOXING di bagian ruang kosong bawah Label Resi A6 & Slip Internal"
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeUnboxingNotice}
+                    onChange={(e) => {
+                      const nextVal = e.target.checked;
+                      setIncludeUnboxingNotice(nextVal);
+                      saveCustomResiPrefs({
+                        enabled: nextVal,
+                        title: unboxingTitle,
+                        text: unboxingText,
+                      });
+                    }}
+                    className="w-3.5 h-3.5 rounded border-[#BDB7AC] text-[#1C1B19]"
+                  />
+                  <span>Teks Wajib Video Unboxing</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomResiModal((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors ${
+                    showCustomResiModal
+                      ? 'bg-[#1C1B19] text-[#FAF9F6] border-[#1C1B19]'
+                      : 'border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#524F48]'
+                  }`}
+                  title="Ubah kalimat Custom Resi (Wajib Video Unboxing) yang dicetak di bagian kosong bawah label"
+                >
+                  Edit Teks Resi
+                </button>
                 <select
                   value={labelDocType}
                   onChange={(e) =>
@@ -1797,6 +1876,89 @@ export default function DaftarPesananSellerCenter({
             </div>
           )}
         </div>
+
+        {showCustomResiModal && (
+          <div className="mx-4 mt-3 p-4 rounded-2xl border border-[#DDD7CB] bg-gradient-to-b from-white to-[#FAF8F4] space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="font-bold text-[#1C1B19]">
+                  Custom Teks Resi — Kotak Wajib Video Unboxing
+                </p>
+                <p className="text-[11px] text-[#6B675E]">
+                  Dicetak otomatis di area kosong bagian bawah Label Resi Resmi A6 (J&amp;T, GTL, dll) &amp; Slip Internal tanpa menutupi barcode.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCustomResiModal(false)}
+                className="px-2.5 py-1 rounded-lg border border-[#DDD7CB] bg-white text-[11px] font-semibold text-[#524F48] hover:bg-[#F4F1EA]"
+              >
+                Tutup
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div className="md:col-span-4">
+                <label className="block text-[10.5px] font-semibold text-[#524F48] mb-1">
+                  Judul Banner Hitam
+                </label>
+                <input
+                  value={unboxingTitle}
+                  maxLength={64}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setUnboxingTitle(val);
+                    saveCustomResiPrefs({
+                      enabled: includeUnboxingNotice,
+                      title: val,
+                      text: unboxingText,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-[#DDD7CB] bg-white text-xs font-semibold text-[#1C1B19]"
+                />
+              </div>
+              <div className="md:col-span-8">
+                <label className="block text-[10.5px] font-semibold text-[#524F48] mb-1">
+                  Isi Pesan di Ruang Kosong Resi
+                </label>
+                <textarea
+                  rows={2}
+                  value={unboxingText}
+                  maxLength={320}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setUnboxingText(val);
+                    saveCustomResiPrefs({
+                      enabled: includeUnboxingNotice,
+                      title: unboxingTitle,
+                      text: val,
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-[#DDD7CB] bg-white text-xs text-[#1C1B19]"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[10.5px] text-[#7D786E]">
+                Otomatis tersimpan di browser perangkat ini · Mode Thermal Hitam-Putih tajam
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const defT = 'PERHATIAN — WAJIB VIDEO UNBOXING';
+                  const defB =
+                    'Rekam VIDEO UNBOXING utuh tanpa jeda/edit dari awal buka paket hingga label resi & isi terlihat jelas. Komplain kekurangan/kerusakan tanpa video unboxing tidak dapat diproses. Terima kasih — SAPAPA.ID';
+                  setUnboxingTitle(defT);
+                  setUnboxingText(defB);
+                  setIncludeUnboxingNotice(true);
+                  saveCustomResiPrefs({ enabled: true, title: defT, text: defB });
+                }}
+                className="text-[11px] font-semibold text-[#524F48] hover:text-[#1C1B19] underline"
+              >
+                Reset ke Default
+              </button>
+            </div>
+          </div>
+        )}
 
         {toast && (
           <div

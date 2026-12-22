@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
@@ -112,37 +113,44 @@ export async function GET(req: NextRequest) {
   const daysWindow = Math.min(365, Math.max(7, Number(sp.get('days') || 30)));
   const sinceIso = new Date(Date.now() - daysWindow * 86400 * 1000).toISOString();
 
-  const [shipRes, retRes, sumRes] = await Promise.all([
-    fetchAllRows<Record<string, unknown>>(
-      (from, to) => {
-        let q = supabase
-          .from('shipments')
-          .select(
-            'id, tracking_no, order_no, channel, store_name, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, notes, courier_last_status, courier_last_location, courier_last_checked_at, is_pinned, issue_tag, created_at'
-          )
-          .order('is_pinned', { ascending: false })
-          .order('shipped_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to);
-        if (!fetchAllHistory) {
-          q = q.gte('created_at', sinceIso);
-        }
-        return q;
-      },
-      { pageSize: 1000, maxRows: fetchAllHistory ? 5000 : 2500 }
-    ),
-    fetchAllRows<Record<string, unknown>>(
-      (from, to) =>
-        supabase
-          .from('returns')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to),
-      { pageSize: 1000, maxRows: 3000 }
-    ),
-    supabase.from('v_resi_summary').select('*').maybeSingle(),
-  ]);
+  const { shipRes, retRes, sumRes } = await getOrComputeCached(
+    `resi:${fetchAllHistory ? 'all' : daysWindow}`,
+    20_000,
+    async () => {
+      const [sRes, rRes, smRes] = await Promise.all([
+        fetchAllRows<Record<string, unknown>>(
+          (from, to) => {
+            let q = supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, channel, store_name, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, notes, courier_last_status, courier_last_location, courier_last_checked_at, is_pinned, issue_tag, created_at'
+              )
+              .order('is_pinned', { ascending: false })
+              .order('shipped_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to);
+            if (!fetchAllHistory) {
+              q = q.gte('created_at', sinceIso);
+            }
+            return q;
+          },
+          { pageSize: 1000, maxRows: fetchAllHistory ? 5000 : 1000 }
+        ),
+        fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('returns')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 3000 }
+        ),
+        supabase.from('v_resi_summary').select('*').maybeSingle(),
+      ]);
+      return { shipRes: sRes, retRes: rRes, sumRes: smRes };
+    }
+  );
 
   if (shipRes.error) {
     return NextResponse.json(
@@ -249,6 +257,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
+  invalidateServerCache('resi:');
+  invalidateServerCache('paket-rekap:');
+  invalidateServerCache('seller-center:');
 
   let body: Record<string, unknown>;
   try {

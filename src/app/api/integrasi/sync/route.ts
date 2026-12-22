@@ -16,6 +16,7 @@ import {
 import { syncShopeeOrdersForStore } from '@/lib/shopee-order-sync';
 import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
 import { syncVariantStockAcrossChannels } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export const maxDuration = 60;
 
@@ -64,6 +65,7 @@ export async function POST(req: NextRequest) {
   }
   const roleInfo = await getRoleInfo(user.role);
   const isOwner = user.role === 'owner';
+  invalidateServerCache();
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
