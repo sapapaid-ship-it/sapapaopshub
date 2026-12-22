@@ -819,7 +819,12 @@ export async function syncTikTokOrdersForStore(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
   lookbackDays = 7,
-  maxPages = 10
+  maxPages = 10,
+  options?: {
+    createTimeGe?: number;
+    createTimeLt?: number;
+    skipReconcile?: boolean;
+  }
 ): Promise<TikTokSyncSummary> {
   const ready = await ensureFreshTikTokStore(supabase, store);
   if (!ready.ok) {
@@ -834,7 +839,14 @@ export async function syncTikTokOrdersForStore(
     };
   }
 
-  const createTimeGe = Math.floor((Date.now() - Math.max(1, lookbackDays) * 24 * 3600 * 1000) / 1000);
+  const createTimeGe =
+    options?.createTimeGe && options.createTimeGe > 0
+      ? Math.floor(options.createTimeGe)
+      : Math.floor((Date.now() - Math.max(1, lookbackDays) * 24 * 3600 * 1000) / 1000);
+  const createTimeLt =
+    options?.createTimeLt && options.createTimeLt > 0
+      ? Math.floor(options.createTimeLt)
+      : undefined;
   const allOrders: Array<Record<string, unknown>> = [];
   let pageToken: string | undefined;
   const pageCap = Math.min(40, Math.max(1, maxPages));
@@ -843,6 +855,7 @@ export async function syncTikTokOrdersForStore(
     const res = await fetchTikTokOrdersPage({
       store: ready.store,
       createTimeGe,
+      createTimeLt,
       pageSize: 100,
       pageToken,
     });
@@ -863,7 +876,7 @@ export async function syncTikTokOrdersForStore(
   }
 
   const upsertSummary = await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, allOrders);
-  if (upsertSummary.ok) {
+  if (upsertSummary.ok && !options?.skipReconcile) {
     // Otomatis rekonsiliasi status "Perlu Dikirim" agar 100% cocok dengan Seller Center TikTok (AWAITING_SHIPMENT + AWAITING_COLLECTION)
     await reconcileActiveTikTokStatuses(supabase, ready.store);
   }
@@ -1562,7 +1575,8 @@ export interface TikTokFinanceSyncSummary {
 export async function syncTikTokFinanceSettlements(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
-  statementLimit = 10
+  statementLimit = 10,
+  statementOffset = 0
 ): Promise<TikTokFinanceSyncSummary> {
   const ready = await ensureFreshTikTokStore(supabase, store);
   if (!ready.ok) {
@@ -1580,9 +1594,10 @@ export async function syncTikTokFinanceSettlements(
     };
   }
 
+  const fetchCount = Math.min(50, Math.max(1, statementOffset + statementLimit));
   const stRes = await fetchTikTokStatements({
     store: ready.store,
-    pageSize: Math.min(14, Math.max(1, statementLimit)),
+    pageSize: fetchCount,
   });
   if (!stRes.ok) {
     return {
@@ -1606,14 +1621,19 @@ export async function syncTikTokFinanceSettlements(
   let adSpendUpserted = 0;
   const breakdownByOrderNo = new Map<string, OrderFeeBreakdown>();
 
-  for (const stmt of stRes.statements.slice(0, statementLimit)) {
+  const targetStatements = stRes.statements.slice(
+    Math.max(0, statementOffset),
+    Math.max(0, statementOffset) + Math.max(1, statementLimit)
+  );
+
+  for (const stmt of targetStatements) {
     const stmtId = String(stmt.id || '').trim();
     if (!stmtId) continue;
     const stmtDate = toWibDate(stmt.statement_time || stmt.payment_time);
     let stmtGmvAds = 0;
 
     let pageToken: string | undefined;
-    for (let page = 0; page < 10; page++) {
+    for (let page = 0; page < 20; page++) {
       const txRes = await fetchTikTokStatementTransactions({
         store: ready.store,
         statementId: stmtId,
@@ -1726,7 +1746,7 @@ export async function syncTikTokFinanceSettlements(
 
   return {
     ok: true,
-    statements_checked: Math.min(statementLimit, stRes.statements.length),
+    statements_checked: targetStatements.length,
     transactions_scanned: transactionsScanned,
     orders_settled_updated: ordersUpdated,
     gmv_max_ads_synced_rp: totalGmvMaxAds,

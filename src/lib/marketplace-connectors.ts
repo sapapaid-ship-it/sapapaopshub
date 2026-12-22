@@ -857,6 +857,7 @@ export async function fetchTikTokAuthorizedShops(params: {
 export async function fetchTikTokOrdersPage(params: {
   store: MarketplaceStoreRecord;
   createTimeGe?: number;
+  createTimeLt?: number;
   updateTimeGe?: number;
   orderStatus?:
     | 'UNPAID'
@@ -884,6 +885,7 @@ export async function fetchTikTokOrdersPage(params: {
   const timestamp = String(Math.floor(Date.now() / 1000));
   const bodyObj: Record<string, unknown> = {};
   if (params.createTimeGe) bodyObj.create_time_ge = params.createTimeGe;
+  if (params.createTimeLt) bodyObj.create_time_lt = params.createTimeLt;
   if (params.updateTimeGe) bodyObj.update_time_ge = params.updateTimeGe;
   if (params.orderStatus) bodyObj.order_status = params.orderStatus;
   const rawBody = JSON.stringify(bodyObj);

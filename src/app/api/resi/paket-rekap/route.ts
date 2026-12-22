@@ -146,7 +146,7 @@ export async function GET(req: NextRequest) {
           .order('order_date', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 15000 }
+      { pageSize: 1000, maxRows: 25000 }
     ),
     supabase
       .from('daily_package_recaps')

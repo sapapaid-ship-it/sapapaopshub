@@ -96,7 +96,7 @@ export async function GET() {
           .order('order_date', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 5000 }
+      { pageSize: 1000, maxRows: 25000 }
     ),
     supabase
       .from('orders')

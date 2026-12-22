@@ -241,6 +241,7 @@ export async function GET(req: NextRequest) {
           .select(
             'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
           )
+          .order('order_date', { ascending: false })
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to);
@@ -249,7 +250,7 @@ export async function GET(req: NextRequest) {
         if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
         return qOrd;
       },
-      { pageSize: 1000, maxRows: 5000 }
+      { pageSize: 1000, maxRows: 20000 }
     ),
     fetchAllRows<ShipmentDbRow>(
       (from, to) => {
@@ -264,7 +265,7 @@ export async function GET(req: NextRequest) {
         if (channel !== 'all') qShp = qShp.eq('channel', channel);
         return qShp;
       },
-      { pageSize: 1000, maxRows: 6000 }
+      { pageSize: 1000, maxRows: 20000 }
     ),
     fetchAllRows<ReturnDbRow>(
       (from, to) =>
@@ -276,7 +277,7 @@ export async function GET(req: NextRequest) {
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 3000 }
+      { pageSize: 1000, maxRows: 5000 }
     ),
     supabase.from('marketplace_fee_settings').select('*'),
     supabase
@@ -849,8 +850,8 @@ export async function GET(req: NextRequest) {
 
   if (sortMode === 'oldest') {
     stageFiltered.sort((a, b) =>
-      String(a.order.created_at || a.order.order_date).localeCompare(
-        String(b.order.created_at || b.order.order_date)
+      `${a.order.order_date}|${a.order.created_at || ''}`.localeCompare(
+        `${b.order.order_date}|${b.order.created_at || ''}`
       )
     );
   } else if (sortMode === 'sku') {

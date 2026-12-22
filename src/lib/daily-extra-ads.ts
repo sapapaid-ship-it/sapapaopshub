@@ -98,9 +98,9 @@ export async function syncDailyExtraAdsSpend(
   const mode = cfg.tiktok_ads_mode;
   const todayWib = getTodayDateWIB();
 
-  // Tentukan tanggal perdagangan aktif TikTok (hanya tanggal yang BENAR-BENAR punya >= 120 order / >= Rp 12 jt di DB, atau hari ini bila sudah ada order)
+  // Tentukan tanggal perdagangan aktif TikTok (jendela 31 hari agar mencakup 1 bulan penuh!)
   let activeDates = new Set<string>(options?.targetDates ?? []);
-  const startWindow = new Date(Date.now() - 10 * 86400 * 1000 + 7 * 3600 * 1000)
+  const startWindow = new Date(Date.now() - 31 * 86400 * 1000 + 7 * 3600 * 1000)
     .toISOString()
     .slice(0, 10);
 
@@ -115,7 +115,7 @@ export async function syncDailyExtraAdsSpend(
           .gte('order_date', startWindow)
           .order('id', { ascending: true })
           .range(from, to),
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 25000 }
     );
 
     const statsByDate = new Map<string, { cnt: number; gross: number }>();

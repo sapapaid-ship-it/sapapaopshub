@@ -165,7 +165,7 @@ export async function GET(req: NextRequest) {
         if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
         return q;
       },
-      { pageSize: 1000, maxRows: 10000 }
+      { pageSize: 1000, maxRows: 25000 }
     ),
     fetchAllRows<VariantRow>(
       (from, to) =>

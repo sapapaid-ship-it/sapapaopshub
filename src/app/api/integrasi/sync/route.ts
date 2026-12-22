@@ -76,6 +76,13 @@ export async function POST(req: NextRequest) {
     mode?: string;
     delta_only?: boolean;
     dry_run?: boolean;
+    create_time_ge?: number;
+    create_time_lt?: number;
+    max_pages?: number;
+    skip_reconcile?: boolean;
+    skip_side_syncs?: boolean;
+    statement_limit?: number;
+    statement_offset?: number;
   };
   const action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns' =
     body.action === 'sync_orders'
@@ -207,13 +214,27 @@ export async function POST(req: NextRequest) {
       }
 
       if (hasLiveCreds && store.channel === 'tiktok') {
-        const syncRes = await syncTikTokOrdersForStore(supabase, store, 7);
-        const [finRes, retRes] = syncRes.ok
-          ? await Promise.all([
-              syncTikTokFinanceSettlements(supabase, store, 3),
-              syncTikTokReturnsAndFailedPackages(supabase, store, 14),
-            ])
-          : [null, null];
+        const customRange = isOwner && Boolean(body.create_time_ge || body.create_time_lt);
+        const syncRes = await syncTikTokOrdersForStore(
+          supabase,
+          store,
+          7,
+          customRange ? Math.min(40, Math.max(1, Number(body.max_pages || 20))) : 10,
+          customRange
+            ? {
+                createTimeGe: body.create_time_ge,
+                createTimeLt: body.create_time_lt,
+                skipReconcile: Boolean(body.skip_reconcile),
+              }
+            : undefined
+        );
+        const [finRes, retRes] =
+          syncRes.ok && !(isOwner && body.skip_side_syncs)
+            ? await Promise.all([
+                syncTikTokFinanceSettlements(supabase, store, 3),
+                syncTikTokReturnsAndFailedPackages(supabase, store, 14),
+              ])
+            : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
         const finSuffix =
           finRes && finRes.ok
@@ -378,7 +399,9 @@ export async function POST(req: NextRequest) {
         Boolean(store.access_token);
 
       if (hasLiveCreds && store.channel === 'tiktok') {
-        const finRes = await syncTikTokFinanceSettlements(supabase, store, 5);
+        const stLimit = Math.min(25, Math.max(1, Number(body.statement_limit || 5)));
+        const stOffset = Math.max(0, Number(body.statement_offset || 0));
+        const finRes = await syncTikTokFinanceSettlements(supabase, store, stLimit, stOffset);
         const rtAdsRes = await syncTikTokMarketingAdsRealtime(supabase, {
           daysBack: 7,
           storeName: store.store_name,
