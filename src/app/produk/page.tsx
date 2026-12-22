@@ -30,6 +30,7 @@ import {
   BarChart3,
   Package,
   TrendingUp,
+  RefreshCw,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -144,6 +145,7 @@ export default function ProdukMarginPage() {
   const [inlineEditMode, setInlineEditMode] = useState(false);
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, InlineEditDraft>>({});
   const [savingInline, setSavingInline] = useState(false);
+  const [syncingCatalog, setSyncingCatalog] = useState(false);
 
   // Add Product Multi-Variant Form
   const [productName, setProductName] = useState('');
@@ -736,6 +738,40 @@ export default function ProdukMarginPage() {
     }
   }
 
+  async function handleSyncCatalogMarketplace() {
+    setSyncingCatalog(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/integrasi/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'pull_stock' }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({
+          type: 'success',
+          text:
+            json.message ||
+            'Sinkronisasi katalog TikTok & Shopee ke Master SKU berhasil.',
+        });
+        await loadData(false);
+      } else {
+        setFeedback({
+          type: 'error',
+          text: json.error || 'Gagal menyinkronkan katalog marketplace.',
+        });
+      }
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: 'Terjadi kesalahan jaringan saat sinkronisasi katalog marketplace.',
+      });
+    } finally {
+      setSyncingCatalog(false);
+    }
+  }
+
   async function handleExportCatalogExcel() {
     const XLSX = await import('xlsx');
     const rows = filtered.map((v) => ({
@@ -902,6 +938,16 @@ export default function ProdukMarginPage() {
 
         {activeTab === 'master' && (
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={syncingCatalog}
+              onClick={handleSyncCatalogMarketplace}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#1C1B19] text-[#FAF9F6] hover:bg-[#312F2B] disabled:opacity-60 shadow-xs transition-colors"
+              title="Cocokkan & tautkan produk TikTok + Shopee ke 1 Master SKU dan perbarui harga katalog per channel (harga & potongan tiap pesanan tetap mengikuti data aktual order)"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingCatalog ? 'animate-spin' : ''}`} />
+              {syncingCatalog ? 'Menyinkronkan Katalog…' : 'Sync Produk TikTok & Shopee'}
+            </button>
             <button
               type="button"
               onClick={() => setShowCalc(!showCalc)}
@@ -1760,7 +1806,7 @@ export default function ProdukMarginPage() {
                 Daftar Produk &amp; Simulasi Margin ({filtered.length} SKU)
               </h2>
               <p className="text-xs text-slate-500">
-                Centang SKU untuk Edit Massal, aktifkan Mode Tabel Langsung, atau Export/Import Excel.
+                Produk TikTok &amp; Shopee disamakan otomatis ke 1 Master SKU (stok terpusat); harga katalog di bawah adalah acuan — setiap pesanan tetap mencatat harga jual &amp; potongan admin aktual masing-masing order. Centang SKU untuk Edit Massal, aktifkan Mode Tabel Langsung, atau Export/Import Excel.
               </p>
             </div>
 
@@ -2031,10 +2077,26 @@ export default function ProdukMarginPage() {
                       </td>
                     )}
                     <td className="px-4 py-3">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono text-xs font-bold text-indigo-700">
                           {v.sku}
                         </span>
+                        {(v.tiktok_links ?? 0) > 0 && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[9.5px] font-bold"
+                            title={`Tertaut dengan ${v.tiktok_links} listing/variasi TikTok Shop`}
+                          >
+                            TT
+                          </span>
+                        )}
+                        {(v.shopee_links ?? 0) > 0 && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-800 border border-orange-200 text-[9.5px] font-bold"
+                            title={`Tertaut dengan ${v.shopee_links} listing/variasi Shopee`}
+                          >
+                            SHP{v.shopee_links && v.shopee_links > 1 ? ` ×${v.shopee_links}` : ''}
+                          </span>
+                        )}
                         {isRowModified && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 text-[10px] font-bold">
                             Diubah

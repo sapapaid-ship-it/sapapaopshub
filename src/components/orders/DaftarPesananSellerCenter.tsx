@@ -656,8 +656,10 @@ export default function DaftarPesananSellerCenter({
     const allowReprint = Boolean(opts?.allowReprint);
     const wantsPrint = action !== 'arrange_shipment';
 
-    let ttOrders = targetOrders.filter(
-      (o) => o.channel === 'tiktok' && /^\d{8,}$/.test(o.order_no)
+    let eligibleOrders = targetOrders.filter(
+      (o) =>
+        (o.channel === 'tiktok' && /^\d{8,}$/.test(o.order_no)) ||
+        (o.channel === 'shopee' && /^[A-Z0-9]{10,24}$/i.test(o.order_no))
     );
 
     const clientBlockedDuplicates: Array<{
@@ -670,10 +672,10 @@ export default function DaftarPesananSellerCenter({
     }> = [];
 
     if (!autoBatch) {
-      if (ttOrders.length === 0) {
+      if (eligibleOrders.length === 0) {
         setToast({
           type: 'error',
-          text: 'Pilih minimal 1 pesanan TikTok Shop terlebih dahulu.',
+          text: 'Pilih minimal 1 pesanan TikTok Shop atau Shopee terlebih dahulu.',
         });
         return;
       }
@@ -683,7 +685,7 @@ export default function DaftarPesananSellerCenter({
         const unprintedOnly: SellerOrderCard[] = [];
         const alreadyPrintedList: SellerOrderCard[] = [];
 
-        for (const o of ttOrders) {
+        for (const o of eligibleOrders) {
           if (o.stage === 'dibatalkan' || o.stage === 'retur') {
             clientBlockedDuplicates.push({
               order_no: o.order_no,
@@ -733,11 +735,12 @@ export default function DaftarPesananSellerCenter({
           });
           return;
         }
-        ttOrders = unprintedOnly;
+        eligibleOrders = unprintedOnly;
       }
     }
 
-    const ttOrderNos = ttOrders.map((o) => o.order_no);
+    const ttOrderNos = eligibleOrders.filter((o) => o.channel === 'tiktok').map((o) => o.order_no);
+    const shOrderNos = eligibleOrders.filter((o) => o.channel === 'shopee').map((o) => o.order_no);
 
     printInFlightRef.current = true;
     setShippingActionBusy(
@@ -751,101 +754,131 @@ export default function DaftarPesananSellerCenter({
     setPrintGuardReport(null);
 
     try {
-      const res = await fetch('/api/fulfillment/tiktok-ship', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action,
-          order_nos: autoBatch ? [] : ttOrderNos,
-          auto_select_unprinted_batch: autoBatch,
-          batch_limit: opts?.batchLimit ?? 40,
-          sub_status_filter:
-            action === 'arrange_shipment' && autoBatch ? 'awaiting_shipment' : subStatus,
-          courier_filter: courier,
-          document_type: labelDocType,
-          document_size: 'A6',
-          handover_method: handoverMethod,
-          sort_by_sku: sortResiBySku,
-          include_picklist_cover: includePicklistCover,
-          include_unboxing_notice: includeUnboxingNotice,
-          unboxing_title: unboxingTitle,
-          unboxing_text: unboxingText,
-          allow_reprint: allowReprint,
-          reprint_reason: opts?.reprintReason || undefined,
-        }),
-      });
-      const json = await res.json();
-      const serverBlocked = Array.isArray(json.blocked_duplicates)
-        ? json.blocked_duplicates
-        : [];
-      const mergedBlocked = [...clientBlockedDuplicates, ...serverBlocked];
-      const remCount =
-        typeof json.remaining_unprinted_count === 'number'
-          ? json.remaining_unprinted_count
-          : null;
+      const jobs: Array<{ ch: 'tiktok' | 'shopee'; endpoint: string; orderNos: string[] }> = [];
+      if (autoBatch) {
+        if (channel === 'shopee') {
+          jobs.push({ ch: 'shopee', endpoint: '/api/fulfillment/shopee-ship', orderNos: [] });
+        } else if (channel === 'tiktok') {
+          jobs.push({ ch: 'tiktok', endpoint: '/api/fulfillment/tiktok-ship', orderNos: [] });
+        } else {
+          // channel === 'all': proses TikTok dan Shopee sekaligus agar 1-klik benar-benar omnichannel
+          jobs.push({ ch: 'tiktok', endpoint: '/api/fulfillment/tiktok-ship', orderNos: [] });
+          jobs.push({ ch: 'shopee', endpoint: '/api/fulfillment/shopee-ship', orderNos: [] });
+        }
+      } else {
+        if (ttOrderNos.length > 0) {
+          jobs.push({ ch: 'tiktok', endpoint: '/api/fulfillment/tiktok-ship', orderNos: ttOrderNos });
+        }
+        if (shOrderNos.length > 0) {
+          jobs.push({ ch: 'shopee', endpoint: '/api/fulfillment/shopee-ship', orderNos: shOrderNos });
+        }
+      }
 
-      if (json.ok && json.pdf_base64) {
-        const binary = atob(json.pdf_base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        const blob = new Blob([bytes], { type: 'application/pdf' });
-        const url = URL.createObjectURL(blob);
-        window.open(url, '_blank', 'noopener,noreferrer');
+      const mergedBlocked = [...clientBlockedDuplicates];
+      let totalArranged = 0;
+      let totalMerged = 0;
+      let totalMarked = 0;
+      let remCountSum: number | null = null;
+      const successMsgs: string[] = [];
+      const errorMsgs: string[] = [];
+      let anyOk = false;
+      let anyBlocked = false;
 
-        // Kosongkan centang otomatis setelah cetak berhasil agar tidak sengaja terklik cetak 2x!
+      for (const job of jobs) {
+        const res = await fetch(job.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action,
+            order_nos: autoBatch ? [] : job.orderNos,
+            auto_select_unprinted_batch: autoBatch,
+            batch_limit: opts?.batchLimit ?? 40,
+            sub_status_filter:
+              action === 'arrange_shipment' && autoBatch ? 'awaiting_shipment' : subStatus,
+            courier_filter: courier,
+            document_type:
+              job.ch === 'shopee' ? 'THERMAL_AIR_WAYBILL' : labelDocType,
+            document_size: 'A6',
+            handover_method: handoverMethod,
+            sort_by_sku: sortResiBySku,
+            include_picklist_cover: includePicklistCover,
+            include_unboxing_notice: includeUnboxingNotice,
+            unboxing_title: unboxingTitle,
+            unboxing_text: unboxingText,
+            allow_reprint: allowReprint,
+            reprint_reason: opts?.reprintReason || undefined,
+          }),
+        });
+        const json = await res.json();
+        if (Array.isArray(json.blocked_duplicates)) {
+          mergedBlocked.push(...json.blocked_duplicates);
+        }
+        if (typeof json.remaining_unprinted_count === 'number') {
+          remCountSum = (remCountSum ?? 0) + json.remaining_unprinted_count;
+        }
+        if (json.double_print_blocked) anyBlocked = true;
+
+        if (json.ok && json.pdf_base64) {
+          anyOk = true;
+          const binary = atob(json.pdf_base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          const blob = new Blob([bytes], { type: 'application/pdf' });
+          const url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener,noreferrer');
+
+          totalArranged += Number(json.arranged_count || 0);
+          totalMerged += Number(json.merged_count || 0);
+          totalMarked += Number(json.marked_printed_count || 0);
+          if (json.message) successMsgs.push(json.message);
+        } else if (json.ok) {
+          anyOk = true;
+          totalArranged += Number(json.arranged_count || 0);
+          if (json.message && (jobs.length === 1 || Number(json.arranged_count || 0) > 0)) {
+            successMsgs.push(json.message);
+          }
+        } else if (jobs.length === 1 || !autoBatch) {
+          errorMsgs.push(json.error || json.message || `Gagal memproses Fulfillment ${job.ch.toUpperCase()}.`);
+        }
+      }
+
+      if (anyOk) {
         setSelectedOrderNos(new Set());
         setReprintModal(null);
-
-        if (mergedBlocked.length > 0 || (remCount !== null && remCount > 0)) {
+        if (mergedBlocked.length > 0 || (remCountSum !== null && remCountSum > 0)) {
           setPrintGuardReport({
             blocked: mergedBlocked,
-            remainingUnprinted: remCount,
-            arrangedCount: Number(json.arranged_count || 0),
-            mergedCount: Number(json.merged_count || 0),
-          });
-        }
-
-        setToast({
-          type: 'success',
-          text: `${json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`}${json.marked_printed_count ? ` (${json.marked_printed_count} pesanan terkunci Sudah Diprint)` : ''}`,
-        });
-        await loadOrders();
-      } else if (json.ok) {
-        setSelectedOrderNos(new Set());
-        if (mergedBlocked.length > 0 || (remCount !== null && remCount > 0)) {
-          setPrintGuardReport({
-            blocked: mergedBlocked,
-            remainingUnprinted: remCount,
-            arrangedCount: Number(json.arranged_count || 0),
-            mergedCount: Number(json.merged_count || 0),
+            remainingUnprinted: remCountSum,
+            arrangedCount: totalArranged,
+            mergedCount: totalMerged,
           });
         }
         setToast({
           type: 'success',
-          text: json.message || 'Atur Pengiriman TikTok selesai.',
+          text:
+            successMsgs.join(' | ') ||
+            `Berhasil memproses ${totalMerged} Label Resi Resmi A6${totalMarked ? ` (${totalMarked} pesanan terkunci Sudah Diprint)` : ''}.`,
         });
         await loadOrders();
       } else {
-        if (mergedBlocked.length > 0 || json.double_print_blocked) {
+        if (mergedBlocked.length > 0 || anyBlocked) {
           setPrintGuardReport({
             blocked: mergedBlocked,
-            remainingUnprinted: remCount,
-            arrangedCount: Number(json.arranged_count || 0),
+            remainingUnprinted: remCountSum,
+            arrangedCount: totalArranged,
             mergedCount: 0,
           });
         }
         setToast({
           type: 'error',
-          text: json.error || json.message || 'Gagal memproses Fulfillment TikTok.',
+          text: errorMsgs.join(' | ') || 'Gagal memproses Fulfillment Marketplace.',
         });
-        if (json.double_print_blocked) {
-          await loadOrders();
-        }
+        if (anyBlocked) await loadOrders();
       }
     } catch {
       setToast({
         type: 'error',
-        text: 'Terjadi kesalahan jaringan saat menghubungi API Fulfillment TikTok.',
+        text: 'Terjadi kesalahan jaringan saat menghubungi API Fulfillment Marketplace.',
       });
     } finally {
       printInFlightRef.current = false;
@@ -2148,12 +2181,14 @@ export default function DaftarPesananSellerCenter({
                   <option value="SHIPPING_LABEL_AND_PACKING_SLIP">Resi + Packing Slip A6</option>
                 </select>
                 {(() => {
-                  const selectedTt = selectedOrdersOnPage.filter((o) => o.channel === 'tiktok');
-                  const selectedTtUnprinted = selectedTt.filter(
+                  const selectedMp = selectedOrdersOnPage.filter(
+                    (o) => o.channel === 'tiktok' || o.channel === 'shopee'
+                  );
+                  const selectedMpUnprinted = selectedMp.filter(
                     (o) => !o.print_info?.is_printed && o.stage !== 'dibatalkan' && o.stage !== 'retur'
                   );
                   const allSelectedAlreadyPrinted =
-                    selectedTt.length > 0 && selectedTtUnprinted.length === 0;
+                    selectedMp.length > 0 && selectedMpUnprinted.length === 0;
                   return (
                     <button
                       type="button"
@@ -2173,15 +2208,15 @@ export default function DaftarPesananSellerCenter({
                           ? 'bg-amber-600 hover:bg-amber-700 text-white'
                           : 'bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6]'
                       }`}
-                      title="1-Klik Massal: otomatis Atur Pengiriman untuk yang Menunggu Pengiriman + langsung gabungkan PDF Label Resi A6 terurut SKU/Warna (dilindungi anti-double-print ketat!)"
+                      title="1-Klik Massal (TikTok & Shopee): otomatis Atur Pengiriman untuk yang Menunggu Pengiriman + langsung gabungkan PDF Label Resi A6 terurut SKU/Warna (dilindungi anti-double-print ketat!)"
                     >
                       <Printer className="w-3.5 h-3.5" />
                       {shippingActionBusy === 'arrange_and_print' || shippingActionBusy === 'print'
                         ? 'Atur Pengiriman & Gabung PDF...'
                         : selectedOrdersOnPage.length > 0
                           ? allSelectedAlreadyPrinted
-                            ? `Cetak Ulang Terkontrol (${selectedTt.length})`
-                            : `Atur Pengiriman & Print Resi (${selectedTtUnprinted.length})`
+                            ? `Cetak Ulang Terkontrol (${selectedMp.length})`
+                            : `Atur Pengiriman & Print Resi (${selectedMpUnprinted.length})`
                           : `Atur Pengiriman & Print Massal (Max 40)`}
                     </button>
                   );
@@ -2823,7 +2858,7 @@ export default function DaftarPesananSellerCenter({
                         <td className="py-3.5 pl-2.5 pr-4 text-right whitespace-nowrap">
                           <div className="flex flex-col items-end gap-1">
                             <div className="flex items-center gap-1">
-                              {ord.channel === 'tiktok' &&
+                              {(ord.channel === 'tiktok' || ord.channel === 'shopee') &&
                                 (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
                                   isPrinted ? (
                                     <button
@@ -3425,7 +3460,7 @@ export default function DaftarPesananSellerCenter({
                             )}
                           </button>
                         )}
-                        {ord.channel === 'tiktok' &&
+                        {(ord.channel === 'tiktok' || ord.channel === 'shopee') &&
                           (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
                             ord.print_info?.is_printed ? (
                               <button

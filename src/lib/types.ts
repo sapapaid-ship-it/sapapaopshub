@@ -83,6 +83,8 @@ export interface ProductVariantWithProduct {
   rack_location?: string | null;
   product_name: string;
   category: string;
+  tiktok_links?: number;
+  shopee_links?: number;
 }
 
 export interface MarketplaceFeeSetting {

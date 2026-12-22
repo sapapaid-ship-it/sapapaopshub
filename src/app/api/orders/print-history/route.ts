@@ -15,6 +15,7 @@ const TRACKED_ACTIVITY_ACTIONS = [
   'tiktok_arrange_and_print_labels',
   'tiktok_print_official_labels',
   'tiktok_arrange_shipment',
+  'shopee_arrange_shipment',
   'tiktok_reprint_label_override',
   'mark_orders_printed',
   'mark_orders_unprinted',
@@ -40,9 +41,9 @@ function mapActivityToBatch(row: {
   if (rawAction === 'tiktok_arrange_and_print_labels') {
     action = 'arrange_and_print';
     label = 'Atur & Print Massal';
-  } else if (rawAction === 'tiktok_arrange_shipment') {
+  } else if (rawAction === 'tiktok_arrange_shipment' || rawAction === 'shopee_arrange_shipment') {
     action = 'arrange_shipment';
-    label = 'Atur Pengiriman Saja';
+    label = rawAction === 'shopee_arrange_shipment' ? 'Atur Pengiriman Shopee' : 'Atur Pengiriman Saja';
   } else if (rawAction === 'tiktok_reprint_label_override') {
     action = 'reprint_override';
     label = 'Cetak Ulang Terkontrol';

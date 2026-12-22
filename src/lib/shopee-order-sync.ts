@@ -2,8 +2,13 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { detectCourier } from './courier-detector';
 import { getTodayDateWIB } from './format';
 import {
+  fetchShopeeEscrowDetail,
+  fetchShopeeItemBaseInfo,
+  fetchShopeeItemListPage,
+  fetchShopeeModelList,
   fetchShopeeOrderDetails,
   fetchShopeeOrderListPage,
+  fetchShopeeReturnListPage,
   fetchShopeeTrackingNumber,
   MarketplaceStoreRecord,
   parseShopeeExpireIso,
@@ -20,8 +25,13 @@ import {
 } from './omnichannel-sku-resolver';
 import {
   buildEstimatedOrderFeeBreakdown,
+  ChannelFeeSettingRow,
+  decodeOrderNotesWithFees,
   encodeOrderNotesWithFees,
+  OrderFeeBreakdown,
+  parseShopeeEscrowDetail,
 } from './marketplace-fees';
+import { autoMarkReadyPickupFromSellerCenter } from './order-print-status';
 
 export interface ShopeeSyncSummary {
   ok: boolean;
@@ -29,6 +39,7 @@ export interface ShopeeSyncSummary {
   orders_upserted: number;
   shipments_upserted: number;
   shipments_linked: number;
+  escrow_enriched?: number;
   skipped: number;
   error?: string;
 }
@@ -51,11 +62,14 @@ export interface NormalizedShopeeOrder {
   isReturnRequested: boolean;
   targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
+  shippedAtIso: string;
+  hasRealShipTimestamp: boolean;
   customerName: string;
   customerPhone: string | null;
   orderNote: string;
   canonicalTracking: string;
   courier: string;
+  catalogPrice: number;
   grossAmount: number;
   totalHpp: number;
   itemSummary: string;
@@ -77,6 +91,14 @@ function toWibDate(unixSec: unknown): string {
   return wib.toISOString().slice(0, 10);
 }
 
+function toIsoFromUnix(unixSec: unknown): string | null {
+  const n = Number(unixSec || 0);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const ms = n > 1e12 ? n : n * 1000;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 /**
  * Pure mapper untuk konversi 1 order mentah Shopee API v2 (`get_order_detail`) + nomor resi
  * ke format operasional SAPAPA OPS HUB (bisa diuji unit test tanpa akses jaringan).
@@ -89,7 +111,7 @@ export function normalizeShopeeOrderPayload(params: {
   mappingBySku: Map<string, SkuMappingRecord>;
   skuIndex?: OmnichannelSkuIndex;
 }): NormalizedShopeeOrder | null {
-  const { rawOrder, variantById, variantBySku, mappingBySku } = params;
+  const { rawOrder, variantById, mappingBySku } = params;
   const resolvedIndex =
     params.skuIndex ||
     buildOmnichannelSkuIndex(
@@ -114,6 +136,17 @@ export function normalizeShopeeOrderPayload(params: {
           ? 'shipped'
           : 'pending_scan';
   const orderDate = toWibDate(rawOrder.create_time);
+  const realShipIso =
+    targetDeliveryStatus === 'shipped' || targetDeliveryStatus === 'delivered'
+      ? toIsoFromUnix(rawOrder.pickup_done_time) ||
+        toIsoFromUnix(rawOrder.update_time) ||
+        toIsoFromUnix(rawOrder.pay_time) ||
+        toIsoFromUnix(rawOrder.create_time)
+      : toIsoFromUnix(rawOrder.update_time) ||
+        toIsoFromUnix(rawOrder.pay_time) ||
+        toIsoFromUnix(rawOrder.create_time);
+  const hasRealShipTimestamp = Boolean(realShipIso);
+  const shippedAtIso = realShipIso || `${orderDate}T12:00:00+07:00`;
 
   const recipient = (rawOrder.recipient_address ?? {}) as Record<string, unknown>;
   const customerName = String(
@@ -180,6 +213,8 @@ export function normalizeShopeeOrderPayload(params: {
     }
   >();
 
+  let catalogPriceSum = 0;
+
   for (const li of rawItems) {
     const modelSku = String(li.model_sku || '').trim();
     const itemSku = String(li.item_sku || '').trim();
@@ -188,7 +223,9 @@ export function normalizeShopeeOrderPayload(params: {
     const sellerSkuRaw = (modelSku || itemSku || modelName || itemName || 'UNKNOWN').toUpperCase();
 
     const liQty = Math.max(1, Number(li.model_quantity_purchased ?? li.quantity ?? 1));
+    const liOrigPrice = Number(li.model_original_price ?? 0);
     const liPrice = Number(li.model_discounted_price ?? li.model_original_price ?? 0);
+    catalogPriceSum += (liOrigPrice > 0 ? liOrigPrice : liPrice) * liQty;
     const liDisplayName = [itemName, modelName].filter(Boolean).join(' - ');
 
     const resolved = resolveMarketplaceLineItem({
@@ -224,9 +261,11 @@ export function normalizeShopeeOrderPayload(params: {
   }
 
   const finalItems = Array.from(groupedItems.values());
-  const grossFromOrder = Number(rawOrder.total_amount || 0);
   const grossFromItems = finalItems.reduce((s, it) => s + it.unit_price * it.qty, 0);
-  const grossAmount = grossFromOrder > 0 ? grossFromOrder : grossFromItems;
+  const grossFromOrder = Number(rawOrder.total_amount || 0);
+  // Gunakan harga jual item aktual per pesanan (sebelum voucher subsidi platform Shopee) agar konsisten dengan TikTok & Escrow!
+  const grossAmount = grossFromItems > 0 ? Math.round(grossFromItems) : Math.round(grossFromOrder);
+  const catalogPrice = catalogPriceSum > 0 ? Math.round(catalogPriceSum) : grossAmount;
   const totalHpp = finalItems.reduce((s, it) => s + it.unit_hpp * it.qty, 0);
   const itemSummary = finalItems
     .map((it) => `${it.qty}x ${it.sku}`)
@@ -240,11 +279,14 @@ export function normalizeShopeeOrderPayload(params: {
     isReturnRequested,
     targetDeliveryStatus,
     orderDate,
+    shippedAtIso,
+    hasRealShipTimestamp,
     customerName,
     customerPhone,
     orderNote,
     canonicalTracking,
     courier,
+    catalogPrice,
     grossAmount,
     totalHpp,
     itemSummary,
@@ -275,7 +317,6 @@ export async function ensureFreshShopeeStore(
   }
 
   const expMs = current.token_expires_at ? new Date(current.token_expires_at).getTime() : 0;
-  // Refresh bila sudah lewat atau tersisa < 30 menit (Shopee access_token berlaku 4 jam)
   const needsRefresh =
     forceRefresh || (expMs > 0 && expMs - Date.now() < 30 * 60 * 1000);
 
@@ -330,16 +371,19 @@ export async function ensureFreshShopeeStore(
 
 /**
  * Simpan daftar order Shopee v2 ke `orders`, `order_items`, dan `shipments` secara BATCH
- * (tanpa N+1 query sehingga 500 order selesai dalam ~2-3 detik, anti-timeout Vercel!):
- * - Resi baru masuk sebagai `pending_scan` (tidak pernah menimpa hasil scan fisik USB scanner kantor!).
- * - Resi yang sudah lebih dulu di-scan di Stasiun Scanner Kantor otomatis tertaut (`order_no`, `item_summary`, `store_name`).
- * - Pesanan `CANCELLED` / `IN_CANCEL` langsung ditandai `cancelled` agar meja packing memberi alarm merah.
+ * dengan enrichment rincian harga jual & potongan biaya AKTUAL per pesanan dari Shopee Escrow API,
+ * proteksi Auto-Sync Print Seller Center (`PROCESSED`), dan update status pengiriman.
  */
 export async function upsertShopeeOrdersIntoOpsHub(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
   rawOrders: Array<Record<string, unknown>>,
-  trackingByOrderSn: Map<string, string> = new Map()
+  trackingByOrderSn: Map<string, string> = new Map(),
+  options?: {
+    skipAutoMarkSellerCenterPrint?: boolean;
+    skipEscrowFetch?: boolean;
+    escrowByOrderSn?: Map<string, OrderFeeBreakdown>;
+  }
 ): Promise<ShopeeSyncSummary> {
   if (rawOrders.length === 0) {
     return {
@@ -348,19 +392,29 @@ export async function upsertShopeeOrdersIntoOpsHub(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped: 0,
     };
   }
 
-  const [{ data: variantRows }, { data: mapRows }] = await Promise.all([
+  const [{ data: variantRows }, { data: mapRows }, { data: feeSettingRow }] = await Promise.all([
     fetchAllRows<VariantLookupRow>((from, to) =>
       supabase
         .from('product_variants')
         .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, products(name)')
         .range(from, to)
     ),
-    supabase.from('sku_mappings').select('*').eq('channel', 'shopee'),
+    fetchAllRows<SkuMappingRecord>((from, to) =>
+      supabase.from('sku_mappings').select('*').eq('channel', 'shopee').range(from, to)
+    ),
+    supabase
+      .from('marketplace_fee_settings')
+      .select('channel, admin_fee_pct, extra_program_fee_pct, fixed_fee_per_order, ops_packing_cost')
+      .eq('channel', 'shopee')
+      .maybeSingle(),
   ]);
+
+  const shopeeFeeSetting = (feeSettingRow as ChannelFeeSettingRow | null) ?? null;
 
   const variantById = new Map<string, VariantLookupRow>();
   const variantBySku = new Map<string, VariantLookupRow>();
@@ -370,19 +424,16 @@ export async function upsertShopeeOrdersIntoOpsHub(
   }
 
   const mappingBySku = new Map<string, SkuMappingRecord>();
-  for (const m of (mapRows ?? []) as SkuMappingRecord[]) {
+  for (const m of mapRows) {
     if (!m.store_id || m.store_id === store.id) {
       mappingBySku.set(m.marketplace_sku.trim().toUpperCase(), m);
     }
   }
 
-  const skuIndex = buildOmnichannelSkuIndex(
-    variantRows,
-    (mapRows ?? []) as SkuMappingRecord[],
-    store.id
-  );
+  const skuIndex = buildOmnichannelSkuIndex(variantRows, mapRows, store.id);
 
   const normalizedByOrderNo = new Map<string, NormalizedShopeeOrder>();
+  const readyPickupFromScOrderNos: string[] = [];
   let skipped = 0;
 
   for (const rawOrder of rawOrders) {
@@ -400,6 +451,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
       continue;
     }
     normalizedByOrderNo.set(norm.orderNo, norm);
+    if (
+      norm.shopeeStatus === 'PROCESSED' &&
+      norm.canonicalTracking &&
+      !norm.canonicalTracking.startsWith('ORD-') &&
+      !norm.canonicalTracking.startsWith('SHP-')
+    ) {
+      readyPickupFromScOrderNos.push(norm.orderNo);
+    }
   }
 
   const normList = Array.from(normalizedByOrderNo.values());
@@ -410,42 +469,112 @@ export async function upsertShopeeOrdersIntoOpsHub(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped,
     };
+  }
+
+  // 1. BATCH SELECT existing orders (cek status, total_hpp & apakah sudah actual_settlement)
+  const existingOrderMap = new Map<
+    string,
+    { id: string; status: string; admin_fee: number; total_hpp: number; notes: string | null }
+  >();
+  const allOrderNos = normList.map((n) => n.orderNo);
+  for (let i = 0; i < allOrderNos.length; i += 200) {
+    const { data: rows } = await supabase
+      .from('orders')
+      .select('id, order_no, status, admin_fee, total_hpp, notes')
+      .in('order_no', allOrderNos.slice(i, i + 200));
+    for (const r of rows ?? []) {
+      existingOrderMap.set(String(r.order_no), {
+        id: String(r.id),
+        status: String(r.status),
+        admin_fee: Number(r.admin_fee || 0),
+        total_hpp: Number(r.total_hpp || 0),
+        notes: r.notes ? String(r.notes) : null,
+      });
+    }
+  }
+
+  // 1b. Tarik rincian biaya & harga aktual PER PESANAN dari Shopee Escrow API untuk order baru atau yang belum `actual_settlement`
+  const escrowMap = new Map<string, OrderFeeBreakdown>(
+    options?.escrowByOrderSn ? Array.from(options.escrowByOrderSn.entries()) : []
+  );
+  let escrowEnriched = 0;
+
+  if (!options?.skipEscrowFetch) {
+    const escrowTargets = normList
+      .filter((n) => {
+        if (n.isCancelled || escrowMap.has(n.orderNo)) return false;
+        const ex = existingOrderMap.get(n.orderNo);
+        if (!ex) return true;
+        const decoded = decodeOrderNotesWithFees(ex.notes);
+        return decoded.breakdown?.source !== 'actual_settlement';
+      })
+      .slice(0, 120);
+
+    for (let i = 0; i < escrowTargets.length; i += 8) {
+      const batch = escrowTargets.slice(i, i + 8);
+      const settled = await Promise.all(
+        batch.map(async (n) => {
+          try {
+            const res = await fetchShopeeEscrowDetail({ store, orderSn: n.orderNo });
+            if (res.ok && res.order_income) {
+              const parsed = parseShopeeEscrowDetail(res.order_income);
+              if (parsed) return { orderNo: n.orderNo, breakdown: parsed };
+            }
+          } catch {
+            // fallback ke estimasi bila timeout
+          }
+          return null;
+        })
+      );
+      for (const hit of settled) {
+        if (hit) {
+          escrowMap.set(hit.orderNo, hit.breakdown);
+          escrowEnriched += 1;
+        }
+      }
+    }
   }
 
   let ordersUpserted = 0;
   let shipmentsUpserted = 0;
   let shipmentsLinked = 0;
 
-  // 1. BATCH SELECT existing orders
-  const existingOrderMap = new Map<string, { id: string; status: string }>();
-  const allOrderNos = normList.map((n) => n.orderNo);
-  for (let i = 0; i < allOrderNos.length; i += 200) {
-    const { data: rows } = await supabase
-      .from('orders')
-      .select('id, order_no, status')
-      .in('order_no', allOrderNos.slice(i, i + 200));
-    for (const r of rows ?? []) {
-      existingOrderMap.set(String(r.order_no), { id: String(r.id), status: String(r.status) });
-    }
-  }
-
   // 2. BATCH INSERT new orders + order_items
   const newOrderList = normList.filter((n) => !existingOrderMap.has(n.orderNo));
+  const existingBackfillList = normList.filter((n) => {
+    const ex = existingOrderMap.get(n.orderNo);
+    if (!ex || n.isCancelled) return false;
+    const decoded = decodeOrderNotesWithFees(ex.notes);
+    if (decoded.breakdown?.source === 'actual_settlement') {
+      return ex.total_hpp === 0 && n.totalHpp > 0;
+    }
+    return escrowMap.has(n.orderNo) || !decoded.breakdown || (ex.total_hpp === 0 && n.totalHpp > 0);
+  });
   const cancelOrderUpdates = normList.filter((n) => {
     const ex = existingOrderMap.get(n.orderNo);
     return Boolean(ex && n.isCancelled && ex.status !== 'cancelled');
   });
 
+  const buildOrderBreakdown = (n: NormalizedShopeeOrder): OrderFeeBreakdown => {
+    const actual = escrowMap.get(n.orderNo);
+    if (actual) return actual;
+    return buildEstimatedOrderFeeBreakdown({
+      channel: 'shopee',
+      sellerRevenue: n.grossAmount,
+      catalogPrice: n.catalogPrice,
+      feeSetting: shopeeFeeSetting,
+    });
+  };
+
   const insertedItemsQueue: Array<Record<string, unknown>> = [];
   for (let i = 0; i < newOrderList.length; i += 100) {
     const slice = newOrderList.slice(i, i + 100);
     const payloadRows = slice.map((n) => {
-      const est = buildEstimatedOrderFeeBreakdown({
-        channel: 'shopee',
-        sellerRevenue: n.grossAmount,
-      });
+      const brk = buildOrderBreakdown(n);
+      const gross = brk.seller_revenue > 0 ? brk.seller_revenue : n.grossAmount;
       return {
         order_no: n.orderNo,
         channel: 'shopee',
@@ -453,12 +582,12 @@ export async function upsertShopeeOrdersIntoOpsHub(
         customer_name: n.customerName,
         customer_phone: n.customerPhone,
         status: n.isCancelled ? 'cancelled' : 'completed',
-        gross_amount: n.grossAmount,
-        admin_fee: n.isCancelled ? 0 : est.total_fees,
-        net_amount: n.isCancelled ? 0 : est.net_settlement,
+        gross_amount: gross,
+        admin_fee: n.isCancelled ? 0 : brk.total_fees,
+        net_amount: n.isCancelled ? 0 : brk.net_settlement,
         total_hpp: n.totalHpp,
         store_name: store.store_name,
-        notes: encodeOrderNotesWithFees(n.orderNote, est),
+        notes: encodeOrderNotesWithFees(n.orderNote, brk),
       };
     });
 
@@ -491,20 +620,49 @@ export async function upsertShopeeOrdersIntoOpsHub(
     await supabase.from('order_items').insert(insertedItemsQueue.slice(i, i + 250));
   }
 
+  // Backfill order existing (upgrade ke actual_settlement Escrow atau isi HPP yang tadinya 0)
+  for (let i = 0; i < existingBackfillList.length; i += 15) {
+    const batch = existingBackfillList.slice(i, i + 15);
+    await Promise.all(
+      batch.map((n) => {
+        const ex = existingOrderMap.get(n.orderNo)!;
+        const decoded = decodeOrderNotesWithFees(ex.notes);
+        const patch: Record<string, unknown> = {};
+        const actual = escrowMap.get(n.orderNo);
+        if (actual) {
+          patch.gross_amount = actual.seller_revenue > 0 ? actual.seller_revenue : n.grossAmount;
+          patch.admin_fee = actual.total_fees;
+          patch.net_amount = actual.net_settlement;
+          patch.notes = encodeOrderNotesWithFees(decoded.cleanNote || n.orderNote, actual);
+        } else if (!decoded.breakdown) {
+          const est = buildOrderBreakdown(n);
+          patch.admin_fee = est.total_fees;
+          patch.net_amount = est.net_settlement;
+          patch.notes = encodeOrderNotesWithFees(decoded.cleanNote || n.orderNote, est);
+        }
+        if (ex.total_hpp === 0 && n.totalHpp > 0) {
+          patch.total_hpp = n.totalHpp;
+        }
+        if (Object.keys(patch).length === 0) return Promise.resolve();
+        return supabase.from('orders').update(patch).eq('id', ex.id);
+      })
+    );
+  }
+
   for (let i = 0; i < cancelOrderUpdates.length; i += 15) {
     const batch = cancelOrderUpdates.slice(i, i + 15);
     await Promise.all(
       batch.map((n) =>
         supabase
           .from('orders')
-          .update({ status: 'cancelled', notes: n.orderNote })
+          .update({ status: 'cancelled', admin_fee: 0, net_amount: 0, notes: n.orderNote })
           .eq('id', existingOrderMap.get(n.orderNo)!.id)
       )
     );
     ordersUpserted += batch.length;
   }
 
-  // 3. BATCH SELECT existing shipments
+  // 3. BATCH SELECT existing shipments (by tracking variants + order_no)
   const withTrackByCanonical = new Map<string, NormalizedShopeeOrder>();
   for (const n of normList) {
     if (n.canonicalTracking) {
@@ -516,55 +674,76 @@ export async function upsertShopeeOrdersIntoOpsHub(
       Array.from(withTrackByCanonical.keys()).flatMap((t) => expandSicepatTrackingVariants(t))
     )
   );
-  const existingShipMap = new Map<
-    string,
-    {
-      id: string;
-      order_no: string | null;
-      delivery_status: string;
-      item_summary: string | null;
-      store_name: string | null;
-      order_note: string | null;
-    }
-  >();
+  type ExistingShipInfo = {
+    id: string;
+    tracking_no: string;
+    order_no: string | null;
+    delivery_status: string;
+    shipped_at: string | null;
+    scanned_by: string | null;
+    item_summary: string | null;
+    store_name: string | null;
+    order_note: string | null;
+  };
+  const existingShipMap = new Map<string, ExistingShipInfo>();
+  const existingShipByOrderMap = new Map<string, ExistingShipInfo>();
+
   for (let i = 0; i < allTrackVariants.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
       .in('tracking_no', allTrackVariants.slice(i, i + 200));
     for (const r of rows ?? []) {
-      existingShipMap.set(String(r.tracking_no).toUpperCase(), {
+      const info: ExistingShipInfo = {
         id: String(r.id),
+        tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
         delivery_status: String(r.delivery_status),
+        shipped_at: r.shipped_at ? String(r.shipped_at) : null,
+        scanned_by: r.scanned_by ? String(r.scanned_by) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
         order_note: r.order_note ? String(r.order_note) : null,
-      });
+      };
+      existingShipMap.set(info.tracking_no.toUpperCase(), info);
+      if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
+    }
+  }
+  for (let i = 0; i < allOrderNos.length; i += 200) {
+    const { data: rows } = await supabase
+      .from('shipments')
+      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
+      .in('order_no', allOrderNos.slice(i, i + 200));
+    for (const r of rows ?? []) {
+      const info: ExistingShipInfo = {
+        id: String(r.id),
+        tracking_no: String(r.tracking_no),
+        order_no: r.order_no ? String(r.order_no) : null,
+        delivery_status: String(r.delivery_status),
+        shipped_at: r.shipped_at ? String(r.shipped_at) : null,
+        scanned_by: r.scanned_by ? String(r.scanned_by) : null,
+        item_summary: r.item_summary ? String(r.item_summary) : null,
+        store_name: r.store_name ? String(r.store_name) : null,
+        order_note: r.order_note ? String(r.order_note) : null,
+      };
+      if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
+      existingShipMap.set(info.tracking_no.toUpperCase(), info);
     }
   }
 
-  const nowIso = new Date().toISOString();
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
 
   for (const norm of withTrackByCanonical.values()) {
     const variants = expandSicepatTrackingVariants(norm.canonicalTracking);
-    let existingShip:
-      | {
-          id: string;
-          order_no: string | null;
-          delivery_status: string;
-          item_summary: string | null;
-          store_name: string | null;
-          order_note: string | null;
+    let existingShip: ExistingShipInfo | undefined = existingShipByOrderMap.get(norm.orderNo);
+    if (!existingShip) {
+      for (const v of variants) {
+        const hit = existingShipMap.get(v.toUpperCase());
+        if (hit) {
+          existingShip = hit;
+          break;
         }
-      | undefined;
-    for (const v of variants) {
-      const hit = existingShipMap.get(v.toUpperCase());
-      if (hit) {
-        existingShip = hit;
-        break;
       }
     }
 
@@ -575,7 +754,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
         channel: 'shopee',
         courier: norm.courier,
         delivery_status: norm.targetDeliveryStatus,
-        shipped_at: nowIso,
+        shipped_at: norm.shippedAtIso,
         scanned_by: 'api_shopee',
         store_name: store.store_name,
         item_summary: norm.itemSummary || null,
@@ -586,6 +765,13 @@ export async function upsertShopeeOrdersIntoOpsHub(
       if (!existingShip.order_no) {
         shipPatch.order_no = norm.orderNo;
         shipmentsLinked += 1;
+      }
+      if (
+        norm.canonicalTracking &&
+        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('SHP-'))
+      ) {
+        shipPatch.tracking_no = norm.canonicalTracking;
+        shipPatch.courier = norm.courier;
       }
       if (norm.itemSummary && existingShip.item_summary !== norm.itemSummary) {
         shipPatch.item_summary = norm.itemSummary;
@@ -616,6 +802,16 @@ export async function upsertShopeeOrdersIntoOpsHub(
       ) {
         shipPatch.delivery_status = 'shipped';
       }
+      if (
+        (!existingShip.scanned_by || existingShip.scanned_by === 'api_shopee') &&
+        norm.hasRealShipTimestamp
+      ) {
+        const curMs = existingShip.shipped_at ? new Date(existingShip.shipped_at).getTime() : 0;
+        const targetMs = new Date(norm.shippedAtIso).getTime();
+        if (Number.isFinite(targetMs) && (!curMs || Math.abs(curMs - targetMs) > 3600 * 1000)) {
+          shipPatch.shipped_at = norm.shippedAtIso;
+        }
+      }
       if (Object.keys(shipPatch).length > 0) {
         patchTasks.push({ id: existingShip.id, patch: shipPatch });
       }
@@ -638,18 +834,74 @@ export async function upsertShopeeOrdersIntoOpsHub(
     );
   }
 
+  // 4. Pastikan order tanpa tracking namun sudah SHIPPED/COMPLETED tidak terjebak di "Perlu Dikirim"
+  const noTrackingDoneOrders = normList.filter(
+    (n) =>
+      !n.canonicalTracking &&
+      (n.targetDeliveryStatus === 'delivered' || n.targetDeliveryStatus === 'shipped')
+  );
+  if (noTrackingDoneOrders.length > 0) {
+    const ntInserts: Array<Record<string, unknown>> = [];
+    const ntUpdates: Array<{ id: string; status: string }> = [];
+    for (const n of noTrackingDoneOrders) {
+      const ex = existingShipByOrderMap.get(n.orderNo);
+      if (ex) {
+        if (
+          ex.delivery_status === 'pending_scan' ||
+          (ex.delivery_status === 'shipped' && n.targetDeliveryStatus === 'delivered')
+        ) {
+          ntUpdates.push({ id: ex.id, status: n.targetDeliveryStatus });
+        }
+      } else {
+        ntInserts.push({
+          tracking_no: `SHP-${n.orderNo}`,
+          order_no: n.orderNo,
+          channel: 'shopee',
+          courier: n.courier || 'Shopee Logistics',
+          delivery_status: n.targetDeliveryStatus,
+          shipped_at: n.shippedAtIso,
+          scanned_by: 'api_shopee',
+          store_name: store.store_name,
+          item_summary: n.itemSummary || null,
+          order_note: n.orderNote,
+        });
+      }
+    }
+    if (ntInserts.length > 0) {
+      await supabase
+        .from('shipments')
+        .upsert(ntInserts, { onConflict: 'tracking_no', ignoreDuplicates: true });
+    }
+    for (let i = 0; i < ntUpdates.length; i += 20) {
+      await Promise.all(
+        ntUpdates.slice(i, i + 20).map((u) =>
+          supabase.from('shipments').update({ delivery_status: u.status }).eq('id', u.id)
+        )
+      );
+    }
+  }
+
+  // 5. Auto-Sync status print untuk pesanan PROCESSED (Siap Pickup / Ada Resi) yang diatur langsung di Shopee Seller Center
+  if (!options?.skipAutoMarkSellerCenterPrint && readyPickupFromScOrderNos.length > 0) {
+    await autoMarkReadyPickupFromSellerCenter(supabase, {
+      readyOrderNos: readyPickupFromScOrderNos,
+      sourceLabel: 'Shopee Seller Center (Auto-Sync)',
+    });
+  }
+
   return {
     ok: true,
     fetched: rawOrders.length,
     orders_upserted: ordersUpserted,
     shipments_upserted: shipmentsUpserted,
     shipments_linked: shipmentsLinked,
+    escrow_enriched: escrowEnriched,
     skipped,
   };
 }
 
 /**
- * Ambil tracking number Shopee secara paralel terkendali (batch 6) khusus untuk order yang belum punya resi di DB.
+ * Ambil tracking number Shopee secara paralel terkendali (batch 8) khusus untuk order yang belum punya resi di DB.
  */
 async function resolveMissingTrackingNumbers(
   supabase: SupabaseClient,
@@ -663,7 +915,8 @@ async function resolveMissingTrackingNumbers(
   for (const ord of rawOrders) {
     const sn = String(ord.order_sn || '').trim();
     const st = String(ord.order_status || '').toUpperCase();
-    if (!sn || st === 'UNPAID' || result.has(sn)) continue;
+    // READY_TO_SHIP belum punya tracking number di Shopee -> hemat panggilan API!
+    if (!sn || st === 'UNPAID' || st === 'READY_TO_SHIP' || result.has(sn)) continue;
 
     const inlineTrack = String(ord.tracking_no || ord.tracking_number || '').trim();
     if (inlineTrack) {
@@ -680,7 +933,6 @@ async function resolveMissingTrackingNumbers(
 
   if (candidates.length === 0) return result;
 
-  // Cek shipments yang sudah punya order_no agar tidak memanggil get_tracking_number berulang kali
   const alreadyHasTrack = new Set<string>();
   const snList = candidates.map((c) => c.orderSn);
   for (let i = 0; i < snList.length; i += 100) {
@@ -690,15 +942,16 @@ async function resolveMissingTrackingNumbers(
       .select('order_no, tracking_no')
       .in('order_no', slice);
     for (const row of existingShips ?? []) {
-      if (row.order_no && row.tracking_no) {
+      const trk = String(row.tracking_no || '').trim();
+      if (row.order_no && trk && !trk.startsWith('ORD-') && !trk.startsWith('SHP-')) {
         alreadyHasTrack.add(String(row.order_no));
-        result.set(String(row.order_no), String(row.tracking_no));
+        result.set(String(row.order_no), trk);
       }
     }
   }
 
-  const toFetch = candidates.filter((c) => !alreadyHasTrack.has(c.orderSn));
-  const CONCURRENCY = 6;
+  const toFetch = candidates.filter((c) => !alreadyHasTrack.has(c.orderSn)).slice(0, 150);
+  const CONCURRENCY = 8;
   for (let i = 0; i < toFetch.length; i += CONCURRENCY) {
     const batch = toFetch.slice(i, i + CONCURRENCY);
     const settled = await Promise.all(
@@ -723,13 +976,178 @@ async function resolveMissingTrackingNumbers(
   return result;
 }
 
+export interface ShopeeReconcileStatusSummary {
+  ok: boolean;
+  live_ready_to_ship: number;
+  live_processed: number;
+  live_perlu_dikirim_total: number;
+  stale_checked: number;
+  promoted_to_delivered: number;
+  promoted_to_shipped: number;
+  promoted_to_cancelled: number;
+  error?: string;
+}
+
 /**
- * Tarik pesanan Shopee (maks 14 hari / hingga 500 pesanan terbaru) + detail + nomor resi ke SAPAPA OPS HUB.
+ * Rekonsiliasi status aktif Shopee agar tab "Perlu Dikirim" di SAPAPA OPS HUB 100% cocok 1:1
+ * dengan Shopee Seller Center (`READY_TO_SHIP + PROCESSED + RETRY_SHIP`).
+ */
+export async function reconcileActiveShopeeStatuses(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord
+): Promise<ShopeeReconcileStatusSummary> {
+  const ready = await ensureFreshShopeeStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      live_ready_to_ship: 0,
+      live_processed: 0,
+      live_perlu_dikirim_total: 0,
+      stale_checked: 0,
+      promoted_to_delivered: 0,
+      promoted_to_shipped: 0,
+      promoted_to_cancelled: 0,
+      error: ready.error,
+    };
+  }
+
+  const timeTo = Math.floor(Date.now() / 1000);
+  const timeFrom = timeTo - 14 * 86400;
+
+  const fetchAllSnsByStatus = async (
+    orderStatus: 'READY_TO_SHIP' | 'PROCESSED' | 'RETRY_SHIP'
+  ): Promise<string[]> => {
+    const out: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const res = await fetchShopeeOrderListPage({
+        store: ready.store,
+        timeFrom,
+        timeTo,
+        timeRangeField: 'create_time',
+        orderStatus,
+        pageSize: 100,
+        cursor,
+      });
+      if (!res.ok) break;
+      out.push(...res.orderSnList);
+      if (!res.more || !res.nextCursor || res.orderSnList.length === 0) break;
+      cursor = res.nextCursor;
+    }
+    return out;
+  };
+
+  const [rtsSns, procSns, retrySns] = await Promise.all([
+    fetchAllSnsByStatus('READY_TO_SHIP'),
+    fetchAllSnsByStatus('PROCESSED'),
+    fetchAllSnsByStatus('RETRY_SHIP'),
+  ]);
+
+  const livePerluSns = Array.from(new Set([...rtsSns, ...procSns, ...retrySns]));
+  const livePerluSet = new Set(livePerluSns);
+
+  if (livePerluSns.length > 0) {
+    const rawLive: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < livePerluSns.length; i += 50) {
+      const det = await fetchShopeeOrderDetails({
+        store: ready.store,
+        orderSnList: livePerluSns.slice(i, i + 50),
+      });
+      if (det.ok) rawLive.push(...det.orders);
+    }
+    if (rawLive.length > 0) {
+      const trkMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawLive);
+      await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawLive, trkMap);
+    }
+  }
+
+  // Temukan order Shopee di DB yang masih terlihat "Perlu Dikirim" namun tidak lagi ada di livePerluSet
+  const [{ data: shOrders }, { data: shShips }] = await Promise.all([
+    fetchAllRows<{ id: string; order_no: string; status: string }>((from, to) =>
+      supabase
+        .from('orders')
+        .select('id, order_no, status')
+        .eq('channel', 'shopee')
+        .neq('status', 'cancelled')
+        .range(from, to)
+    ),
+    fetchAllRows<{ id: string; order_no: string | null; delivery_status: string }>((from, to) =>
+      supabase
+        .from('shipments')
+        .select('id, order_no, delivery_status')
+        .eq('channel', 'shopee')
+        .not('order_no', 'is', null)
+        .range(from, to)
+    ),
+  ]);
+
+  const shipByOrd = new Map<string, { id: string; delivery_status: string }>();
+  for (const s of shShips) {
+    if (s.order_no) {
+      shipByOrd.set(String(s.order_no).trim(), {
+        id: String(s.id),
+        delivery_status: String(s.delivery_status),
+      });
+    }
+  }
+
+  const staleSns: string[] = [];
+  for (const o of shOrders) {
+    const ono = String(o.order_no || '').trim();
+    if (!ono || livePerluSet.has(ono)) continue;
+    const ship = shipByOrd.get(ono);
+    if (!ship || ship.delivery_status === 'pending_scan') {
+      staleSns.push(ono);
+    }
+  }
+
+  let promotedDelivered = 0;
+  let promotedShipped = 0;
+  let promotedCancelled = 0;
+  const refreshedRaw: Array<Record<string, unknown>> = [];
+
+  for (let i = 0; i < staleSns.length; i += 50) {
+    const det = await fetchShopeeOrderDetails({
+      store: ready.store,
+      orderSnList: staleSns.slice(i, i + 50),
+    });
+    if (!det.ok) continue;
+    for (const o of det.orders) {
+      const st = String(o.order_status || '').toUpperCase();
+      if (st === 'COMPLETED') promotedDelivered += 1;
+      else if (st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE') promotedShipped += 1;
+      else if (st === 'CANCELLED' || st === 'IN_CANCEL') promotedCancelled += 1;
+      refreshedRaw.push(o);
+    }
+  }
+
+  if (refreshedRaw.length > 0) {
+    const trkMap = await resolveMissingTrackingNumbers(supabase, ready.store, refreshedRaw);
+    await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, refreshedRaw, trkMap, {
+      skipEscrowFetch: true,
+    });
+  }
+
+  return {
+    ok: true,
+    live_ready_to_ship: rtsSns.length + retrySns.length,
+    live_processed: procSns.length,
+    live_perlu_dikirim_total: livePerluSns.length,
+    stale_checked: staleSns.length,
+    promoted_to_delivered: promotedDelivered,
+    promoted_to_shipped: promotedShipped,
+    promoted_to_cancelled: promotedCancelled,
+  };
+}
+
+/**
+ * Tarik pesanan Shopee (maks 14 hari / hingga 600 pesanan terbaru) + detail + nomor resi + escrow aktual + rekonsiliasi status.
  */
 export async function syncShopeeOrdersForStore(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
-  lookbackDays = 7
+  lookbackDays = 7,
+  options?: { skipReconcile?: boolean; maxPages?: number }
 ): Promise<ShopeeSyncSummary> {
   const ready = await ensureFreshShopeeStore(supabase, store);
   if (!ready.ok) {
@@ -739,20 +1157,21 @@ export async function syncShopeeOrdersForStore(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped: 0,
       error: ready.error,
     };
   }
 
-  // Shopee membatasi time_to - time_from maksimal 15 hari per request
   const safeDays = Math.min(14, Math.max(1, Math.floor(lookbackDays || 7)));
   const timeTo = Math.floor(Date.now() / 1000);
   const timeFrom = timeTo - safeDays * 24 * 3600;
+  const maxPages = Math.min(10, Math.max(1, options?.maxPages ?? 6));
 
   const allOrderSns: string[] = [];
   let cursor: string | undefined;
 
-  for (let page = 0; page < 5; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const listRes = await fetchShopeeOrderListPage({
       store: ready.store,
       timeFrom,
@@ -768,6 +1187,7 @@ export async function syncShopeeOrdersForStore(
         orders_upserted: 0,
         shipments_upserted: 0,
         shipments_linked: 0,
+        escrow_enriched: 0,
         skipped: 0,
         error: listRes.error,
       };
@@ -777,40 +1197,48 @@ export async function syncShopeeOrdersForStore(
     cursor = listRes.nextCursor;
   }
 
-  if (allOrderSns.length === 0) {
-    return {
-      ok: true,
-      fetched: 0,
-      orders_upserted: 0,
-      shipments_upserted: 0,
-      shipments_linked: 0,
-      skipped: 0,
-    };
-  }
+  let upsertSummary: ShopeeSyncSummary = {
+    ok: true,
+    fetched: 0,
+    orders_upserted: 0,
+    shipments_upserted: 0,
+    shipments_linked: 0,
+    escrow_enriched: 0,
+    skipped: 0,
+  };
 
-  const rawOrders: Array<Record<string, unknown>> = [];
-  for (let i = 0; i < allOrderSns.length; i += 50) {
-    const chunk = allOrderSns.slice(i, i + 50);
-    const detRes = await fetchShopeeOrderDetails({
-      store: ready.store,
-      orderSnList: chunk,
-    });
-    if (!detRes.ok) {
-      return {
-        ok: false,
-        fetched: rawOrders.length,
-        orders_upserted: 0,
-        shipments_upserted: 0,
-        shipments_linked: 0,
-        skipped: 0,
-        error: detRes.error,
-      };
+  if (allOrderSns.length > 0) {
+    const rawOrders: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < allOrderSns.length; i += 50) {
+      const chunk = allOrderSns.slice(i, i + 50);
+      const detRes = await fetchShopeeOrderDetails({
+        store: ready.store,
+        orderSnList: chunk,
+      });
+      if (!detRes.ok) {
+        return {
+          ok: false,
+          fetched: rawOrders.length,
+          orders_upserted: 0,
+          shipments_upserted: 0,
+          shipments_linked: 0,
+          escrow_enriched: 0,
+          skipped: 0,
+          error: detRes.error,
+        };
+      }
+      rawOrders.push(...detRes.orders);
     }
-    rawOrders.push(...detRes.orders);
+
+    const trackingMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawOrders);
+    upsertSummary = await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawOrders, trackingMap);
   }
 
-  const trackingMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawOrders);
-  return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawOrders, trackingMap);
+  if (upsertSummary.ok && !options?.skipReconcile) {
+    await reconcileActiveShopeeStatuses(supabase, ready.store);
+  }
+
+  return upsertSummary;
 }
 
 /**
@@ -830,6 +1258,7 @@ export async function syncSingleShopeeOrderBySn(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped: 0,
       error: 'order_sn kosong.',
     };
@@ -843,6 +1272,7 @@ export async function syncSingleShopeeOrderBySn(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped: 0,
       error: ready.error,
     };
@@ -859,6 +1289,7 @@ export async function syncSingleShopeeOrderBySn(
       orders_upserted: 0,
       shipments_upserted: 0,
       shipments_linked: 0,
+      escrow_enriched: 0,
       skipped: 0,
       error: detRes.error,
     };
@@ -875,4 +1306,852 @@ export async function syncSingleShopeeOrderBySn(
     prefilled
   );
   return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, detRes.orders, trackingMap);
+}
+
+// ============================================================================
+// SHOPEE FINANCE / ESCROW ACTUAL PER-ORDER FEE SYNC (100% AKURAT PER PESANAN!)
+// ============================================================================
+
+export interface ShopeeFinanceSyncSummary {
+  ok: boolean;
+  orders_scanned: number;
+  orders_settled_updated: number;
+  total_actual_revenue_rp: number;
+  total_actual_fees_rp: number;
+  total_affiliate_fee_rp: number;
+  avg_fee_pct: number;
+  error?: string;
+}
+
+/**
+ * Tarik rincian biaya AKTUAL per pesanan Shopee via `/api/v2/payment/get_escrow_detail`:
+ * - Harga jual aktual tiap pesanan (`order_selling_price - voucher_from_seller`)
+ * - Potongan aktual tiap pesanan (`commission_fee`, `service_fee`, `order_ams_commission_fee` Afiliasi,
+ *   `seller_order_processing_fee` Rp 1.250, `withholding_tax` PPh 22, proteksi kirim, biaya teknis/ads escrow)
+ * - Dana cair bersih (`escrow_amount`) — 100% cocok dengan Shopee Seller Center!
+ */
+export async function syncShopeeFinanceSettlements(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  maxOrders = 120
+): Promise<ShopeeFinanceSyncSummary> {
+  const ready = await ensureFreshShopeeStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      orders_scanned: 0,
+      orders_settled_updated: 0,
+      total_actual_revenue_rp: 0,
+      total_actual_fees_rp: 0,
+      total_affiliate_fee_rp: 0,
+      avg_fee_pct: 0,
+      error: ready.error,
+    };
+  }
+
+  const { data: recentOrders } = await supabase
+    .from('orders')
+    .select('id, order_no, gross_amount, admin_fee, net_amount, notes, status, order_date')
+    .eq('channel', 'shopee')
+    .neq('status', 'cancelled')
+    .order('order_date', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(Math.min(400, Math.max(40, maxOrders * 2)));
+
+  const candidates = (recentOrders ?? [])
+    .map((o) => ({
+      id: String(o.id),
+      order_no: String(o.order_no || '').trim(),
+      notes: o.notes ? String(o.notes) : null,
+      decoded: decodeOrderNotesWithFees(o.notes ? String(o.notes) : null),
+    }))
+    .filter((o) => Boolean(o.order_no));
+
+  // Prioritaskan order yang belum punya actual_settlement, lalu refresh order terbaru
+  const unsettledFirst = [
+    ...candidates.filter((c) => c.decoded.breakdown?.source !== 'actual_settlement'),
+    ...candidates.filter((c) => c.decoded.breakdown?.source === 'actual_settlement'),
+  ].slice(0, maxOrders);
+
+  let updated = 0;
+  let totalRev = 0;
+  let totalFees = 0;
+  let totalAff = 0;
+
+  for (let i = 0; i < unsettledFirst.length; i += 8) {
+    const batch = unsettledFirst.slice(i, i + 8);
+    const results = await Promise.all(
+      batch.map(async (ord) => {
+        const res = await fetchShopeeEscrowDetail({ store: ready.store, orderSn: ord.order_no });
+        if (!res.ok || !res.order_income) return null;
+        const parsed = parseShopeeEscrowDetail(res.order_income, ord.decoded.breakdown);
+        if (!parsed) return null;
+        return { ord, parsed };
+      })
+    );
+
+    const dbTasks: Array<PromiseLike<unknown>> = [];
+    for (const hit of results) {
+      if (!hit) continue;
+      const { ord, parsed } = hit;
+      totalRev += parsed.seller_revenue;
+      totalFees += parsed.total_fees;
+      totalAff += parsed.affiliate_commission;
+      updated += 1;
+      dbTasks.push(
+        supabase
+          .from('orders')
+          .update({
+            gross_amount: parsed.seller_revenue,
+            admin_fee: parsed.total_fees,
+            net_amount: parsed.net_settlement,
+            notes: encodeOrderNotesWithFees(ord.decoded.cleanNote, parsed),
+          })
+          .eq('id', ord.id)
+      );
+    }
+    if (dbTasks.length > 0) await Promise.all(dbTasks);
+  }
+
+  return {
+    ok: true,
+    orders_scanned: unsettledFirst.length,
+    orders_settled_updated: updated,
+    total_actual_revenue_rp: totalRev,
+    total_actual_fees_rp: totalFees,
+    total_affiliate_fee_rp: totalAff,
+    avg_fee_pct: totalRev > 0 ? Number(((totalFees / totalRev) * 100).toFixed(2)) : 0,
+  };
+}
+
+// ============================================================================
+// SHOPEE CATALOG / PRODUCT MATCHING & SYNC KE MASTER DAFTAR PRODUK
+// - Memakai logika pintar `OmnichannelSkuIndex` untuk menyamakan produk Shopee ke Master SKU
+//   yang sama dengan TikTok (tidak membuat produk duplikat!)
+// - Memperbarui `harga_jual_shopee` katalog tanpa menimpa `harga_jual_tiktok` atau `stock_qty` master
+// - Menautkan `sku_mappings` (`marketplace_item_id`, `marketplace_model_id`) untuk auto-sync stok lintas channel
+// ============================================================================
+
+export interface ShopeeProductSyncSummary {
+  ok: boolean;
+  products_fetched: number;
+  models_fetched: number;
+  variants_matched: number;
+  prices_updated: number;
+  mappings_upserted: number;
+  unmatched_models: number;
+  unmatched_samples: string[];
+  error?: string;
+}
+
+export async function syncShopeeProductsToOpsHub(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  maxItems = 600
+): Promise<ShopeeProductSyncSummary> {
+  const ready = await ensureFreshShopeeStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      products_fetched: 0,
+      models_fetched: 0,
+      variants_matched: 0,
+      prices_updated: 0,
+      mappings_upserted: 0,
+      unmatched_models: 0,
+      unmatched_samples: [],
+      error: ready.error,
+    };
+  }
+
+  // 1. Tarik semua item_id aktif Shopee (`NORMAL`)
+  const allItemIds: number[] = [];
+  let offset = 0;
+  for (let page = 0; page < 10; page++) {
+    const res = await fetchShopeeItemListPage({
+      store: ready.store,
+      offset,
+      pageSize: 100,
+      itemStatus: 'NORMAL',
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        products_fetched: allItemIds.length,
+        models_fetched: 0,
+        variants_matched: 0,
+        prices_updated: 0,
+        mappings_upserted: 0,
+        unmatched_models: 0,
+        unmatched_samples: [],
+        error: res.error,
+      };
+    }
+    allItemIds.push(...res.itemIds);
+    if (!res.hasNextPage || res.itemIds.length === 0 || allItemIds.length >= maxItems) break;
+    offset = res.nextOffset;
+  }
+
+  const targetItemIds = Array.from(new Set(allItemIds)).slice(0, maxItems);
+  if (targetItemIds.length === 0) {
+    return {
+      ok: true,
+      products_fetched: 0,
+      models_fetched: 0,
+      variants_matched: 0,
+      prices_updated: 0,
+      mappings_upserted: 0,
+      unmatched_models: 0,
+      unmatched_samples: [],
+    };
+  }
+
+  // 2. Tarik info dasar item (chunks of 50) + muat Master Katalog & mapping existing secara paralel
+  const [baseItems, variantsRes, existingMapRes] = await Promise.all([
+    (async () => {
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < targetItemIds.length; i += 50) {
+        const res = await fetchShopeeItemBaseInfo({
+          store: ready.store,
+          itemIdList: targetItemIds.slice(i, i + 50),
+        });
+        if (res.ok) out.push(...res.items);
+      }
+      return out;
+    })(),
+    fetchAllRows<VariantLookupRow & { stock_qty?: number }>((from, to) =>
+      supabase
+        .from('product_variants')
+        .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, stock_qty, products(name)')
+        .range(from, to)
+    ),
+    fetchAllRows<SkuMappingRecord>((from, to) =>
+      supabase.from('sku_mappings').select('*').eq('channel', 'shopee').range(from, to)
+    ),
+  ]);
+
+  const variantRows = variantsRes.data;
+  const existingMaps = existingMapRes.data;
+  const skuIndex = buildOmnichannelSkuIndex(variantRows, existingMaps, ready.store.id);
+
+  const variantById = new Map<string, VariantLookupRow & { stock_qty?: number }>();
+  for (const v of variantRows) variantById.set(v.id, v);
+
+  const mapByItemModelKey = new Map<string, SkuMappingRecord>();
+  for (const m of existingMaps) {
+    if (m.store_id && m.store_id !== ready.store.id) continue;
+    const key = `${String(m.marketplace_item_id || '')}:${String(m.marketplace_model_id || '0')}`;
+    if (m.marketplace_item_id) mapByItemModelKey.set(key, m);
+  }
+
+  // 3. Tarik daftar model untuk item ber-variasi (`has_model = true`) secara paralel terkendali (concurrency 12)
+  const itemsWithModel = baseItems.filter((it) => Boolean(it.has_model));
+  const modelsByItemId = new Map<number, Array<Record<string, unknown>>>();
+
+  for (let i = 0; i < itemsWithModel.length; i += 12) {
+    const batch = itemsWithModel.slice(i, i + 12);
+    const settled = await Promise.all(
+      batch.map(async (it) => {
+        const iid = Number(it.item_id || 0);
+        if (!iid) return null;
+        const mRes = await fetchShopeeModelList({ store: ready.store, itemId: iid });
+        return { iid, models: mRes.ok ? mRes.models : [] };
+      })
+    );
+    for (const s of settled) {
+      if (s && s.models.length > 0) modelsByItemId.set(s.iid, s.models);
+    }
+  }
+
+  // 4. Cocokkan tiap SKU/Variasi Shopee ke Master Katalog SAPAPA (`product_variants`)
+  let modelsFetched = 0;
+  let unmatchedModels = 0;
+  const unmatchedSamples: string[] = [];
+  const matchedVariantIds = new Set<string>();
+  const bestPriceByVariantId = new Map<string, { price: number; stock: number }>();
+  const mappingUpserts: Array<{
+    existingId?: string;
+    payload: Record<string, unknown>;
+  }> = [];
+  const seenMappingKeys = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  const extractShopeeStock = (obj: Record<string, unknown>): number => {
+    const sv2 = (obj.stock_info_v2 ?? {}) as Record<string, unknown>;
+    const summary = (sv2.summary_info ?? {}) as Record<string, unknown>;
+    if (summary.total_available_stock !== undefined) {
+      return Math.max(0, Math.floor(Number(summary.total_available_stock || 0)));
+    }
+    const sellerStock = Array.isArray(sv2.seller_stock)
+      ? (sv2.seller_stock as Array<Record<string, unknown>>)
+      : [];
+    if (sellerStock.length > 0) {
+      return sellerStock.reduce((s, st) => s + Math.max(0, Math.floor(Number(st.stock || 0))), 0);
+    }
+    return 0;
+  };
+
+  const extractShopeePrice = (obj: Record<string, unknown>): number => {
+    const priceArr = Array.isArray(obj.price_info)
+      ? (obj.price_info as Array<Record<string, unknown>>)
+      : [];
+    const first = priceArr[0];
+    if (!first) return 0;
+    return Math.max(0, Math.round(Number(first.current_price || first.original_price || 0)));
+  };
+
+  for (const item of baseItems) {
+    const itemId = Number(item.item_id || 0);
+    if (!itemId) continue;
+    const itemName = String(item.item_name || '').trim();
+    const itemSku = String(item.item_sku || '').trim();
+    const models = modelsByItemId.get(itemId) ?? [];
+
+    const unitList =
+      models.length > 0
+        ? models.map((m) => ({
+            modelId: String(m.model_id || '0'),
+            modelName: String(m.model_name || '').trim(),
+            modelSku: String(m.model_sku || itemSku || '').trim(),
+            price: extractShopeePrice(m) || extractShopeePrice(item),
+            stock: extractShopeeStock(m),
+          }))
+        : [
+            {
+              modelId: '0',
+              modelName: '',
+              modelSku: itemSku,
+              price: extractShopeePrice(item),
+              stock: extractShopeeStock(item),
+            },
+          ];
+
+    for (const u of unitList) {
+      modelsFetched += 1;
+      const itemModelKey = `${itemId}:${u.modelId}`;
+      const existingMap = mapByItemModelKey.get(itemModelKey);
+
+      let matchedVariantId = '';
+      let matchedMasterSku = '';
+
+      if (existingMap && Array.isArray(existingMap.components) && existingMap.components.length === 1) {
+        const comp = existingMap.components[0];
+        if (comp?.variant_id && variantById.has(comp.variant_id)) {
+          matchedVariantId = comp.variant_id;
+          matchedMasterSku = variantById.get(comp.variant_id)!.sku.toUpperCase();
+        }
+      }
+
+      if (!matchedVariantId) {
+        const [resolved] = resolveMarketplaceLineItem({
+          sellerSku: u.modelSku || itemSku || itemName,
+          skuName: u.modelName,
+          productTitle: itemName,
+          channel: 'shopee',
+          index: skuIndex,
+        });
+        const isKidsInput = /\bkids\b|\banak\b/i.test(`${itemName} ${u.modelSku}`);
+        const isKidsResolved = resolved ? /\bkids\b|\banak\b/i.test(resolved.sku) : false;
+        if (resolved && resolved.variant_id && !(isKidsInput && !isKidsResolved)) {
+          matchedVariantId = resolved.variant_id;
+          matchedMasterSku = resolved.sku.toUpperCase();
+        }
+      }
+
+      if (!matchedVariantId) {
+        unmatchedModels += 1;
+        if (unmatchedSamples.length < 15) {
+          unmatchedSamples.push(
+            `${u.modelSku || itemName.slice(0, 32)}${u.modelName ? ` (${u.modelName})` : ''}`
+          );
+        }
+        continue;
+      }
+
+      matchedVariantIds.add(matchedVariantId);
+
+      // Catat harga katalog Shopee paling aktif (prioritaskan listing yang ada stoknya)
+      if (u.price > 0) {
+        const prev = bestPriceByVariantId.get(matchedVariantId);
+        if (!prev || (u.stock > 0 && prev.stock === 0) || u.stock > prev.stock) {
+          bestPriceByVariantId.set(matchedVariantId, { price: u.price, stock: u.stock });
+        }
+      }
+
+      if (!seenMappingKeys.has(itemModelKey)) {
+        seenMappingKeys.add(itemModelKey);
+        const mpSkuLabel = `${u.modelSku || itemName.slice(0, 48)}${u.modelName ? ` (${u.modelName})` : ''} #${itemId}`.slice(0, 120);
+        mappingUpserts.push({
+          existingId: existingMap?.id,
+          payload: {
+            store_id: ready.store.id,
+            channel: 'shopee',
+            marketplace_sku: existingMap?.marketplace_sku || mpSkuLabel,
+            marketplace_item_id: String(itemId),
+            marketplace_model_id: u.modelId,
+            marketplace_product_name: itemName.slice(0, 180),
+            mapping_type: 'single',
+            components: [{ variant_id: matchedVariantId, sku: matchedMasterSku, qty: 1 }],
+            sync_enabled: existingMap?.sync_enabled ?? true,
+            last_pushed_stock: u.stock,
+            last_pushed_at: nowIso,
+            notes: 'Auto-link katalog Shopee -> Master SKU (Omnichannel Resolver)',
+            updated_at: nowIso,
+          },
+        });
+      }
+    }
+  }
+
+  // 5. Batch update `harga_jual_shopee` pada Master `product_variants` (TIDAK menimpa `stock_qty` atau `harga_jual_tiktok`)
+  const priceUpdates: Array<{ id: string; harga_jual_shopee: number }> = [];
+  for (const [varId, info] of bestPriceByVariantId.entries()) {
+    const v = variantById.get(varId);
+    if (!v || info.price <= 0) continue;
+    if (Number(v.harga_jual_shopee || 0) !== info.price) {
+      priceUpdates.push({ id: varId, harga_jual_shopee: info.price });
+    }
+  }
+
+  for (let i = 0; i < priceUpdates.length; i += 25) {
+    const batch = priceUpdates.slice(i, i + 25);
+    await Promise.all(
+      batch.map((u) =>
+        supabase
+          .from('product_variants')
+          .update({ harga_jual_shopee: u.harga_jual_shopee })
+          .eq('id', u.id)
+      )
+    );
+  }
+
+  // 6. Batch upsert `sku_mappings` Shopee
+  const toUpdateMaps = mappingUpserts.filter((m) => Boolean(m.existingId));
+  const toInsertMaps = mappingUpserts.filter((m) => !m.existingId).map((m) => m.payload);
+  let mappingsUpserted = 0;
+
+  for (let i = 0; i < toUpdateMaps.length; i += 25) {
+    const batch = toUpdateMaps.slice(i, i + 25);
+    await Promise.all(
+      batch.map((m) => supabase.from('sku_mappings').update(m.payload).eq('id', m.existingId!))
+    );
+    mappingsUpserted += batch.length;
+  }
+
+  for (let i = 0; i < toInsertMaps.length; i += 100) {
+    const slice = toInsertMaps.slice(i, i + 100);
+    const { data: ins } = await supabase
+      .from('sku_mappings')
+      .insert(slice)
+      .select('id');
+    mappingsUpserted += (ins ?? []).length;
+  }
+
+  return {
+    ok: true,
+    products_fetched: baseItems.length,
+    models_fetched: modelsFetched,
+    variants_matched: matchedVariantIds.size,
+    prices_updated: priceUpdates.length,
+    mappings_upserted: mappingsUpserted,
+    unmatched_models: unmatchedModels,
+    unmatched_samples: unmatchedSamples,
+  };
+}
+
+// ============================================================================
+// SHOPEE RETURNS & GAGAL KIRIM (RTS) SYNC KE TABEL `returns` (SCANNER FISIK!)
+// ============================================================================
+
+export interface ShopeeReturnSyncSummary {
+  ok: boolean;
+  returns_fetched: number;
+  returns_inserted: number;
+  returns_updated: number;
+  rts_cancelled_inserted: number;
+  pending_physical_validation: number;
+  error?: string;
+}
+
+export async function syncShopeeReturnsAndFailedPackages(
+  supabase: SupabaseClient,
+  store: MarketplaceStoreRecord,
+  lookbackDays = 30
+): Promise<ShopeeReturnSyncSummary> {
+  const ready = await ensureFreshShopeeStore(supabase, store);
+  if (!ready.ok) {
+    return {
+      ok: false,
+      returns_fetched: 0,
+      returns_inserted: 0,
+      returns_updated: 0,
+      rts_cancelled_inserted: 0,
+      pending_physical_validation: 0,
+      error: ready.error,
+    };
+  }
+
+  const timeTo = Math.floor(Date.now() / 1000);
+  // Shopee membatasi window get_return_list maksimal 15 hari per request -> pecah 2 jendela bila > 15 hari
+  const totalDays = Math.min(30, Math.max(1, Math.floor(lookbackDays || 14)));
+  const windows: Array<{ from: number; to: number }> = [];
+  let cursorTo = timeTo;
+  let remaining = totalDays;
+  while (remaining > 0) {
+    const span = Math.min(14, remaining);
+    windows.push({ from: cursorTo - span * 86400, to: cursorTo });
+    cursorTo -= span * 86400;
+    remaining -= span;
+  }
+
+  const rawReturns: Array<Record<string, unknown>> = [];
+  for (const win of windows) {
+    for (let pageNo = 0; pageNo < 5; pageNo++) {
+      const res = await fetchShopeeReturnListPage({
+        store: ready.store,
+        createTimeFrom: win.from,
+        createTimeTo: win.to,
+        pageNo,
+        pageSize: 50,
+      });
+      if (!res.ok) break;
+      rawReturns.push(...res.returns);
+      if (!res.more || res.returns.length === 0) break;
+    }
+  }
+
+  const [{ data: existingRetRows }, { data: variantRows }, { data: mapRows }, { data: cancelledShipRows }] =
+    await Promise.all([
+      fetchAllRows<{
+        id: string;
+        return_no: string;
+        order_no: string | null;
+        return_tracking_no: string | null;
+        buyer_username: string | null;
+      }>((from, to) =>
+        supabase
+          .from('returns')
+          .select('id, return_no, order_no, return_tracking_no, buyer_username')
+          .eq('channel', 'shopee')
+          .range(from, to)
+      ),
+      fetchAllRows<VariantLookupRow>((from, to) =>
+        supabase
+          .from('product_variants')
+          .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, products(name)')
+          .range(from, to)
+      ),
+      fetchAllRows<SkuMappingRecord>((from, to) =>
+        supabase.from('sku_mappings').select('*').eq('channel', 'shopee').range(from, to)
+      ),
+      fetchAllRows<{
+        id: string;
+        order_no: string | null;
+        tracking_no: string | null;
+        courier: string | null;
+        item_summary: string | null;
+        order_note: string | null;
+      }>((from, to) =>
+        supabase
+          .from('shipments')
+          .select('id, order_no, tracking_no, courier, item_summary, order_note')
+          .eq('channel', 'shopee')
+          .eq('delivery_status', 'cancelled')
+          .not('tracking_no', 'is', null)
+          .range(from, to)
+      ),
+    ]);
+
+  const skuIndex = buildOmnichannelSkuIndex(variantRows, mapRows, ready.store.id);
+  const existingByReturnNo = new Map(existingRetRows.map((r) => [String(r.return_no), r]));
+  const existingByOrderNo = new Map(
+    existingRetRows.filter((r) => r.order_no).map((r) => [String(r.order_no), r])
+  );
+  const usedReturnTrackings = new Set(
+    existingRetRows
+      .filter((r) => r.return_tracking_no)
+      .map((r) => String(r.return_tracking_no).toUpperCase())
+  );
+
+  // Kumpulkan semua order_sn terkait untuk melengkapi nama pembeli, resi asal & SKU
+  const relatedOrderSns = Array.from(
+    new Set([
+      ...rawReturns.map((r) => String(r.order_sn || '').trim()).filter(Boolean),
+      ...cancelledShipRows.map((s) => String(s.order_no || '').trim()).filter(Boolean),
+    ])
+  );
+
+  const orderInfoMap = new Map<string, { id: string; customer_name: string | null; gross_amount: number }>();
+  const shipByOrderMap = new Map<string, { id: string; tracking_no: string | null; courier: string | null }>();
+  const itemByOrderMap = new Map<string, { variant_id: string | null; sku: string; qty: number }>();
+
+  for (let i = 0; i < relatedOrderSns.length; i += 200) {
+    const chunk = relatedOrderSns.slice(i, i + 200);
+    const [{ data: ordRows }, { data: shpRows }] = await Promise.all([
+      supabase
+        .from('orders')
+        .select('id, order_no, customer_name, gross_amount')
+        .in('order_no', chunk),
+      supabase
+        .from('shipments')
+        .select('id, order_no, tracking_no, courier')
+        .in('order_no', chunk),
+    ]);
+    for (const o of ordRows ?? []) {
+      orderInfoMap.set(String(o.order_no), {
+        id: String(o.id),
+        customer_name: o.customer_name ? String(o.customer_name) : null,
+        gross_amount: Number(o.gross_amount || 0),
+      });
+    }
+    for (const s of shpRows ?? []) {
+      if (s.order_no && !shipByOrderMap.has(String(s.order_no))) {
+        shipByOrderMap.set(String(s.order_no), {
+          id: String(s.id),
+          tracking_no: s.tracking_no ? String(s.tracking_no) : null,
+          courier: s.courier ? String(s.courier) : null,
+        });
+      }
+    }
+    const foundOrdIds = (ordRows ?? []).map((o) => String(o.id));
+    if (foundOrdIds.length > 0) {
+      const { data: oiRows } = await supabase
+        .from('order_items')
+        .select('order_id, variant_id, sku, qty')
+        .in('order_id', foundOrdIds);
+      const idToNo = new Map((ordRows ?? []).map((o) => [String(o.id), String(o.order_no)]));
+      for (const oi of oiRows ?? []) {
+        const ono = idToNo.get(String(oi.order_id));
+        if (ono && !itemByOrderMap.has(ono)) {
+          itemByOrderMap.set(ono, {
+            variant_id: oi.variant_id ? String(oi.variant_id) : null,
+            sku: String(oi.sku || 'UNKNOWN'),
+            qty: Math.max(1, Number(oi.qty || 1)),
+          });
+        }
+      }
+    }
+  }
+
+  let returnsInserted = 0;
+  let returnsUpdated = 0;
+  const newReturnPayloads: Array<Record<string, unknown>> = [];
+  const updateTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const shipmentToMarkReturnedIds = new Set<string>();
+
+  for (const r of rawReturns) {
+    const returnSn = String(r.return_sn || '').trim();
+    const orderSn = String(r.order_sn || '').trim();
+    if (!returnSn) continue;
+
+    const returnNo = `SHP-RET-${returnSn}`;
+    const returnStatus = String(r.status || 'REQUESTED').toUpperCase();
+    const reasonText = String(r.text_reason || r.reason || 'Pengajuan Retur Shopee').trim();
+    const rawRetTracking = String(r.tracking_number || '').trim();
+    const refundAmount = Math.round(Number(r.refund_amount || r.amount_before_discount || 0));
+    const userObj = (r.user ?? {}) as Record<string, unknown>;
+    const itemsArr = Array.isArray(r.item) ? (r.item as Array<Record<string, unknown>>) : [];
+    const firstItem = itemsArr[0] ?? {};
+    const sellerSku = String(firstItem.model_sku || firstItem.item_sku || '').trim();
+    const prodName = String(firstItem.name || '').trim();
+    const [resolved] = resolveMarketplaceLineItem({
+      sellerSku: sellerSku || prodName,
+      skuName: String(firstItem.model_name || ''),
+      productTitle: prodName,
+      channel: 'shopee',
+      index: skuIndex,
+    });
+
+    const ordInfo = orderSn ? orderInfoMap.get(orderSn) : undefined;
+    const shipInfo = orderSn ? shipByOrderMap.get(orderSn) : undefined;
+    const fallbackItem = orderSn ? itemByOrderMap.get(orderSn) : undefined;
+
+    const buyerUsername =
+      ordInfo?.customer_name || (userObj.username ? String(userObj.username) : null);
+    const origTracking = shipInfo?.tracking_no || null;
+    const canonicalRetTracking = rawRetTracking ? canonicalizeTrackingForCourier(rawRetTracking) : null;
+    const courier =
+      (canonicalRetTracking ? detectCourier(canonicalRetTracking) : '') ||
+      shipInfo?.courier ||
+      (origTracking ? detectCourier(origTracking) : 'Shopee Logistics');
+
+    const sku = resolved?.sku || fallbackItem?.sku || sellerSku || 'UNKNOWN';
+    const variantId = resolved?.variant_id || fallbackItem?.variant_id || null;
+    const qty = Math.max(
+      1,
+      itemsArr.reduce((s, it) => s + Math.max(1, Number(it.amount || 1)), 0) || fallbackItem?.qty || 1
+    );
+    const itemSummary =
+      itemsArr.length > 0
+        ? itemsArr
+            .map((it) => `${Number(it.amount || 1)}x ${String(it.model_sku || it.item_sku || it.name || 'Item')}`)
+            .join(', ')
+            .slice(0, 220)
+        : `${qty}x ${sku}`;
+    const returnKind = r.needs_logistics === false ? 'refund_tanpa_kembali' : 'retur_pembeli';
+
+    if (shipInfo?.id) shipmentToMarkReturnedIds.add(shipInfo.id);
+
+    const existing = existingByReturnNo.get(returnNo) || (orderSn ? existingByOrderNo.get(orderSn) : undefined);
+    if (existing) {
+      const patch: Record<string, unknown> = {
+        marketplace_return_no: returnSn,
+        marketplace_status: returnStatus,
+        refund_amount: refundAmount,
+        item_summary: itemSummary,
+        courier,
+      };
+      if (buyerUsername && !existing.buyer_username) patch.buyer_username = buyerUsername;
+      if (
+        canonicalRetTracking &&
+        !existing.return_tracking_no &&
+        !usedReturnTrackings.has(canonicalRetTracking.toUpperCase())
+      ) {
+        patch.return_tracking_no = canonicalRetTracking;
+        usedReturnTrackings.add(canonicalRetTracking.toUpperCase());
+      }
+      updateTasks.push({ id: existing.id, patch });
+    } else {
+      let safeRetTracking: string | null = null;
+      if (canonicalRetTracking && !usedReturnTrackings.has(canonicalRetTracking.toUpperCase())) {
+        safeRetTracking = canonicalRetTracking;
+        usedReturnTrackings.add(canonicalRetTracking.toUpperCase());
+      }
+      newReturnPayloads.push({
+        return_no: returnNo,
+        order_id: ordInfo?.id || null,
+        order_no: orderSn || returnSn,
+        channel: 'shopee',
+        variant_id: variantId,
+        sku,
+        qty,
+        reason: reasonText,
+        status: 'pending',
+        refund_amount: refundAmount,
+        original_tracking_no: origTracking,
+        return_tracking_no: safeRetTracking,
+        courier,
+        arrival_status: 'belum_datang',
+        office_scanned: false,
+        return_kind: returnKind,
+        marketplace_return_no: returnSn,
+        marketplace_status: returnStatus,
+        marketplace_sub_status: String(r.reason || 'SHOPEE_RETURN'),
+        item_summary: itemSummary,
+        buyer_username: buyerUsername,
+        source_format: 'api_shopee_return',
+        notes: `Auto-sync API Shopee Retur (${returnStatus}) — Perlu validasi scan fisik kantor.`,
+      });
+      existingByReturnNo.set(returnNo, {
+        id: 'new',
+        return_no: returnNo,
+        order_no: orderSn || returnSn,
+        return_tracking_no: safeRetTracking,
+        buyer_username: buyerUsername,
+      });
+      if (orderSn) existingByOrderNo.set(orderSn, existingByReturnNo.get(returnNo)!);
+    }
+  }
+
+  // Paket batal Shopee yang sudah terbit resi (RTS)
+  let rtsCancelledInserted = 0;
+  const rtsPayloads: Array<Record<string, unknown>> = [];
+  for (const s of cancelledShipRows) {
+    const orderNo = String(s.order_no || '').trim();
+    const tracking = String(s.tracking_no || '').trim();
+    if (!orderNo || !tracking || tracking.startsWith('ORD-') || tracking.startsWith('SHP-')) continue;
+    if (existingByOrderNo.has(orderNo)) continue;
+    const returnNo = `SHP-RTS-${orderNo}`;
+    if (existingByReturnNo.has(returnNo)) continue;
+
+    const ordInfo = orderInfoMap.get(orderNo);
+    const itInfo = itemByOrderMap.get(orderNo);
+    const isCod =
+      String(s.order_note || '').toUpperCase().includes('COD') &&
+      !String(s.order_note || '').toUpperCase().includes('NON-COD');
+
+    rtsPayloads.push({
+      return_no: returnNo,
+      order_id: ordInfo?.id || null,
+      order_no: orderNo,
+      channel: 'shopee',
+      variant_id: itInfo?.variant_id || null,
+      sku: itInfo?.sku || 'UNKNOWN',
+      qty: itInfo?.qty || 1,
+      reason: isCod
+        ? 'Paket COD Shopee Dibatalkan / Gagal Kirim (RTS) — Cek Fisik Barang di Gudang'
+        : 'Pesanan Shopee Dibatalkan Setelah Resi Terbit — Cek Fisik Paket di Gudang',
+      status: 'pending',
+      refund_amount: ordInfo?.gross_amount || 0,
+      original_tracking_no: tracking,
+      return_tracking_no: null,
+      courier: s.courier || detectCourier(tracking),
+      arrival_status: 'belum_datang',
+      office_scanned: false,
+      return_kind: 'batal_gagal_kirim',
+      marketplace_return_no: orderNo,
+      marketplace_status: 'CANCELLED_WITH_TRACKING',
+      marketplace_sub_status: isCod ? 'COD_CANCELLED_RTS' : 'CANCELLED_AFTER_AWB',
+      item_summary: s.item_summary || `${itInfo?.qty || 1}x ${itInfo?.sku || 'Item'}`,
+      buyer_username: ordInfo?.customer_name || null,
+      source_format: 'api_shopee_rts',
+      notes: 'Auto-sync paket batal/gagal kirim Shopee yang sudah terbit resi — wajib scan/cek fisik kantor.',
+    });
+    existingByOrderNo.set(orderNo, {
+      id: 'new_rts',
+      return_no: returnNo,
+      order_no: orderNo,
+      return_tracking_no: null,
+      buyer_username: ordInfo?.customer_name || null,
+    });
+  }
+
+  for (let i = 0; i < newReturnPayloads.length; i += 50) {
+    const { data: ins } = await supabase
+      .from('returns')
+      .upsert(newReturnPayloads.slice(i, i + 50), { onConflict: 'return_no', ignoreDuplicates: true })
+      .select('id');
+    returnsInserted += (ins ?? []).length;
+  }
+
+  for (let i = 0; i < rtsPayloads.length; i += 50) {
+    const { data: ins } = await supabase
+      .from('returns')
+      .upsert(rtsPayloads.slice(i, i + 50), { onConflict: 'return_no', ignoreDuplicates: true })
+      .select('id');
+    rtsCancelledInserted += (ins ?? []).length;
+  }
+
+  for (let i = 0; i < updateTasks.length; i += 20) {
+    const batch = updateTasks.slice(i, i + 20);
+    await Promise.all(
+      batch.map((t) => supabase.from('returns').update(t.patch).eq('id', t.id))
+    );
+    returnsUpdated += batch.length;
+  }
+
+  const shipReturnIds = Array.from(shipmentToMarkReturnedIds);
+  for (let i = 0; i < shipReturnIds.length; i += 100) {
+    await supabase
+      .from('shipments')
+      .update({ delivery_status: 'returned' })
+      .in('id', shipReturnIds.slice(i, i + 100))
+      .neq('delivery_status', 'returned');
+  }
+
+  const { count: pendingPhysical } = await supabase
+    .from('returns')
+    .select('id', { count: 'exact', head: true })
+    .eq('channel', 'shopee')
+    .eq('status', 'pending')
+    .or('office_scanned.eq.false,arrival_status.eq.belum_datang');
+
+  return {
+    ok: true,
+    returns_fetched: rawReturns.length,
+    returns_inserted: returnsInserted,
+    returns_updated: returnsUpdated,
+    rts_cancelled_inserted: rtsCancelledInserted,
+    pending_physical_validation: pendingPhysical ?? 0,
+  };
 }

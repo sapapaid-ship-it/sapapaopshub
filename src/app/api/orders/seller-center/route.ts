@@ -624,7 +624,8 @@ export async function GET(req: NextRequest) {
       const hasRealTracking = Boolean(
         ship?.tracking_no &&
           !ship.tracking_no.startsWith('ORD-') &&
-          !ship.tracking_no.startsWith('TT-')
+          !ship.tracking_no.startsWith('TT-') &&
+          !ship.tracking_no.startsWith('SHP-')
       );
       const subStatus: 'awaiting_shipment' | 'awaiting_collection' | null =
         computedStage === 'perlu_dikirim'
@@ -1232,6 +1233,7 @@ export async function PATCH(req: NextRequest) {
               Boolean(trk) &&
               !trk.startsWith('ORD-') &&
               !trk.startsWith('TT-') &&
+              !trk.startsWith('SHP-') &&
               !currentPrintMap.has(ono)
             );
           })

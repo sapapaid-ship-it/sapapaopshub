@@ -380,6 +380,17 @@ export async function fetchShopeeOrderListPage(params: {
   timeFrom: number;
   timeTo: number;
   timeRangeField?: 'create_time' | 'update_time';
+  orderStatus?:
+    | 'UNPAID'
+    | 'READY_TO_SHIP'
+    | 'PROCESSED'
+    | 'RETRY_SHIP'
+    | 'SHIPPED'
+    | 'TO_CONFIRM_RECEIVE'
+    | 'IN_CANCEL'
+    | 'CANCELLED'
+    | 'TO_RETURN'
+    | 'COMPLETED';
   pageSize?: number;
   cursor?: string;
 }): Promise<{
@@ -421,6 +432,9 @@ export async function fetchShopeeOrderListPage(params: {
     time_to: String(Math.floor(params.timeTo)),
     page_size: String(Math.min(100, Math.max(1, params.pageSize || 100))),
   });
+  if (params.orderStatus) {
+    qs.set('order_status', params.orderStatus);
+  }
   if (params.cursor) {
     qs.set('cursor', params.cursor);
   }
@@ -467,6 +481,8 @@ const SHOPEE_ORDER_DETAIL_OPTIONAL_FIELDS = [
   'cancel_by',
   'cancel_reason',
   'cod',
+  'pay_time',
+  'pickup_done_time',
   'update_time',
 ].join(',');
 
@@ -605,22 +621,35 @@ export async function pushShopeeStockUpdate(params: {
   });
 
   const url = `${host}${apiPath}?partner_id=${encodeURIComponent(store.partner_id)}&timestamp=${timestamp}&access_token=${encodeURIComponent(store.access_token)}&shop_id=${encodeURIComponent(store.shop_id)}&sign=${sign}`;
-  const body = {
-    item_id: Number(itemId),
-    stock_list: [
-      {
-        model_id: modelId ? Number(modelId) : 0,
-        seller_stock: [{ stock: Math.max(0, Math.floor(stock)) }],
-      },
-    ],
+  const callUpdateStock = async (locationId?: string) => {
+    const body = {
+      item_id: Number(itemId),
+      stock_list: [
+        {
+          model_id: modelId ? Number(modelId) : 0,
+          seller_stock: [
+            locationId
+              ? { location_id: locationId, stock: Math.max(0, Math.floor(stock)) }
+              : { stock: Math.max(0, Math.floor(stock)) },
+          ],
+        },
+      ],
+    };
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const d = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+    return { res: r, data: d };
   };
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  let { res, data } = await callUpdateStock();
+  if ((!res.ok || data.error) && String(data.message || data.error || '').toLowerCase().includes('location')) {
+    const retry = await callUpdateStock('IDZ');
+    res = retry.res;
+    data = retry.data;
+  }
   if (!res.ok || data.error) {
     return {
       ok: false,
@@ -628,6 +657,628 @@ export async function pushShopeeStockUpdate(params: {
     };
   }
   return { ok: true, message: `Shopee item ${itemId} updated -> ${stock} pcs` };
+}
+
+/**
+ * GET /api/v2/payment/get_escrow_detail — rincian pendapatan & potongan AKTUAL per pesanan Shopee
+ * (Komisi Admin, Biaya Layanan XTRA, Komisi Afiliasi AMS, Biaya Proses Rp 1.250, PPh 22, Voucher Penjual, Dana Cair).
+ */
+export async function fetchShopeeEscrowDetail(params: {
+  store: MarketplaceStoreRecord;
+  orderSn: string;
+}): Promise<{
+  ok: boolean;
+  order_income?: Record<string, unknown>;
+  error?: string;
+}> {
+  const { store, orderSn } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/payment/get_escrow_detail';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    order_sn: orderSn.trim(),
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: { order_income?: Record<string, unknown> };
+  };
+  if (!res.ok || payload.error || !payload.response?.order_income) {
+    return { ok: false, error: String(payload.message || payload.error || `HTTP ${res.status}`) };
+  }
+  return { ok: true, order_income: payload.response.order_income };
+}
+
+/**
+ * GET /api/v2/product/get_item_list — daftar item_id aktif di toko Shopee.
+ */
+export async function fetchShopeeItemListPage(params: {
+  store: MarketplaceStoreRecord;
+  offset?: number;
+  pageSize?: number;
+  itemStatus?: 'NORMAL' | 'BANNED' | 'DELETED' | 'UNLIST';
+}): Promise<{
+  ok: boolean;
+  itemIds: number[];
+  hasNextPage: boolean;
+  nextOffset: number;
+  totalCount: number;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, itemIds: [], hasNextPage: false, nextOffset: 0, totalCount: 0, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/product/get_item_list';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    offset: String(Math.max(0, Math.floor(params.offset || 0))),
+    page_size: String(Math.min(100, Math.max(10, params.pageSize || 100))),
+    item_status: params.itemStatus || 'NORMAL',
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      item?: Array<{ item_id?: number }>;
+      has_next_page?: boolean;
+      next_offset?: number;
+      total_count?: number;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      itemIds: [],
+      hasNextPage: false,
+      nextOffset: 0,
+      totalCount: 0,
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  const itemIds = (payload.response?.item ?? [])
+    .map((it) => Number(it.item_id || 0))
+    .filter((id) => id > 0);
+  return {
+    ok: true,
+    itemIds,
+    hasNextPage: Boolean(payload.response?.has_next_page),
+    nextOffset: Number(payload.response?.next_offset || 0),
+    totalCount: Number(payload.response?.total_count || 0),
+  };
+}
+
+/**
+ * GET /api/v2/product/get_item_base_info — info dasar hingga 50 item Shopee per request.
+ */
+export async function fetchShopeeItemBaseInfo(params: {
+  store: MarketplaceStoreRecord;
+  itemIdList: number[];
+}): Promise<{ ok: boolean; items: Array<Record<string, unknown>>; error?: string }> {
+  const { store } = params;
+  const ids = params.itemIdList.filter((n) => n > 0).slice(0, 50);
+  if (ids.length === 0) return { ok: true, items: [] };
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, items: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/product/get_item_base_info';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    item_id_list: ids.join(','),
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: { item_list?: Array<Record<string, unknown>> };
+  };
+  if (!res.ok || payload.error) {
+    return { ok: false, items: [], error: String(payload.message || payload.error || `HTTP ${res.status}`) };
+  }
+  return { ok: true, items: payload.response?.item_list ?? [] };
+}
+
+/**
+ * GET /api/v2/product/get_model_list — daftar variasi (model_id, model_name, model_sku, harga & stok) untuk 1 item Shopee.
+ */
+export async function fetchShopeeModelList(params: {
+  store: MarketplaceStoreRecord;
+  itemId: number;
+}): Promise<{
+  ok: boolean;
+  models: Array<Record<string, unknown>>;
+  tier_variation: Array<Record<string, unknown>>;
+  error?: string;
+}> {
+  const { store, itemId } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, models: [], tier_variation: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/product/get_model_list';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    item_id: String(itemId),
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      model?: Array<Record<string, unknown>>;
+      tier_variation?: Array<Record<string, unknown>>;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      models: [],
+      tier_variation: [],
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    models: payload.response?.model ?? [],
+    tier_variation: payload.response?.tier_variation ?? [],
+  };
+}
+
+/**
+ * GET /api/v2/returns/get_return_list — daftar pengajuan retur & refund Shopee.
+ */
+export async function fetchShopeeReturnListPage(params: {
+  store: MarketplaceStoreRecord;
+  createTimeFrom: number;
+  createTimeTo: number;
+  pageNo?: number;
+  pageSize?: number;
+}): Promise<{
+  ok: boolean;
+  returns: Array<Record<string, unknown>>;
+  more: boolean;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, returns: [], more: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/returns/get_return_list';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    page_no: String(Math.max(0, Math.floor(params.pageNo || 0))),
+    page_size: String(Math.min(100, Math.max(10, params.pageSize || 50))),
+    create_time_from: String(Math.floor(params.createTimeFrom)),
+    create_time_to: String(Math.floor(params.createTimeTo)),
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      return?: Array<Record<string, unknown>>;
+      more?: boolean;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      returns: [],
+      more: false,
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return {
+    ok: true,
+    returns: payload.response?.return ?? [],
+    more: Boolean(payload.response?.more),
+  };
+}
+
+/**
+ * GET /api/v2/logistics/get_shipping_parameter — cek opsi Pickup (alamat + slot waktu) / Drop-Off untuk 1 order Shopee.
+ */
+export async function fetchShopeeShippingParameter(params: {
+  store: MarketplaceStoreRecord;
+  orderSn: string;
+  packageNumber?: string | null;
+}): Promise<{
+  ok: boolean;
+  can_pickup: boolean;
+  can_dropoff: boolean;
+  pickup_address_id?: number;
+  pickup_time_id?: string;
+  dropoff_branch_id?: number;
+  error?: string;
+}> {
+  const { store, orderSn, packageNumber } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, can_pickup: false, can_dropoff: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/get_shipping_parameter';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+    order_sn: orderSn.trim(),
+  });
+  if (packageNumber && packageNumber.trim()) qs.set('package_number', packageNumber.trim());
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      info_needed?: { pickup?: string[]; dropoff?: string[] };
+      pickup?: {
+        address_list?: Array<{
+          address_id?: number;
+          address_flag?: string[];
+          time_slot_list?: Array<{ pickup_time_id?: string; flags?: string[] }>;
+        }>;
+      };
+      dropoff?: {
+        branch_list?: Array<{ branch_id?: number }>;
+      };
+    };
+  };
+  if (!res.ok || payload.error || !payload.response) {
+    return {
+      ok: false,
+      can_pickup: false,
+      can_dropoff: false,
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  const infoNeeded = payload.response.info_needed ?? {};
+  const addrList = payload.response.pickup?.address_list ?? [];
+  const preferredAddr =
+    addrList.find((a) => Array.isArray(a.address_flag) && a.address_flag.includes('pickup_address')) ||
+    addrList[0];
+  const slots = preferredAddr?.time_slot_list ?? [];
+  const preferredSlot =
+    slots.find((s) => Array.isArray(s.flags) && s.flags.includes('recommended')) || slots[0];
+  const canPickup = Array.isArray(infoNeeded.pickup) && Boolean(preferredAddr?.address_id);
+  const canDropoff = Array.isArray(infoNeeded.dropoff);
+  return {
+    ok: true,
+    can_pickup: canPickup,
+    can_dropoff: canDropoff,
+    pickup_address_id: preferredAddr?.address_id,
+    pickup_time_id: preferredSlot?.pickup_time_id,
+    dropoff_branch_id: payload.response.dropoff?.branch_list?.[0]?.branch_id,
+  };
+}
+
+/**
+ * POST /api/v2/logistics/ship_order — Atur Pengiriman (Request Pickup / Drop-Off) untuk 1 order Shopee.
+ */
+export async function shipShopeeOrder(params: {
+  store: MarketplaceStoreRecord;
+  orderSn: string;
+  packageNumber?: string | null;
+  handoverMethod: 'PICKUP' | 'DROP_OFF';
+  pickupAddressId?: number;
+  pickupTimeId?: string;
+  dropoffBranchId?: number;
+}): Promise<{ ok: boolean; error?: string }> {
+  const { store, orderSn, packageNumber, handoverMethod } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/ship_order';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const bodyObj: Record<string, unknown> = { order_sn: orderSn.trim() };
+  if (packageNumber && packageNumber.trim()) bodyObj.package_number = packageNumber.trim();
+  if (handoverMethod === 'PICKUP' && params.pickupAddressId) {
+    bodyObj.pickup = {
+      address_id: params.pickupAddressId,
+      ...(params.pickupTimeId ? { pickup_time_id: params.pickupTimeId } : {}),
+    };
+  } else {
+    bodyObj.dropoff = params.dropoffBranchId ? { branch_id: params.dropoffBranchId } : {};
+  }
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+  });
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+  const payload = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+  if (!res.ok || payload.error) {
+    return { ok: false, error: String(payload.message || payload.error || `HTTP ${res.status}`) };
+  }
+  return { ok: true };
+}
+
+/**
+ * POST /api/v2/logistics/create_shipping_document — buat dokumen AWB Thermal A6 Shopee (batch maks 50).
+ */
+export async function createShopeeShippingDocument(params: {
+  store: MarketplaceStoreRecord;
+  orderList: Array<{ order_sn: string; package_number?: string; tracking_number?: string }>;
+  documentType?: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL';
+}): Promise<{
+  ok: boolean;
+  results: Array<{ order_sn: string; package_number?: string; fail_error?: string; fail_message?: string }>;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, results: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const docType = params.documentType || 'THERMAL_AIR_WAYBILL';
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/create_shipping_document';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+  });
+  const bodyObj = {
+    order_list: params.orderList.slice(0, 50).map((o) => ({
+      order_sn: o.order_sn,
+      ...(o.package_number ? { package_number: o.package_number } : {}),
+      ...(o.tracking_number ? { tracking_number: o.tracking_number } : {}),
+      shipping_document_type: docType,
+    })),
+  };
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      result_list?: Array<{ order_sn: string; package_number?: string; fail_error?: string; fail_message?: string }>;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      results: [],
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, results: payload.response?.result_list ?? [] };
+}
+
+/**
+ * POST /api/v2/logistics/get_shipping_document_result — cek kesiapan PDF AWB Thermal Shopee.
+ */
+export async function getShopeeShippingDocumentResult(params: {
+  store: MarketplaceStoreRecord;
+  orderList: Array<{ order_sn: string; package_number?: string }>;
+  documentType?: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL';
+}): Promise<{
+  ok: boolean;
+  results: Array<{ order_sn: string; package_number?: string; status: string; fail_error?: string; fail_message?: string }>;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, results: [], error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const docType = params.documentType || 'THERMAL_AIR_WAYBILL';
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/get_shipping_document_result';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+  });
+  const bodyObj = {
+    order_list: params.orderList.slice(0, 50).map((o) => ({
+      order_sn: o.order_sn,
+      ...(o.package_number ? { package_number: o.package_number } : {}),
+      shipping_document_type: docType,
+    })),
+  };
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    response?: {
+      result_list?: Array<{
+        order_sn: string;
+        package_number?: string;
+        status: string;
+        fail_error?: string;
+        fail_message?: string;
+      }>;
+    };
+  };
+  if (!res.ok || payload.error) {
+    return {
+      ok: false,
+      results: [],
+      error: String(payload.message || payload.error || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, results: payload.response?.result_list ?? [] };
+}
+
+/**
+ * POST /api/v2/logistics/download_shipping_document — unduh file binary PDF AWB Thermal A6 Shopee.
+ */
+export async function downloadShopeeShippingDocument(params: {
+  store: MarketplaceStoreRecord;
+  orderList: Array<{ order_sn: string; package_number?: string }>;
+  documentType?: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL';
+}): Promise<{ ok: boolean; pdfBytes?: Uint8Array; error?: string }> {
+  const { store } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
+  }
+  const docType = params.documentType || 'THERMAL_AIR_WAYBILL';
+  const host = getShopeeApiHost(store.mode);
+  const apiPath = '/api/v2/logistics/download_shipping_document';
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopeeRequest({
+    partnerId: store.partner_id,
+    partnerKey: store.app_secret,
+    apiPath,
+    timestamp,
+    accessToken: store.access_token,
+    shopId: store.shop_id,
+  });
+  const qs = new URLSearchParams({
+    partner_id: store.partner_id,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: store.shop_id,
+    sign,
+  });
+  const bodyObj = {
+    shipping_document_type: docType,
+    order_list: params.orderList.slice(0, 50).map((o) => ({
+      order_sn: o.order_sn,
+      ...(o.package_number ? { package_number: o.package_number } : {}),
+    })),
+  };
+  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyObj),
+  });
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.ok || ct.includes('application/json')) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    return { ok: false, error: String(errJson.message || errJson.error || `HTTP ${res.status}`) };
+  }
+  const ab = await res.arrayBuffer();
+  const bytes = new Uint8Array(ab);
+  if (bytes.length < 100) {
+    return { ok: false, error: 'Dokumen PDF dari Shopee kosong / belum siap.' };
+  }
+  return { ok: true, pdfBytes: bytes };
 }
 
 // ============================================================================

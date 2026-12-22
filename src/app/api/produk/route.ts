@@ -46,7 +46,7 @@ export async function GET() {
         )
       `;
 
-    const [variantsRes, feeRes] = await Promise.all([
+    const [variantsRes, feeRes, mapsRes] = await Promise.all([
       fetchAllRows<Record<string, unknown>>(
         (from, to) =>
           supabase
@@ -61,14 +61,38 @@ export async function GET() {
         .from('marketplace_fee_settings')
         .select('*')
         .order('channel', { ascending: true }),
+      fetchAllRows<{ channel: string; components: Array<{ variant_id?: string }> | null }>(
+        (from, to) =>
+          supabase
+            .from('sku_mappings')
+            .select('channel, components')
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
     ]);
 
     if (variantsRes.error) {
       return { ok: false as const, error: variantsRes.error.message };
     }
 
+    const tiktokLinksByVar = new Map<string, number>();
+    const shopeeLinksByVar = new Map<string, number>();
+    for (const m of mapsRes.data ?? []) {
+      const ch = String(m.channel || '').toLowerCase();
+      const comps = Array.isArray(m.components) ? m.components : [];
+      for (const c of comps) {
+        const vid = c?.variant_id ? String(c.variant_id) : '';
+        if (!vid) continue;
+        if (ch === 'tiktok') tiktokLinksByVar.set(vid, (tiktokLinksByVar.get(vid) || 0) + 1);
+        else if (ch === 'shopee') shopeeLinksByVar.set(vid, (shopeeLinksByVar.get(vid) || 0) + 1);
+      }
+    }
+
     const variants = (variantsRes.data ?? []).map((v: Record<string, unknown>) => {
       const prod = v.products as { name: string; category: string } | null;
+      const vid = String(v.id);
+      const ttCount = tiktokLinksByVar.get(vid) || 0;
+      const shCount = shopeeLinksByVar.get(vid) || 0;
       return {
         id: v.id,
         product_id: v.product_id,
@@ -86,6 +110,8 @@ export async function GET() {
         min_stock_alert: Number(v.min_stock_alert),
         product_name: prod?.name ?? '-',
         category: prod?.category ?? 'Fashion',
+        tiktok_links: ttCount,
+        shopee_links: shCount,
       };
     });
 

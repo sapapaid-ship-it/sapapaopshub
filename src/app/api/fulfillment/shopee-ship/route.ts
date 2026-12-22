@@ -1,0 +1,1069 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { fetchAllRows } from '@/lib/supabase-paginate';
+import { requirePermission } from '@/lib/auth';
+import { logActivity } from '@/lib/activity-logger';
+import {
+  createShopeeShippingDocument,
+  downloadShopeeShippingDocument,
+  fetchShopeeOrderDetails,
+  fetchShopeeShippingParameter,
+  fetchShopeeTrackingNumber,
+  getShopeeShippingDocumentResult,
+  MarketplaceStoreRecord,
+  shipShopeeOrder,
+} from '@/lib/marketplace-connectors';
+import {
+  ensureFreshShopeeStore,
+  upsertShopeeOrdersIntoOpsHub,
+} from '@/lib/shopee-order-sync';
+import {
+  acquirePrintLocks,
+  appendPrintHistoryEntry,
+  getActivePrintLocks,
+  getOrderPrintStatusMap,
+  markOrdersArrangedUnprinted,
+  markOrdersPrinted,
+  releasePrintLocks,
+} from '@/lib/order-print-status';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import {
+  DEFAULT_UNBOXING_TEXT,
+  DEFAULT_UNBOXING_TITLE,
+  insertPicklistCoverPages,
+  stampThermalLabelPage,
+  type ThermalPackageItemMeta,
+  type ThermalPicklistRow,
+} from '@/lib/thermal-label-stamp';
+
+export const maxDuration = 60;
+
+function formatWibShort(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return String(iso);
+  const d = new Date(ms + 7 * 3600 * 1000);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mi = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${dd}/${mm} ${hh}:${mi} WIB`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+interface BlockedPrintItem {
+  order_no: string;
+  code:
+    | 'ALREADY_PRINTED'
+    | 'IN_FLIGHT_LOCKED'
+    | 'ALREADY_SHIPPED'
+    | 'CANCELLED_OR_RETURNED'
+    | 'LIVE_SHOPEE_CANCELLED'
+    | 'LIVE_SHOPEE_ALREADY_SHIPPED';
+  reason: string;
+  printed_by?: string | null;
+  printed_at?: string | null;
+  print_count?: number;
+}
+
+export async function POST(req: NextRequest) {
+  const { user, errorResponse } = await requirePermission('resi');
+  if (errorResponse) return errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as {
+    action?: 'arrange_shipment' | 'print_labels' | 'arrange_and_print';
+    order_nos?: string[];
+    auto_select_unprinted_batch?: boolean;
+    batch_limit?: number;
+    sub_status_filter?: 'all' | 'awaiting_shipment' | 'awaiting_collection';
+    courier_filter?: string;
+    document_type?: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL';
+    handover_method?: 'PICKUP' | 'DROP_OFF';
+    mark_printed?: boolean;
+    sort_by_sku?: boolean;
+    include_picklist_cover?: boolean;
+    include_unboxing_notice?: boolean;
+    unboxing_title?: string;
+    unboxing_text?: string;
+    allow_reprint?: boolean;
+    reprint_reason?: string;
+  };
+
+  const action =
+    body.action === 'arrange_shipment' || body.action === 'print_labels'
+      ? body.action
+      : 'arrange_and_print';
+  const wantsPrint = action !== 'arrange_shipment';
+  const allowReprint = Boolean(body.allow_reprint);
+  const reprintReason = String(body.reprint_reason || '').trim().slice(0, 140);
+  const actorName = user.full_name || user.username || 'Tim Gudang';
+
+  if (wantsPrint && allowReprint && reprintReason.length < 3) {
+    return NextResponse.json(
+      {
+        ok: false,
+        double_print_blocked: true,
+        error:
+          'Alasan cetak ulang wajib diisi (minimal 3 karakter) untuk keamanan audit anti-double-print.',
+      },
+      { status: 400 }
+    );
+  }
+
+  const autoSelectBatch = Boolean(body.auto_select_unprinted_batch);
+  const batchLimit = Math.min(40, Math.max(1, Number(body.batch_limit || 40)));
+  const subStatusFilter = body.sub_status_filter || 'all';
+  const courierFilter = String(body.courier_filter || 'all').trim();
+
+  const docType =
+    body.document_type === 'NORMAL_AIR_WAYBILL' ? 'NORMAL_AIR_WAYBILL' : 'THERMAL_AIR_WAYBILL';
+  const handoverMethod = body.handover_method === 'DROP_OFF' ? 'DROP_OFF' : 'PICKUP';
+  const sortBySku = body.sort_by_sku !== false;
+  const includePicklistCover = body.include_picklist_cover !== false && sortBySku;
+  const includeUnboxingNotice = body.include_unboxing_notice !== false;
+  const unboxingTitle =
+    String(body.unboxing_title || '').trim().slice(0, 72) || DEFAULT_UNBOXING_TITLE;
+  const unboxingText =
+    String(body.unboxing_text || '').trim().slice(0, 260) || DEFAULT_UNBOXING_TEXT;
+
+  const [printStatusMap, activeLocksMap] = await Promise.all([
+    getOrderPrintStatusMap(supabase),
+    getActivePrintLocks(supabase),
+  ]);
+
+  let rawOrderNos = Array.from(
+    new Set(
+      (Array.isArray(body.order_nos) ? body.order_nos : [])
+        .map((x) => String(x || '').trim())
+        .filter((x) => /^[A-Z0-9]{10,24}$/i.test(x))
+    )
+  ).slice(0, 40);
+
+  let autoSelectedTotalPool = 0;
+  let remainingUnprintedCount: number | null = null;
+
+  if (autoSelectBatch && rawOrderNos.length === 0) {
+    const [{ data: shOrders }, { data: shShips }, { data: shReturns }] = await Promise.all([
+      fetchAllRows<{ order_no: string; status: string; order_date: string; created_at: string }>(
+        (from, to) =>
+          supabase
+            .from('orders')
+            .select('order_no, status, order_date, created_at')
+            .eq('channel', 'shopee')
+            .neq('status', 'cancelled')
+            .order('order_date', { ascending: true })
+            .order('created_at', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
+      fetchAllRows<{ order_no: string | null; tracking_no: string | null; delivery_status: string; courier: string | null }>(
+        (from, to) =>
+          supabase
+            .from('shipments')
+            .select('order_no, tracking_no, delivery_status, courier')
+            .eq('channel', 'shopee')
+            .not('order_no', 'is', null)
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
+      fetchAllRows<{ order_no: string | null }>((from, to) =>
+        supabase
+          .from('returns')
+          .select('order_no')
+          .eq('channel', 'shopee')
+          .not('order_no', 'is', null)
+          .range(from, to)
+      ),
+    ]);
+
+    const shipByOrder = new Map<
+      string,
+      { tracking_no: string | null; delivery_status: string; courier: string | null }
+    >();
+    for (const s of shShips) {
+      if (s.order_no && !shipByOrder.has(String(s.order_no))) {
+        shipByOrder.set(String(s.order_no), {
+          tracking_no: s.tracking_no ? String(s.tracking_no) : null,
+          delivery_status: String(s.delivery_status),
+          courier: s.courier ? String(s.courier) : null,
+        });
+      }
+    }
+    const returnOrderSet = new Set(
+      shReturns.map((r) => String(r.order_no || '').trim()).filter(Boolean)
+    );
+
+    const eligiblePool: string[] = [];
+    for (const o of shOrders) {
+      const ono = String(o.order_no || '').trim();
+      if (!ono || !/^[A-Z0-9]{10,24}$/i.test(ono)) continue;
+      if (returnOrderSet.has(ono)) continue;
+      const sh = shipByOrder.get(ono);
+      if (sh && sh.delivery_status !== 'pending_scan') continue;
+      const trk = String(sh?.tracking_no || '').trim();
+      const hasRealTracking = Boolean(trk && !trk.startsWith('ORD-') && !trk.startsWith('SHP-'));
+      if (subStatusFilter === 'awaiting_shipment' && hasRealTracking) continue;
+      if (subStatusFilter === 'awaiting_collection' && !hasRealTracking) continue;
+      if (action === 'arrange_shipment' && hasRealTracking) continue;
+      if (courierFilter && courierFilter !== 'all' && sh?.courier && sh.courier !== courierFilter) {
+        continue;
+      }
+      if (wantsPrint && printStatusMap.has(ono)) continue;
+      if (activeLocksMap.has(ono)) continue;
+      eligiblePool.push(ono);
+    }
+
+    autoSelectedTotalPool = eligiblePool.length;
+    rawOrderNos = eligiblePool.slice(0, batchLimit);
+    remainingUnprintedCount = Math.max(0, autoSelectedTotalPool - rawOrderNos.length);
+
+    if (rawOrderNos.length === 0) {
+      return NextResponse.json({
+        ok: true,
+        action,
+        arranged_count: 0,
+        merged_count: 0,
+        marked_printed_count: 0,
+        total_pages: 0,
+        blocked_duplicates: [],
+        remaining_unprinted_count: 0,
+        message:
+          action === 'arrange_shipment'
+            ? 'Semua pesanan Shopee Perlu Dikirim sudah memiliki resi / siap pickup.'
+            : 'Semua pesanan Shopee Perlu Dikirim sudah berstatus SUDAH DIPRINT (0 antrian tersisa — aman dari double print!).',
+      });
+    }
+  }
+
+  if (rawOrderNos.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Pilih minimal 1 nomor pesanan Shopee terlebih dahulu.' },
+      { status: 400 }
+    );
+  }
+
+  // Lapis 1 & 2 Anti-Double-Print: Cek status DB & riwayat cetak permanen
+  const [{ data: dbOrdRows }, { data: dbShipRows }, { data: dbRetRows }] = await Promise.all([
+    supabase
+      .from('orders')
+      .select('id, order_no, status')
+      .in('order_no', rawOrderNos),
+    supabase
+      .from('shipments')
+      .select('order_no, delivery_status, tracking_no')
+      .in('order_no', rawOrderNos),
+    supabase
+      .from('returns')
+      .select('order_no, status')
+      .in('order_no', rawOrderNos),
+  ]);
+
+  const dbOrderByNo = new Map<string, { id: string; status: string }>();
+  const ordIdToNo = new Map<string, string>();
+  const dbOrderIds: string[] = [];
+  for (const r of dbOrdRows ?? []) {
+    const ono = String(r.order_no);
+    dbOrderByNo.set(ono, { id: String(r.id), status: String(r.status) });
+    ordIdToNo.set(String(r.id), ono);
+    dbOrderIds.push(String(r.id));
+  }
+  const dbShipByNo = new Map<string, { delivery_status: string; tracking_no: string | null }>();
+  for (const s of dbShipRows ?? []) {
+    if (s.order_no && !dbShipByNo.has(String(s.order_no))) {
+      dbShipByNo.set(String(s.order_no), {
+        delivery_status: String(s.delivery_status),
+        tracking_no: s.tracking_no ? String(s.tracking_no) : null,
+      });
+    }
+  }
+  const dbReturnNoSet = new Set(
+    (dbRetRows ?? []).map((r) => String(r.order_no || '').trim()).filter(Boolean)
+  );
+
+  const blockedDuplicates: BlockedPrintItem[] = [];
+  const candidateOrderNos: string[] = [];
+
+  for (const ono of rawOrderNos) {
+    const dbOrd = dbOrderByNo.get(ono);
+    const dbShip = dbShipByNo.get(ono);
+
+    if (
+      dbOrd?.status === 'cancelled' ||
+      dbShip?.delivery_status === 'cancelled' ||
+      dbShip?.delivery_status === 'returned' ||
+      dbReturnNoSet.has(ono)
+    ) {
+      blockedDuplicates.push({
+        order_no: ono,
+        code: 'CANCELLED_OR_RETURNED',
+        reason: 'Pesanan Shopee berstatus Dibatalkan / Retur — diblokir otomatis.',
+      });
+      continue;
+    }
+
+    if (
+      wantsPrint &&
+      !allowReprint &&
+      (dbShip?.delivery_status === 'shipped' || dbShip?.delivery_status === 'delivered')
+    ) {
+      blockedDuplicates.push({
+        order_no: ono,
+        code: 'ALREADY_SHIPPED',
+        reason: `Pesanan sudah berstatus ${dbShip.delivery_status === 'delivered' ? 'Selesai' : 'Dikirim'} — diblokir agar tidak double kirim.`,
+      });
+      continue;
+    }
+
+    const prevPrint = printStatusMap.get(ono);
+    if (wantsPrint && !allowReprint && prevPrint?.is_printed) {
+      blockedDuplicates.push({
+        order_no: ono,
+        code: 'ALREADY_PRINTED',
+        reason: `Sudah pernah dicetak ${prevPrint.print_count}x oleh ${prevPrint.printed_by || 'Staff'} pada ${formatWibShort(prevPrint.printed_at)}.`,
+        printed_by: prevPrint.printed_by,
+        printed_at: prevPrint.printed_at,
+        print_count: prevPrint.print_count,
+      });
+      continue;
+    }
+
+    candidateOrderNos.push(ono);
+  }
+
+  if (candidateOrderNos.length === 0) {
+    const first = blockedDuplicates[0];
+    return NextResponse.json(
+      {
+        ok: false,
+        double_print_blocked: true,
+        blocked_duplicates: blockedDuplicates,
+        remaining_unprinted_count: remainingUnprintedCount,
+        error: first
+          ? `BLOKIR ANTI-DOUBLE-PRINT (${blockedDuplicates.length} pesanan Shopee): ${first.reason}`
+          : 'Tidak ada pesanan Shopee yang memenuhi syarat cetak.',
+      },
+      { status: 409 }
+    );
+  }
+
+  // Lapis 3: Kunci In-Flight serentak
+  const lockRes = await acquirePrintLocks(supabase, {
+    orderNos: candidateOrderNos,
+    actor: actorName,
+    ttlMs: 75_000,
+  });
+  for (const blk of lockRes.blocked) {
+    blockedDuplicates.push({
+      order_no: blk.order_no,
+      code: 'IN_FLIGHT_LOCKED',
+      reason: `Sedang diproses cetak oleh ${blk.locked_by} (coba lagi dalam ~${blk.expires_in_sec} dtk).`,
+      printed_by: blk.locked_by,
+    });
+  }
+  const lockedOrderNos = lockRes.acquired;
+  if (lockedOrderNos.length === 0) {
+    return NextResponse.json(
+      {
+        ok: false,
+        double_print_blocked: true,
+        blocked_duplicates: blockedDuplicates,
+        error: 'Pesanan Shopee sedang diproses cetak di tab/staff lain — diblokir agar tidak double print.',
+      },
+      { status: 409 }
+    );
+  }
+
+  try {
+    const { data: stores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'shopee')
+      .eq('status', 'connected')
+      .order('created_at', { ascending: true });
+
+    const shopeeStore = ((stores ?? []) as MarketplaceStoreRecord[]).find(
+      (s) => s.mode !== 'manual' && s.access_token && s.partner_id && s.app_secret && s.shop_id
+    );
+    if (!shopeeStore) {
+      return NextResponse.json(
+        { ok: false, error: 'Toko Shopee OAuth Live belum terhubung.' },
+        { status: 400 }
+      );
+    }
+
+    const ready = await ensureFreshShopeeStore(supabase, shopeeStore);
+    if (!ready.ok) {
+      return NextResponse.json(
+        { ok: false, error: ready.error || 'Token Shopee gagal diperbarui.' },
+        { status: 401 }
+      );
+    }
+    const store = ready.store;
+
+    // Tarik detail live dari Shopee API (chunk 50)
+    const liveOrders: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < lockedOrderNos.length; i += 50) {
+      const det = await fetchShopeeOrderDetails({
+        store,
+        orderSnList: lockedOrderNos.slice(i, i + 50),
+      });
+      if (det.ok) liveOrders.push(...det.orders);
+    }
+    if (liveOrders.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Detail pesanan tidak ditemukan di Shopee API.' },
+        { status: 404 }
+      );
+    }
+
+    // Muat metadata item SKU, warna, size & rak dari DB untuk pengurutan Picklist
+    const dbOrderItemMap = new Map<string, ThermalPackageItemMeta[]>();
+    if (dbOrderIds.length > 0) {
+      const { data: oiRows } = await supabase
+        .from('order_items')
+        .select('order_id, variant_id, sku, product_name, qty')
+        .in('order_id', dbOrderIds);
+      const variantIds = Array.from(
+        new Set(
+          (oiRows ?? [])
+            .map((r: { variant_id?: string | null }) => r.variant_id)
+            .filter((v): v is string => Boolean(v))
+        )
+      );
+      const variantMap = new Map<
+        string,
+        { sku: string; color: string; size: string; rack_location: string; product_name: string }
+      >();
+      if (variantIds.length > 0) {
+        const { data: vRows } = await supabase
+          .from('product_variants')
+          .select('id, sku, color, size, rack_location, products(name)')
+          .in('id', variantIds);
+        for (const v of (vRows ?? []) as Array<{
+          id: string;
+          sku?: string | null;
+          color?: string | null;
+          size?: string | null;
+          rack_location?: string | null;
+          products?: { name?: string | null } | Array<{ name?: string | null }> | null;
+        }>) {
+          const prodObj = Array.isArray(v.products) ? v.products[0] : v.products;
+          variantMap.set(String(v.id), {
+            sku: String(v.sku || '').trim(),
+            color: String(v.color || '').trim(),
+            size: String(v.size || '').trim(),
+            rack_location: String(v.rack_location || '').trim(),
+            product_name: String(prodObj?.name || '').trim(),
+          });
+        }
+      }
+      for (const oi of (oiRows ?? []) as Array<{
+        order_id: string;
+        variant_id?: string | null;
+        sku?: string | null;
+        product_name?: string | null;
+        qty?: number | null;
+      }>) {
+        const ono = ordIdToNo.get(String(oi.order_id));
+        if (!ono) continue;
+        const v = oi.variant_id ? variantMap.get(String(oi.variant_id)) : undefined;
+        const list = dbOrderItemMap.get(ono) ?? [];
+        list.push({
+          sku: String(v?.sku || oi.sku || 'UNKNOWN').trim().toUpperCase(),
+          product_name: String(v?.product_name || oi.product_name || oi.sku || 'Produk').trim(),
+          color: v?.color || '',
+          size: v?.size || '',
+          rack_location: v?.rack_location || '',
+          qty: Math.max(1, Number(oi.qty || 1)),
+        });
+        dbOrderItemMap.set(ono, list);
+      }
+    }
+
+    // Lapis 4: Validasi Status LIVE Shopee
+    interface ShopeePkgJob {
+      orderSn: string;
+      packageNumber: string;
+      liveStatus: string;
+      trackingNo: string;
+      items: ThermalPackageItemMeta[];
+      sortKey: string;
+      prevPrintCount: number;
+    }
+
+    const rawJobs: ShopeePkgJob[] = [];
+    const liveCancelledOrShipped: Array<Record<string, unknown>> = [];
+
+    for (const ord of liveOrders) {
+      const sn = String(ord.order_sn || '').trim();
+      if (!sn) continue;
+      const st = String(ord.order_status || '').toUpperCase();
+      if (st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN') {
+        blockedDuplicates.push({
+          order_no: sn,
+          code: 'LIVE_SHOPEE_CANCELLED',
+          reason: `Status LIVE Shopee "${st}" — diblokir otomatis agar tidak dikirim.`,
+        });
+        liveCancelledOrShipped.push(ord);
+        continue;
+      }
+      if (wantsPrint && !allowReprint && (st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE' || st === 'COMPLETED')) {
+        blockedDuplicates.push({
+          order_no: sn,
+          code: 'LIVE_SHOPEE_ALREADY_SHIPPED',
+          reason: `Status LIVE Shopee "${st}" (sudah diserahkan ke kurir) — diblokir.`,
+        });
+        liveCancelledOrShipped.push(ord);
+        continue;
+      }
+      const pkgs = Array.isArray(ord.package_list)
+        ? (ord.package_list as Array<Record<string, unknown>>)
+        : [];
+      const packageNumber = String(pkgs[0]?.package_number || '').trim();
+      const rawItems = Array.isArray(ord.item_list)
+        ? (ord.item_list as Array<Record<string, unknown>>)
+        : [];
+      const fallbackItems: ThermalPackageItemMeta[] = rawItems.map((li) => ({
+        sku: String(li.model_sku || li.item_sku || 'SKU').trim().toUpperCase(),
+        product_name: String(li.item_name || 'Produk').trim(),
+        color: String(li.model_name || '').split(',')[0]?.trim() || '',
+        size: String(li.model_name || '').split(',')[1]?.trim() || '',
+        rack_location: '',
+        qty: Math.max(1, Number(li.model_quantity_purchased || 1)),
+      }));
+      const itemsSrc = dbOrderItemMap.get(sn)?.length ? dbOrderItemMap.get(sn)! : fallbackItems;
+      const mergedItemMap = new Map<string, ThermalPackageItemMeta>();
+      for (const it of itemsSrc) {
+        const k = `${it.sku}|${it.color}|${it.size}`;
+        const prev = mergedItemMap.get(k);
+        if (prev) prev.qty += it.qty;
+        else mergedItemMap.set(k, { ...it });
+      }
+      const items = Array.from(mergedItemMap.values()).sort((a, b) =>
+        `${a.rack_location}|${a.product_name}|${a.color}|${a.size}|${a.sku}`.localeCompare(
+          `${b.rack_location}|${b.product_name}|${b.color}|${b.size}|${b.sku}`,
+          'id',
+          { numeric: true }
+        )
+      );
+      const first = items[0];
+      const isMulti = items.length > 1;
+      const totalQty = items.reduce((s, x) => s + x.qty, 0);
+      const sortKey = first
+        ? `${isMulti ? '1' : '0'}|${(first.rack_location || 'ZZZ').toUpperCase()}|${first.product_name.toUpperCase()}|${first.color.toUpperCase()}|${first.size.toUpperCase()}|${first.sku}|${String(totalQty).padStart(3, '0')}|${sn}`
+        : `2|ZZZ|${sn}`;
+
+      rawJobs.push({
+        orderSn: sn,
+        packageNumber,
+        liveStatus: st,
+        trackingNo: String(dbShipByNo.get(sn)?.tracking_no || '').trim(),
+        items,
+        sortKey,
+        prevPrintCount: printStatusMap.get(sn)?.print_count || 0,
+      });
+    }
+
+    if (liveCancelledOrShipped.length > 0) {
+      await upsertShopeeOrdersIntoOpsHub(supabase, store, liveCancelledOrShipped, new Map(), {
+        skipAutoMarkSellerCenterPrint: true,
+        skipEscrowFetch: true,
+      });
+      invalidateServerCache('seller-center:');
+    }
+
+    if (rawJobs.length === 0) {
+      const first = blockedDuplicates[0];
+      return NextResponse.json(
+        {
+          ok: false,
+          double_print_blocked: true,
+          blocked_duplicates: blockedDuplicates,
+          error: first
+            ? `BLOKIR DOUBLE PRINT / BATAL LIVE: ${first.reason}`
+            : 'Tidak ada pesanan Shopee siap diproses.',
+        },
+        { status: 409 }
+      );
+    }
+
+    if (sortBySku) {
+      rawJobs.sort((a, b) => a.sortKey.localeCompare(b.sortKey, 'id', { numeric: true }));
+    }
+
+    // 2. Atur Pengiriman Massal (`READY_TO_SHIP` / `RETRY_SHIP`) — paralel 6 paket per gelombang
+    let arrangedCount = 0;
+    const arrangedSns: string[] = [];
+    const results: Array<{
+      order_nos: string[];
+      package_id: string;
+      live_status: string;
+      tracking_no: string | null;
+      arranged: boolean;
+      label_ok: boolean;
+      error?: string;
+    }> = [];
+
+    const wantArrange = action === 'arrange_shipment' || action === 'arrange_and_print';
+    if (wantArrange) {
+      const toArrange = rawJobs.filter(
+        (j) => j.liveStatus === 'READY_TO_SHIP' || j.liveStatus === 'RETRY_SHIP'
+      );
+      for (let i = 0; i < toArrange.length; i += 6) {
+        const batch = toArrange.slice(i, i + 6);
+        await Promise.all(
+          batch.map(async (job) => {
+            const spRes = await fetchShopeeShippingParameter({
+              store,
+              orderSn: job.orderSn,
+              packageNumber: job.packageNumber || null,
+            });
+            let effMethod: 'PICKUP' | 'DROP_OFF' = handoverMethod;
+            if (spRes.ok) {
+              if (handoverMethod === 'PICKUP' && !spRes.can_pickup && spRes.can_dropoff) {
+                effMethod = 'DROP_OFF';
+              } else if (handoverMethod === 'DROP_OFF' && !spRes.can_dropoff && spRes.can_pickup) {
+                effMethod = 'PICKUP';
+              }
+            }
+            const shipRes = await shipShopeeOrder({
+              store,
+              orderSn: job.orderSn,
+              packageNumber: job.packageNumber || null,
+              handoverMethod: effMethod,
+              pickupAddressId: spRes.pickup_address_id,
+              pickupTimeId: spRes.pickup_time_id,
+              dropoffBranchId: spRes.dropoff_branch_id,
+            });
+            if (shipRes.ok) {
+              job.liveStatus = 'PROCESSED';
+              arrangedCount += 1;
+              arrangedSns.push(job.orderSn);
+            } else {
+              results.push({
+                order_nos: [job.orderSn],
+                package_id: job.packageNumber || job.orderSn,
+                live_status: job.liveStatus,
+                tracking_no: job.trackingNo || null,
+                arranged: false,
+                label_ok: false,
+                error: shipRes.error || 'Gagal atur pengiriman Shopee',
+              });
+            }
+          })
+        );
+      }
+
+      if (arrangedSns.length > 0) {
+        // Beri jeda 1.2 dtk agar Shopee selesai menerbitkan nomor resi AWB
+        await sleep(1200);
+        const trkMap = new Map<string, string>();
+        for (let i = 0; i < arrangedSns.length; i += 6) {
+          const chunk = arrangedSns.slice(i, i + 6);
+          await Promise.all(
+            chunk.map(async (sn) => {
+              const job = rawJobs.find((j) => j.orderSn === sn);
+              const tRes = await fetchShopeeTrackingNumber({
+                store,
+                orderSn: sn,
+                packageNumber: job?.packageNumber || null,
+              });
+              if (tRes.ok && tRes.tracking_number) {
+                trkMap.set(sn, tRes.tracking_number);
+                if (job) job.trackingNo = tRes.tracking_number;
+              }
+            })
+          );
+        }
+        const refreshed: Array<Record<string, unknown>> = [];
+        for (let i = 0; i < arrangedSns.length; i += 50) {
+          const det = await fetchShopeeOrderDetails({
+            store,
+            orderSnList: arrangedSns.slice(i, i + 50),
+          });
+          if (det.ok) refreshed.push(...det.orders);
+        }
+        if (refreshed.length > 0) {
+          await upsertShopeeOrdersIntoOpsHub(supabase, store, refreshed, trkMap, {
+            skipAutoMarkSellerCenterPrint: true,
+          });
+        }
+        if (action === 'arrange_shipment') {
+          await markOrdersArrangedUnprinted(supabase, arrangedSns);
+        }
+        invalidateServerCache('seller-center:');
+      }
+    }
+
+    if (action === 'arrange_shipment') {
+      for (const job of rawJobs) {
+        if (!results.some((r) => r.order_nos.includes(job.orderSn))) {
+          results.push({
+            order_nos: [job.orderSn],
+            package_id: job.packageNumber || job.orderSn,
+            live_status: job.liveStatus,
+            tracking_no: job.trackingNo || null,
+            arranged: arrangedSns.includes(job.orderSn) || job.liveStatus === 'PROCESSED',
+            label_ok: false,
+          });
+        }
+      }
+
+      const skuMap = new Map<string, { sku: string; qty: number; packages: number }>();
+      for (const job of rawJobs) {
+        if (!arrangedSns.includes(job.orderSn)) continue;
+        for (const it of job.items) {
+          const prev = skuMap.get(it.sku);
+          if (prev) {
+            prev.qty += it.qty;
+            prev.packages += 1;
+          } else {
+            skuMap.set(it.sku, { sku: it.sku, qty: it.qty, packages: 1 });
+          }
+        }
+      }
+
+      await logActivity(user, {
+        module: 'fulfillment',
+        action: 'shopee_arrange_shipment',
+        summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket berhasil diproses.`,
+        metadata: { arrangedCount, total: rawJobs.length, handoverMethod },
+      });
+      await appendPrintHistoryEntry(supabase, {
+        actor_name: actorName,
+        actor_username: user.username,
+        actor_role: user.role,
+        action: 'arrange_shipment',
+        label: 'Atur Pengiriman Shopee',
+        summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket dijadwalkan & dapat resi (belum diprint).`,
+        arranged_count: arrangedCount,
+        printed_count: 0,
+        blocked_count: blockedDuplicates.length,
+        total_pages: 0,
+        handover_method: handoverMethod,
+        order_nos: arrangedSns.length > 0 ? arrangedSns : rawJobs.map((j) => j.orderSn),
+        top_skus: Array.from(skuMap.values()).sort((a, b) => b.qty - a.qty),
+      });
+
+      return NextResponse.json({
+        ok: arrangedCount > 0 || rawJobs.some((j) => j.liveStatus === 'PROCESSED'),
+        action,
+        arranged_count: arrangedCount,
+        blocked_duplicates: blockedDuplicates,
+        remaining_unprinted_count: remainingUnprintedCount,
+        results,
+        message: `Atur Pengiriman Shopee (${handoverMethod}) selesai: ${arrangedCount} paket baru berhasil dijadwalkan & nomor resi diperbarui.`,
+      });
+    }
+
+    // 3. Buat & Unduh PDF Label Resi Resmi Thermal A6 Shopee + Stempel ISI Besar & Bold + Wajib Unboxing + Picklist Rak!
+    const printableJobs = rawJobs.filter(
+      (j) => j.liveStatus !== 'READY_TO_SHIP' && j.liveStatus !== 'RETRY_SHIP'
+    );
+
+    // Pastikan tracking_number terisi untuk create_shipping_document
+    const missingTrkJobs = printableJobs.filter(
+      (j) => !j.trackingNo || j.trackingNo.startsWith('ORD-') || j.trackingNo.startsWith('SHP-')
+    );
+    for (let i = 0; i < missingTrkJobs.length; i += 6) {
+      await Promise.all(
+        missingTrkJobs.slice(i, i + 6).map(async (j) => {
+          const tRes = await fetchShopeeTrackingNumber({
+            store,
+            orderSn: j.orderSn,
+            packageNumber: j.packageNumber || null,
+          });
+          if (tRes.ok && tRes.tracking_number) j.trackingNo = tRes.tracking_number;
+        })
+      );
+    }
+
+    if (printableJobs.length > 0) {
+      const orderPayload = printableJobs.map((j) => ({
+        order_sn: j.orderSn,
+        package_number: j.packageNumber || undefined,
+        tracking_number: j.trackingNo || undefined,
+      }));
+      await createShopeeShippingDocument({
+        store,
+        orderList: orderPayload,
+        documentType: docType,
+      });
+
+      // Poll kesiapan dokumen Shopee (maks 4 kali x 1 dtk)
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await sleep(attempt === 0 ? 900 : 1100);
+        const checkRes = await getShopeeShippingDocumentResult({
+          store,
+          orderList: orderPayload,
+          documentType: docType,
+        });
+        if (!checkRes.ok) continue;
+        const allReady =
+          checkRes.results.length > 0 &&
+          checkRes.results.every((r) => r.status === 'READY' || r.status === 'FAILED');
+        if (allReady) break;
+      }
+    }
+
+    const mergedPdf = await PDFDocument.create();
+    const stampFontBold = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
+    const stampFontReg = await mergedPdf.embedFont(StandardFonts.Helvetica);
+    let mergedCount = 0;
+    let totalPages = 0;
+    const mergedJobs: ShopeePkgJob[] = [];
+
+    // Unduh per pesanan (waves of 6) agar urutan halaman 100% terurut SKU/Warna & stempel ISI tiap paket akurat!
+    for (let i = 0; i < rawJobs.length; i += 6) {
+      const batch = rawJobs.slice(i, i + 6);
+      const downloaded = await Promise.all(
+        batch.map(async (job) => {
+          if (job.liveStatus === 'READY_TO_SHIP' || job.liveStatus === 'RETRY_SHIP') {
+            return { job, ok: false, error: 'Pesanan Shopee belum diatur pengiriman (masih READY_TO_SHIP).' };
+          }
+          const dl = await downloadShopeeShippingDocument({
+            store,
+            orderList: [
+              { order_sn: job.orderSn, package_number: job.packageNumber || undefined },
+            ],
+            documentType: docType,
+          });
+          if (!dl.ok || !dl.pdfBytes) {
+            return { job, ok: false, error: dl.error || 'Gagal mengunduh PDF resi Shopee.' };
+          }
+          return { job, ok: true, buf: dl.pdfBytes };
+        })
+      );
+
+      for (const item of downloaded) {
+        if (!item.ok || !item.buf) {
+          if (!results.some((r) => r.order_nos.includes(item.job.orderSn))) {
+            results.push({
+              order_nos: [item.job.orderSn],
+              package_id: item.job.packageNumber || item.job.orderSn,
+              live_status: item.job.liveStatus,
+              tracking_no: item.job.trackingNo || null,
+              arranged: arrangedSns.includes(item.job.orderSn),
+              label_ok: false,
+              error: item.error,
+            });
+          }
+          continue;
+        }
+        try {
+          const srcDoc = await PDFDocument.load(item.buf);
+          const pages = await mergedPdf.copyPages(srcDoc, srcDoc.getPageIndices());
+          const isReprintPkg = allowReprint && item.job.prevPrintCount >= 1;
+          const nextPrintNum = item.job.prevPrintCount + 1;
+
+          for (let pgIdx = 0; pgIdx < pages.length; pgIdx++) {
+            const pg = pages[pgIdx];
+            mergedPdf.addPage(pg);
+            totalPages += 1;
+            if (pgIdx === 0) {
+              stampThermalLabelPage({
+                page: pg,
+                fontBold: stampFontBold,
+                fontReg: stampFontReg,
+                items: item.job.items,
+                isReprint: isReprintPkg,
+                nextPrintNumber: nextPrintNum,
+                includeUnboxingNotice,
+                unboxingTitle,
+                unboxingText,
+                compactMode: true,
+              });
+            }
+          }
+          mergedCount += 1;
+          mergedJobs.push(item.job);
+          results.push({
+            order_nos: [item.job.orderSn],
+            package_id: item.job.packageNumber || item.job.orderSn,
+            live_status: item.job.liveStatus,
+            tracking_no: item.job.trackingNo || null,
+            arranged: arrangedSns.includes(item.job.orderSn),
+            label_ok: true,
+          });
+        } catch {
+          results.push({
+            order_nos: [item.job.orderSn],
+            package_id: item.job.packageNumber || item.job.orderSn,
+            live_status: item.job.liveStatus,
+            tracking_no: item.job.trackingNo || null,
+            arranged: arrangedSns.includes(item.job.orderSn),
+            label_ok: false,
+            error: 'Format PDF label Shopee tidak dapat digabungkan.',
+          });
+        }
+      }
+    }
+
+    // Susun Picklist Ambil Rak di halaman pertama
+    const picklistMap = new Map<string, ThermalPicklistRow>();
+    for (const job of mergedJobs) {
+      const seen = new Set<string>();
+      for (const it of job.items) {
+        const k = `${it.rack_location}|${it.sku}|${it.color}|${it.size}`;
+        const prev = picklistMap.get(k);
+        if (prev) {
+          prev.total_qty += it.qty;
+          if (!seen.has(k)) {
+            prev.package_count += 1;
+            seen.add(k);
+          }
+        } else {
+          picklistMap.set(k, {
+            sku: it.sku,
+            product_name: it.product_name,
+            color: it.color,
+            size: it.size,
+            rack_location: it.rack_location,
+            total_qty: it.qty,
+            package_count: 1,
+          });
+          seen.add(k);
+        }
+      }
+    }
+    const picklistSummary = Array.from(picklistMap.values());
+    let picklistCoverPages = 0;
+    if (mergedCount > 0 && includePicklistCover && picklistSummary.length > 0) {
+      picklistCoverPages = await insertPicklistCoverPages({
+        mergedPdf,
+        picklistSummary,
+        mergedCount,
+        channelLabel: 'SHOPEE',
+        allowReprint,
+        sortBySku,
+        docSize: 'A6',
+      });
+      totalPages += picklistCoverPages;
+    }
+
+    let pdfBase64: string | null = null;
+    let markedPrintedCount = 0;
+    const printedOrderNos = mergedJobs.map((j) => j.orderSn);
+
+    if (mergedCount > 0) {
+      const mergedBytes = await mergedPdf.save();
+      pdfBase64 = Buffer.from(mergedBytes).toString('base64');
+
+      if (body.mark_printed !== false && printedOrderNos.length > 0) {
+        const pkgIdByOrder: Record<string, string> = {};
+        for (const j of mergedJobs) {
+          if (j.packageNumber) pkgIdByOrder[j.orderSn] = j.packageNumber;
+        }
+        const markRes = await markOrdersPrinted(supabase, {
+          orderNos: printedOrderNos,
+          printedBy: actorName,
+          docType: 'label',
+          reprintReason: allowReprint ? reprintReason : undefined,
+          packageIdByOrderNo: pkgIdByOrder,
+        });
+        markedPrintedCount = markRes.updated;
+        invalidateServerCache('seller-center:');
+      }
+    }
+
+    const historySummary = allowReprint
+      ? `CETAK ULANG TERKONTROL Shopee (A6): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
+      : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Shopee' : 'Cetak Label Resi Shopee'} (A6): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${blockedDuplicates.length} diblokir anti-double-print.`;
+
+    await logActivity(user, {
+      module: 'fulfillment',
+      action: allowReprint
+        ? 'tiktok_reprint_label_override'
+        : action === 'arrange_and_print'
+          ? 'tiktok_arrange_and_print_labels'
+          : 'tiktok_print_official_labels',
+      summary: historySummary,
+      metadata: {
+        channel: 'shopee',
+        action,
+        mergedCount,
+        totalPages,
+        arrangedCount,
+        blockedDuplicatesCount: blockedDuplicates.length,
+        allowReprint,
+        reprintReason: allowReprint ? reprintReason : undefined,
+        markedPrintedCount,
+      },
+    });
+
+    if (mergedCount > 0 || arrangedCount > 0) {
+      await appendPrintHistoryEntry(supabase, {
+        actor_name: actorName,
+        actor_username: user.username,
+        actor_role: user.role,
+        action: allowReprint
+          ? 'reprint_override'
+          : action === 'arrange_and_print'
+            ? 'arrange_and_print'
+            : 'print_labels',
+        label: allowReprint
+          ? 'Cetak Ulang Shopee'
+          : action === 'arrange_and_print'
+            ? 'Atur & Print Shopee'
+            : 'Print Resi Shopee',
+        summary: historySummary,
+        arranged_count: arrangedCount,
+        printed_count: mergedCount,
+        blocked_count: blockedDuplicates.length,
+        total_pages: totalPages,
+        handover_method: arrangedCount > 0 ? handoverMethod : null,
+        doc_type: docType,
+        reprint_reason: allowReprint ? reprintReason : null,
+        order_nos: printedOrderNos.length > 0 ? printedOrderNos : arrangedSns,
+        top_skus: picklistSummary.slice(0, 10).map((s) => ({
+          sku: s.sku,
+          qty: s.total_qty,
+          packages: s.package_count,
+        })),
+      });
+    }
+
+    const arrangePrefix = arrangedCount > 0 ? `${arrangedCount} paket Shopee diatur pengiriman & ` : '';
+    const dupSuffix =
+      blockedDuplicates.length > 0
+        ? ` · ${blockedDuplicates.length} diblokir (anti-double-print/batal)`
+        : '';
+    const remSuffix =
+      remainingUnprintedCount !== null && remainingUnprintedCount > 0
+        ? ` · Sisa ${remainingUnprintedCount} pesanan belum diprint`
+        : '';
+
+    return NextResponse.json({
+      ok: mergedCount > 0,
+      channel: 'shopee',
+      action,
+      allow_reprint: allowReprint,
+      arranged_count: arrangedCount,
+      merged_count: mergedCount,
+      marked_printed_count: markedPrintedCount,
+      total_pages: totalPages,
+      picklist_cover_pages: picklistCoverPages,
+      blocked_duplicates: blockedDuplicates,
+      remaining_unprinted_count: remainingUnprintedCount,
+      pdf_base64: pdfBase64,
+      results,
+      message:
+        mergedCount > 0
+          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} Label Resi Resmi Shopee A6 (${picklistCoverPages > 0 ? `+ ${picklistCoverPages} hal. Picklist Rak, ` : ''}total ${totalPages} hal.)${dupSuffix}${remSuffix}.`
+          : results[0]?.error ||
+            blockedDuplicates[0]?.reason ||
+            'Belum ada label resmi Shopee yang siap dicetak pada pesanan terpilih.',
+    });
+  } finally {
+    await releasePrintLocks(supabase, lockRes.token, lockedOrderNos);
+  }
+}

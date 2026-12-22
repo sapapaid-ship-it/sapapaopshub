@@ -1126,7 +1126,7 @@ export default function IntegrasiPage() {
                         <Activity className="w-3 h-3" />
                         Tarik Order
                       </button>
-                      {st.channel === 'tiktok' && (
+                      {(st.channel === 'tiktok' || st.channel === 'shopee') && (
                         <>
                           <button
                             type="button"
@@ -1135,17 +1135,17 @@ export default function IntegrasiPage() {
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50 text-[11px] font-semibold text-sky-800 hover:bg-sky-100"
                           >
                             <Package className="w-3 h-3" />
-                            Stok &amp; Harga Live
+                            {st.channel === 'shopee' ? 'Katalog & Harga Live' : 'Stok & Harga Live'}
                           </button>
                           {isOwner && (
                             <button
                               type="button"
                               disabled={syncing}
                               onClick={() => handleTriggerSync('sync_finance', st.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-violet-200 bg-violet-50 text-[11px] font-semibold text-violet-800 hover:bg-violet-100"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-stone-50 text-[11px] font-semibold text-stone-800 hover:bg-stone-100"
                             >
                               <Sparkles className="w-3 h-3" />
-                              Biaya &amp; Ads Live
+                              {st.channel === 'shopee' ? 'Escrow & Biaya Live' : 'Biaya & Ads Live'}
                             </button>
                           )}
                           <button

@@ -240,13 +240,16 @@ export default function RiwayatPrintModal({
     allowReprint: boolean;
     reprintReason?: string;
   }) {
-    const validTikTokNos = Array.from(
-      new Set(params.orderNos.map((x) => String(x || '').trim()).filter((x) => /^\d{8,}$/.test(x)))
+    const cleanAll = Array.from(
+      new Set(params.orderNos.map((x) => String(x || '').trim()).filter(Boolean))
     );
-    if (validTikTokNos.length === 0) {
+    const tiktokNos = cleanAll.filter((x) => /^\d{8,}$/.test(x));
+    const shopeeNos = cleanAll.filter((x) => !/^\d{8,}$/.test(x) && /^[A-Z0-9]{10,24}$/i.test(x));
+
+    if (tiktokNos.length === 0 && shopeeNos.length === 0) {
       setToast({
         type: 'error',
-        text: 'Tidak ada nomor pesanan TikTok yang valid pada riwayat ini untuk dibuka PDF-nya.',
+        text: 'Tidak ada nomor pesanan TikTok/Shopee yang valid pada riwayat ini untuk dibuka PDF-nya.',
       });
       return;
     }
@@ -255,48 +258,68 @@ export default function RiwayatPrintModal({
     setToast(null);
     try {
       const customPrefs = readCustomResiPrefs();
-      const res = await fetch('/api/fulfillment/tiktok-ship', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'print_labels',
-          order_nos: validTikTokNos,
-          document_type: 'SHIPPING_LABEL',
-          document_size: 'A6',
-          sort_by_sku: true,
-          include_picklist_cover: validTikTokNos.length > 1,
-          include_unboxing_notice: customPrefs.enabled,
-          unboxing_title: customPrefs.title,
-          unboxing_text: customPrefs.text,
-          allow_reprint: params.allowReprint,
-          reprint_reason: params.allowReprint ? params.reprintReason : undefined,
-        }),
-      });
-      const json = await res.json();
+      const jobs: Array<{ endpoint: string; docType: string; nos: string[] }> = [];
+      if (tiktokNos.length > 0) {
+        jobs.push({ endpoint: '/api/fulfillment/tiktok-ship', docType: 'SHIPPING_LABEL', nos: tiktokNos });
+      }
+      if (shopeeNos.length > 0) {
+        jobs.push({ endpoint: '/api/fulfillment/shopee-ship', docType: 'THERMAL_AIR_WAYBILL', nos: shopeeNos });
+      }
 
-      if (json.ok && json.pdf_base64) {
-        const binary = atob(json.pdf_base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        const blob = new Blob([bytes], { type: 'application/pdf' });
-        const url = URL.createObjectURL(blob);
-        window.open(url, '_blank', 'noopener,noreferrer');
+      let openedAny = false;
+      let blockedAny = false;
+      const msgs: string[] = [];
+      const errs: string[] = [];
 
+      for (const job of jobs) {
+        const res = await fetch(job.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'print_labels',
+            order_nos: job.nos,
+            document_type: job.docType,
+            document_size: 'A6',
+            sort_by_sku: true,
+            include_picklist_cover: job.nos.length > 1,
+            include_unboxing_notice: customPrefs.enabled,
+            unboxing_title: customPrefs.title,
+            unboxing_text: customPrefs.text,
+            allow_reprint: params.allowReprint,
+            reprint_reason: params.allowReprint ? params.reprintReason : undefined,
+          }),
+        });
+        const json = await res.json();
+
+        if (json.ok && json.pdf_base64) {
+          openedAny = true;
+          const binary = atob(json.pdf_base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          const blob = new Blob([bytes], { type: 'application/pdf' });
+          const url = URL.createObjectURL(blob);
+          window.open(url, '_blank', 'noopener,noreferrer');
+          if (json.message) msgs.push(json.message);
+        } else if (json.double_print_blocked && !params.allowReprint) {
+          blockedAny = true;
+        } else {
+          errs.push(json.error || json.message || 'Gagal membuka PDF resi.');
+        }
+      }
+
+      if (openedAny) {
         setReprintPrompt(null);
         setToast({
           type: 'success',
-          text:
-            json.message ||
-            `Berhasil membuka PDF resi untuk ${json.merged_count} paket (${json.total_pages} halaman).`,
+          text: msgs.join(' | ') || 'Berhasil membuka PDF resi.',
         });
         await loadHistory();
         onRefreshOrders?.();
-      } else if (json.double_print_blocked && !params.allowReprint) {
-        // Semua pesanan di batch ini sudah pernah dicetak -> arahkan ke konfirmasi Cetak Ulang Terkontrol
+      } else if (blockedAny) {
         setReprintPrompt({
           key: params.key,
           title: params.title,
-          orderNos: validTikTokNos,
+          orderNos: [...tiktokNos, ...shopeeNos],
           reason: 'PDF gagal terbuka / pop-up diblokir browser',
         });
         setToast({
@@ -306,13 +329,13 @@ export default function RiwayatPrintModal({
       } else {
         setToast({
           type: 'error',
-          text: json.error || json.message || 'Gagal membuka PDF resi untuk batch ini.',
+          text: errs.join(' | ') || 'Gagal membuka PDF resi untuk batch ini.',
         });
       }
     } catch {
       setToast({
         type: 'error',
-        text: 'Terjadi kesalahan jaringan saat mengambil PDF resi dari TikTok.',
+        text: 'Terjadi kesalahan jaringan saat mengambil PDF resi dari marketplace.',
       });
     } finally {
       setPdfBusyKey(null);
@@ -656,8 +679,10 @@ export default function RiwayatPrintModal({
                   const Icon = style.icon;
                   const expanded = expandedBatchIds.has(b.id);
                   const hasDetails = b.order_nos.length > 0 || (b.top_skus?.length ?? 0) > 0;
-                  const tiktokOrderNos = b.order_nos.filter((ono) => /^\d{8,}$/.test(ono));
-                  const canOpenPdf = tiktokOrderNos.length > 0;
+                  const printableOrderNos = b.order_nos.filter(
+                    (ono) => /^\d{8,}$/.test(ono) || /^[A-Z0-9]{10,24}$/i.test(ono)
+                  );
+                  const canOpenPdf = printableOrderNos.length > 0;
                   const isArrangeOnly = b.action === 'arrange_shipment' || b.action === 'mark_unprinted';
                   const isBusyThis = pdfBusyKey === b.id;
                   return (
@@ -712,14 +737,14 @@ export default function RiwayatPrintModal({
                                   void executeOpenBatchPdf({
                                     key: b.id,
                                     title: `${b.label} (${formatWibDateTime(b.created_at)})`,
-                                    orderNos: tiktokOrderNos,
+                                    orderNos: printableOrderNos,
                                     allowReprint: false,
                                   });
                                 } else {
                                   setReprintPrompt({
                                     key: b.id,
                                     title: `${b.label} (${formatWibDateTime(b.created_at)})`,
-                                    orderNos: tiktokOrderNos,
+                                    orderNos: printableOrderNos,
                                     reason: 'PDF gagal terbuka / pop-up diblokir browser',
                                   });
                                 }
@@ -739,8 +764,8 @@ export default function RiwayatPrintModal({
                               {isBusyThis
                                 ? 'Membuka PDF…'
                                 : isArrangeOnly
-                                  ? `Cetak PDF (${tiktokOrderNos.length})`
-                                  : `Buka PDF (${tiktokOrderNos.length})`}
+                                  ? `Cetak PDF (${printableOrderNos.length})`
+                                  : `Buka PDF (${printableOrderNos.length})`}
                             </button>
                           )}
                         </div>
@@ -861,7 +886,9 @@ export default function RiwayatPrintModal({
                   </thead>
                   <tbody className="divide-y divide-[#F0ECE2]">
                     {data!.printed_orders.map((row) => {
-                      const canOpenSingle = row.channel === 'tiktok' && /^\d{8,}$/.test(row.order_no);
+                      const canOpenSingle =
+                        (row.channel === 'tiktok' && /^\d{8,}$/.test(row.order_no)) ||
+                        (row.channel === 'shopee' && /^[A-Z0-9]{10,24}$/i.test(row.order_no));
                       return (
                       <tr key={row.order_no} className="hover:bg-[#FAF8F4]">
                         <td className="py-2.5 px-3 whitespace-nowrap text-[11px] font-medium text-[#524F48]">

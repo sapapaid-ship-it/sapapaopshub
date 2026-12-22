@@ -13,7 +13,12 @@ import {
   syncTikTokReturnsAndFailedPackages,
   syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
-import { syncShopeeOrdersForStore } from '@/lib/shopee-order-sync';
+import {
+  syncShopeeFinanceSettlements,
+  syncShopeeOrdersForStore,
+  syncShopeeProductsToOpsHub,
+  syncShopeeReturnsAndFailedPackages,
+} from '@/lib/shopee-order-sync';
 import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
 import { syncVariantStockAcrossChannels } from '@/lib/stock-auto-sync';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
@@ -178,9 +183,21 @@ export async function POST(req: NextRequest) {
 
       if (hasLiveCreds && store.channel === 'shopee') {
         const syncRes = await syncShopeeOrdersForStore(supabase, store, 7);
+        const retRes =
+          syncRes.ok && !(isOwner && body.skip_side_syncs)
+            ? await syncShopeeReturnsAndFailedPackages(supabase, store, 14)
+            : null;
         const status = syncRes.ok ? 'success' : 'failed';
+        const escSuffix =
+          syncRes.escrow_enriched && syncRes.escrow_enriched > 0
+            ? ` · Escrow Aktual: ${syncRes.escrow_enriched} order (harga & potongan presisi)`
+            : '';
+        const retSuffix =
+          retRes && retRes.ok
+            ? ` · Retur/Gagal: ${retRes.returns_inserted + retRes.rts_cancelled_inserted} baru (${retRes.pending_physical_validation} menunggu scan fisik).`
+            : '';
         const note = syncRes.ok
-          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut otomatis.`
+          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${escSuffix}${retSuffix}`
           : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
 
         await supabase
@@ -372,18 +389,53 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
+      if (hasLiveCreds && store.channel === 'shopee') {
+        const pullRes = await syncShopeeProductsToOpsHub(supabase, store);
+        const status = pullRes.ok ? 'success' : 'failed';
+        const note = pullRes.ok
+          ? `Sinkron Katalog Shopee (${pullRes.products_fetched} produk / ${pullRes.models_fetched} variasi): ${pullRes.variants_matched} Master SKU tertaut otomatis (${pullRes.mappings_upserted} mapping Shopee, ${pullRes.prices_updated} harga jual Shopee diperbarui tanpa menimpa stok TikTok; ${pullRes.unmatched_models} variasi belum cocok).`
+          : `Sinkron katalog Shopee gagal: ${pullRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'stock_push',
+          direction: 'inbound',
+          status,
+          items_processed: pullRes.mappings_upserted,
+          items_failed: pullRes.ok ? 0 : 1,
+          message: note,
+          payload: pullRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
       summary.push({
         store: store.store_name,
         status: 'queued',
-        note: `Tarik stok live saat ini aktif untuk TikTok Shop OAuth Live.`,
+        note: `Tarik katalog/stok live saat ini aktif untuk TikTok Shop & Shopee OAuth Live.`,
       });
     }
 
     await logActivity(user, {
       module: 'integrasi',
       action: 'pull_stock',
-      summary: `Menarik stok live marketplace ke Master Katalog untuk ${stores.length} toko`,
+      summary: `Menarik katalog, harga & stok live marketplace ke Master Katalog untuk ${stores.length} toko`,
     });
+    invalidateServerCache();
 
     return NextResponse.json({
       ok: true,
@@ -445,18 +497,53 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
+      if (hasLiveCreds && store.channel === 'shopee') {
+        const finRes = await syncShopeeFinanceSettlements(supabase, store, 120);
+        const status = finRes.ok ? 'success' : 'failed';
+        const note = finRes.ok
+          ? `Sync Escrow Biaya Aktual Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, termasuk Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).`
+          : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'settlement',
+          direction: 'inbound',
+          status,
+          items_processed: finRes.orders_settled_updated,
+          items_failed: finRes.ok ? 0 : 1,
+          message: note,
+          payload: finRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
       summary.push({
         store: store.store_name,
         status: 'queued',
-        note: 'Sync Finance aktual saat ini aktif untuk TikTok Shop OAuth Live.',
+        note: 'Sync Finance aktual saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
       });
     }
 
     await logActivity(user, {
       module: 'integrasi',
       action: 'sync_finance',
-      summary: `Menarik settlement biaya & GMV Max Ads dari marketplace untuk ${stores.length} toko`,
+      summary: `Menarik settlement biaya & Escrow aktual dari marketplace untuk ${stores.length} toko`,
     });
+    invalidateServerCache();
 
     return NextResponse.json({
       ok: true,
@@ -508,10 +595,44 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
+      if (hasLiveCreds && store.channel === 'shopee') {
+        const retRes = await syncShopeeReturnsAndFailedPackages(supabase, store, 30);
+        const status = retRes.ok ? 'success' : 'failed';
+        const note = retRes.ok
+          ? `Sync Retur & Gagal Kirim Shopee (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
+          : `Sync Retur Shopee gagal: ${retRes.error || 'Error API'}`;
+
+        await supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: status,
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id);
+
+        await supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'orders',
+          direction: 'inbound',
+          status,
+          items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
+          items_failed: retRes.ok ? 0 : 1,
+          message: note,
+          payload: retRes as unknown as Record<string, unknown>,
+        });
+
+        summary.push({ store: store.store_name, status, note });
+        continue;
+      }
+
       summary.push({
         store: store.store_name,
         status: 'queued',
-        note: 'Auto-sync Retur & Gagal Kirim saat ini aktif untuk TikTok Shop OAuth Live.',
+        note: 'Auto-sync Retur & Gagal Kirim saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
       });
     }
 

@@ -243,6 +243,125 @@ export function parseTikTokFinanceTransaction(
 }
 
 /**
+ * Konversi rincian aktual Shopee Escrow Detail (`/api/v2/payment/get_escrow_detail` -> `order_income`)
+ * menjadi `OrderFeeBreakdown` 100% akurat hingga ke rupiah (berbeda-beda tiap pesanan!).
+ */
+export function parseShopeeEscrowDetail(
+  income: Record<string, unknown>,
+  prevBreakdown?: OrderFeeBreakdown | null
+): OrderFeeBreakdown | null {
+  const num = (v: unknown) => {
+    const n = Number(v || 0);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const pos = (v: unknown) => Math.round(Math.max(0, num(v)));
+
+  const orderSellingPrice = pos(
+    income.order_selling_price || income.order_discounted_price || income.cost_of_goods_sold
+  );
+  const catalogPrice =
+    pos(income.order_original_price || income.original_price) ||
+    prevBreakdown?.catalog_price ||
+    orderSellingPrice;
+  const voucherSeller = pos(income.voucher_from_seller);
+  const sellerCoinCashback = pos(income.seller_coin_cash_back);
+  const sellerDiscountRaw = pos(income.order_seller_discount || income.seller_discount);
+  const sellerDiscount = Math.max(sellerDiscountRaw, Math.max(0, catalogPrice - orderSellingPrice)) + voucherSeller + sellerCoinCashback;
+  const platformDiscount = pos(income.voucher_from_shopee) + pos(income.shopee_discount) + pos(income.coins);
+  const buyerPaid = pos(income.buyer_total_amount) || Math.max(0, orderSellingPrice - voucherSeller - platformDiscount);
+
+  // Pendapatan kotor seller per pesanan (setelah diskon produk & voucher toko yang ditanggung seller)
+  const sellerRevenue = Math.max(0, orderSellingPrice - voucherSeller - sellerCoinCashback);
+  if (sellerRevenue <= 0 && orderSellingPrice <= 0) return null;
+
+  const escrowAmount = pos(income.escrow_amount_after_adjustment || income.escrow_amount);
+
+  const platformCommission = pos(income.commission_fee);
+  const programCashbackFee = pos(income.service_fee) + pos(income.campaign_fee);
+  const fixedProcessFee = pos(income.seller_order_processing_fee);
+  const pph22Tax =
+    pos(income.withholding_tax) +
+    pos(income.withholding_cit_tax) +
+    pos(income.withholding_pit_tax) +
+    pos(income.withholding_vat_tax) +
+    pos(income.escrow_tax);
+
+  const rawItems = Array.isArray(income.items)
+    ? (income.items as Array<Record<string, unknown>>)
+    : [];
+  const itemAmsSum = rawItems.reduce((s, it) => s + pos(it.ams_commission_fee), 0);
+  const affiliateCommission = Math.max(pos(income.order_ams_commission_fee), itemAmsSum);
+
+  const shippingProgramFee =
+    pos(income.delivery_seller_protection_fee_premium_amount) +
+    pos(income.shipping_seller_protection_fee_amount) +
+    pos(income.lff_seller_protection_fee_amount) +
+    pos(income.final_shipping_fee) +
+    pos(income.final_return_to_seller_shipping_fee) +
+    pos(income.reverse_shipping_fee);
+
+  const gmvMaxAdsFee = pos(income.ads_escrow_top_up_fee_or_technical_support_fee);
+  const explicitOther =
+    pos(income.seller_transaction_fee) +
+    pos(income.fbs_fee) +
+    pos(income.sspl_fee) +
+    pos(income.return_handling_fee) +
+    pos(income.overseas_return_service_fee);
+
+  const accountedFees =
+    platformCommission +
+    programCashbackFee +
+    fixedProcessFee +
+    pph22Tax +
+    affiliateCommission +
+    shippingProgramFee +
+    gmvMaxAdsFee +
+    explicitOther;
+
+  // Pastikan `sellerRevenue - totalFees === escrowAmount` bila Shopee memberikan escrow positif
+  const impliedTotalFees = escrowAmount > 0 ? Math.max(0, sellerRevenue - escrowAmount) : accountedFees;
+  const residualOther = Math.max(0, impliedTotalFees - accountedFees);
+  const otherFee = explicitOther + residualOther;
+  const totalFees = accountedFees + residualOther;
+  const netSettlement = escrowAmount > 0 ? escrowAmount : Math.max(0, sellerRevenue - totalFees);
+
+  const items = buildLineItems({
+    seller_revenue: sellerRevenue,
+    platform_commission: platformCommission,
+    dynamic_commission: 0,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
+    affiliate_commission: affiliateCommission,
+    gmv_max_ads_fee: gmvMaxAdsFee,
+    other_fee: otherFee,
+  });
+
+  return {
+    source: 'actual_settlement',
+    catalog_price: catalogPrice,
+    seller_discount: sellerDiscount,
+    platform_discount: platformDiscount,
+    buyer_paid: buyerPaid,
+    seller_revenue: sellerRevenue,
+    platform_commission: platformCommission,
+    dynamic_commission: 0,
+    program_cashback_fee: programCashbackFee,
+    shipping_program_fee: shippingProgramFee,
+    fixed_process_fee: fixedProcessFee,
+    pph22_tax: pph22Tax,
+    affiliate_commission: affiliateCommission,
+    gmv_max_ads_fee: gmvMaxAdsFee,
+    other_fee: otherFee,
+    total_fees: totalFees,
+    total_fees_pct: roundPct(totalFees, sellerRevenue),
+    net_settlement: netSettlement,
+    items,
+  };
+}
+
+/**
  * Hitung estimasi rincian biaya Seller Center untuk pesanan yang belum cair (Perlu Dikirim / Dikirim)
  * memakai profil persentase aktual SAPAPA (TikTok Indonesia / Shopee Indonesia / Lazada).
  */
@@ -322,11 +441,16 @@ export function buildEstimatedOrderFeeBreakdown(params: {
       totalExtraRp - dynamicCommission - programCashbackFee - pph22Tax
     );
   } else {
-    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? (ch === 'shopee' ? 8.0 : 7.0));
-    const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? (ch === 'shopee' ? 8.5 : 6.0));
+    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? (ch === 'shopee' ? 8.25 : 7.0));
+    const programPct = Number(params.feeSetting?.extra_program_fee_pct ?? (ch === 'shopee' ? 12.5 : 6.0));
     fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
     platformCommission = Math.round((revenue * adminPct) / 100);
-    programCashbackFee = Math.round((revenue * programPct) / 100);
+    if (ch === 'shopee') {
+      pph22Tax = Math.round((revenue * 0.5) / 100);
+      programCashbackFee = Math.max(0, Math.round((revenue * programPct) / 100) - pph22Tax);
+    } else {
+      programCashbackFee = Math.round((revenue * programPct) / 100);
+    }
   }
 
   const totalFees =
