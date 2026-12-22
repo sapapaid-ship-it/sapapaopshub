@@ -190,13 +190,15 @@ export async function GET(req: NextRequest) {
     const omzetLazada = sumCh('lazada');
     const omzetReseller = sumCh('reseller');
     const pendapatanKotor = omzetShopee + omzetTiktok + omzetLazada + omzetReseller;
-    const biayaMarketplace = orders.reduce(
-      (s: number, o: { admin_fee: number; notes?: string | null }) => {
-        const gmvMax = Number(decodeOrderNotesWithFees(o.notes).breakdown?.gmv_max_ads_fee || 0);
-        return s + Math.max(0, Number(o.admin_fee || 0) - gmvMax);
-      },
-      0
-    );
+    let biayaMarketplace = 0;
+    let totalAffiliateFromOrders = 0;
+    for (const o of orders as Array<{ admin_fee: number; notes?: string | null }>) {
+      const fb = decodeOrderNotesWithFees(o.notes).breakdown;
+      const gmvMax = Number(fb?.gmv_max_ads_fee || 0);
+      const aff = Number(fb?.affiliate_commission || 0);
+      totalAffiliateFromOrders += aff;
+      biayaMarketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMax - aff);
+    }
     const totalHpp = orders.reduce(
       (s: number, o: { total_hpp: number }) => s + Number(o.total_hpp || 0),
       0
@@ -209,11 +211,12 @@ export async function GET(req: NextRequest) {
       (s: number, a: { spend_amount: number }) => s + Number(a.spend_amount || 0),
       0
     );
-    const komisiHost = (hostRes.data ?? []).reduce(
-      (s: number, h: { base_fee: number; commission_amount: number }) =>
-        s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
-      0
-    );
+    const komisiHost =
+      (hostRes.data ?? []).reduce(
+        (s: number, h: { base_fee: number; commission_amount: number }) =>
+          s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
+        0
+      ) + totalAffiliateFromOrders;
     const biayaOperasional = (cfRes.data ?? []).reduce(
       (s: number, c: { amount: number }) => s + Number(c.amount || 0),
       0

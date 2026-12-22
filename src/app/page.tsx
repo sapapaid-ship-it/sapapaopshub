@@ -507,6 +507,17 @@ export default function DashboardPage() {
                   </span>
                 </div>
                 <div>
+                  <span className="text-slate-500 block">Komisi Afiliasi</span>
+                  <span className="font-semibold text-violet-700 text-sm">
+                    -{formatRupiah(p?.biaya_afiliasi ?? 0)}
+                  </span>
+                  {(p?.omzet_kotor ?? 0) > 0 && (p?.biaya_afiliasi ?? 0) > 0 && (
+                    <span className="text-[10px] text-slate-400 block">
+                      {(((p?.biaya_afiliasi ?? 0) / (p?.omzet_kotor ?? 1)) * 100).toFixed(1)}% dari omzet
+                    </span>
+                  )}
+                </div>
+                <div>
                   <span className="text-slate-500 block">Total HPP (+Pack)</span>
                   <span className="font-semibold text-rose-600 text-sm">
                     -{formatRupiah(p?.total_hpp ?? 0)}
@@ -514,15 +525,14 @@ export default function DashboardPage() {
                 </div>
                 <div>
                   <span className="text-slate-500 block">Biaya Ads</span>
-                  <span className="font-semibold text-rose-600 text-sm">
+                  <span className="font-semibold text-fuchsia-700 text-sm">
                     -{formatRupiah(p?.total_ads ?? 0)}
                   </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Biaya Host/Live</span>
-                  <span className="font-semibold text-rose-600 text-sm">
-                    -{formatRupiah(p?.biaya_host ?? 0)}
-                  </span>
+                  {(p?.biaya_host ?? 0) > 0 && (
+                    <span className="text-[10px] text-slate-400 block">
+                      + Host Live -{formatRupiah(p?.biaya_host ?? 0)}
+                    </span>
+                  )}
                 </div>
                 <div className="bg-emerald-50 rounded-xl p-2 border border-emerald-200">
                   <span className="text-emerald-800 font-semibold block">

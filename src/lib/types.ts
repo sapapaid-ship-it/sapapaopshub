@@ -111,6 +111,7 @@ export interface DailyProfitSummary {
   report_date: string;
   omzet_kotor: number;
   biaya_marketplace: number;
+  biaya_afiliasi?: number;
   total_hpp: number;
   total_ads: number;
   biaya_host: number;

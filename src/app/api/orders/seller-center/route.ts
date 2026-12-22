@@ -724,6 +724,7 @@ export async function GET(req: NextRequest) {
 
   let totalOmzet = 0;
   let totalAdminFee = 0;
+  let totalAffiliateFee = 0;
   let totalNetSettlement = 0;
   let totalHpp = 0;
   let totalOrderGmvMaxAds = 0;
@@ -740,6 +741,7 @@ export async function GET(req: NextRequest) {
     if (r.stage !== 'dibatalkan' && r.stage !== 'retur') {
       totalOmzet += Number(r.order.gross_amount || 0);
       totalAdminFee += r.effectiveFees;
+      totalAffiliateFee += Number(r.feeBreakdown.affiliate_commission || 0);
       totalNetSettlement += r.effectiveNet;
       totalHpp += Number(r.order.total_hpp || 0);
       totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
@@ -871,6 +873,9 @@ export async function GET(req: NextRequest) {
     summary: {
       total_omzet: totalOmzet,
       total_admin_fee: totalAdminFee,
+      total_affiliate_fee: totalAffiliateFee,
+      avg_affiliate_pct:
+        totalOmzet > 0 ? Number(((totalAffiliateFee / totalOmzet) * 100).toFixed(2)) : 0,
       avg_fee_pct: avgFeePct,
       total_net_settlement: totalNetSettlement,
       total_hpp: totalHpp,

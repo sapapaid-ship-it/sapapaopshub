@@ -48,6 +48,8 @@ export default function BiayaPage() {
     total_ads: 0,
     omzet_kotor: 0,
     total_marketplace_fees: 0,
+    total_affiliate_fees: 0,
+    affiliate_pct: 0,
     total_hpp: 0,
     roas: 0,
     acos_pct: 0,
@@ -549,6 +551,14 @@ export default function BiayaPage() {
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
                 ACOS: <strong>{monthSummary.acos_pct}%</strong>
+                {monthSummary.total_affiliate_fees > 0 && (
+                  <>
+                    {' '}· Afiliasi:{' '}
+                    <strong className="text-violet-700">
+                      {formatRupiah(monthSummary.total_affiliate_fees)} ({monthSummary.affiliate_pct}%)
+                    </strong>
+                  </>
+                )}
               </p>
             </div>
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">

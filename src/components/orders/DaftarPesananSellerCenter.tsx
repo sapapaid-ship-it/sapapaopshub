@@ -136,6 +136,8 @@ interface SellerCenterResponse {
   summary: {
     total_omzet: number;
     total_admin_fee: number;
+    total_affiliate_fee?: number;
+    avg_affiliate_pct?: number;
     avg_fee_pct: number;
     total_net_settlement: number;
     total_hpp: number;
@@ -739,6 +741,12 @@ export default function DaftarPesananSellerCenter({
           <p className="mt-0.5 text-[11px] font-semibold text-amber-700">
             Rata-rata {summary.avg_fee_pct}% dari omzet
           </p>
+          {(summary.total_affiliate_fee ?? 0) > 0 && (
+            <p className="mt-0.5 text-[10.5px] font-semibold text-violet-700 tabular-nums">
+              Termasuk Afiliasi -{formatRupiah(summary.total_affiliate_fee ?? 0)} (
+              {summary.avg_affiliate_pct ?? 0}%)
+            </p>
+          )}
         </div>
 
         <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">

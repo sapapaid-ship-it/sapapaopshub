@@ -156,6 +156,35 @@ export async function GET(req: NextRequest) {
     adsPeriodQuery = adsPeriodQuery.eq('store_name', storeFilter);
   }
 
+  const [mY, mM] = monthPrefix.split('-').map(Number);
+  const lastDay = mY && mM ? new Date(Date.UTC(mY, mM, 0)).getUTCDate() : 31;
+  const monthStartDate = `${monthPrefix}-01`;
+  const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
+
+  const monthOrdersPromise = canSeeFinance
+    ? fetchAllRows<Record<string, unknown>>((from, to) => {
+        let q = supabase
+          .from('orders')
+          .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
+          .neq('status', 'cancelled')
+          .gte('order_date', monthStartDate)
+          .lte('order_date', monthEndDate)
+          .order('id', { ascending: true })
+          .range(from, to);
+        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+        return q;
+      })
+    : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
+
+  let monthAdsQuery = supabase
+    .from('ad_spends')
+    .select('spend_amount, store_name')
+    .gte('ad_date', monthStartDate)
+    .lte('ad_date', monthEndDate);
+  if (hasStoreFilter) {
+    monthAdsQuery = monthAdsQuery.eq('store_name', storeFilter);
+  }
+
   const [
     ordersPeriodRes,
     lowStockRes,
@@ -165,7 +194,9 @@ export async function GET(req: NextRequest) {
     shipRangeRes,
     adsPeriodRes,
     hostsPeriodRes,
-    profitMonthRes,
+    monthOrdersRes,
+    monthAdsRes,
+    monthHostsRes,
     baseStores,
     targetSettingsRes,
   ] = await Promise.all([
@@ -191,17 +222,15 @@ export async function GET(req: NextRequest) {
       .select('base_fee, commission_amount')
       .gte('session_date', startDate)
       .lte('session_date', endDate),
-    (() => {
-      const [mY, mM] = monthPrefix.split('-').map(Number);
-      const lastDay =
-        mY && mM ? new Date(Date.UTC(mY, mM, 0)).getUTCDate() : 31;
-      const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
-      return supabase
-        .from('v_daily_profit_summary')
-        .select('*')
-        .gte('report_date', `${monthPrefix}-01`)
-        .lte('report_date', monthEndDate);
-    })(),
+    monthOrdersPromise,
+    canSeeFinance ? monthAdsQuery : Promise.resolve({ data: [], error: null }),
+    canSeeFinance && !hasStoreFilter
+      ? supabase
+          .from('hosts_affiliates')
+          .select('base_fee, commission_amount')
+          .gte('session_date', monthStartDate)
+          .lte('session_date', monthEndDate)
+      : Promise.resolve({ data: [], error: null }),
     getCachedStores(supabase),
     canSeeFinance
       ? supabase
@@ -232,6 +261,7 @@ export async function GET(req: NextRequest) {
   const channelMap = new Map<Channel, DailyReportRow>();
   let periodOmzetKotor = 0;
   let periodAdminFee = 0;
+  let periodAffiliateFee = 0;
   let periodTotalHpp = 0;
 
   for (const ord of (ordersPeriodRes.data ?? []) as Array<Record<string, unknown>>) {
@@ -254,12 +284,11 @@ export async function GET(req: NextRequest) {
     const orderPcs = items.reduce((s, it) => s + Number(it.qty || 0), 0);
 
     const gross = Number(ord.gross_amount || 0);
-    // Pisahkan potongan GMV Max Ads yang sudah tercatat di `ad_spends` agar tidak terhitung ganda di Profit Bersih Real
-    const gmvMaxInOrder = Number(
-      decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown
-        ?.gmv_max_ads_fee || 0
-    );
-    const admin = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder);
+    // Pisahkan potongan GMV Max Ads (sudah di `ad_spends`) & Komisi Afiliasi (tampil terpisah agar transparan)
+    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown;
+    const gmvMaxInOrder = Number(fb?.gmv_max_ads_fee || 0);
+    const affInOrder = Number(fb?.affiliate_commission || 0);
+    const adminExAdsAndAff = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder - affInOrder);
     const net = Number(ord.net_amount || 0);
     const hpp = Number(ord.total_hpp || 0);
     const estProfit = Number(ord.estimated_profit ?? net - hpp);
@@ -267,14 +296,15 @@ export async function GET(req: NextRequest) {
     prev.total_order += 1;
     prev.total_pcs += orderPcs;
     prev.omzet_kotor += gross;
-    prev.potongan_admin += admin;
+    prev.potongan_admin += adminExAdsAndAff + affInOrder;
     prev.dana_bersih += net;
     prev.total_hpp += hpp;
     prev.estimasi_profit += estProfit;
     channelMap.set(ch, prev);
 
     periodOmzetKotor += gross;
-    periodAdminFee += admin;
+    periodAdminFee += adminExAdsAndAff;
+    periodAffiliateFee += affInOrder;
     periodTotalHpp += hpp;
   }
 
@@ -295,42 +325,58 @@ export async function GET(req: NextRequest) {
     report_date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
     omzet_kotor: periodOmzetKotor,
     biaya_marketplace: periodAdminFee,
+    biaya_afiliasi: periodAffiliateFee,
     total_hpp: periodTotalHpp,
     total_ads: totalAdsPeriod,
     biaya_host: totalHostPeriod,
     profit_bersih_real:
-      periodOmzetKotor - periodAdminFee - periodTotalHpp - totalAdsPeriod - totalHostPeriod,
+      periodOmzetKotor -
+      periodAdminFee -
+      periodAffiliateFee -
+      periodTotalHpp -
+      totalAdsPeriod -
+      totalHostPeriod,
     roas:
       totalAdsPeriod > 0
         ? Number((periodOmzetKotor / totalAdsPeriod).toFixed(2))
         : 0,
   };
 
-  const profitMonth = ((profitMonthRes.data ?? []) as DailyProfitSummary[]).reduce(
-    (acc, r) => {
-      acc.omzet_kotor += Number(r.omzet_kotor || 0);
-      acc.biaya_marketplace += Number(r.biaya_marketplace || 0);
-      acc.total_hpp += Number(r.total_hpp || 0);
-      acc.total_ads += Number(r.total_ads || 0);
-      acc.biaya_host += Number(r.biaya_host || 0);
-      acc.profit_bersih_real += Number(r.profit_bersih_real || 0);
-      return acc;
-    },
-    {
-      report_date: monthPrefix,
-      omzet_kotor: 0,
-      biaya_marketplace: 0,
-      total_hpp: 0,
-      total_ads: 0,
-      biaya_host: 0,
-      profit_bersih_real: 0,
-      roas: 0,
-    } as DailyProfitSummary
+  let monthOmzet = 0;
+  let monthAdminFee = 0;
+  let monthAffiliateFee = 0;
+  let monthHpp = 0;
+  for (const ord of (monthOrdersRes.data ?? []) as Array<Record<string, unknown>>) {
+    const gross = Number(ord.gross_amount || 0);
+    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown;
+    const gmvMax = Number(fb?.gmv_max_ads_fee || 0);
+    const aff = Number(fb?.affiliate_commission || 0);
+    monthOmzet += gross;
+    monthAdminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
+    monthAffiliateFee += aff;
+    monthHpp += Number(ord.total_hpp || 0);
+  }
+  const monthAdsTotal = ((monthAdsRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+    (s, a) => s + Number(a.spend_amount || 0),
+    0
   );
-  profitMonth.roas =
-    profitMonth.total_ads > 0
-      ? Number((profitMonth.omzet_kotor / profitMonth.total_ads).toFixed(2))
-      : 0;
+  const monthHostTotal = ((monthHostsRes.data ?? []) as Array<{ base_fee?: number; commission_amount?: number }>).reduce(
+    (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
+    0
+  );
+
+  const profitMonth: DailyProfitSummary = {
+    report_date: monthPrefix,
+    omzet_kotor: monthOmzet,
+    biaya_marketplace: monthAdminFee,
+    biaya_afiliasi: monthAffiliateFee,
+    total_hpp: monthHpp,
+    total_ads: monthAdsTotal,
+    biaya_host: monthHostTotal,
+    profit_bersih_real:
+      monthOmzet - monthAdminFee - monthAffiliateFee - monthHpp - monthAdsTotal - monthHostTotal,
+    roas: monthAdsTotal > 0 ? Number((monthOmzet / monthAdsTotal).toFixed(2)) : 0,
+  };
 
   const perKurir: Record<string, number> = {};
   for (const s of (shipRangeRes.data ?? []) as Array<{ courier?: string }>) {

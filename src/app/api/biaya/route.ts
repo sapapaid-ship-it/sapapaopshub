@@ -167,6 +167,7 @@ export async function GET() {
   let totalNetMonth = 0;
   let totalHppMonth = 0;
   let totalGmvMaxInOrders = 0;
+  let totalAffiliateMonth = 0;
 
   const decodedOrders = monthOrders.map((o) => {
     const ch = String(o.channel || 'tiktok').toLowerCase();
@@ -186,6 +187,7 @@ export async function GET() {
     totalNetMonth += fb.net_settlement;
     totalHppMonth += hpp;
     totalGmvMaxInOrders += Number(fb.gmv_max_ads_fee || 0);
+    totalAffiliateMonth += Number(fb.affiliate_commission || 0);
     if (o.order_date) {
       omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + gross);
     }
@@ -324,6 +326,9 @@ export async function GET() {
       total_ads: totalAdsEffective,
       omzet_kotor: omzetMonth,
       total_marketplace_fees: totalFeesMonth,
+      total_affiliate_fees: totalAffiliateMonth,
+      affiliate_pct:
+        omzetMonth > 0 ? Number(((totalAffiliateMonth / omzetMonth) * 100).toFixed(2)) : 0,
       total_hpp: totalHppMonth,
       roas: roasMonth,
       acos_pct: acosMonth,

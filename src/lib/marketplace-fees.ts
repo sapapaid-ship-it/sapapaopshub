@@ -246,6 +246,8 @@ export function parseTikTokFinanceTransaction(
  * Hitung estimasi rincian biaya Seller Center untuk pesanan yang belum cair (Perlu Dikirim / Dikirim)
  * memakai profil persentase aktual SAPAPA (TikTok Indonesia / Shopee Indonesia / Lazada).
  */
+export const DEFAULT_TIKTOK_AFFILIATE_EST_PCT = 3.7;
+
 export function buildEstimatedOrderFeeBreakdown(params: {
   channel: string;
   sellerRevenue: number;
@@ -254,6 +256,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   platformDiscount?: number;
   buyerPaid?: number;
   feeSetting?: ChannelFeeSettingRow | null;
+  affiliateRatePct?: number;
 }): OrderFeeBreakdown {
   const ch = String(params.channel || 'tiktok').toLowerCase();
   const revenue = Math.max(0, Math.round(Number(params.sellerRevenue || 0)));
@@ -295,13 +298,19 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   let shippingProgramFee = 0;
   let fixedProcessFee = 1250;
   let pph22Tax = 0;
+  let affiliateCommission = 0;
 
   if (ch === 'tiktok') {
-    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program/PPh/Ongkir + Rp 1.250)
+    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program/PPh/Ongkir + Rp 1.250 + ~3.7% estimasi Komisi Afiliasi)
     const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 5.0);
     const extraPct = Number(params.feeSetting?.extra_program_fee_pct ?? 13.5);
+    const estAffPct =
+      params.affiliateRatePct !== undefined
+        ? Math.max(0, Number(params.affiliateRatePct))
+        : DEFAULT_TIKTOK_AFFILIATE_EST_PCT;
     fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
     platformCommission = Math.round((revenue * adminPct) / 100);
+    affiliateCommission = Math.round((revenue * estAffPct) / 100);
     // Pecah 13.5% sesuai rincian aktual TikTok Seller Center SAPAPA:
     // Komisi dinamis (8.0%), Program Growth Xtra (4.0%), PPh Pasal 22 (0.5%), Ongkir (~1.0%)
     const totalExtraRp = Math.round((revenue * extraPct) / 100);
@@ -326,7 +335,8 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     programCashbackFee +
     shippingProgramFee +
     fixedProcessFee +
-    pph22Tax;
+    pph22Tax +
+    affiliateCommission;
   const netSettlement = Math.max(0, revenue - totalFees);
 
   const items = buildLineItems({
@@ -337,7 +347,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
     pph22_tax: pph22Tax,
-    affiliate_commission: 0,
+    affiliate_commission: affiliateCommission,
     gmv_max_ads_fee: 0,
     other_fee: 0,
   });
@@ -355,7 +365,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     shipping_program_fee: shippingProgramFee,
     fixed_process_fee: fixedProcessFee,
     pph22_tax: pph22Tax,
-    affiliate_commission: 0,
+    affiliate_commission: affiliateCommission,
     gmv_max_ads_fee: 0,
     other_fee: 0,
     total_fees: totalFees,
