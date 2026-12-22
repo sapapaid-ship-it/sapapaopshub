@@ -10,6 +10,8 @@ import crypto from 'node:crypto';
 
 const PRINT_STATUS_KEY = 'ORDER_PRINT_STATUS_V1';
 const PRINT_LOCKS_KEY = 'ORDER_PRINT_INFLIGHT_LOCKS_V1';
+const ARRANGED_UNPRINTED_KEY = 'ORDER_ARRANGED_UNPRINTED_V1';
+const AUTO_SYNC_SC_PRINT_KEY = 'AUTO_SYNC_SELLER_CENTER_PRINT';
 const MAX_RETENTION_DAYS = 60;
 const MAX_STORED_ENTRIES = 12000;
 
@@ -397,11 +399,15 @@ export async function markOrdersPrinted(
     { onConflict: 'key' }
   );
 
+  // Hapus dari daftar arranged_unprinted karena pesanan kini sudah benar-benar tercetak
+  await clearOrdersArrangedUnprinted(supabase, cleanNos);
+
   return { updated: cleanNos.length, printed_at: nowIso };
 }
 
 /**
  * Reset 1 atau banyak `order_no` kembali ke BELUM DIPRINT (misal perlu cetak ulang batch).
+ * Otomatis mencatatnya ke `ORDER_ARRANGED_UNPRINTED_V1` agar tidak ter-auto-sync kembali sebelum dicetak.
  */
 export async function markOrdersUnprinted(
   supabase: SupabaseClient,
@@ -438,5 +444,182 @@ export async function markOrdersUnprinted(
     );
   }
 
+  // Lindungi dari auto-sync Seller Center sampai benar-benar dicetak ulang
+  await markOrdersArrangedUnprinted(supabase, cleanNos);
+
   return { updated: removed };
+}
+
+function parseTimestampMap(raw: string | null | undefined): Record<string, number> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const now = Date.now();
+    const cutoff = now - 14 * 86400 * 1000;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const ts = Number(v || 0);
+      if (k && Number.isFinite(ts) && ts >= cutoff) out[k] = ts;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Baca pengaturan Auto-Sinkron Status Print dari Seller Center (default AKTIF = true).
+ */
+export async function getAutoSyncSellerCenterPrintSetting(
+  supabase: SupabaseClient
+): Promise<boolean> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', AUTO_SYNC_SC_PRINT_KEY)
+      .maybeSingle();
+    if (!data || data.value === null || data.value === undefined) return true;
+    const v = String(data.value).trim().toLowerCase();
+    return v !== 'false' && v !== '0' && v !== 'off';
+  } catch {
+    return true;
+  }
+}
+
+export async function setAutoSyncSellerCenterPrintSetting(
+  supabase: SupabaseClient,
+  enabled: boolean
+): Promise<void> {
+  await supabase.from('app_settings').upsert(
+    {
+      key: AUTO_SYNC_SC_PRINT_KEY,
+      value: enabled ? 'true' : 'false',
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
+  );
+}
+
+/**
+ * Muat daftar `order_no` yang sengaja diatur pengiriman tanpa print ("Atur Saja") atau baru di-Reset Print.
+ */
+export async function getArrangedUnprintedSet(supabase: SupabaseClient): Promise<Set<string>> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', ARRANGED_UNPRINTED_KEY)
+      .maybeSingle();
+    return new Set(Object.keys(parseTimestampMap(data?.value ? String(data.value) : null)));
+  } catch {
+    return new Set();
+  }
+}
+
+export async function markOrdersArrangedUnprinted(
+  supabase: SupabaseClient,
+  orderNos: string[]
+): Promise<void> {
+  const cleanNos = Array.from(
+    new Set(orderNos.map((x) => String(x || '').trim()).filter(Boolean))
+  );
+  if (cleanNos.length === 0) return;
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', ARRANGED_UNPRINTED_KEY)
+      .maybeSingle();
+    const map = parseTimestampMap(data?.value ? String(data.value) : null);
+    const now = Date.now();
+    for (const ono of cleanNos) map[ono] = now;
+    await supabase.from('app_settings').upsert(
+      {
+        key: ARRANGED_UNPRINTED_KEY,
+        value: JSON.stringify(map),
+        updated_at: new Date(now).toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function clearOrdersArrangedUnprinted(
+  supabase: SupabaseClient,
+  orderNos: string[]
+): Promise<void> {
+  const cleanNos = Array.from(
+    new Set(orderNos.map((x) => String(x || '').trim()).filter(Boolean))
+  );
+  if (cleanNos.length === 0) return;
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', ARRANGED_UNPRINTED_KEY)
+      .maybeSingle();
+    const map = parseTimestampMap(data?.value ? String(data.value) : null);
+    let changed = false;
+    for (const ono of cleanNos) {
+      if (ono in map) {
+        delete map[ono];
+        changed = true;
+      }
+    }
+    if (changed) {
+      await supabase.from('app_settings').upsert(
+        {
+          key: ARRANGED_UNPRINTED_KEY,
+          value: JSON.stringify(map),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
+ * Auto-sinkron status print untuk pesanan `AWAITING_COLLECTION` (Siap Pickup / Ada Resi)
+ * yang diatur pengirimannya langsung dari web TikTok Seller Center:
+ * - Melewati pesanan yang sudah tercatat di `ORDER_PRINT_STATUS_V1`
+ * - Melewati pesanan yang sengaja diatur tanpa print via tombol "Atur Saja" / "Reset Print" di Ops Hub
+ */
+export async function autoMarkReadyPickupFromSellerCenter(
+  supabase: SupabaseClient,
+  params: {
+    readyOrderNos: string[];
+    sourceLabel?: string;
+  }
+): Promise<{ updated: number }> {
+  const cleanNos = Array.from(
+    new Set(params.readyOrderNos.map((x) => String(x || '').trim()).filter(Boolean))
+  );
+  if (cleanNos.length === 0) return { updated: 0 };
+
+  const enabled = await getAutoSyncSellerCenterPrintSetting(supabase);
+  if (!enabled) return { updated: 0 };
+
+  const [printMap, arrangedUnprinted] = await Promise.all([
+    getOrderPrintStatusMap(supabase),
+    getArrangedUnprintedSet(supabase),
+  ]);
+
+  const toMark = cleanNos.filter(
+    (ono) => !printMap.has(ono) && !arrangedUnprinted.has(ono)
+  );
+  if (toMark.length === 0) return { updated: 0 };
+
+  const res = await markOrdersPrinted(supabase, {
+    orderNos: toMark,
+    printedBy: params.sourceLabel || 'Seller Center (Auto-Sync)',
+    docType: 'label',
+  });
+  return { updated: res.updated };
 }

@@ -20,11 +20,13 @@ import {
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 import {
+  getAutoSyncSellerCenterPrintSetting,
   getOrderPrintStatusMap,
   markOrdersPrinted,
   markOrdersUnprinted,
   OrderPrintInfo,
   PrintDocType,
+  setAutoSyncSellerCenterPrintSetting,
 } from '@/lib/order-print-status';
 
 export type SellerCenterStage =
@@ -190,6 +192,7 @@ export async function GET(req: NextRequest) {
       },
       pending_physical_returns: [],
       print_counts: { all: 0, unprinted: 0, printed: 0 },
+      auto_sync_sc_print: true,
       sub_status_counts: { all: 0, awaiting_shipment: 0, awaiting_collection: 0 },
       content_counts: { all: 0, single: 0, multi: 0 },
       couriers: [],
@@ -234,19 +237,21 @@ export async function GET(req: NextRequest) {
     shipments,
     returns,
     feeSettingsRaw,
-    adsRows,
-    profilesRaw,
-    printStatusMap,
-  } = await getOrComputeCached(cacheKey, 45_000, async () => {
-    const [
-      { data: ordData },
-      { data: shipData },
-      { data: retData },
-      { data: feeData },
-      { data: adsData },
-      { data: profData },
-      printMap,
-    ] = await Promise.all([
+      adsRows,
+      profilesRaw,
+      printStatusMap,
+      autoSyncScPrint,
+    } = await getOrComputeCached(cacheKey, 45_000, async () => {
+      const [
+        { data: ordData },
+        { data: shipData },
+        { data: retData },
+        { data: feeData },
+        { data: adsData },
+        { data: profData },
+        printMap,
+        autoSyncSc,
+      ] = await Promise.all([
       fetchAllRows<OrderDbRow>(
         (from, to) => {
           let qOrd = supabase
@@ -298,21 +303,23 @@ export async function GET(req: NextRequest) {
         .select('ad_date, platform, spend_amount, settlement_batch_key')
         .order('ad_date', { ascending: false })
         .limit(300),
-      supabase
-        .from('customer_profiles')
-        .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
-      getOrderPrintStatusMap(supabase),
-    ]);
-    return {
-      orders: ordData,
-      shipments: shipData,
-      returns: retData,
-      feeSettingsRaw: feeData,
-      adsRows: adsData,
-      profilesRaw: profData,
-      printStatusMap: printMap,
-    };
-  });
+        supabase
+          .from('customer_profiles')
+          .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
+        getOrderPrintStatusMap(supabase),
+        getAutoSyncSellerCenterPrintSetting(supabase),
+      ]);
+      return {
+        orders: ordData,
+        shipments: shipData,
+        returns: retData,
+        feeSettingsRaw: feeData,
+        adsRows: adsData,
+        profilesRaw: profData,
+        printStatusMap: printMap,
+        autoSyncScPrint: autoSyncSc,
+      };
+    });
 
   const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
   for (const fs of (feeSettingsRaw ?? []) as ChannelFeeSettingRow[]) {
@@ -1132,6 +1139,7 @@ export async function GET(req: NextRequest) {
       },
       pending_physical_returns: pendingPhysicalReturns,
       print_counts: printCounts,
+      auto_sync_sc_print: autoSyncScPrint,
       sub_status_counts: subStatusCounts,
       content_counts: contentCounts,
       couriers: Array.from(couriersSet).sort(),
@@ -1157,13 +1165,39 @@ export async function PATCH(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
-    action?: 'update_stage' | 'mark_printed' | 'mark_unprinted' | 'mark_all_ready_pickup_printed';
+    action?:
+      | 'update_stage'
+      | 'mark_printed'
+      | 'mark_unprinted'
+      | 'mark_all_ready_pickup_printed'
+      | 'toggle_auto_sync_sc_print';
+    enabled?: boolean;
     order_no?: string;
     order_nos?: string[];
     channel?: string;
     doc_type?: PrintDocType;
     target_stage?: 'perlu_dikirim' | 'dikirim' | 'selesai' | 'retur' | 'dibatalkan';
   };
+
+  if (body.action === 'toggle_auto_sync_sc_print') {
+    const nextEnabled = Boolean(body.enabled);
+    await setAutoSyncSellerCenterPrintSetting(supabase, nextEnabled);
+    await logActivity(user, {
+      module: 'resi',
+      action: 'toggle_auto_sync_sc_print',
+      summary: `${nextEnabled ? 'Mengaktifkan' : 'Menonaktifkan'} Auto-Sinkron Status Print dari Seller Center`,
+      metadata: { enabled: nextEnabled },
+    });
+    invalidateServerCache('seller-center:');
+    return NextResponse.json({
+      ok: true,
+      action: 'toggle_auto_sync_sc_print',
+      auto_sync_sc_print: nextEnabled,
+      message: nextEnabled
+        ? 'Auto-Sync Print Seller Center AKTIF: pesanan Siap Pickup yang diatur di Seller Center otomatis ditandai Sudah Diprint.'
+        : 'Auto-Sync Print Seller Center NONAKTIF: status print hanya berubah saat dicetak/ditandai di Ops Hub.',
+    });
+  }
 
   // Aksi 1-klik: Samakan baseline — tandai semua pesanan "Siap Pickup (Ada Resi)" yang belum diprint sebagai Sudah Diprint
   if (body.action === 'mark_all_ready_pickup_printed') {

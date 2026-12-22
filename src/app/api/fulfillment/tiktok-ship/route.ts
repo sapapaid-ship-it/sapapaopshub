@@ -20,6 +20,7 @@ import {
   findPrintedPackageConflict,
   getActivePrintLocks,
   getOrderPrintStatusMap,
+  markOrdersArrangedUnprinted,
   markOrdersPrinted,
   releasePrintLocks,
 } from '@/lib/order-print-status';
@@ -853,7 +854,9 @@ export async function POST(req: NextRequest) {
           if (det.ok) refreshed.push(...det.orders);
         }
         if (refreshed.length > 0) {
-          await upsertTikTokOrdersIntoOpsHub(supabase, store, refreshed);
+          await upsertTikTokOrdersIntoOpsHub(supabase, store, refreshed, {
+            skipAutoMarkSellerCenterPrint: true,
+          });
           for (const rOrd of refreshed) {
             const rid = String(rOrd.id || '').trim();
             const rTrk = String(rOrd.tracking_number || '').trim() || null;
@@ -861,6 +864,10 @@ export async function POST(req: NextRequest) {
               if (p.orderNos.includes(rid) && rTrk) p.trackingNo = rTrk;
             }
           }
+        }
+        // Jika aksi adalah "Atur Saja" (tanpa print), catat sebagai arranged_unprinted agar Auto-Sync SC tidak keliru menandai Sudah Diprint!
+        if (action === 'arrange_shipment') {
+          await markOrdersArrangedUnprinted(supabase, arrangedOrderIds);
         }
         invalidateServerCache('seller-center:');
       }

@@ -203,6 +203,7 @@ interface SellerCenterResponse {
   };
   pending_physical_returns?: PendingPhysicalReturnRow[];
   print_counts?: { all: number; unprinted: number; printed: number };
+  auto_sync_sc_print?: boolean;
   sub_status_counts?: { all: number; awaiting_shipment: number; awaiting_collection: number };
   content_counts?: { all: number; single: number; multi: number };
   couriers: string[];
@@ -575,6 +576,33 @@ export default function DaftarPesananSellerCenter({
         await loadOrders();
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal menyamakan status print.' });
+      }
+    } finally {
+      setMarkingPrintBusy(false);
+    }
+  }
+
+  async function handleToggleAutoSyncScPrint(nextEnabled: boolean) {
+    setMarkingPrintBusy(true);
+    setToast(null);
+    try {
+      const res = await fetch('/api/orders/seller-center', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'toggle_auto_sync_sc_print',
+          enabled: nextEnabled,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setToast({
+          type: 'success',
+          text: json.message || 'Pengaturan Auto-Sync Print Seller Center diperbarui.',
+        });
+        await loadOrders();
+      } else {
+        setToast({ type: 'error', text: json.error || 'Gagal memperbarui Auto-Sync Print.' });
       }
     } finally {
       setMarkingPrintBusy(false);
@@ -1092,6 +1120,7 @@ export default function DaftarPesananSellerCenter({
     dibatalkan: 0,
   };
   const printCounts = data?.print_counts ?? { all: 0, unprinted: 0, printed: 0 };
+  const autoSyncScPrint = data?.auto_sync_sc_print ?? true;
   const subStatusCounts = data?.sub_status_counts ?? {
     all: 0,
     awaiting_shipment: 0,
@@ -1771,14 +1800,34 @@ export default function DaftarPesananSellerCenter({
                       </button>
                     );
                   })}
+                  {canWrite && (
+                    <button
+                      type="button"
+                      disabled={markingPrintBusy}
+                      onClick={() => handleToggleAutoSyncScPrint(!autoSyncScPrint)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                        autoSyncScPrint
+                          ? 'border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/80 text-emerald-900'
+                          : 'border-[#E2DDD3] bg-[#FAF9F6] hover:bg-[#F3F0EA] text-[#524F48]'
+                      }`}
+                      title="Saat AKTIF, pesanan Siap Pickup yang diatur langsung di web TikTok Seller Center otomatis ditandai Sudah Diprint agar angka selalu sinkron & bebas double print (pesanan dari tombol Atur Saja / Reset Print tetap terjaga di Belum Diprint)."
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          autoSyncScPrint ? 'bg-emerald-500' : 'bg-stone-400'
+                        }`}
+                      />
+                      Auto-Sync Print SC: {autoSyncScPrint ? 'ON' : 'OFF'}
+                    </button>
+                  )}
                   {canWrite &&
-                    subStatusCounts.awaiting_collection > 0 &&
+                    subStatusCounts.awaiting_collection > printCounts.printed &&
                     printCounts.unprinted > 0 && (
                       <button
                         type="button"
                         disabled={markingPrintBusy}
                         onClick={handleSyncBaselineReadyPickupPrinted}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50/80 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50/80 hover:bg-amber-100 text-amber-900 text-[11px] font-semibold transition-colors disabled:opacity-50"
                         title="Tandai sekaligus semua pesanan Siap Pickup (yang sudah punya resi) sebagai Sudah Diprint agar sinkron dengan resi yang terlanjur dicetak di Seller Center"
                       >
                         <PrinterCheck className="w-3.5 h-3.5" />

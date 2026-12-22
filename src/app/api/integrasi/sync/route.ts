@@ -320,6 +320,7 @@ export async function POST(req: NextRequest) {
       action: 'sync_orders',
       summary: `Menjalankan sync order omnichannel untuk ${stores.length} toko`,
     });
+    invalidateServerCache();
 
     return NextResponse.json({
       ok: true,
@@ -519,6 +520,7 @@ export async function POST(req: NextRequest) {
       action: 'sync_returns',
       summary: `Menarik data paket Retur, Batal & Gagal Kirim untuk ${stores.length} toko`,
     });
+    invalidateServerCache();
 
     return NextResponse.json({
       ok: true,

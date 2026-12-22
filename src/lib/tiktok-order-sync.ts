@@ -31,6 +31,7 @@ import {
   parseTikTokFinanceTransaction,
 } from './marketplace-fees';
 import { syncDailyExtraAdsSpend } from './daily-extra-ads';
+import { autoMarkReadyPickupFromSellerCenter } from './order-print-status';
 
 export interface TikTokSyncSummary {
   ok: boolean;
@@ -208,7 +209,10 @@ interface PreparedTikTokOrder {
 export async function upsertTikTokOrdersIntoOpsHub(
   supabase: SupabaseClient,
   store: MarketplaceStoreRecord,
-  rawOrders: Array<Record<string, unknown>>
+  rawOrders: Array<Record<string, unknown>>,
+  options?: {
+    skipAutoMarkSellerCenterPrint?: boolean;
+  }
 ): Promise<TikTokSyncSummary> {
   if (rawOrders.length === 0) {
     return {
@@ -242,6 +246,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
 
   // 1. Normalisasi semua order di memori & deduplikasi berdasarkan `orderNo`
   const preparedByOrderNo = new Map<string, PreparedTikTokOrder>();
+  const readyPickupFromScOrderNos: string[] = [];
   let skipped = 0;
 
   for (const raw of rawOrders) {
@@ -308,6 +313,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
         ''
     ).trim();
     const canonicalTracking = rawTracking ? canonicalizeTrackingForCourier(rawTracking) : '';
+    if (
+      ttStatus === 'AWAITING_COLLECTION' &&
+      canonicalTracking &&
+      !canonicalTracking.startsWith('ORD-') &&
+      !canonicalTracking.startsWith('TT-')
+    ) {
+      readyPickupFromScOrderNos.push(orderNo);
+    }
 
     const rawProvider = String(
       raw.shipping_provider ||
@@ -800,6 +813,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
         )
       );
     }
+  }
+
+  // Auto-sinkron status print untuk pesanan AWAITING_COLLECTION yang diatur pengiriman langsung dari TikTok Seller Center
+  if (!options?.skipAutoMarkSellerCenterPrint && readyPickupFromScOrderNos.length > 0) {
+    await autoMarkReadyPickupFromSellerCenter(supabase, {
+      readyOrderNos: readyPickupFromScOrderNos,
+      sourceLabel: 'Seller Center (Auto-Sync)',
+    });
   }
 
   return {
