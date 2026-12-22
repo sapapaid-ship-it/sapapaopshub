@@ -20,6 +20,7 @@ import {
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 import {
+  appendPrintHistoryEntry,
   getAutoSyncSellerCenterPrintSetting,
   getOrderPrintStatusMap,
   markOrdersPrinted,
@@ -1259,6 +1260,20 @@ export async function PATCH(req: NextRequest) {
       summary: `Samakan baseline print: menandai ${res.updated} pesanan Siap Pickup (Ada Resi) sebagai Sudah Diprint`,
       metadata: { updated: res.updated, channel: chFilter },
     });
+    await appendPrintHistoryEntry(supabase, {
+      actor_name: user.full_name || user.username,
+      actor_username: user.username,
+      actor_role: user.role,
+      action: 'sync_baseline',
+      label: 'Samakan Baseline SC',
+      summary: `Menandai sekaligus ${res.updated} pesanan Siap Pickup (Ada Resi) sebagai Sudah Diprint agar sinkron dengan Seller Center.`,
+      arranged_count: 0,
+      printed_count: res.updated,
+      blocked_count: 0,
+      total_pages: 0,
+      doc_type: 'manual',
+      order_nos: readyOrderNos,
+    });
     invalidateServerCache('seller-center:');
 
     return NextResponse.json({
@@ -1294,12 +1309,30 @@ export async function PATCH(req: NextRequest) {
         printedBy: user.full_name || user.username,
         docType: body.doc_type || 'manual',
       });
+      const docTypeUsed = body.doc_type || 'manual';
       await logActivity(user, {
         module: 'resi',
         action: 'mark_orders_printed',
         target_id: targetNos.slice(0, 3).join(','),
-        summary: `Menandai ${res.updated} pesanan sebagai SUDAH DIPRINT (${body.doc_type || 'manual'})`,
-        metadata: { count: res.updated, doc_type: body.doc_type || 'manual' },
+        summary: `Menandai ${res.updated} pesanan sebagai SUDAH DIPRINT (${docTypeUsed})`,
+        metadata: { count: res.updated, doc_type: docTypeUsed },
+      });
+      await appendPrintHistoryEntry(supabase, {
+        actor_name: user.full_name || user.username,
+        actor_username: user.username,
+        actor_role: user.role,
+        action: docTypeUsed === 'slip' ? 'print_slip' : 'mark_printed',
+        label: docTypeUsed === 'slip' ? 'Cetak Slip Packing' : 'Tandai Sudah Print',
+        summary:
+          docTypeUsed === 'slip'
+            ? `Mencetak Slip Packing Internal untuk ${res.updated} pesanan.`
+            : `Menandai manual ${res.updated} pesanan sebagai Sudah Diprint.`,
+        arranged_count: 0,
+        printed_count: res.updated,
+        blocked_count: 0,
+        total_pages: docTypeUsed === 'slip' ? res.updated : 0,
+        doc_type: docTypeUsed,
+        order_nos: targetNos,
       });
       invalidateServerCache('seller-center:');
       return NextResponse.json({
@@ -1318,6 +1351,19 @@ export async function PATCH(req: NextRequest) {
       target_id: targetNos.slice(0, 3).join(','),
       summary: `Reset ${targetNos.length} pesanan kembali ke BELUM DIPRINT`,
       metadata: { count: res.updated },
+    });
+    await appendPrintHistoryEntry(supabase, {
+      actor_name: user.full_name || user.username,
+      actor_role: user.role,
+      actor_username: user.username,
+      action: 'mark_unprinted',
+      label: 'Reset Belum Print',
+      summary: `Mengembalikan ${targetNos.length} pesanan ke antrian Belum Diprint.`,
+      arranged_count: 0,
+      printed_count: targetNos.length,
+      blocked_count: 0,
+      total_pages: 0,
+      order_nos: targetNos,
     });
     invalidateServerCache('seller-center:');
     return NextResponse.json({

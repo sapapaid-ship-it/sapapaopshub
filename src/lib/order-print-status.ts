@@ -12,6 +12,8 @@ const PRINT_STATUS_KEY = 'ORDER_PRINT_STATUS_V1';
 const PRINT_LOCKS_KEY = 'ORDER_PRINT_INFLIGHT_LOCKS_V1';
 const ARRANGED_UNPRINTED_KEY = 'ORDER_ARRANGED_UNPRINTED_V1';
 const AUTO_SYNC_SC_PRINT_KEY = 'AUTO_SYNC_SELLER_CENTER_PRINT';
+const PRINT_HISTORY_KEY = 'ORDER_PRINT_HISTORY_V1';
+const MAX_HISTORY_ENTRIES = 200;
 const MAX_RETENTION_DAYS = 60;
 const MAX_STORED_ENTRIES = 12000;
 
@@ -622,4 +624,118 @@ export async function autoMarkReadyPickupFromSellerCenter(
     docType: 'label',
   });
   return { updated: res.updated };
+}
+
+// ============================================================================
+// RIWAYAT ATUR PENGIRIMAN & PRINT RESI (RING BUFFER 200 BATCH TERBARU)
+// ============================================================================
+
+export type PrintHistoryActionType =
+  | 'arrange_and_print'
+  | 'print_labels'
+  | 'arrange_shipment'
+  | 'reprint_override'
+  | 'print_slip'
+  | 'mark_printed'
+  | 'mark_unprinted'
+  | 'sync_baseline';
+
+export interface PrintHistoryBatchEntry {
+  id: string;
+  created_at: string;
+  actor_name: string;
+  actor_username: string;
+  actor_role: string;
+  action: PrintHistoryActionType;
+  label: string;
+  summary: string;
+  arranged_count: number;
+  printed_count: number;
+  blocked_count: number;
+  total_pages: number;
+  handover_method?: string | null;
+  doc_type?: string | null;
+  reprint_reason?: string | null;
+  order_nos: string[];
+  top_skus?: Array<{ sku: string; qty: number; packages: number }>;
+}
+
+function parseHistoryStore(raw: string | null | undefined): PrintHistoryBatchEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PrintHistoryBatchEntry =>
+        Boolean(item && typeof item === 'object' && item.id && item.created_at)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function getPrintHistoryEntries(
+  supabase: SupabaseClient
+): Promise<PrintHistoryBatchEntry[]> {
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', PRINT_HISTORY_KEY)
+      .maybeSingle();
+    return parseHistoryStore(data?.value ? String(data.value) : null);
+  } catch {
+    return [];
+  }
+}
+
+export async function appendPrintHistoryEntry(
+  supabase: SupabaseClient,
+  input: Omit<PrintHistoryBatchEntry, 'id' | 'created_at'> & {
+    id?: string;
+    created_at?: string;
+  }
+): Promise<void> {
+  try {
+    const nowIso = input.created_at || new Date().toISOString();
+    const entry: PrintHistoryBatchEntry = {
+      id: input.id || `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      created_at: nowIso,
+      actor_name: String(input.actor_name || 'Tim Gudang').slice(0, 60),
+      actor_username: String(input.actor_username || 'system').slice(0, 40),
+      actor_role: String(input.actor_role || 'staff').slice(0, 30),
+      action: input.action,
+      label: String(input.label || 'Print Resi').slice(0, 60),
+      summary: String(input.summary || '').slice(0, 260),
+      arranged_count: Math.max(0, Number(input.arranged_count || 0)),
+      printed_count: Math.max(0, Number(input.printed_count || 0)),
+      blocked_count: Math.max(0, Number(input.blocked_count || 0)),
+      total_pages: Math.max(0, Number(input.total_pages || 0)),
+      handover_method: input.handover_method ? String(input.handover_method).slice(0, 20) : null,
+      doc_type: input.doc_type ? String(input.doc_type).slice(0, 40) : null,
+      reprint_reason: input.reprint_reason ? String(input.reprint_reason).trim().slice(0, 140) : null,
+      order_nos: Array.from(
+        new Set((input.order_nos || []).map((x) => String(x || '').trim()).filter(Boolean))
+      ).slice(0, 60),
+      top_skus: (input.top_skus || []).slice(0, 10).map((s) => ({
+        sku: String(s.sku || '').slice(0, 48),
+        qty: Math.max(0, Number(s.qty || 0)),
+        packages: Math.max(0, Number(s.packages || 0)),
+      })),
+    };
+
+    const existing = await getPrintHistoryEntries(supabase);
+    const next = [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES);
+
+    await supabase.from('app_settings').upsert(
+      {
+        key: PRINT_HISTORY_KEY,
+        value: JSON.stringify(next),
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // Non-fatal: jangan pernah gagalkan proses cetak/atur pengiriman utama
+  }
 }

@@ -35,7 +35,9 @@ import {
   LayoutGrid,
   ArrowUpDown,
   PrinterCheck,
+  History,
 } from 'lucide-react';
+import RiwayatPrintModal from '@/components/orders/RiwayatPrintModal';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { getCourierTrackingUrl } from '@/lib/courier-detector';
 import { escapeHtml } from '@/lib/number-parser';
@@ -359,6 +361,7 @@ export default function DaftarPesananSellerCenter({
     'Rekam VIDEO UNBOXING utuh tanpa jeda/edit dari awal buka paket hingga label resi & isi terlihat jelas. Komplain kekurangan/kerusakan tanpa video unboxing tidak dapat diproses. Terima kasih — SAPAPA.ID'
   );
   const [showCustomResiModal, setShowCustomResiModal] = useState(false);
+  const [showPrintHistoryModal, setShowPrintHistoryModal] = useState(false);
   const [showMonitoringDetails, setShowMonitoringDetails] = useState(false);
 
   useEffect(() => {
@@ -1992,6 +1995,15 @@ export default function DaftarPesananSellerCenter({
               >
                 <RotateCcw className={`w-3.5 h-3.5 text-slate-500 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'returns' ? 'Sync Retur…' : 'Sync Retur & Gagal'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowPrintHistoryModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DDD7CB] bg-[#F4F1EA] hover:bg-[#EAE5DA] text-[#1C1B19] text-xs font-semibold transition-colors"
+                title="Lihat riwayat Atur Pengiriman, Print Resi Massal, Cetak Ulang & Log Per Pesanan"
+              >
+                <History className="w-3.5 h-3.5 text-[#524F48]" />
+                Riwayat Print
               </button>
               <button
                 type="button"
@@ -3862,6 +3874,18 @@ export default function DaftarPesananSellerCenter({
           </div>
         </div>
       )}
+
+      <RiwayatPrintModal
+        open={showPrintHistoryModal}
+        onClose={() => setShowPrintHistoryModal(false)}
+        onSelectOrderNo={(orderNo) => {
+          setStage('semua');
+          setPrintStatus('all');
+          setSubStatus('all');
+          setSearch(orderNo);
+          setPage(1);
+        }}
+      />
     </div>
   );
 }

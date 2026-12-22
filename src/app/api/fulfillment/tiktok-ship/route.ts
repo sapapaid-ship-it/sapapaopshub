@@ -17,6 +17,7 @@ import {
 } from '@/lib/tiktok-order-sync';
 import {
   acquirePrintLocks,
+  appendPrintHistoryEntry,
   findPrintedPackageConflict,
   getActivePrintLocks,
   getOrderPrintStatusMap,
@@ -86,6 +87,103 @@ function wrapPdfLines(
     return kept;
   }
   return lines;
+}
+
+function wrapExactPdfLines(
+  text: string,
+  font: { widthOfTextAtSize: (t: string, size: number) => number },
+  fontSize: number,
+  maxWidth: number
+): string[] {
+  const words = safePdfAscii(text).split(' ').filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = '';
+  for (const w of words) {
+    const candidate = current ? `${current} ${w}` : w;
+    if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      if (font.widthOfTextAtSize(w, fontSize) <= maxWidth) {
+        current = w;
+      } else {
+        // Pecah token SKU sangat panjang tanpa spasi agar tidak pernah keluar kotak
+        let chunk = '';
+        for (const ch of w) {
+          if (font.widthOfTextAtSize(chunk + ch, fontSize) <= maxWidth) {
+            chunk += ch;
+          } else {
+            if (chunk) lines.push(chunk);
+            chunk = ch;
+          }
+        }
+        current = chunk;
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+function fitBoldItemLines(
+  text: string,
+  font: { widthOfTextAtSize: (t: string, size: number) => number },
+  maxWidth: number,
+  scaleY: number,
+  perItemLines?: string[]
+): { fontSize: number; lines: string[] } {
+  const clean = safePdfAscii(text);
+  if (!clean) return { fontSize: 10 * scaleY, lines: [] };
+
+  // 0) Jika pesanan berisi 2-3 item berbeda, prioritaskan 1 item per baris agar qty (1x/2x) tidak terpisah dari nama SKU
+  const cleanPerItems = (perItemLines ?? []).map((x) => safePdfAscii(x)).filter(Boolean);
+  if (cleanPerItems.length === 2) {
+    for (const baseSz of [10.8, 10.2, 9.6, 9.0, 8.5]) {
+      const sz = Math.max(8.2, baseSz * scaleY);
+      if (cleanPerItems.every((ln) => font.widthOfTextAtSize(ln, sz) <= maxWidth)) {
+        return { fontSize: sz, lines: cleanPerItems };
+      }
+    }
+  } else if (cleanPerItems.length === 3) {
+    for (const baseSz of [8.6, 8.2, 7.8]) {
+      const sz = Math.max(7.4, baseSz * scaleY);
+      if (cleanPerItems.every((ln) => font.widthOfTextAtSize(ln, sz) <= maxWidth)) {
+        return { fontSize: sz, lines: cleanPerItems };
+      }
+    }
+  }
+
+  // 1) Prioritas 1 baris BESAR & BOLD (10.5pt - 12.5pt) untuk pesanan single-SKU / singkat
+  for (const baseSz of [12.5, 12.0, 11.5, 11.0, 10.5, 10.0]) {
+    const sz = Math.max(9.5, baseSz * scaleY);
+    if (font.widthOfTextAtSize(clean, sz) <= maxWidth) {
+      return { fontSize: sz, lines: [clean] };
+    }
+  }
+
+  // 2) Jika agak panjang atau 2 item, bungkus rapi ke 2 baris BESAR & BOLD (8.8pt - 10.8pt)
+  for (const baseSz of [10.8, 10.2, 9.6, 9.2, 8.8]) {
+    const sz = Math.max(8.4, baseSz * scaleY);
+    const wrapped = wrapExactPdfLines(clean, font, sz, maxWidth);
+    if (wrapped.length <= 2) {
+      return { fontSize: sz, lines: wrapped };
+    }
+  }
+
+  // 3) Pesanan multi-SKU (3+ item): bungkus rapi maks 3 baris tetap tebal & mudah dibaca
+  const fallbackSz = Math.max(7.6, 8.0 * scaleY);
+  const wrapped3 = wrapExactPdfLines(clean, font, fallbackSz, maxWidth);
+  if (wrapped3.length <= 3) {
+    return { fontSize: fallbackSz, lines: wrapped3 };
+  }
+  const kept = wrapped3.slice(0, 3);
+  let last = kept[2];
+  while (last.length > 4 && font.widthOfTextAtSize(`${last}...`, fallbackSz) > maxWidth) {
+    last = last.slice(0, -1).trimEnd();
+  }
+  kept[2] = `${last}...`;
+  return { fontSize: fallbackSz, lines: kept };
 }
 
 export const maxDuration = 60;
@@ -892,8 +990,39 @@ export async function POST(req: NextRequest) {
         module: 'fulfillment',
         action: 'tiktok_arrange_shipment',
         summary: `Atur Pengiriman TikTok (${handoverMethod}): ${arrangedCount}/${packages.length} paket berhasil diproses.`,
-        metadata: { arrangedCount, total: packages.length, scopeMissingForShip },
+        metadata: { arrangedCount, total: packages.length, scopeMissingForShip, handoverMethod },
       });
+
+      if (arrangedCount > 0 || packages.length > 0) {
+        const skuCountMap = new Map<string, { sku: string; qty: number; packages: number }>();
+        for (const pkg of packages) {
+          if (!arrangedPkgIds.has(pkg.packageId)) continue;
+          for (const it of pkg.items) {
+            const prev = skuCountMap.get(it.sku);
+            if (prev) {
+              prev.qty += it.qty;
+              prev.packages += 1;
+            } else {
+              skuCountMap.set(it.sku, { sku: it.sku, qty: it.qty, packages: 1 });
+            }
+          }
+        }
+        await appendPrintHistoryEntry(supabase, {
+          actor_name: actorName,
+          actor_username: user.username,
+          actor_role: user.role,
+          action: 'arrange_shipment',
+          label: 'Atur Pengiriman Saja',
+          summary: `Atur Pengiriman TikTok (${handoverMethod}): ${arrangedCount}/${packages.length} paket dijadwalkan & dapat resi (belum diprint).`,
+          arranged_count: arrangedCount,
+          printed_count: 0,
+          blocked_count: blockedDuplicates.length,
+          total_pages: 0,
+          handover_method: handoverMethod,
+          order_nos: arrangedOrderIds.length > 0 ? arrangedOrderIds : packages.flatMap((p) => p.orderNos),
+          top_skus: Array.from(skuCountMap.values()).sort((a, b) => b.qty - a.qty),
+        });
+      }
 
       return NextResponse.json({
         ok: arrangedCount > 0 || !scopeMissingForShip,
@@ -1049,6 +1178,113 @@ export async function POST(req: NextRequest) {
                   }
                 }
 
+                // Stempel kotak "ISI PAKET / NAMA BARANG" BESAR & BOLD pada ruang kosong bawah resi A6
+                if (docType !== 'SHIPPING_LABEL_AND_PACKING_SLIP' && skuSummaryLine) {
+                  try {
+                    const totalPcsPkg = item.pkg.items.reduce((s, it) => s + it.qty, 0);
+                    const isiBoxY = includeUnboxingNotice
+                      ? Math.round(81 * scaleY)
+                      : Math.round(70 * scaleY);
+                    const isiBoxH = includeUnboxingNotice
+                      ? Math.round(44 * scaleY)
+                      : Math.round(55 * scaleY);
+                    const badgeH = Math.round(12.5 * scaleY);
+                    const padX = Math.round(6 * scaleX);
+
+                    // Kotak putih berbingkai tegas agar nama barang langsung menonjol di kertas thermal
+                    pg.drawRectangle({
+                      x: marginX,
+                      y: isiBoxY,
+                      width: boxW,
+                      height: isiBoxH,
+                      color: rgb(1, 1, 1),
+                      borderColor: rgb(0, 0, 0),
+                      borderWidth: 1.5,
+                    });
+
+                    // Label badge hitam kecil di sudut kiri atas kotak: "ISI (N pcs)"
+                    const badgeLabel = `ISI (${totalPcsPkg} pcs)`;
+                    const badgeFontSize = Math.max(6.8, 7.2 * scaleY);
+                    const badgeW = Math.min(
+                      boxW,
+                      Math.round(stampFontBold.widthOfTextAtSize(badgeLabel, badgeFontSize) + 12 * scaleX)
+                    );
+                    pg.drawRectangle({
+                      x: marginX,
+                      y: isiBoxY + isiBoxH - badgeH,
+                      width: badgeW,
+                      height: badgeH,
+                      color: rgb(0, 0, 0),
+                    });
+                    pg.drawText(badgeLabel, {
+                      x: marginX + Math.round(6 * scaleX),
+                      y: isiBoxY + isiBoxH - badgeH + Math.round(3.4 * scaleY),
+                      size: badgeFontSize,
+                      font: stampFontBold,
+                      color: rgb(1, 1, 1),
+                    });
+
+                    // Info Lokasi Rak di kanan atas kotak (bila tersedia) untuk mempercepat ambil barang
+                    const uniqueRacks = Array.from(
+                      new Set(
+                        item.pkg.items
+                          .map((it) => safePdfAscii(it.rack_location || '').trim())
+                          .filter(Boolean)
+                      )
+                    );
+                    if (uniqueRacks.length > 0) {
+                      const rackTxt = safePdfAscii(`RAK: ${uniqueRacks.slice(0, 2).join(', ')}`);
+                      const rackSize = Math.max(6.8, 7.2 * scaleY);
+                      const rackW = stampFontBold.widthOfTextAtSize(rackTxt, rackSize);
+                      if (badgeW + rackW + 14 * scaleX < boxW) {
+                        pg.drawText(rackTxt, {
+                          x: marginX + boxW - rackW - padX,
+                          y: isiBoxY + isiBoxH - badgeH + Math.round(3.2 * scaleY),
+                          size: rackSize,
+                          font: stampFontBold,
+                          color: rgb(0, 0, 0),
+                        });
+                      }
+                    }
+
+                    // Nama barang / SKU: BOLD & BESAR (otomatis pilih ukuran terbesar 10-12.5pt 1 baris atau 8.5-10.8pt per item)
+                    const perItemTexts = item.pkg.items.map(
+                      (it) =>
+                        `${it.qty}x ${it.sku}${it.color ? ` (${it.color}${it.size ? `/${it.size}` : ''})` : ''}`
+                    );
+                    const fitted = fitBoldItemLines(
+                      skuSummaryLine,
+                      stampFontBold,
+                      boxW - padX * 2,
+                      scaleY,
+                      perItemTexts
+                    );
+                    const bodyAreaH = isiBoxH - badgeH;
+                    const lineGap = fitted.fontSize * 1.18;
+                    const totalTextH =
+                      fitted.lines.length > 0
+                        ? fitted.fontSize + (fitted.lines.length - 1) * lineGap
+                        : fitted.fontSize;
+                    let textY =
+                      isiBoxY +
+                      (bodyAreaH + totalTextH) / 2 -
+                      fitted.fontSize * 0.82;
+
+                    for (const ln of fitted.lines) {
+                      pg.drawText(ln, {
+                        x: marginX + padX,
+                        y: textY,
+                        size: fitted.fontSize,
+                        font: stampFontBold,
+                        color: rgb(0, 0, 0),
+                      });
+                      textY -= lineGap;
+                    }
+                  } catch {
+                    // Tetap lanjutkan bila stempel isi gagal
+                  }
+                }
+
                 // Tempelkan kotak Custom Resi "WAJIB VIDEO UNBOXING" pada ruang kosong bawah halaman label pertama
                 if (includeUnboxingNotice) {
                   try {
@@ -1092,29 +1328,9 @@ export async function POST(req: NextRequest) {
                         lineY -= Math.round(7.2 * scaleY);
                       }
                     } else {
-                      if (skuSummaryLine) {
-                        const totalPcsPkg = item.pkg.items.reduce((s, it) => s + it.qty, 0);
-                        const isiFontSize = Math.max(6.4, 6.8 * scaleY);
-                        const isiPrefix = `ISI (${totalPcsPkg} pcs): `;
-                        let isiText = `${isiPrefix}${skuSummaryLine}`;
-                        while (
-                          isiText.length > 16 &&
-                          stampFontBold.widthOfTextAtSize(isiText, isiFontSize) > boxW
-                        ) {
-                          isiText = `${isiText.slice(0, -4).trimEnd()}...`;
-                        }
-                        pg.drawText(isiText, {
-                          x: marginX,
-                          y: Math.round(115 * scaleY),
-                          size: isiFontSize,
-                          font: stampFontBold,
-                          color: rgb(0, 0, 0),
-                        });
-                      }
-
-                      const boxY = Math.round(14 * scaleY);
-                      const boxH = Math.round(94 * scaleY);
-                      const headerH = Math.round(20 * scaleY);
+                      const boxY = Math.round(8 * scaleY);
+                      const boxH = Math.round(69 * scaleY);
+                      const headerH = Math.round(15 * scaleY);
 
                       pg.drawRectangle({
                         x: marginX,
@@ -1123,7 +1339,7 @@ export async function POST(req: NextRequest) {
                         height: boxH,
                         color: rgb(1, 1, 1),
                         borderColor: rgb(0, 0, 0),
-                        borderWidth: 1.4,
+                        borderWidth: 1.3,
                       });
                       pg.drawRectangle({
                         x: marginX,
@@ -1133,50 +1349,50 @@ export async function POST(req: NextRequest) {
                         color: rgb(0, 0, 0),
                       });
 
-                      const titleSize = Math.max(7.6, 8.2 * scaleY);
+                      const titleSize = Math.max(7.0, 7.4 * scaleY);
                       const cleanTitle = safePdfAscii(unboxingTitle);
                       const titleW = stampFontBold.widthOfTextAtSize(cleanTitle, titleSize);
                       const titleX = Math.max(marginX + 6, marginX + (boxW - titleW) / 2);
                       pg.drawText(cleanTitle, {
                         x: titleX,
-                        y: boxY + boxH - headerH + Math.round(6.2 * scaleY),
+                        y: boxY + boxH - headerH + Math.round(4.4 * scaleY),
                         size: titleSize,
                         font: stampFontBold,
                         color: rgb(1, 1, 1),
                       });
 
-                      const bodySize = Math.max(7.0, 7.6 * scaleY);
+                      const bodySize = Math.max(6.0, 6.4 * scaleY);
                       const bodyLines = wrapPdfLines(
                         unboxingText,
                         stampFontReg,
                         bodySize,
-                        boxW - 16,
-                        5
+                        boxW - 14,
+                        4
                       );
-                      let curY = boxY + boxH - headerH - Math.round(14 * scaleY);
+                      let curY = boxY + boxH - headerH - Math.round(10.5 * scaleY);
                       for (const ln of bodyLines) {
                         pg.drawText(ln, {
-                          x: marginX + 8,
+                          x: marginX + 7,
                           y: curY,
                           size: bodySize,
                           font: stampFontReg,
                           color: rgb(0, 0, 0),
                         });
-                        curY -= Math.round(11.2 * scaleY);
+                        curY -= Math.round(8.4 * scaleY);
                       }
 
                       pg.drawLine({
-                        start: { x: marginX + 8, y: boxY + Math.round(15 * scaleY) },
-                        end: { x: marginX + boxW - 8, y: boxY + Math.round(15 * scaleY) },
+                        start: { x: marginX + 7, y: boxY + Math.round(13 * scaleY) },
+                        end: { x: marginX + boxW - 7, y: boxY + Math.round(13 * scaleY) },
                         thickness: 0.6,
                         color: rgb(0.25, 0.25, 0.25),
                       });
                       const footTxt = 'Tunjukkan label resi & segel paket sebelum membuka - SAPAPA.ID';
-                      const footSize = Math.max(6.0, 6.4 * scaleY);
+                      const footSize = Math.max(5.4, 5.7 * scaleY);
                       const footW = stampFontBold.widthOfTextAtSize(footTxt, footSize);
                       pg.drawText(footTxt, {
                         x: Math.max(marginX + 6, marginX + (boxW - footW) / 2),
-                        y: boxY + Math.round(5.5 * scaleY),
+                        y: boxY + Math.round(4.2 * scaleY),
                         size: footSize,
                         font: stampFontBold,
                         color: rgb(0, 0, 0),
@@ -1468,6 +1684,10 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const historySummary = allowReprint
+      ? `CETAK ULANG TERKONTROL (${docSize}): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
+      : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Massal' : 'Cetak Label Resi Resmi TikTok'} (${docSize}): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${blockedDuplicates.length} diblokir anti-double-print.`;
+
     await logActivity(user, {
       module: 'fulfillment',
       action: allowReprint
@@ -1475,9 +1695,7 @@ export async function POST(req: NextRequest) {
         : action === 'arrange_and_print'
           ? 'tiktok_arrange_and_print_labels'
           : 'tiktok_print_official_labels',
-      summary: allowReprint
-        ? `CETAK ULANG TERKONTROL (${docSize}): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
-        : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Massal' : 'Cetak Label Resi Resmi TikTok'} (${docSize}): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${blockedDuplicates.length} diblokir anti-double-print.`,
+      summary: historySummary,
       metadata: {
         action,
         mergedCount,
@@ -1494,6 +1712,41 @@ export async function POST(req: NextRequest) {
         remainingUnprintedCount,
       },
     });
+
+    if (mergedCount > 0 || arrangedCount > 0) {
+      const processedOrderNos = results
+        .filter((r) => r.label_ok || r.arranged)
+        .flatMap((r) => r.order_nos);
+      await appendPrintHistoryEntry(supabase, {
+        actor_name: actorName,
+        actor_username: user.username,
+        actor_role: user.role,
+        action: allowReprint
+          ? 'reprint_override'
+          : action === 'arrange_and_print'
+            ? 'arrange_and_print'
+            : 'print_labels',
+        label: allowReprint
+          ? 'Cetak Ulang Terkontrol'
+          : action === 'arrange_and_print'
+            ? 'Atur & Print Massal'
+            : 'Print Label Resi',
+        summary: historySummary,
+        arranged_count: arrangedCount,
+        printed_count: mergedCount,
+        blocked_count: blockedDuplicates.length,
+        total_pages: totalPages,
+        handover_method: arrangedCount > 0 ? handoverMethod : null,
+        doc_type: docType,
+        reprint_reason: allowReprint ? reprintReason : null,
+        order_nos: processedOrderNos,
+        top_skus: picklistSummary.slice(0, 10).map((s) => ({
+          sku: s.sku,
+          qty: s.total_qty,
+          packages: s.package_count,
+        })),
+      });
+    }
 
     const labelTypeText =
       docType === 'SHIPPING_LABEL_AND_PACKING_SLIP' ? 'Resi + Packing Slip' : 'Label Resi Resmi';
