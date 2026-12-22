@@ -1,11 +1,15 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
 
 // ============================================================================
-// PERSISTENT ORDER LABEL / SLIP PRINT STATUS STORE (Zero SQL Migration!)
-// Tersimpan ringan di `app_settings` key = 'ORDER_PRINT_STATUS_V1'
+// PERSISTENT ORDER LABEL / SLIP PRINT STATUS STORE + ANTI-DOUBLE-PRINT LOCK
+// Tersimpan ringan di `app_settings` (Zero SQL Migration!)
+//   - `ORDER_PRINT_STATUS_V1`        : riwayat permanen pesanan yang sudah dicetak
+//   - `ORDER_PRINT_INFLIGHT_LOCKS_V1`: kunci serentak antar-tab / antar-admin (TTL 75 dtk)
 // ============================================================================
 
 const PRINT_STATUS_KEY = 'ORDER_PRINT_STATUS_V1';
+const PRINT_LOCKS_KEY = 'ORDER_PRINT_INFLIGHT_LOCKS_V1';
 const MAX_RETENTION_DAYS = 60;
 const MAX_STORED_ENTRIES = 12000;
 
@@ -20,6 +24,16 @@ interface CompactPrintEntry {
   c: number;
   /** Jenis cetak: label (Resi Resmi A6) | slip (Slip Internal) | manual */
   t: PrintDocType;
+  /** Alasan cetak ulang (jika pernah reprint terkontrol) */
+  r?: string;
+  /** Package ID TikTok/Marketplace untuk deteksi double print paket gabungan */
+  p?: string;
+}
+
+interface PrintLockEntry {
+  token: string;
+  actor: string;
+  expiresAt: number;
 }
 
 export interface OrderPrintInfo {
@@ -28,9 +42,22 @@ export interface OrderPrintInfo {
   printed_by: string | null;
   print_count: number;
   doc_type: PrintDocType | null;
+  reprint_reason?: string | null;
+  package_id?: string | null;
 }
 
 export type OrderPrintMap = Map<string, OrderPrintInfo>;
+
+// In-process atomic lock map (melindungi klik ganda di instance serverless yang sama secara instan)
+const globalForLocks = globalThis as unknown as {
+  __sapapaPrintLocks?: Map<string, PrintLockEntry>;
+};
+function getLocalLockMap(): Map<string, PrintLockEntry> {
+  if (!globalForLocks.__sapapaPrintLocks) {
+    globalForLocks.__sapapaPrintLocks = new Map<string, PrintLockEntry>();
+  }
+  return globalForLocks.__sapapaPrintLocks;
+}
 
 function parseRawStore(raw: string | null | undefined): Record<string, CompactPrintEntry> {
   if (!raw) return {};
@@ -38,6 +65,17 @@ function parseRawStore(raw: string | null | undefined): Record<string, CompactPr
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     return parsed as Record<string, CompactPrintEntry>;
+  } catch {
+    return {};
+  }
+}
+
+function parseRawLocks(raw: string | null | undefined): Record<string, PrintLockEntry> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, PrintLockEntry>;
   } catch {
     return {};
   }
@@ -88,12 +126,223 @@ export async function getOrderPrintStatusMap(
           entry.t === 'label' || entry.t === 'slip' || entry.t === 'manual'
             ? entry.t
             : 'label',
+        reprint_reason: entry.r ? String(entry.r) : null,
+        package_id: entry.p ? String(entry.p) : null,
       });
     }
   } catch {
     // Fallback aman: anggap belum ada yang dicetak jika gagal baca
   }
   return out;
+}
+
+/**
+ * Cek konflik cetak pada paket gabungan (baik berdasarkan order_no maupun package_id).
+ */
+export function findPrintedPackageConflict(
+  printMap: OrderPrintMap,
+  packageId: string,
+  orderNos: string[]
+): { order_no: string; info: OrderPrintInfo } | null {
+  for (const ono of orderNos) {
+    const found = printMap.get(ono);
+    if (found?.is_printed) {
+      return { order_no: ono, info: found };
+    }
+  }
+  const cleanPkg = String(packageId || '').trim();
+  if (cleanPkg && cleanPkg !== '-') {
+    for (const [ono, info] of printMap.entries()) {
+      if (info.is_printed && info.package_id && info.package_id === cleanPkg) {
+        return { order_no: ono, info };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Muat daftar `order_no` yang sedang aktif dikunci proses cetak saat ini (in-flight lock).
+ */
+export async function getActivePrintLocks(
+  supabase: SupabaseClient
+): Promise<Map<string, { actor: string; expiresAt: number }>> {
+  const now = Date.now();
+  const active = new Map<string, { actor: string; expiresAt: number }>();
+
+  const localMap = getLocalLockMap();
+  for (const [k, v] of localMap.entries()) {
+    if (v.expiresAt > now) {
+      active.set(k, { actor: v.actor, expiresAt: v.expiresAt });
+    } else {
+      localMap.delete(k);
+    }
+  }
+
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', PRINT_LOCKS_KEY)
+      .maybeSingle();
+    const dbLocks = parseRawLocks(data?.value ? String(data.value) : null);
+    for (const [k, v] of Object.entries(dbLocks)) {
+      if (v && Number(v.expiresAt) > now && !active.has(k)) {
+        active.set(k, { actor: String(v.actor || 'Staff'), expiresAt: Number(v.expiresAt) });
+      }
+    }
+  } catch {
+    // Fallback ke local memory locks
+  }
+  return active;
+}
+
+/**
+ * Kunci `order_no` secara serentak (local memory + Supabase `app_settings`) sebelum mencetak
+ * agar 2 admin atau klik ganda di tab berbeda TIDAK MUNGKIN mencetak resi yang sama bersamaan.
+ */
+export async function acquirePrintLocks(
+  supabase: SupabaseClient,
+  params: {
+    orderNos: string[];
+    actor: string;
+    ttlMs?: number;
+  }
+): Promise<{
+  token: string;
+  acquired: string[];
+  blocked: Array<{ order_no: string; locked_by: string; expires_in_sec: number }>;
+}> {
+  const cleanNos = Array.from(
+    new Set(params.orderNos.map((x) => String(x || '').trim()).filter(Boolean))
+  );
+  const token = crypto.randomBytes(8).toString('hex');
+  const now = Date.now();
+  const ttlMs = Math.max(15_000, Math.min(180_000, params.ttlMs ?? 75_000));
+  const expiresAt = now + ttlMs;
+  const actor = String(params.actor || 'Tim Gudang').slice(0, 60);
+
+  if (cleanNos.length === 0) {
+    return { token, acquired: [], blocked: [] };
+  }
+
+  const localMap = getLocalLockMap();
+  for (const [k, v] of localMap.entries()) {
+    if (v.expiresAt <= now) localMap.delete(k);
+  }
+
+  let dbLocks: Record<string, PrintLockEntry> = {};
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', PRINT_LOCKS_KEY)
+      .maybeSingle();
+    const rawLocks = parseRawLocks(data?.value ? String(data.value) : null);
+    for (const [k, v] of Object.entries(rawLocks)) {
+      if (v && Number(v.expiresAt) > now) {
+        dbLocks[k] = v;
+      }
+    }
+  } catch {
+    dbLocks = {};
+  }
+
+  const acquired: string[] = [];
+  const blocked: Array<{ order_no: string; locked_by: string; expires_in_sec: number }> = [];
+
+  for (const ono of cleanNos) {
+    const localExisting = localMap.get(ono);
+    const dbExisting = dbLocks[ono];
+    const activeLock =
+      localExisting && localExisting.expiresAt > now
+        ? localExisting
+        : dbExisting && dbExisting.expiresAt > now
+          ? dbExisting
+          : null;
+
+    if (activeLock) {
+      blocked.push({
+        order_no: ono,
+        locked_by: activeLock.actor,
+        expires_in_sec: Math.max(1, Math.ceil((activeLock.expiresAt - now) / 1000)),
+      });
+      continue;
+    }
+
+    const entry: PrintLockEntry = { token, actor, expiresAt };
+    localMap.set(ono, entry);
+    dbLocks[ono] = entry;
+    acquired.push(ono);
+  }
+
+  if (acquired.length > 0) {
+    try {
+      await supabase.from('app_settings').upsert(
+        {
+          key: PRINT_LOCKS_KEY,
+          value: JSON.stringify(dbLocks),
+          updated_at: new Date(now).toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+    } catch {
+      // Local lock tetap aktif
+    }
+  }
+
+  return { token, acquired, blocked };
+}
+
+/**
+ * Lepas kunci in-flight setelah proses cetak selesai (atau gagal).
+ */
+export async function releasePrintLocks(
+  supabase: SupabaseClient,
+  token: string,
+  orderNos: string[]
+): Promise<void> {
+  if (!token || orderNos.length === 0) return;
+  const now = Date.now();
+  const localMap = getLocalLockMap();
+  for (const ono of orderNos) {
+    const cur = localMap.get(ono);
+    if (cur && cur.token === token) localMap.delete(ono);
+  }
+
+  try {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', PRINT_LOCKS_KEY)
+      .maybeSingle();
+    const rawLocks = parseRawLocks(data?.value ? String(data.value) : null);
+    let changed = false;
+    const pruned: Record<string, PrintLockEntry> = {};
+    for (const [k, v] of Object.entries(rawLocks)) {
+      if (!v || Number(v.expiresAt) <= now) {
+        changed = true;
+        continue;
+      }
+      if (v.token === token && orderNos.includes(k)) {
+        changed = true;
+        continue;
+      }
+      pruned[k] = v;
+    }
+    if (changed) {
+      await supabase.from('app_settings').upsert(
+        {
+          key: PRINT_LOCKS_KEY,
+          value: JSON.stringify(pruned),
+          updated_at: new Date(now).toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+    }
+  } catch {
+    // Abaikan error pelepasan DB lock; TTL otomatis membersihkan
+  }
 }
 
 /**
@@ -105,6 +354,8 @@ export async function markOrdersPrinted(
     orderNos: string[];
     printedBy: string;
     docType?: PrintDocType;
+    reprintReason?: string;
+    packageIdByOrderNo?: Record<string, string>;
   }
 ): Promise<{ updated: number; printed_at: string }> {
   const cleanNos = Array.from(
@@ -122,14 +373,18 @@ export async function markOrdersPrinted(
   const current = pruneOldEntries(parseRawStore(data?.value ? String(data.value) : null));
   const actor = String(params.printedBy || 'Tim Gudang').slice(0, 60);
   const docType: PrintDocType = params.docType || 'label';
+  const cleanReason = params.reprintReason ? String(params.reprintReason).trim().slice(0, 140) : '';
 
   for (const ono of cleanNos) {
     const prev = current[ono];
+    const pkgId = params.packageIdByOrderNo?.[ono] || prev?.p;
     current[ono] = {
       a: nowIso,
       b: actor,
       c: (prev?.c || 0) + 1,
       t: docType,
+      ...(cleanReason ? { r: cleanReason } : prev?.r ? { r: prev.r } : {}),
+      ...(pkgId ? { p: pkgId } : {}),
     };
   }
 

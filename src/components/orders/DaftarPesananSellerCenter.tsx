@@ -25,6 +25,7 @@ import {
   BadgeCheck,
   AlertTriangle,
   ShieldAlert,
+  ShieldCheck,
   UserCheck,
   Navigation,
   ChevronDown,
@@ -385,8 +386,27 @@ export default function DaftarPesananSellerCenter({
     }
   }
   const [shippingActionBusy, setShippingActionBusy] = useState<
-    'print' | 'arrange' | null
+    'arrange_and_print' | 'print' | 'arrange' | null
   >(null);
+  const [handoverMethod, setHandoverMethod] = useState<'PICKUP' | 'DROP_OFF'>('PICKUP');
+  const [printGuardReport, setPrintGuardReport] = useState<{
+    blocked: Array<{
+      order_no: string;
+      code: string;
+      reason: string;
+      printed_by?: string | null;
+      printed_at?: string | null;
+      print_count?: number;
+    }>;
+    remainingUnprinted: number | null;
+    arrangedCount: number;
+    mergedCount: number;
+  } | null>(null);
+  const [reprintModal, setReprintModal] = useState<{
+    orders: SellerOrderCard[];
+    reason: string;
+  } | null>(null);
+  const printInFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -495,6 +515,12 @@ export default function DaftarPesananSellerCenter({
     silent = false
   ) {
     if (orderNos.length === 0) return;
+    if (action === 'mark_unprinted' && !silent) {
+      const ok = window.confirm(
+        `PERINGATAN ANTI DOUBLE PRINT\n\nReset ${orderNos.length} pesanan kembali ke status BELUM DIPRINT?\n\nSetelah direset, label resi pesanan ini dapat dicetak ulang kembali. Pastikan fisik paketnya BELUM dipacking / resinya memang rusak agar tidak terjadi double kirim!`
+      );
+      if (!ok) return;
+    }
     setMarkingPrintBusy(true);
     if (!silent) setToast(null);
     try {
@@ -583,39 +609,150 @@ export default function DaftarPesananSellerCenter({
   }
 
   async function handleTikTokFulfillmentAction(
-    action: 'print_labels' | 'arrange_shipment',
-    targetOrders: SellerOrderCard[]
-  ) {
-    const ttOrderNos = targetOrders
-      .filter((o) => o.channel === 'tiktok' && /^\d{8,}$/.test(o.order_no))
-      .map((o) => o.order_no);
-    if (ttOrderNos.length === 0) {
-      setToast({
-        type: 'error',
-        text: 'Pilih minimal 1 pesanan TikTok Shop terlebih dahulu.',
-      });
-      return;
+    action: 'arrange_and_print' | 'print_labels' | 'arrange_shipment',
+    targetOrders: SellerOrderCard[],
+    opts?: {
+      autoSelectUnprintedBatch?: boolean;
+      batchLimit?: number;
+      allowReprint?: boolean;
+      reprintReason?: string;
     }
-    setShippingActionBusy(action === 'print_labels' ? 'print' : 'arrange');
+  ) {
+    // Kunci sinkron mencegah klik ganda cepat pada mouse/touchscreen
+    if (printInFlightRef.current) return;
+
+    const autoBatch = Boolean(opts?.autoSelectUnprintedBatch);
+    const allowReprint = Boolean(opts?.allowReprint);
+    const wantsPrint = action !== 'arrange_shipment';
+
+    let ttOrders = targetOrders.filter(
+      (o) => o.channel === 'tiktok' && /^\d{8,}$/.test(o.order_no)
+    );
+
+    const clientBlockedDuplicates: Array<{
+      order_no: string;
+      code: string;
+      reason: string;
+      printed_by?: string | null;
+      printed_at?: string | null;
+      print_count?: number;
+    }> = [];
+
+    if (!autoBatch) {
+      if (ttOrders.length === 0) {
+        setToast({
+          type: 'error',
+          text: 'Pilih minimal 1 pesanan TikTok Shop terlebih dahulu.',
+        });
+        return;
+      }
+
+      // Validasi ketatnya Anti-Double-Print di sisi UI sebelum menembak API
+      if (wantsPrint && !allowReprint) {
+        const unprintedOnly: SellerOrderCard[] = [];
+        const alreadyPrintedList: SellerOrderCard[] = [];
+
+        for (const o of ttOrders) {
+          if (o.stage === 'dibatalkan' || o.stage === 'retur') {
+            clientBlockedDuplicates.push({
+              order_no: o.order_no,
+              code: 'CANCELLED_OR_RETURNED',
+              reason: 'Pesanan berstatus Dibatalkan / Retur — diblokir otomatis dari cetak resi.',
+            });
+            continue;
+          }
+          if (o.print_info?.is_printed) {
+            alreadyPrintedList.push(o);
+            const pTime = o.print_info.printed_at
+              ? new Date(o.print_info.printed_at).toLocaleString('id-ID', {
+                  day: '2-digit',
+                  month: '2-digit',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })
+              : '-';
+            clientBlockedDuplicates.push({
+              order_no: o.order_no,
+              code: 'ALREADY_PRINTED',
+              reason: `Sudah dicetak ${o.print_info.print_count || 1}x oleh ${o.print_info.printed_by || 'Tim Gudang'} (${pTime}) — otomatis dilewati agar tidak double print.`,
+              printed_by: o.print_info.printed_by,
+              printed_at: o.print_info.printed_at,
+              print_count: o.print_info.print_count,
+            });
+            continue;
+          }
+          unprintedOnly.push(o);
+        }
+
+        // Jika SEMUA yang dipilih sudah pernah diprint, wajib buka modal Konfirmasi Cetak Ulang Terkontrol!
+        if (unprintedOnly.length === 0 && alreadyPrintedList.length > 0) {
+          setReprintModal({ orders: alreadyPrintedList, reason: '' });
+          return;
+        }
+        if (unprintedOnly.length === 0) {
+          setPrintGuardReport({
+            blocked: clientBlockedDuplicates,
+            remainingUnprinted: null,
+            arrangedCount: 0,
+            mergedCount: 0,
+          });
+          setToast({
+            type: 'error',
+            text: 'BLOKIR ANTI DOUBLE PRINT: Tidak ada pesanan aktif yang belum diprint pada pilihan Anda.',
+          });
+          return;
+        }
+        ttOrders = unprintedOnly;
+      }
+    }
+
+    const ttOrderNos = ttOrders.map((o) => o.order_no);
+
+    printInFlightRef.current = true;
+    setShippingActionBusy(
+      action === 'arrange_and_print'
+        ? 'arrange_and_print'
+        : action === 'print_labels'
+          ? 'print'
+          : 'arrange'
+    );
     setToast(null);
+    setPrintGuardReport(null);
+
     try {
       const res = await fetch('/api/fulfillment/tiktok-ship', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action,
-          order_nos: ttOrderNos,
+          order_nos: autoBatch ? [] : ttOrderNos,
+          auto_select_unprinted_batch: autoBatch,
+          batch_limit: opts?.batchLimit ?? 40,
+          sub_status_filter:
+            action === 'arrange_shipment' && autoBatch ? 'awaiting_shipment' : subStatus,
+          courier_filter: courier,
           document_type: labelDocType,
           document_size: 'A6',
-          handover_method: 'PICKUP',
+          handover_method: handoverMethod,
           sort_by_sku: sortResiBySku,
           include_picklist_cover: includePicklistCover,
           include_unboxing_notice: includeUnboxingNotice,
           unboxing_title: unboxingTitle,
           unboxing_text: unboxingText,
+          allow_reprint: allowReprint,
+          reprint_reason: opts?.reprintReason || undefined,
         }),
       });
       const json = await res.json();
+      const serverBlocked = Array.isArray(json.blocked_duplicates)
+        ? json.blocked_duplicates
+        : [];
+      const mergedBlocked = [...clientBlockedDuplicates, ...serverBlocked];
+      const remCount =
+        typeof json.remaining_unprinted_count === 'number'
+          ? json.remaining_unprinted_count
+          : null;
+
       if (json.ok && json.pdf_base64) {
         const binary = atob(json.pdf_base64);
         const bytes = new Uint8Array(binary.length);
@@ -623,22 +760,56 @@ export default function DaftarPesananSellerCenter({
         const blob = new Blob([bytes], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
         window.open(url, '_blank', 'noopener,noreferrer');
+
+        // Kosongkan centang otomatis setelah cetak berhasil agar tidak sengaja terklik cetak 2x!
+        setSelectedOrderNos(new Set());
+        setReprintModal(null);
+
+        if (mergedBlocked.length > 0 || (remCount !== null && remCount > 0)) {
+          setPrintGuardReport({
+            blocked: mergedBlocked,
+            remainingUnprinted: remCount,
+            arrangedCount: Number(json.arranged_count || 0),
+            mergedCount: Number(json.merged_count || 0),
+          });
+        }
+
         setToast({
           type: 'success',
-          text: `${json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`}${json.marked_printed_count ? ` (${json.marked_printed_count} pesanan otomatis ditandai Sudah Diprint)` : ''}`,
+          text: `${json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`}${json.marked_printed_count ? ` (${json.marked_printed_count} pesanan terkunci Sudah Diprint)` : ''}`,
         });
         await loadOrders();
       } else if (json.ok) {
+        setSelectedOrderNos(new Set());
+        if (mergedBlocked.length > 0 || (remCount !== null && remCount > 0)) {
+          setPrintGuardReport({
+            blocked: mergedBlocked,
+            remainingUnprinted: remCount,
+            arrangedCount: Number(json.arranged_count || 0),
+            mergedCount: Number(json.merged_count || 0),
+          });
+        }
         setToast({
           type: 'success',
           text: json.message || 'Atur Pengiriman TikTok selesai.',
         });
         await loadOrders();
       } else {
+        if (mergedBlocked.length > 0 || json.double_print_blocked) {
+          setPrintGuardReport({
+            blocked: mergedBlocked,
+            remainingUnprinted: remCount,
+            arrangedCount: Number(json.arranged_count || 0),
+            mergedCount: 0,
+          });
+        }
         setToast({
           type: 'error',
-          text: json.message || json.error || 'Gagal memproses Fulfillment TikTok.',
+          text: json.error || json.message || 'Gagal memproses Fulfillment TikTok.',
         });
+        if (json.double_print_blocked) {
+          await loadOrders();
+        }
       }
     } catch {
       setToast({
@@ -646,24 +817,57 @@ export default function DaftarPesananSellerCenter({
         text: 'Terjadi kesalahan jaringan saat menghubungi API Fulfillment TikTok.',
       });
     } finally {
+      printInFlightRef.current = false;
       setShippingActionBusy(null);
     }
   }
 
   function handlePrintOrders(ordersToPrint: SellerOrderCard[]) {
     if (ordersToPrint.length === 0) return;
+
+    // Validasi ketat anti-double-print juga pada Slip Internal
+    const activeOrders = ordersToPrint.filter(
+      (o) => o.stage !== 'dibatalkan' && o.stage !== 'retur'
+    );
+    if (activeOrders.length === 0) {
+      setToast({
+        type: 'error',
+        text: 'BLOKIR DOUBLE PRINT: Pesanan berstatus Dibatalkan / Retur tidak dapat dicetak Slip Packing.',
+      });
+      return;
+    }
+
+    const unprintedSlip = activeOrders.filter((o) => !o.print_info?.is_printed);
+    const alreadyPrintedSlip = activeOrders.filter((o) => o.print_info?.is_printed);
+    let finalOrders = activeOrders;
+
+    if (alreadyPrintedSlip.length > 0 && unprintedSlip.length > 0) {
+      const okOnlyNew = window.confirm(
+        `ANTI DOUBLE PRINT SLIP INTERNAL\n\nDari ${activeOrders.length} pesanan terpilih:\n• ${alreadyPrintedSlip.length} pesanan SUDAH PERNAH DIPRINT (akan dilewati otomatis)\n• ${unprintedSlip.length} pesanan BELUM DIPRINT\n\nLanjutkan cetak HANYA ${unprintedSlip.length} pesanan yang belum diprint?`
+      );
+      if (!okOnlyNew) return;
+      finalOrders = unprintedSlip;
+    } else if (alreadyPrintedSlip.length > 0 && unprintedSlip.length === 0) {
+      const firstP = alreadyPrintedSlip[0];
+      const okReprintSlip = window.confirm(
+        `PERINGATAN ANTI DOUBLE PRINT!\n\n${alreadyPrintedSlip.length} pesanan ini SUDAH PERNAH DIPRINT sebelumnya (mis. #${firstP.order_no} oleh ${firstP.print_info?.printed_by || 'Tim Gudang'}, ${firstP.print_info?.print_count || 1}x).\n\nYakin ingin mencetak ulang Slip Internal?`
+      );
+      if (!okReprintSlip) return;
+      finalOrders = alreadyPrintedSlip;
+    }
+
     const w = window.open('', '_blank', 'width=820,height=920');
     if (!w) return;
 
     const orderedList = sortResiBySku
-      ? [...ordersToPrint].sort((a, b) => {
+      ? [...finalOrders].sort((a, b) => {
           const aMulti = a.items.length > 1 ? '1' : '0';
           const bMulti = b.items.length > 1 ? '1' : '0';
           const aKey = `${aMulti}|${(a.items[0]?.sku || 'ZZZ').toUpperCase()}|${a.order_no}`;
           const bKey = `${bMulti}|${(b.items[0]?.sku || 'ZZZ').toUpperCase()}|${b.order_no}`;
           return aKey.localeCompare(bKey, 'id', { numeric: true });
         })
-      : ordersToPrint;
+      : finalOrders;
 
     const cardsHtml = orderedList
       .map((ord) => {
@@ -795,9 +999,10 @@ export default function DaftarPesananSellerCenter({
         @media print{body{background:#fff;padding:0}.slip{margin-bottom:12px}}
       </style></head><body>${cardsHtml}<script>window.print();</script></body></html>`);
     w.document.close();
-    // Otomatis tandai pesanan yang dicetak Slip-nya sebagai Sudah Diprint
+    // Otomatis tandai pesanan yang dicetak Slip-nya sebagai Sudah Diprint & bersihkan centang agar tidak double print
+    setSelectedOrderNos(new Set());
     void handleMarkPrintStatus(
-      ordersToPrint.map((o) => o.order_no),
+      finalOrders.map((o) => o.order_no),
       'mark_printed',
       'slip',
       true
@@ -822,12 +1027,12 @@ export default function DaftarPesananSellerCenter({
         No_Resi: o.shipment?.tracking_no || '-',
         Item_SKU: o.items.map((it) => `${it.qty}x ${it.sku}`).join(', '),
         Total_Qty: o.total_qty,
-        Omzet_Pesanan_Rp: o.gross_amount,
         Risiko_Pembeli: o.buyer_risk?.label || 'Normal',
       };
       if (!canSeeProfit) return baseRow;
       return {
         ...baseRow,
+        Omzet_Pesanan_Rp: o.gross_amount,
         Sumber_Biaya: o.fee_breakdown.source === 'actual_settlement' ? 'Aktual Settlement' : 'Estimasi',
         Harga_Katalog_Rp: o.fee_breakdown.catalog_price,
         Diskon_Penjual_Rp: o.fee_breakdown.seller_discount,
@@ -1014,7 +1219,8 @@ export default function DaftarPesananSellerCenter({
               {counts.semua.toLocaleString('id-ID')}
             </p>
             <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-              Omzet {formatRupiah(summary.total_omzet)}
+              Sudah Print: {printCounts.printed.toLocaleString('id-ID')} · Belum:{' '}
+              {printCounts.unprinted.toLocaleString('id-ID')}
             </p>
           </div>
 
@@ -1095,12 +1301,25 @@ export default function DaftarPesananSellerCenter({
               >
                 <Navigation className="w-3.5 h-3.5 text-sky-600" />
                 <span className="text-slate-500 font-medium">Di Jalan:</span>
-                <strong className="text-slate-900 tabular-nums">
-                  {formatRupiah(data.in_transit_summary.dikirim.omzet)}
-                </strong>
-                <span className="text-[11px] text-sky-700 font-semibold">
-                  ({data.in_transit_summary.dikirim.count} pkt)
-                </span>
+                {canSeeProfit ? (
+                  <>
+                    <strong className="text-slate-900 tabular-nums">
+                      {formatRupiah(data.in_transit_summary.dikirim.omzet)}
+                    </strong>
+                    <span className="text-[11px] text-sky-700 font-semibold">
+                      ({data.in_transit_summary.dikirim.count} pkt)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <strong className="text-slate-900 tabular-nums">
+                      {data.in_transit_summary.dikirim.count.toLocaleString('id-ID')} pkt
+                    </strong>
+                    <span className="text-[11px] text-sky-700 font-semibold">
+                      ({data.in_transit_summary.dikirim.total_pcs.toLocaleString('id-ID')} pcs)
+                    </span>
+                  </>
+                )}
               </button>
 
               <button
@@ -1113,12 +1332,25 @@ export default function DaftarPesananSellerCenter({
               >
                 <Clock className="w-3.5 h-3.5 text-amber-600" />
                 <span className="text-slate-500 font-medium">Siap Kirim:</span>
-                <strong className="text-slate-900 tabular-nums">
-                  {formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)}
-                </strong>
-                <span className="text-[11px] text-amber-700 font-semibold">
-                  ({data.in_transit_summary.perlu_dikirim.count} pkt)
-                </span>
+                {canSeeProfit ? (
+                  <>
+                    <strong className="text-slate-900 tabular-nums">
+                      {formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)}
+                    </strong>
+                    <span className="text-[11px] text-amber-700 font-semibold">
+                      ({data.in_transit_summary.perlu_dikirim.count} pkt)
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <strong className="text-slate-900 tabular-nums">
+                      {data.in_transit_summary.perlu_dikirim.count.toLocaleString('id-ID')} pkt
+                    </strong>
+                    <span className="text-[11px] text-amber-700 font-semibold">
+                      ({data.in_transit_summary.perlu_dikirim.total_pcs.toLocaleString('id-ID')} pcs)
+                    </span>
+                  </>
+                )}
               </button>
 
               {onOpenReturns && (
@@ -1156,23 +1388,26 @@ export default function DaftarPesananSellerCenter({
 
           {showMonitoringDetails && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5">
-          {/* Omzet Sedang di Perjalanan (Dikirim) */}
+          {/* Paket / Omzet Sedang di Perjalanan (Dikirim) */}
           <div className="xl:col-span-5 bg-white rounded-2xl border border-sky-200/90 p-4 shadow-xs space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide text-sky-700">
                   <Navigation className="w-3.5 h-3.5" />
-                  Omzet Sedang di Perjalanan (Dikirim)
+                  {canSeeProfit
+                    ? 'Omzet Sedang di Perjalanan (Dikirim)'
+                    : 'Paket Sedang di Perjalanan (Dikirim)'}
                 </div>
                 <p className="mt-1 text-2xl font-black text-slate-900 tabular-nums">
-                  {formatRupiah(data.in_transit_summary.dikirim.omzet)}
+                  {canSeeProfit
+                    ? formatRupiah(data.in_transit_summary.dikirim.omzet)
+                    : `${data.in_transit_summary.dikirim.count.toLocaleString('id-ID')} paket`}
                 </p>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  <strong>{data.in_transit_summary.dikirim.count.toLocaleString('id-ID')} paket</strong>{' '}
-                  ({data.in_transit_summary.dikirim.total_pcs.toLocaleString('id-ID')} pcs)
-                  {canSeeProfit && (
+                  {canSeeProfit ? (
                     <>
-                      {' '}• Est. Cair{' '}
+                      <strong>{data.in_transit_summary.dikirim.count.toLocaleString('id-ID')} paket</strong>{' '}
+                      ({data.in_transit_summary.dikirim.total_pcs.toLocaleString('id-ID')} pcs) • Est. Cair{' '}
                       <strong className="text-indigo-700">
                         {formatRupiah(data.in_transit_summary.dikirim.est_net_cair)}
                       </strong>{' '}
@@ -1180,6 +1415,14 @@ export default function DaftarPesananSellerCenter({
                       <strong className="text-emerald-700">
                         {formatRupiah(data.in_transit_summary.dikirim.est_profit_after_ads)}
                       </strong>
+                    </>
+                  ) : (
+                    <>
+                      Total{' '}
+                      <strong>
+                        {data.in_transit_summary.dikirim.total_pcs.toLocaleString('id-ID')} pcs
+                      </strong>{' '}
+                      sedang dalam pengiriman ekspedisi
                     </>
                   )}
                 </p>
@@ -1200,19 +1443,27 @@ export default function DaftarPesananSellerCenter({
               <div className="p-2 rounded-xl bg-amber-50/70 border border-amber-200/70">
                 <span className="text-amber-800 font-bold block">COD di Jalan</span>
                 <span className="font-black text-slate-900 text-xs tabular-nums">
-                  {formatRupiah(data.in_transit_summary.dikirim.cod_omzet)}
+                  {canSeeProfit
+                    ? formatRupiah(data.in_transit_summary.dikirim.cod_omzet)
+                    : `${data.in_transit_summary.dikirim.cod_count.toLocaleString('id-ID')} paket`}
                 </span>
                 <span className="text-[10px] text-amber-800 block">
-                  {data.in_transit_summary.dikirim.cod_count} paket (pantau gagal kirim)
+                  {canSeeProfit
+                    ? `${data.in_transit_summary.dikirim.cod_count} paket (pantau gagal kirim)`
+                    : 'Pantau potensi gagal kirim'}
                 </span>
               </div>
               <div className="p-2 rounded-xl bg-indigo-50/70 border border-indigo-200/70">
                 <span className="text-indigo-800 font-bold block">Non-COD di Jalan</span>
                 <span className="font-black text-slate-900 text-xs tabular-nums">
-                  {formatRupiah(data.in_transit_summary.dikirim.non_cod_omzet)}
+                  {canSeeProfit
+                    ? formatRupiah(data.in_transit_summary.dikirim.non_cod_omzet)
+                    : `${data.in_transit_summary.dikirim.non_cod_count.toLocaleString('id-ID')} paket`}
                 </span>
                 <span className="text-[10px] text-indigo-700 block">
-                  {data.in_transit_summary.dikirim.non_cod_count} paket (sudah lunas)
+                  {canSeeProfit
+                    ? `${data.in_transit_summary.dikirim.non_cod_count} paket (sudah lunas)`
+                    : 'Pembayaran sudah lunas'}
                 </span>
               </div>
             </div>
@@ -1237,7 +1488,7 @@ export default function DaftarPesananSellerCenter({
             </div>
           </div>
 
-          {/* Omzet Perlu Dikirim + Breakdown Per Ekspedisi */}
+          {/* Paket / Omzet Perlu Dikirim + Breakdown Per Ekspedisi */}
           <div className="xl:col-span-4 bg-white rounded-2xl border border-slate-200/90 p-4 shadow-xs space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div>
@@ -1246,14 +1497,34 @@ export default function DaftarPesananSellerCenter({
                   Siap Kirim (Perlu Dikirim)
                 </div>
                 <p className="mt-1 text-xl font-black text-slate-900 tabular-nums">
-                  {formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)}
+                  {canSeeProfit
+                    ? formatRupiah(data.in_transit_summary.perlu_dikirim.omzet)
+                    : `${data.in_transit_summary.perlu_dikirim.count.toLocaleString('id-ID')} paket`}
                 </p>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  <strong>{data.in_transit_summary.perlu_dikirim.count} paket</strong> (
-                  {data.in_transit_summary.perlu_dikirim.total_pcs} pcs) • Total Berlangsung:{' '}
-                  <strong className="text-indigo-700">
-                    {formatRupiah(data.in_transit_summary.total_berlangsung_omzet)}
-                  </strong>
+                  {canSeeProfit ? (
+                    <>
+                      <strong>{data.in_transit_summary.perlu_dikirim.count} paket</strong> (
+                      {data.in_transit_summary.perlu_dikirim.total_pcs} pcs) • Total Berlangsung:{' '}
+                      <strong className="text-indigo-700">
+                        {formatRupiah(data.in_transit_summary.total_berlangsung_omzet)}
+                      </strong>
+                    </>
+                  ) : (
+                    <>
+                      <strong>
+                        {data.in_transit_summary.perlu_dikirim.total_pcs.toLocaleString('id-ID')} pcs
+                      </strong>{' '}
+                      • Total Berlangsung:{' '}
+                      <strong className="text-indigo-700">
+                        {(
+                          data.in_transit_summary.perlu_dikirim.count +
+                          data.in_transit_summary.dikirim.count
+                        ).toLocaleString('id-ID')}{' '}
+                        paket
+                      </strong>
+                    </>
+                  )}
                 </p>
               </div>
               <button
@@ -1270,7 +1541,9 @@ export default function DaftarPesananSellerCenter({
 
             <div className="pt-2 border-t border-slate-100 space-y-1.5">
               <div className="text-[10.5px] font-bold uppercase text-slate-400">
-                Omzet di Jalan Per Ekspedisi (Klik Filter)
+                {canSeeProfit
+                  ? 'Omzet di Jalan Per Ekspedisi (Klik Filter)'
+                  : 'Paket di Jalan Per Ekspedisi (Klik Filter)'}
               </div>
               {data.in_transit_summary.dikirim.by_courier.length === 0 ? (
                 <p className="text-xs text-slate-400">Belum ada paket sedang dikirim.</p>
@@ -1288,11 +1561,18 @@ export default function DaftarPesananSellerCenter({
                       className="w-full flex items-center justify-between text-xs px-2 py-1 rounded-lg hover:bg-slate-50 transition-colors"
                     >
                       <span className="font-semibold text-slate-700 truncate">
-                        {c.courier}{' '}
-                        <span className="text-[10px] text-slate-400">({c.count} pkt)</span>
+                        {c.courier}
+                        {canSeeProfit && (
+                          <>
+                            {' '}
+                            <span className="text-[10px] text-slate-400">({c.count} pkt)</span>
+                          </>
+                        )}
                       </span>
                       <span className="font-bold text-slate-900 tabular-nums">
-                        {formatRupiah(c.omzet)}
+                        {canSeeProfit
+                          ? formatRupiah(c.omzet)
+                          : `${c.count.toLocaleString('id-ID')} pkt · ${c.pcs.toLocaleString('id-ID')} pcs`}
                       </span>
                     </button>
                   ))}
@@ -1328,12 +1608,14 @@ export default function DaftarPesananSellerCenter({
                     {data.return_validation_summary?.validated_restock ?? 0}
                   </strong>
                 </div>
-                <div>
-                  • Nilai Barang Retur Pending:{' '}
-                  <strong className="text-rose-700">
-                    {formatRupiah(data.return_validation_summary?.total_refund_at_risk ?? 0)}
-                  </strong>
-                </div>
+                {canSeeProfit && (
+                  <div>
+                    • Nilai Barang Retur Pending:{' '}
+                    <strong className="text-rose-700">
+                      {formatRupiah(data.return_validation_summary?.total_refund_at_risk ?? 0)}
+                    </strong>
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -1522,7 +1804,9 @@ export default function DaftarPesananSellerCenter({
                   <option value="newest">Urut: Terbaru</option>
                   <option value="oldest">Urut: Terlama (Prioritas)</option>
                   <option value="sku">Urut: SKU / Produk A–Z</option>
-                  <option value="amount_desc">Urut: Nominal Tertinggi</option>
+                  {canSeeProfit && (
+                    <option value="amount_desc">Urut: Nominal Tertinggi</option>
+                  )}
                 </select>
               </div>
 
@@ -1777,6 +2061,17 @@ export default function DaftarPesananSellerCenter({
                   Edit Teks Resi
                 </button>
                 <select
+                  value={handoverMethod}
+                  onChange={(e) =>
+                    setHandoverMethod(e.target.value === 'DROP_OFF' ? 'DROP_OFF' : 'PICKUP')
+                  }
+                  className="px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-[11px] font-semibold text-[#2D2A26]"
+                  title="Metode serah terima paket saat Atur Pengiriman Massal ke TikTok"
+                >
+                  <option value="PICKUP">Serah Terima: Pickup</option>
+                  <option value="DROP_OFF">Serah Terima: Drop-Off</option>
+                </select>
+                <select
                   value={labelDocType}
                   onChange={(e) =>
                     setLabelDocType(
@@ -1791,53 +2086,68 @@ export default function DaftarPesananSellerCenter({
                   <option value="SHIPPING_LABEL">Label Resi A6 (100×150mm)</option>
                   <option value="SHIPPING_LABEL_AND_PACKING_SLIP">Resi + Packing Slip A6</option>
                 </select>
-                <button
-                  type="button"
-                  disabled={shippingActionBusy !== null}
-                  onClick={() => {
-                    const ttPageOrders = (data?.orders ?? []).filter((o) => o.channel === 'tiktok');
-                    const unprintedFirst = ttPageOrders.filter((o) => !o.print_info?.is_printed);
-                    const defaultTargets = (
-                      unprintedFirst.length > 0 ? unprintedFirst : ttPageOrders
-                    ).slice(0, 20);
-                    handleTikTokFulfillmentAction(
-                      'print_labels',
-                      selectedOrdersOnPage.length > 0 ? selectedOrdersOnPage : defaultTargets
-                    );
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs disabled:opacity-60"
-                  title="Gabungkan & cetak PDF Label Resi Resmi J&T/GTL langsung dari TikTok API (Thermal 100x150mm) — otomatis ditandai Sudah Diprint"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  {shippingActionBusy === 'print'
-                    ? 'Menggabungkan PDF...'
-                    : selectedOrdersOnPage.length > 0
-                      ? `Cetak Resi Resmi TikTok (${selectedOrdersOnPage.length})`
-                      : 'Cetak Resi Belum Print (20)'}
-                </button>
-                {canWrite && (stage === 'perlu_dikirim' || stage === 'semua') && (
-                  <button
-                    type="button"
-                    disabled={shippingActionBusy !== null}
-                    onClick={() =>
-                      handleTikTokFulfillmentAction(
-                        'arrange_shipment',
-                        selectedOrdersOnPage.length > 0
-                          ? selectedOrdersOnPage
-                          : (data?.orders ?? [])
-                              .filter((o) => o.channel === 'tiktok' && o.stage === 'perlu_dikirim')
-                              .slice(0, 20)
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#D8D2C6] bg-[#F5F3EE] hover:bg-[#EAE5DB] text-slate-800 text-xs font-semibold disabled:opacity-60"
-                    title="Request Pickup massal ke TikTok Fulfillment API untuk pesanan Menunggu Pengiriman"
-                  >
-                    <Truck className="w-3.5 h-3.5 text-slate-600" />
-                    {shippingActionBusy === 'arrange'
-                      ? 'Mengatur Pickup...'
-                      : 'Atur Pengiriman (Pickup)'}
-                  </button>
-                )}
+                {(() => {
+                  const selectedTt = selectedOrdersOnPage.filter((o) => o.channel === 'tiktok');
+                  const selectedTtUnprinted = selectedTt.filter(
+                    (o) => !o.print_info?.is_printed && o.stage !== 'dibatalkan' && o.stage !== 'retur'
+                  );
+                  const allSelectedAlreadyPrinted =
+                    selectedTt.length > 0 && selectedTtUnprinted.length === 0;
+                  return (
+                    <button
+                      type="button"
+                      disabled={shippingActionBusy !== null}
+                      onClick={() => {
+                        if (selectedOrdersOnPage.length > 0) {
+                          handleTikTokFulfillmentAction('arrange_and_print', selectedOrdersOnPage);
+                        } else {
+                          handleTikTokFulfillmentAction('arrange_and_print', [], {
+                            autoSelectUnprintedBatch: true,
+                            batchLimit: 40,
+                          });
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold shadow-xs disabled:opacity-60 transition-colors ${
+                        allSelectedAlreadyPrinted
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                          : 'bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6]'
+                      }`}
+                      title="1-Klik Massal: otomatis Atur Pengiriman untuk yang Menunggu Pengiriman + langsung gabungkan PDF Label Resi A6 terurut SKU/Warna (dilindungi anti-double-print ketat!)"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      {shippingActionBusy === 'arrange_and_print' || shippingActionBusy === 'print'
+                        ? 'Atur Pengiriman & Gabung PDF...'
+                        : selectedOrdersOnPage.length > 0
+                          ? allSelectedAlreadyPrinted
+                            ? `Cetak Ulang Terkontrol (${selectedTt.length})`
+                            : `Atur Pengiriman & Print Resi (${selectedTtUnprinted.length})`
+                          : `Atur Pengiriman & Print Massal (Max 40)`}
+                    </button>
+                  );
+                })()}
+                {canWrite &&
+                  (stage === 'perlu_dikirim' || stage === 'semua') &&
+                  subStatusCounts.awaiting_shipment > 0 && (
+                    <button
+                      type="button"
+                      disabled={shippingActionBusy !== null}
+                      onClick={() => {
+                        if (selectedOrdersOnPage.length > 0) {
+                          handleTikTokFulfillmentAction('arrange_shipment', selectedOrdersOnPage);
+                        } else {
+                          handleTikTokFulfillmentAction('arrange_shipment', [], {
+                            autoSelectUnprintedBatch: true,
+                            batchLimit: 40,
+                          });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#D8D2C6] bg-[#F5F3EE] hover:bg-[#EAE5DB] text-slate-700 text-[11px] font-semibold disabled:opacity-60"
+                      title="Hanya Request Pickup/Drop-Off tanpa mencetak PDF resi sekarang"
+                    >
+                      <Truck className="w-3.5 h-3.5 text-slate-600" />
+                      {shippingActionBusy === 'arrange' ? 'Mengatur...' : 'Atur Saja'}
+                    </button>
+                  )}
                 {canSeeProfit && (
                   <button
                     type="button"
@@ -1979,6 +2289,75 @@ export default function DaftarPesananSellerCenter({
           </div>
         )}
 
+        {/* Laporan Anti-Double-Print & Tombol Lanjut Batch Berikutnya */}
+        {printGuardReport && (
+          <div className="mx-4 mt-3 rounded-2xl border border-[#DDD7CB] bg-[#FAF9F6] p-3.5 text-xs space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {printGuardReport.blocked.length > 0 ? (
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                )}
+                <span className="font-bold text-[#1C1B19]">
+                  Proteksi Anti-Double-Print Aktif
+                  {printGuardReport.mergedCount > 0
+                    ? ` · ${printGuardReport.mergedCount} resi berhasil dicetak${printGuardReport.arrangedCount > 0 ? ` (${printGuardReport.arrangedCount} baru diatur pengiriman)` : ''}`
+                    : ''}
+                  {printGuardReport.blocked.length > 0
+                    ? ` · ${printGuardReport.blocked.length} diblokir / dilewati`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {printGuardReport.remainingUnprinted !== null &&
+                  printGuardReport.remainingUnprinted > 0 && (
+                    <button
+                      type="button"
+                      disabled={shippingActionBusy !== null}
+                      onClick={() =>
+                        handleTikTokFulfillmentAction('arrange_and_print', [], {
+                          autoSelectUnprintedBatch: true,
+                          batchLimit: 40,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1C1B19] hover:bg-[#312F2B] text-[#FAF9F6] text-[11px] font-bold disabled:opacity-60"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Lanjut Batch Berikutnya (Sisa {printGuardReport.remainingUnprinted})
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setPrintGuardReport(null)}
+                  className="px-2 py-1 rounded-lg border border-[#DDD7CB] bg-white text-[11px] font-semibold text-[#524F48] hover:bg-[#F4F1EA]"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+
+            {printGuardReport.blocked.length > 0 && (
+              <div className="max-h-36 overflow-y-auto rounded-xl border border-amber-200 bg-amber-50/70 divide-y divide-amber-200/60">
+                {printGuardReport.blocked.slice(0, 15).map((b, idx) => (
+                  <div
+                    key={`${b.order_no}-${idx}`}
+                    className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <span className="font-mono font-bold text-amber-950">#{b.order_no}</span>
+                    <span className="text-amber-900 flex-1">{b.reason}</span>
+                  </div>
+                ))}
+                {printGuardReport.blocked.length > 15 && (
+                  <div className="px-3 py-1 text-[10.5px] font-semibold text-amber-800">
+                    +{printGuardReport.blocked.length - 15} pesanan lainnya juga dilindungi dari double print.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Daftar Antrean Paket Retur / Batal / Gagal Kirim Menunggu Validasi Fisik (tampil di tab Retur & Dibatalkan) */}
         {(stage === 'retur' || stage === 'dibatalkan') &&
           (data?.pending_physical_returns?.length ?? 0) > 0 && (
@@ -2033,9 +2412,11 @@ export default function DaftarPesananSellerCenter({
                       <div className="font-mono text-[11px] font-bold text-indigo-700">
                         {ret.courier}: {ret.return_tracking_no || ret.original_tracking_no || 'Menunggu Resi Retur'}
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        Nilai: <strong className="text-rose-700">{formatRupiah(ret.refund_amount)}</strong>
-                      </div>
+                      {canSeeProfit && (
+                        <div className="text-[11px] text-slate-500">
+                          Nilai: <strong className="text-rose-700">{formatRupiah(ret.refund_amount)}</strong>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -2383,16 +2764,45 @@ export default function DaftarPesananSellerCenter({
                             <div className="flex items-center gap-1">
                               {ord.channel === 'tiktok' &&
                                 (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
-                                  <button
-                                    type="button"
-                                    disabled={shippingActionBusy !== null}
-                                    onClick={() => handleTikTokFulfillmentAction('print_labels', [ord])}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1C1B19] hover:bg-[#312F2B] text-[#FAF9F6] text-[10.5px] font-semibold disabled:opacity-50"
-                                    title="Cetak PDF Label Resi Resmi TikTok A6"
-                                  >
-                                    <Printer className="w-3 h-3" />
-                                    {isPrinted ? 'Cetak Ulang' : 'Resi A6'}
-                                  </button>
+                                  isPrinted ? (
+                                    <button
+                                      type="button"
+                                      disabled={shippingActionBusy !== null}
+                                      onClick={() => setReprintModal({ orders: [ord], reason: '' })}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10.5px] font-bold disabled:opacity-50"
+                                      title="Sudah pernah diprint — butuh konfirmasi alasan cetak ulang agar tidak double packing"
+                                    >
+                                      <ShieldAlert className="w-3 h-3 text-amber-700" />
+                                      Cetak Ulang ({ord.print_info?.print_count ?? 1}x)
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={shippingActionBusy !== null}
+                                      onClick={() =>
+                                        handleTikTokFulfillmentAction(
+                                          ord.stage === 'perlu_dikirim' &&
+                                            ord.sub_status === 'awaiting_shipment'
+                                            ? 'arrange_and_print'
+                                            : 'print_labels',
+                                          [ord]
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1C1B19] hover:bg-[#312F2B] text-[#FAF9F6] text-[10.5px] font-semibold disabled:opacity-50"
+                                      title={
+                                        ord.stage === 'perlu_dikirim' &&
+                                        ord.sub_status === 'awaiting_shipment'
+                                          ? '1-Klik: Atur Pengiriman ke TikTok + langsung cetak Label Resi A6'
+                                          : 'Cetak PDF Label Resi Resmi TikTok A6'
+                                      }
+                                    >
+                                      <Printer className="w-3 h-3" />
+                                      {ord.stage === 'perlu_dikirim' &&
+                                      ord.sub_status === 'awaiting_shipment'
+                                        ? 'Atur & Print'
+                                        : 'Resi A6'}
+                                    </button>
+                                  )
                                 )}
                               <button
                                 type="button"
@@ -2956,16 +3366,40 @@ export default function DaftarPesananSellerCenter({
                         )}
                         {ord.channel === 'tiktok' &&
                           (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
-                            <button
-                              type="button"
-                              disabled={shippingActionBusy !== null}
-                              onClick={() => handleTikTokFulfillmentAction('print_labels', [ord])}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50"
-                              title="Cetak PDF Label Resi Resmi TikTok (Thermal A6 100x150mm)"
-                            >
-                              <Printer className="w-3 h-3" />
-                              Resi Resmi A6
-                            </button>
+                            ord.print_info?.is_printed ? (
+                              <button
+                                type="button"
+                                disabled={shippingActionBusy !== null}
+                                onClick={() => setReprintModal({ orders: [ord], reason: '' })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold disabled:opacity-50"
+                                title="Sudah pernah diprint — butuh konfirmasi alasan cetak ulang"
+                              >
+                                <ShieldAlert className="w-3 h-3 text-amber-700" />
+                                Cetak Ulang ({ord.print_info?.print_count ?? 1}x)
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={shippingActionBusy !== null}
+                                onClick={() =>
+                                  handleTikTokFulfillmentAction(
+                                    ord.stage === 'perlu_dikirim' &&
+                                      ord.sub_status === 'awaiting_shipment'
+                                      ? 'arrange_and_print'
+                                      : 'print_labels',
+                                    [ord]
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50"
+                                title="1-Klik Atur Pengiriman & Cetak Label Resi Resmi TikTok A6"
+                              >
+                                <Printer className="w-3 h-3" />
+                                {ord.stage === 'perlu_dikirim' &&
+                                ord.sub_status === 'awaiting_shipment'
+                                  ? 'Atur & Print A6'
+                                  : 'Resi Resmi A6'}
+                              </button>
+                            )
                           )}
                         <button
                           type="button"
@@ -3269,6 +3703,116 @@ export default function DaftarPesananSellerCenter({
           </div>
         )}
       </div>
+
+      {/* Modal Konfirmasi Cetak Ulang Terkontrol (Anti-Double-Print Ketat) */}
+      {reprintModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-[#DDD7CB] shadow-xl max-w-lg w-full overflow-hidden">
+            <div className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-start gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0">
+                <h3 className="text-sm font-bold text-amber-950">
+                  Peringatan Anti-Double-Print — Konfirmasi Cetak Ulang
+                </h3>
+                <p className="text-[11.5px] text-amber-900 mt-0.5">
+                  {reprintModal.orders.length} pesanan berikut <strong>SUDAH PERNAH DIPRINT</strong> sebelumnya. Pastikan fisik paketnya belum dipacking agar tidak terjadi kirim ganda!
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="max-h-40 overflow-y-auto rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] divide-y divide-[#ECE8DF]">
+                {reprintModal.orders.map((ord) => (
+                  <div key={ord.id} className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono font-bold text-[#1C1B19]">#{ord.order_no}</div>
+                      <div className="text-[11px] text-[#6B675E] truncate">
+                        {ord.customer_name} · {ord.shipment?.courier || '-'} ({ord.shipment?.tracking_no || 'Belum ada resi'})
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className="inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
+                        Sudah {ord.print_info?.print_count ?? 1}x
+                      </span>
+                      <div className="text-[10px] text-[#7D786E] mt-0.5">
+                        Oleh {ord.print_info?.printed_by || 'Tim Gudang'}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-semibold text-[#1C1B19]">
+                  Alasan Cetak Ulang <span className="text-rose-600">*</span>
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Kertas thermal macet / habis',
+                    'Label sobek / rusak saat tempel',
+                    'Hasil print pudar / barcode tidak terbaca',
+                  ].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() =>
+                        setReprintModal((prev) => (prev ? { ...prev, reason: preset } : null))
+                      }
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                        reprintModal.reason === preset
+                          ? 'bg-[#1C1B19] text-white border-[#1C1B19]'
+                          : 'bg-[#FAF9F6] text-[#524F48] border-[#E2DDD3] hover:bg-[#F3F0EA]'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={reprintModal.reason}
+                  onChange={(e) =>
+                    setReprintModal((prev) => (prev ? { ...prev, reason: e.target.value } : null))
+                  }
+                  placeholder="Tulis alasan cetak ulang (minimal 3 karakter)..."
+                  className="w-full mt-1 px-3 py-2 rounded-xl border border-[#DDD7CB] bg-white text-xs text-[#1C1B19] focus:border-[#1C1B19] focus:outline-none"
+                />
+                <p className="text-[10.5px] text-[#6B675E]">
+                  Label hasil cetak ulang akan otomatis diberi stempel hitam <strong>[CETAK ULANG #N]</strong> di bagian atas resi &amp; dicatat dalam Audit Log.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EFECE4]">
+                <button
+                  type="button"
+                  onClick={() => setReprintModal(null)}
+                  className="px-3.5 py-2 rounded-xl border border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#3F3C37] text-xs font-semibold"
+                >
+                  Batal (Aman)
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    shippingActionBusy !== null || reprintModal.reason.trim().length < 3
+                  }
+                  onClick={() =>
+                    handleTikTokFulfillmentAction('print_labels', reprintModal.orders, {
+                      allowReprint: true,
+                      reprintReason: reprintModal.reason.trim(),
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  {shippingActionBusy !== null
+                    ? 'Memproses...'
+                    : `Ya, Cetak Ulang Terkontrol (${reprintModal.orders.length})`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

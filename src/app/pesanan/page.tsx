@@ -22,14 +22,17 @@ interface WorkflowBadgeCounts {
 export default function PesananPage() {
   const router = useRouter();
   const [canWrite, setCanWrite] = useState(true);
+  const [isOwner, setIsOwner] = useState(false);
   const [badges, setBadges] = useState<WorkflowBadgeCounts | null>(null);
 
   useEffect(() => {
     fetchSessionMe().then((u) => {
       if (!u) return;
       if (u.role === 'owner') {
+        setIsOwner(true);
         setCanWrite(true);
       } else {
+        setIsOwner(false);
         setCanWrite(u.permissions?.includes('resi') ?? false);
       }
     });
@@ -62,7 +65,9 @@ export default function PesananPage() {
             Daftar Pesanan &amp; Cetak Resi Otomatis
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Pantau pesanan live, rincian biaya marketplace, margin riil, dan cetak resi resmi terurut per barang/warna/SKU — terintegrasi langsung ke Scanner Gudang.
+            {isOwner
+              ? 'Pantau pesanan live, rincian biaya marketplace, margin riil, dan cetak resi resmi terurut per barang/warna/SKU — terintegrasi langsung ke Scanner Gudang.'
+              : 'Pantau pesanan live, status cetak label, dan cetak resi resmi terurut per barang/warna/SKU — terintegrasi langsung ke Scanner Gudang.'}
           </p>
         </div>
 

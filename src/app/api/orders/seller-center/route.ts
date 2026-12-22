@@ -733,7 +733,7 @@ export async function GET(req: NextRequest) {
             marketplace_status: r.marketplace_status || 'PENDING',
             arrival_status: r.arrival_status || 'belum_datang',
             office_scanned: isScanned,
-            refund_amount: Number(r.refund_amount || 0),
+            refund_amount: isOwner ? Number(r.refund_amount || 0) : 0,
             created_at: r.created_at,
           });
         }
@@ -879,7 +879,7 @@ export async function GET(req: NextRequest) {
     stageFiltered.sort((a, b) =>
       a.skuSortKey.localeCompare(b.skuSortKey, 'id', { numeric: true })
     );
-  } else if (sortMode === 'amount_desc') {
+  } else if (sortMode === 'amount_desc' && isOwner) {
     stageFiltered.sort(
       (a, b) => Number(b.order.gross_amount || 0) - Number(a.order.gross_amount || 0)
     );
@@ -1057,7 +1057,7 @@ export async function GET(req: NextRequest) {
             return_tracking_no: r.ret.return_tracking_no,
             arrival_status: r.ret.arrival_status,
             office_scanned: Boolean(r.ret.office_scanned) || r.ret.arrival_status === 'sudah_datang',
-            refund_amount: Number(r.ret.refund_amount || 0),
+            refund_amount: isOwner ? Number(r.ret.refund_amount || 0) : 0,
           }
         : null,
     };
@@ -1069,7 +1069,7 @@ export async function GET(req: NextRequest) {
     orders: enriched,
     counts,
     summary: {
-      total_omzet: totalOmzet,
+      total_omzet: isOwner ? totalOmzet : 0,
       total_admin_fee: isOwner ? totalAdminFee : 0,
       total_affiliate_fee: isOwner ? totalAffiliateFee : 0,
       avg_affiliate_pct:
@@ -1090,14 +1090,32 @@ export async function GET(req: NextRequest) {
     in_transit_summary: {
       perlu_dikirim: isOwner
         ? perluSummary
-        : { ...perluSummary, est_net_cair: 0, est_profit_after_ads: 0 },
+        : {
+            ...perluSummary,
+            omzet: 0,
+            cod_omzet: 0,
+            non_cod_omzet: 0,
+            est_net_cair: 0,
+            est_profit_after_ads: 0,
+          },
       dikirim: {
         ...(isOwner
           ? dikirimSummary
-          : { ...dikirimSummary, est_net_cair: 0, est_profit_after_ads: 0 }),
-        by_courier: Array.from(dikirimByCourier.values()).sort((a, b) => b.omzet - a.omzet),
+          : {
+              ...dikirimSummary,
+              omzet: 0,
+              cod_omzet: 0,
+              non_cod_omzet: 0,
+              est_net_cair: 0,
+              est_profit_after_ads: 0,
+            }),
+        by_courier: isOwner
+          ? Array.from(dikirimByCourier.values()).sort((a, b) => b.omzet - a.omzet)
+          : Array.from(dikirimByCourier.values())
+              .map((c) => ({ ...c, omzet: 0 }))
+              .sort((a, b) => b.count - a.count),
       },
-      total_berlangsung_omzet: perluSummary.omzet + dikirimSummary.omzet,
+      total_berlangsung_omzet: isOwner ? perluSummary.omzet + dikirimSummary.omzet : 0,
       total_berlangsung_cair: isOwner
         ? perluSummary.est_net_cair + dikirimSummary.est_net_cair
         : 0,
@@ -1108,7 +1126,7 @@ export async function GET(req: NextRequest) {
       scanned_need_restock: scannedNeedRestock,
       validated_restock: validatedRestock,
       rts_cancelled_count: rtsCancelledCount,
-      total_refund_at_risk: totalRefundAtRisk,
+      total_refund_at_risk: isOwner ? totalRefundAtRisk : 0,
     },
     pending_physical_returns: pendingPhysicalReturns,
     print_counts: printCounts,
@@ -1119,7 +1137,7 @@ export async function GET(req: NextRequest) {
     total: stageFiltered.length,
     page,
     limit,
-  }, { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30' } });
+  }, { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } });
 }
 
 export async function PATCH(req: NextRequest) {
