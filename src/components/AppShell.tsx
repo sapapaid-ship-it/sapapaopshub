@@ -241,8 +241,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     );
   }, []);
 
+  const isPublicStandalonePage =
+    pathname === '/login' ||
+    pathname === '/company' ||
+    pathname === '/privacy' ||
+    pathname === '/terms';
+
   useEffect(() => {
-    if (pathname === '/login') return;
+    if (isPublicStandalonePage) return;
     let active = true;
     fetchSessionMe().then((u) => {
       if (active && u) {
@@ -252,7 +258,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, [pathname]);
+  }, [pathname, isPublicStandalonePage]);
 
   async function handleLogout() {
     await fetch('/api/auth/logout', { method: 'POST' });
@@ -262,7 +268,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     router.refresh();
   }
 
-  if (pathname === '/login') {
+  if (isPublicStandalonePage) {
     return <>{children}</>;
   }
 

@@ -3,6 +3,9 @@ import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/session-edge';
 
 const PUBLIC_PATHS = [
   '/login',
+  '/company',
+  '/privacy',
+  '/terms',
   '/api/auth',
   '/api/bot',
   '/api/webhooks',
@@ -11,6 +14,7 @@ const PUBLIC_PATHS = [
   '/icon.svg',
   '/icon-192.png',
   '/icon-512.png',
+  '/logo-horizontal.png',
 ];
 
 export async function middleware(req: NextRequest) {
@@ -35,6 +39,11 @@ export async function middleware(req: NextRequest) {
         { status: 401 }
       );
     }
+    if (pathname === '/') {
+      const companyUrl = req.nextUrl.clone();
+      companyUrl.pathname = '/company';
+      return NextResponse.redirect(companyUrl);
+    }
     const loginUrl = req.nextUrl.clone();
     loginUrl.pathname = '/login';
     return NextResponse.redirect(loginUrl);
@@ -47,6 +56,6 @@ export async function middleware(req: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icon.svg|icon-192.png|icon-512.png).*)',
+    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icon.svg|icon-192.png|icon-512.png|logo-horizontal.png).*)',
   ],
 };
