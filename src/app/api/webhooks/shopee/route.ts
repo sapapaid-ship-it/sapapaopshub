@@ -5,6 +5,7 @@ import {
   verifyShopeeWebhookSignatureCandidates,
 } from '@/lib/marketplace-connectors';
 import { syncSingleShopeeOrderBySn } from '@/lib/shopee-order-sync';
+import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
 
 function buildWebhookUrlCandidates(req: NextRequest): string[] {
   const urls: string[] = [req.nextUrl.toString()];
@@ -148,7 +149,18 @@ export async function POST(req: NextRequest) {
       );
       if (syncRes.ok) {
         itemsProcessed = Math.max(1, syncRes.orders_upserted + syncRes.shipments_upserted);
-        syncNote = `Webhook Shopee code ${eventCode} order ${orderSn}${pushedTrackingNo ? ` (resi ${pushedTrackingNo})` : ''}: ${syncRes.orders_upserted} order & ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.`;
+        const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
+          sourceStore: matchedStore,
+          orderNo: orderSn,
+          isCancelledEvent: false,
+        });
+        const stockSyncSuffix =
+          autoStock.deducted_variants > 0
+            ? ` | Auto-Sync Stok: -${autoStock.deducted_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+            : autoStock.restored_variants > 0
+              ? ` | Auto-Restore Batal: +${autoStock.restored_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+              : '';
+        syncNote = `Webhook Shopee code ${eventCode} order ${orderSn}${pushedTrackingNo ? ` (resi ${pushedTrackingNo})` : ''}: ${syncRes.orders_upserted} order & ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${stockSyncSuffix}`;
       } else {
         syncNote = `Webhook Shopee code ${eventCode} order ${orderSn} diterima, namun sync detail tertunda: ${syncRes.error || 'API error'}`;
       }

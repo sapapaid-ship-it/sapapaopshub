@@ -9,6 +9,7 @@ import {
   ensureFreshTikTokStore,
   upsertTikTokOrdersIntoOpsHub,
 } from '@/lib/tiktok-order-sync';
+import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
 
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -124,7 +125,18 @@ export async function POST(req: NextRequest) {
             detailRes.orders
           );
           itemsProcessed = Math.max(1, upsertRes.orders_upserted + upsertRes.shipments_upserted);
-          syncNote = `Webhook type ${eventType} order ${orderId}: ${upsertRes.orders_upserted} order & ${upsertRes.shipments_upserted} resi tersinkron real-time.`;
+          const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
+            sourceStore: fresh.store,
+            orderNo: orderId,
+            isCancelledEvent: eventType === 11,
+          });
+          const stockSyncSuffix =
+            autoStock.deducted_variants > 0
+              ? ` | Auto-Sync Stok: -${autoStock.deducted_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+              : autoStock.restored_variants > 0
+                ? ` | Auto-Restore Batal: +${autoStock.restored_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+                : '';
+          syncNote = `Webhook type ${eventType} order ${orderId}: ${upsertRes.orders_upserted} order & ${upsertRes.shipments_upserted} resi tersinkron real-time.${stockSyncSuffix}`;
         }
       }
     }

@@ -2,28 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
-import { fetchAllRows } from '@/lib/supabase-paginate';
 import {
-  computeBundleAvailableStock,
-  computeEffectiveStockForStore,
   isMissingTableError,
   MarketplaceStoreRecord,
-  pushShopeeStockUpdate,
-  pushTikTokStockUpdate,
-  SkuMappingRecord,
 } from '@/lib/marketplace-connectors';
 import {
-  ensureFreshTikTokStore,
   syncTikTokFinanceSettlements,
   syncTikTokOrdersForStore,
   syncTikTokReturnsAndFailedPackages,
   syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
-import {
-  ensureFreshShopeeStore,
-  syncShopeeOrdersForStore,
-} from '@/lib/shopee-order-sync';
+import { syncShopeeOrdersForStore } from '@/lib/shopee-order-sync';
 import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
+import { syncVariantStockAcrossChannels } from '@/lib/stock-auto-sync';
 
 export const maxDuration = 60;
 
@@ -74,6 +65,9 @@ export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => ({}))) as {
     action?: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns';
     store_id?: string;
+    mode?: string;
+    delta_only?: boolean;
+    dry_run?: boolean;
   };
   const action: 'push_stock' | 'sync_orders' | 'pull_stock' | 'sync_finance' | 'sync_returns' =
     body.action === 'sync_orders'
@@ -460,167 +454,52 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // action === 'push_stock': hitung alokasi stok per toko & mapping, push live jika OAuth aktif atau simulasi/antre jika manual
-  const { data: variantRows } = await fetchAllRows<{ id: string; stock_qty: number }>((from, to) =>
-    supabase.from('product_variants').select('id, stock_qty').range(from, to)
-  );
-  const stockMap = new Map<string, number>();
-  for (const v of variantRows) {
-    stockMap.set(v.id, Number(v.stock_qty || 0));
-  }
+  // action === 'push_stock': delegasikan ke Multi-Channel Auto-Sync Engine (fetchAllRows, concurrency pool, TikTok warehouse_id & Stock Lock!)
+  const pushModeRaw = String(body.mode || (body.delta_only ? 'delta' : 'delta')).toLowerCase();
+  const pushMode: 'delta' | 'oversell_risk' | 'all' =
+    pushModeRaw === 'all'
+      ? 'all'
+      : pushModeRaw === 'oversell_risk'
+        ? 'oversell_risk'
+        : 'delta';
+  const dryRun = Boolean(body.dry_run);
 
-  const { data: mappingsData } = await supabase
-    .from('sku_mappings')
-    .select('*')
-    .eq('sync_enabled', true);
-  const allMappings = (mappingsData ?? []) as SkuMappingRecord[];
-
-  const results: Array<{
-    store_id: string;
-    store_name: string;
-    channel: string;
-    processed: number;
-    failed: number;
-    mode: string;
-    note: string;
-  }> = [];
-
-  for (const rawStore of stores) {
-    let store = rawStore;
-    if (store.channel === 'tiktok' && store.status === 'connected' && store.access_token) {
-      const fresh = await ensureFreshTikTokStore(supabase, store);
-      if (fresh.ok) store = fresh.store;
-    } else if (store.channel === 'shopee' && store.status === 'connected' && store.access_token) {
-      const fresh = await ensureFreshShopeeStore(supabase, store);
-      if (fresh.ok) store = fresh.store;
-    }
-    const storeMappings = allMappings.filter(
-      (m) => m.channel === store.channel && (!m.store_id || m.store_id === store.id)
-    );
-    const isLiveConnected =
-      store.mode !== 'manual' &&
-      store.status === 'connected' &&
-      Boolean(store.access_token && store.shop_id);
-
-    let processed = 0;
-    let failed = 0;
-    const errors: string[] = [];
-
-    for (const m of storeMappings) {
-      const rawAvail = computeBundleAvailableStock(m.components || [], stockMap);
-      const effectiveStock = computeEffectiveStockForStore({
-        warehouseStock: rawAvail,
-        safetyBuffer:
-          m.safety_stock_override !== null && m.safety_stock_override !== undefined
-            ? Number(m.safety_stock_override)
-            : Number(store.safety_stock_buffer ?? 2),
-        allocationPct: Number(store.stock_allocation_pct ?? 100),
-        maxCap: store.max_stock_cap,
-      });
-
-      if (isLiveConnected && m.marketplace_item_id) {
-        let pushRes: { ok: boolean; message: string } = {
-          ok: false,
-          message: `Channel ${store.channel} belum memiliki push adapter otomatis.`,
-        };
-        if (store.channel === 'shopee') {
-          pushRes = await pushShopeeStockUpdate({
-            store,
-            itemId: m.marketplace_item_id,
-            modelId: m.marketplace_model_id,
-            stock: effectiveStock,
-          });
-        } else if (store.channel === 'tiktok' && m.marketplace_model_id) {
-          pushRes = await pushTikTokStockUpdate({
-            store,
-            productId: m.marketplace_item_id,
-            skuId: m.marketplace_model_id,
-            stock: effectiveStock,
-          });
-        }
-
-        if (pushRes.ok) {
-          processed += 1;
-          await supabase
-            .from('sku_mappings')
-            .update({ last_pushed_stock: effectiveStock, last_pushed_at: nowIso })
-            .eq('id', m.id);
-        } else {
-          failed += 1;
-          if (errors.length < 5) errors.push(`${m.marketplace_sku}: ${pushRes.message}`);
-        }
-      } else {
-        // Mode simulasi / antrean sebelum OAuth Live aktif: tetap hitung & simpan target stok push!
-        processed += 1;
-        await supabase
-          .from('sku_mappings')
-          .update({ last_pushed_stock: effectiveStock, last_pushed_at: nowIso })
-          .eq('id', m.id);
-      }
-    }
-
-    const logStatus =
-      storeMappings.length === 0
-        ? 'queued'
-        : failed === 0
-          ? isLiveConnected
-            ? 'success'
-            : 'queued'
-          : processed > 0
-            ? 'partial'
-            : 'failed';
-
-    const note =
-      storeMappings.length === 0
-        ? 'Belum ada SKU Mapping aktif untuk toko ini. Klik Auto-Map SKU di tab SKU Mapping.'
-        : isLiveConnected
-          ? `Push live ${processed} SKU berhasil${failed > 0 ? `, ${failed} gagal (${errors.join('; ')})` : ''}.`
-          : `Simulasi/antrean ${processed} SKU selesai dihitung (safety buffer ${store.safety_stock_buffer}, alokasi ${store.stock_allocation_pct}%). Siap push otomatis begitu OAuth Live aktif.`;
-
-    await supabase
-      .from('marketplace_stores')
-      .update({
-        last_sync_at: nowIso,
-        last_sync_status: logStatus,
-        last_sync_note: note,
-        updated_at: nowIso,
-      })
-      .eq('id', store.id);
-
-    await supabase.from('marketplace_sync_logs').insert({
-      store_id: store.id,
-      store_name: store.store_name,
-      channel: store.channel,
-      sync_type: 'stock_push',
-      direction: 'outbound',
-      status: logStatus,
-      items_processed: processed,
-      items_failed: failed,
-      message: note,
-      payload: errors.length > 0 ? { sample_errors: errors } : {},
-    });
-
-    results.push({
-      store_id: store.id,
-      store_name: store.store_name,
-      channel: store.channel,
-      processed,
-      failed,
-      mode: isLiveConnected ? 'live' : 'simulasi_antrean',
-      note,
-    });
-  }
-
-  await logActivity(user, {
-    module: 'integrasi',
-    action: 'push_stock',
-    summary: `Push/kalkulasi stok omnichannel untuk ${stores.length} toko (${results.reduce((a, b) => a + b.processed, 0)} SKU diproses)`,
+  const execRes = await syncVariantStockAcrossChannels(supabase, {
+    storeIds: stores.map((s) => s.id),
+    triggerSource: dryRun ? 'integrasi_push_dry_run' : 'integrasi_push_stock',
+    mode: pushMode,
+    dryRun,
+    onlyAutoSyncStores: false,
+    concurrency: 6,
   });
+
+  const results = execRes.stores.map((s) => ({
+    store_id: s.store_id,
+    store_name: s.store_name,
+    channel: s.channel,
+    processed: s.processed,
+    failed: s.failed,
+    skipped_unchanged: s.skipped_unchanged,
+    mode: s.mode,
+    note: s.note,
+  }));
+
+  if (!dryRun) {
+    await logActivity(user, {
+      module: 'integrasi',
+      action: 'push_stock',
+      summary: `Push/kalkulasi stok omnichannel (${pushMode}) untuk ${stores.length} toko (${execRes.total_processed} SKU diproses, ${execRes.total_skipped_unchanged} tetap, ${execRes.total_failed} gagal)`,
+    });
+  }
 
   return NextResponse.json({
     ok: true,
     action,
+    dry_run: dryRun,
+    mode: pushMode,
     results,
-    message: `Sinkronisasi stok selesai untuk ${stores.length} toko.`,
+    message: dryRun
+      ? `Simulasi push stok selesai (${execRes.total_eligible} SKU siap push, ${execRes.total_skipped_unchanged} tetap).`
+      : `Sinkronisasi stok (${pushMode}) selesai untuk ${stores.length} toko: ${execRes.total_processed} SKU diproses${execRes.total_skipped_unchanged > 0 ? `, ${execRes.total_skipped_unchanged} tetap` : ''}${execRes.total_failed > 0 ? `, ${execRes.total_failed} gagal` : ''}.`,
   });
 }

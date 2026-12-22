@@ -1243,13 +1243,99 @@ export async function fetchTikTokStatementTransactions(params: {
   };
 }
 
+/**
+ * GET /logistics/202309/warehouses — ambil daftar warehouse_id aktif TikTok Shop
+ * (wajib disertakan saat POST inventory/update pada sebagian besar toko TikTok Indonesia v202309).
+ */
+export async function fetchTikTokWarehouses(params: {
+  store: MarketplaceStoreRecord;
+}): Promise<{
+  ok: boolean;
+  warehouses: Array<{ id: string; name: string; is_default: boolean; status: string }>;
+  defaultWarehouseId: string | null;
+  error?: string;
+}> {
+  const { store } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return {
+      ok: false,
+      warehouses: [],
+      defaultWarehouseId: null,
+      error: 'Kredensial / shop_cipher TikTok belum lengkap.',
+    };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = '/logistics/202309/warehouses';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    shop_cipher: store.shop_id,
+    timestamp,
+  };
+  const sign = signTikTokRequest({
+    appSecret: store.app_secret,
+    apiPath,
+    queryParams,
+  });
+  const qs = new URLSearchParams({ ...queryParams, sign });
+  try {
+    const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-tts-access-token': store.access_token,
+      },
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      code?: number;
+      message?: string;
+      data?: { warehouses?: Array<Record<string, unknown>> };
+    };
+    if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+      return {
+        ok: false,
+        warehouses: [],
+        defaultWarehouseId: null,
+        error: String(payload.message || `HTTP ${res.status}`),
+      };
+    }
+    const rawList = Array.isArray(payload.data?.warehouses) ? payload.data!.warehouses! : [];
+    const warehouses = rawList
+      .map((w) => ({
+        id: String(w.id || '').trim(),
+        name: String(w.name || 'Warehouse').trim(),
+        is_default: Boolean(w.is_default),
+        status: String(w.effect_status || w.status || 'ENABLED').toUpperCase(),
+      }))
+      .filter((w) => Boolean(w.id));
+    const preferred =
+      warehouses.find((w) => w.is_default && w.status !== 'DISABLED') ||
+      warehouses.find((w) => w.status !== 'DISABLED') ||
+      warehouses[0] ||
+      null;
+    return {
+      ok: true,
+      warehouses,
+      defaultWarehouseId: preferred?.id ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      warehouses: [],
+      defaultWarehouseId: null,
+      error: err instanceof Error ? err.message : 'Gagal fetch warehouse TikTok.',
+    };
+  }
+}
+
 export async function pushTikTokStockUpdate(params: {
   store: MarketplaceStoreRecord;
   productId: string;
   skuId: string;
   stock: number;
+  warehouseId?: string | null;
 }): Promise<{ ok: boolean; message: string }> {
-  const { store, productId, skuId, stock } = params;
+  const { store, productId, skuId, stock, warehouseId } = params;
   if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
     return {
       ok: false,
@@ -1259,11 +1345,17 @@ export async function pushTikTokStockUpdate(params: {
   const host = getTikTokApiHost(store.mode);
   const apiPath = `/product/202309/products/${encodeURIComponent(productId)}/inventory/update`;
   const timestamp = String(Math.floor(Date.now() / 1000));
+  const invEntry: Record<string, unknown> = {
+    quantity: Math.max(0, Math.floor(stock)),
+  };
+  if (warehouseId && warehouseId.trim()) {
+    invEntry.warehouse_id = warehouseId.trim();
+  }
   const rawBody = JSON.stringify({
     skus: [
       {
         id: skuId,
-        inventory: [{ quantity: Math.max(0, Math.floor(stock)) }],
+        inventory: [invEntry],
       },
     ],
   });

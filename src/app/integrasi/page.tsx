@@ -19,6 +19,7 @@ import {
   Sparkles,
   Edit3,
   Power,
+  Zap,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 const CatalogFuzzyAuditPanel = dynamic(
@@ -28,6 +29,10 @@ const CatalogFuzzyAuditPanel = dynamic(
 const TikTokMarketingAdsCard = dynamic(
   () => import('@/components/integrasi/TikTokMarketingAdsCard'),
   { ssr: false }
+);
+const AutoStockSyncPanel = dynamic(
+  () => import('@/components/integrasi/AutoStockSyncPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-[#6B675E]">Memuat Control Center Auto-Sync Stok…</div> }
 );
 
 interface StoreItem {
@@ -126,7 +131,7 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 export default function IntegrasiPage() {
-  const [tab, setTab] = useState<'stores' | 'mappings' | 'matrix' | 'logs' | 'audit'>('stores');
+  const [tab, setTab] = useState<'stores' | 'autosync' | 'mappings' | 'matrix' | 'logs' | 'audit'>('stores');
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [migrationRequired, setMigrationRequired] = useState(false);
@@ -692,8 +697,9 @@ export default function IntegrasiPage() {
       <div className="flex flex-wrap items-center gap-2 border-b border-[#E6E3DC] pb-3">
         {[
           { id: 'stores', label: `Toko & OAuth (${stores.length})`, icon: Plug },
+          { id: 'autosync', label: 'Anti-Oversell & Auto-Sync', icon: Zap },
           { id: 'mappings', label: `SKU Mapping & Bundling (${mappings.length})`, icon: Link2 },
-          { id: 'matrix', label: 'Matrix Stok Anti-Oversell', icon: ShieldCheck },
+          { id: 'matrix', label: 'Matrix Alokasi Stok', icon: ShieldCheck },
           { id: 'audit', label: 'Audit Katalog & Lengkapi SKU', icon: Sparkles },
           { id: 'logs', label: `Log Sync & Webhook (${logs.length})`, icon: Activity },
         ].map((t) => {
@@ -1224,6 +1230,9 @@ export default function IntegrasiPage() {
           </div>
         </div>
       )}
+
+      {/* TAB 1.5: ANTI-OVERSELL & AUTO-SYNC STOK MULTI-CHANNEL */}
+      {tab === 'autosync' && <AutoStockSyncPanel onMutated={loadAll} />}
 
       {/* TAB 2: SKU MAPPING & BUNDLING */}
       {tab === 'mappings' && (

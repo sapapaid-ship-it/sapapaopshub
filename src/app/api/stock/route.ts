@@ -4,6 +4,7 @@ import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requirePermission } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { logActivity } from '@/lib/activity-logger';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 export async function GET() {
   const auth = await requirePermission('stok');
@@ -251,17 +252,27 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
 
+    const autoSyncRes = await triggerAutoStockSyncSafe(supabase, {
+      variantIds: [body.variant_id],
+      triggerSource: 'manual_stock_in',
+    });
+
     await logActivity(auth.user, {
       module: 'stok',
       action: 'stock_in',
       target_id: body.variant_id,
       summary: `Catat barang masuk +${qty} pcs (${body.notes || 'manual'})`,
-      metadata: { variant_id: body.variant_id, qty },
+      metadata: {
+        variant_id: body.variant_id,
+        qty,
+        auto_synced_skus: autoSyncRes?.total_processed ?? 0,
+      },
     });
 
     return NextResponse.json({
       ok: true,
-      message: `Stok berhasil ditambah +${qty} pcs.`,
+      auto_synced_skus: autoSyncRes?.total_processed ?? 0,
+      message: `Stok berhasil ditambah +${qty} pcs.${autoSyncRes && autoSyncRes.total_processed > 0 ? ` Auto-sync ${autoSyncRes.total_processed} SKU ke marketplace.` : ''}`,
     });
   }
 

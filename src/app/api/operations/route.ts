@@ -20,6 +20,7 @@ import {
   resolveResellerUnitPrice,
   stripOfflineOrderMeta,
 } from '@/lib/offline-invoice';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 export async function GET() {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'operasional');
@@ -527,6 +528,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const autoSyncPos = await triggerAutoStockSyncSafe(supabase, {
+      variantIds: uniqVarIds,
+      triggerSource: saleMode === 'offline' ? 'offline_pos' : 'reseller_pos',
+    });
+
     await logActivity(auth.user, {
       module: 'produk',
       action: saleMode === 'offline' ? 'offline_order' : 'reseller_order',
@@ -541,6 +547,7 @@ export async function POST(req: NextRequest) {
         shipping_fee: shippingFee,
         payment_status: paymentStatus,
         payment_method: paymentMethod,
+        auto_synced_skus: autoSyncPos?.total_processed ?? 0,
       },
     });
 
@@ -549,7 +556,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       ok: true,
-      message: `${storeLabel} ${orderNo} (${invoiceItems.length} SKU, ${totalPcs} pcs) tersimpan & stok terpotong.`,
+      auto_synced_skus: autoSyncPos?.total_processed ?? 0,
+      message: `${storeLabel} ${orderNo} (${invoiceItems.length} SKU, ${totalPcs} pcs) tersimpan & stok terpotong.${autoSyncPos && autoSyncPos.total_processed > 0 ? ` Auto-sync ${autoSyncPos.total_processed} SKU ke marketplace.` : ''}`,
       invoice: {
         id: String(order.id),
         order_no: orderNo,

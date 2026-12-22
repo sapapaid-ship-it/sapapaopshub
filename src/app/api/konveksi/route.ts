@@ -4,6 +4,7 @@ import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 interface KonveksiItemInput {
   variant_id?: string | null;
@@ -350,6 +351,7 @@ export async function POST(req: NextRequest) {
 
     // 3. Sinkron stok masuk (inventory_movements) jika diminta — baru tandai stock_synced = true setelah insert SUKSES!
     let stockAddedCount = 0;
+    let addedVariantIds: string[] = [];
     if (syncStockNow) {
       const movements = cleanItems
         .filter((it) => Boolean(it.variant_id))
@@ -373,6 +375,7 @@ export async function POST(req: NextRequest) {
           );
         }
         stockAddedCount = movements.length;
+        addedVariantIds = movements.map((m) => m.variant_id);
       }
       await supabase
         .from('konveksi_purchases')
@@ -398,12 +401,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const autoSyncKonv =
+      addedVariantIds.length > 0
+        ? await triggerAutoStockSyncSafe(supabase, {
+            variantIds: addedVariantIds,
+            triggerSource: 'konveksi_receive',
+          })
+        : null;
+
     await logActivity(auth.user, {
       module: 'konveksi',
       action: 'create_purchase',
       target_id: poNumber,
       summary: `Catat Nota Konveksi ${poNumber} (${supplierName}) — ${totalQty} pcs, total Rp ${totalAmount.toLocaleString('id-ID')}`,
-      metadata: { po_number: poNumber, supplier_name: supplierName, total_amount: totalAmount, paid_amount: paidAmount },
+      metadata: {
+        po_number: poNumber,
+        supplier_name: supplierName,
+        total_amount: totalAmount,
+        paid_amount: paidAmount,
+        auto_synced_skus: autoSyncKonv?.total_processed ?? 0,
+      },
     });
 
     return NextResponse.json({
@@ -411,7 +428,8 @@ export async function POST(req: NextRequest) {
       id: purchaseId,
       po_number: poNumber,
       stock_added_items: stockAddedCount,
-      message: `Nota Konveksi ${poNumber} (${supplierName}, ${totalQty} pcs, Rp${totalAmount.toLocaleString('id-ID')}) berhasil disimpan!${stockAddedCount > 0 ? ` Stok gudang otomatis bertambah untuk ${stockAddedCount} varian.` : ''}`,
+      auto_synced_skus: autoSyncKonv?.total_processed ?? 0,
+      message: `Nota Konveksi ${poNumber} (${supplierName}, ${totalQty} pcs, Rp${totalAmount.toLocaleString('id-ID')}) berhasil disimpan!${stockAddedCount > 0 ? ` Stok gudang otomatis bertambah untuk ${stockAddedCount} varian.` : ''}${autoSyncKonv && autoSyncKonv.total_processed > 0 ? ` Auto-sync ${autoSyncKonv.total_processed} SKU ke marketplace.` : ''}`,
     });
   } catch (err) {
     return NextResponse.json(
@@ -529,9 +547,18 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
+    const autoSyncPatch =
+      movements.length > 0
+        ? await triggerAutoStockSyncSafe(supabase, {
+            variantIds: movements.map((m) => m.variant_id),
+            triggerSource: 'konveksi_receive',
+          })
+        : null;
+
     return NextResponse.json({
       ok: true,
-      message: `Stok masuk dari nota ${purchase.po_number} berhasil ditambahkan (${movements.length} varian cocok katalog).`,
+      auto_synced_skus: autoSyncPatch?.total_processed ?? 0,
+      message: `Stok masuk dari nota ${purchase.po_number} berhasil ditambahkan (${movements.length} varian cocok katalog).${autoSyncPatch && autoSyncPatch.total_processed > 0 ? ` Auto-sync ${autoSyncPatch.total_processed} SKU ke marketplace.` : ''}`,
     });
   }
 

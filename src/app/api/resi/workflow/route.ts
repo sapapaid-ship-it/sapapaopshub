@@ -17,6 +17,7 @@ import {
   ensureFreshTikTokStore,
   syncTikTokReturnsAndFailedPackages,
 } from '@/lib/tiktok-order-sync';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 export const maxDuration = 60;
 
@@ -1515,6 +1516,10 @@ export async function POST(req: NextRequest) {
       });
       if (!mvErr) {
         restockedQty = resolvedQty;
+        await triggerAutoStockSyncSafe(supabase, {
+          variantIds: [resolvedVariantId],
+          triggerSource: 'return_auto_approve_restock',
+        });
       }
     }
 

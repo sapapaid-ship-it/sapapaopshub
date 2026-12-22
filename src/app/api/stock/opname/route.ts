@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 export async function GET() {
   const auth = await requirePermission('stok');
@@ -258,6 +259,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const autoSyncApply =
+      movements.length > 0
+        ? await triggerAutoStockSyncSafe(supabase, {
+            variantIds: movements.map((m) => m.variant_id),
+            triggerSource: 'stock_opname',
+          })
+        : null;
+
     await logActivity(auth.user, {
       module: 'opname',
       action: 'apply_opname',
@@ -268,12 +277,14 @@ export async function POST(req: NextRequest) {
         adjusted_skus: movements.length,
         total_diff_qty: liveTotalDiffQty,
         total_diff_value: liveTotalDiffValue,
+        auto_synced_skus: autoSyncApply?.total_processed ?? 0,
       },
     });
 
     return NextResponse.json({
       ok: true,
-      message: `Stock Opname ${op.opname_no} berhasil diterapkan (${movements.length} SKU disesuaikan ke stok gudang).`,
+      auto_synced_skus: autoSyncApply?.total_processed ?? 0,
+      message: `Stock Opname ${op.opname_no} berhasil diterapkan (${movements.length} SKU disesuaikan ke stok gudang).${autoSyncApply && autoSyncApply.total_processed > 0 ? ` Auto-sync ${autoSyncApply.total_processed} SKU ke marketplace.` : ''}`,
     });
   }
 
@@ -414,6 +425,7 @@ export async function POST(req: NextRequest) {
   }
 
   let adjustedCount = 0;
+  let adjustedVariantIds: string[] = [];
   if (applyNow) {
     const movements = computedItems
       .filter((it) => it.variant_id && it.diff_qty !== 0)
@@ -438,6 +450,7 @@ export async function POST(req: NextRequest) {
         );
       }
       adjustedCount = movements.length;
+      adjustedVariantIds = movements.map((m) => m.variant_id);
     }
 
     const { error: applyStatusErr } = await supabase
@@ -459,6 +472,14 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  const autoSyncSave =
+    applyNow && adjustedVariantIds.length > 0
+      ? await triggerAutoStockSyncSafe(supabase, {
+          variantIds: adjustedVariantIds,
+          triggerSource: 'stock_opname',
+        })
+      : null;
+
   await logActivity(auth.user, {
     module: 'opname',
     action: applyNow ? 'save_and_apply_opname' : 'save_draft_opname',
@@ -470,6 +491,7 @@ export async function POST(req: NextRequest) {
       adjusted_skus: adjustedCount,
       total_diff_qty: totalDiffQty,
       total_diff_value: totalDiffValue,
+      auto_synced_skus: autoSyncSave?.total_processed ?? 0,
     },
   });
 
@@ -477,8 +499,9 @@ export async function POST(req: NextRequest) {
     ok: true,
     opname_id: created.id,
     opname_no: created.opname_no,
+    auto_synced_skus: autoSyncSave?.total_processed ?? 0,
     message: applyNow
-      ? `Stock Opname ${created.opname_no} tersimpan & ${adjustedCount} SKU langsung disesuaikan ke stok gudang!`
+      ? `Stock Opname ${created.opname_no} tersimpan & ${adjustedCount} SKU langsung disesuaikan ke stok gudang!${autoSyncSave && autoSyncSave.total_processed > 0 ? ` Auto-sync ${autoSyncSave.total_processed} SKU ke marketplace.` : ''}`
       : `Draft Stock Opname ${created.opname_no} tersimpan (${computedItems.length} SKU).`,
   });
 }
