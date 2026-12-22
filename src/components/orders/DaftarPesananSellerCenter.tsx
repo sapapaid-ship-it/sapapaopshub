@@ -3878,6 +3878,9 @@ export default function DaftarPesananSellerCenter({
       <RiwayatPrintModal
         open={showPrintHistoryModal}
         onClose={() => setShowPrintHistoryModal(false)}
+        onRefreshOrders={() => {
+          void loadOrders();
+        }}
         onSelectOrderNo={(orderNo) => {
           setStage('semua');
           setPrintStatus('all');

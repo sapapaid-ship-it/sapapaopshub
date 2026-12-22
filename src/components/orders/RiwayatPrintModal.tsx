@@ -139,10 +139,12 @@ export default function RiwayatPrintModal({
   open,
   onClose,
   onSelectOrderNo,
+  onRefreshOrders,
 }: {
   open: boolean;
   onClose: () => void;
   onSelectOrderNo?: (orderNo: string) => void;
+  onRefreshOrders?: () => void;
 }) {
   const [tab, setTab] = useState<'batches' | 'orders'>('batches');
   const [filter, setFilter] = useState<'all' | 'ops_hub' | 'reprint' | 'seller_center'>('all');
@@ -150,9 +152,17 @@ export default function RiwayatPrintModal({
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [data, setData] = useState<PrintHistoryResponse | null>(null);
   const [expandedBatchIds, setExpandedBatchIds] = useState<Set<string>>(new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [pdfBusyKey, setPdfBusyKey] = useState<string | null>(null);
+  const [reprintPrompt, setReprintPrompt] = useState<{
+    key: string;
+    title: string;
+    orderNos: string[];
+    reason: string;
+  } | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(search.trim()), 260);
@@ -206,6 +216,107 @@ export default function RiwayatPrintModal({
       else next.add(id);
       return next;
     });
+  }
+
+  function readCustomResiPrefs(): { enabled: boolean; title?: string; text?: string } {
+    try {
+      const raw = localStorage.getItem('sapapa_custom_resi_unboxing_v1');
+      if (!raw) return { enabled: true };
+      const parsed = JSON.parse(raw) as { enabled?: boolean; title?: string; text?: string };
+      return {
+        enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+        title: parsed.title || undefined,
+        text: parsed.text || undefined,
+      };
+    } catch {
+      return { enabled: true };
+    }
+  }
+
+  async function executeOpenBatchPdf(params: {
+    key: string;
+    title: string;
+    orderNos: string[];
+    allowReprint: boolean;
+    reprintReason?: string;
+  }) {
+    const validTikTokNos = Array.from(
+      new Set(params.orderNos.map((x) => String(x || '').trim()).filter((x) => /^\d{8,}$/.test(x)))
+    );
+    if (validTikTokNos.length === 0) {
+      setToast({
+        type: 'error',
+        text: 'Tidak ada nomor pesanan TikTok yang valid pada riwayat ini untuk dibuka PDF-nya.',
+      });
+      return;
+    }
+
+    setPdfBusyKey(params.key);
+    setToast(null);
+    try {
+      const customPrefs = readCustomResiPrefs();
+      const res = await fetch('/api/fulfillment/tiktok-ship', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'print_labels',
+          order_nos: validTikTokNos,
+          document_type: 'SHIPPING_LABEL',
+          document_size: 'A6',
+          sort_by_sku: true,
+          include_picklist_cover: validTikTokNos.length > 1,
+          include_unboxing_notice: customPrefs.enabled,
+          unboxing_title: customPrefs.title,
+          unboxing_text: customPrefs.text,
+          allow_reprint: params.allowReprint,
+          reprint_reason: params.allowReprint ? params.reprintReason : undefined,
+        }),
+      });
+      const json = await res.json();
+
+      if (json.ok && json.pdf_base64) {
+        const binary = atob(json.pdf_base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener,noreferrer');
+
+        setReprintPrompt(null);
+        setToast({
+          type: 'success',
+          text:
+            json.message ||
+            `Berhasil membuka PDF resi untuk ${json.merged_count} paket (${json.total_pages} halaman).`,
+        });
+        await loadHistory();
+        onRefreshOrders?.();
+      } else if (json.double_print_blocked && !params.allowReprint) {
+        // Semua pesanan di batch ini sudah pernah dicetak -> arahkan ke konfirmasi Cetak Ulang Terkontrol
+        setReprintPrompt({
+          key: params.key,
+          title: params.title,
+          orderNos: validTikTokNos,
+          reason: 'PDF gagal terbuka / pop-up diblokir browser',
+        });
+        setToast({
+          type: 'error',
+          text: 'Pesanan di batch ini sudah tercatat pernah dicetak. Pilih alasan di bawah untuk membuka PDF secara terkontrol.',
+        });
+      } else {
+        setToast({
+          type: 'error',
+          text: json.error || json.message || 'Gagal membuka PDF resi untuk batch ini.',
+        });
+      }
+    } catch {
+      setToast({
+        type: 'error',
+        text: 'Terjadi kesalahan jaringan saat mengambil PDF resi dari TikTok.',
+      });
+    } finally {
+      setPdfBusyKey(null);
+    }
   }
 
   async function handleExportExcel() {
@@ -421,6 +532,102 @@ export default function RiwayatPrintModal({
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-3">
+          {toast && (
+            <div
+              className={`p-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+                toast.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              <span>{toast.text}</span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="text-current opacity-60 hover:opacity-100 shrink-0"
+                aria-label="Tutup pesan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {reprintPrompt && (
+            <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-300 space-y-2.5 shadow-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 text-amber-950">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold">
+                      Konfirmasi Buka / Cetak Ulang PDF — {reprintPrompt.title} ({reprintPrompt.orderNos.length} pesanan)
+                    </p>
+                    <p className="text-[11px] text-amber-800">
+                      Label akan diberi stempel pengaman <strong>[CETAK ULANG]</strong> di bagian atas &amp; dicatat di log audit agar gudang tidak double packing.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReprintPrompt(null)}
+                  className="p-1 rounded-lg hover:bg-amber-100 text-amber-800"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'PDF gagal terbuka / pop-up diblokir browser',
+                  'Kertas thermal habis / macet saat cetak',
+                  'Resi sebelumnya hanya cetak Slip internal',
+                  'Label rusak / tinta pudar',
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setReprintPrompt((prev) => (prev ? { ...prev, reason: preset } : null))}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors ${
+                      reprintPrompt.reason === preset
+                        ? 'bg-[#1C1B19] text-white border-[#1C1B19]'
+                        : 'bg-white text-amber-950 border-amber-200 hover:bg-amber-100/60'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={reprintPrompt.reason}
+                  onChange={(e) =>
+                    setReprintPrompt((prev) => (prev ? { ...prev, reason: e.target.value } : null))
+                  }
+                  placeholder="Tulis alasan buka ulang PDF (min. 3 karakter)..."
+                  className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl border border-amber-300 bg-white text-xs text-[#1C1B19]"
+                />
+                <button
+                  type="button"
+                  disabled={pdfBusyKey !== null || reprintPrompt.reason.trim().length < 3}
+                  onClick={() =>
+                    executeOpenBatchPdf({
+                      key: reprintPrompt.key,
+                      title: reprintPrompt.title,
+                      orderNos: reprintPrompt.orderNos,
+                      allowReprint: true,
+                      reprintReason: reprintPrompt.reason.trim(),
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  {pdfBusyKey === reprintPrompt.key
+                    ? 'Menggabungkan PDF...'
+                    : `Buka PDF Sekarang (${reprintPrompt.orderNos.length})`}
+                </button>
+              </div>
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium">
               {error}
@@ -449,6 +656,10 @@ export default function RiwayatPrintModal({
                   const Icon = style.icon;
                   const expanded = expandedBatchIds.has(b.id);
                   const hasDetails = b.order_nos.length > 0 || (b.top_skus?.length ?? 0) > 0;
+                  const tiktokOrderNos = b.order_nos.filter((ono) => /^\d{8,}$/.test(ono));
+                  const canOpenPdf = tiktokOrderNos.length > 0;
+                  const isArrangeOnly = b.action === 'arrange_shipment' || b.action === 'mark_unprinted';
+                  const isBusyThis = pdfBusyKey === b.id;
                   return (
                     <div
                       key={b.id}
@@ -491,6 +702,46 @@ export default function RiwayatPrintModal({
                             <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-200">
                               {b.blocked_count} diblokir
                             </span>
+                          )}
+                          {canOpenPdf && (
+                            <button
+                              type="button"
+                              disabled={pdfBusyKey !== null}
+                              onClick={() => {
+                                if (isArrangeOnly) {
+                                  void executeOpenBatchPdf({
+                                    key: b.id,
+                                    title: `${b.label} (${formatWibDateTime(b.created_at)})`,
+                                    orderNos: tiktokOrderNos,
+                                    allowReprint: false,
+                                  });
+                                } else {
+                                  setReprintPrompt({
+                                    key: b.id,
+                                    title: `${b.label} (${formatWibDateTime(b.created_at)})`,
+                                    orderNos: tiktokOrderNos,
+                                    reason: 'PDF gagal terbuka / pop-up diblokir browser',
+                                  });
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                                isArrangeOnly
+                                  ? 'bg-[#1C1B19] hover:bg-[#32302C] text-[#FAF9F6] border-[#1C1B19]'
+                                  : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                              }`}
+                              title={
+                                isArrangeOnly
+                                  ? 'Buka & cetak PDF Label Resi Resmi A6 untuk seluruh paket pada batch ini'
+                                  : 'Buka ulang PDF Label Resi A6 batch ini (dengan konfirmasi anti-double-print)'
+                              }
+                            >
+                              <Printer className={`w-3 h-3 ${isBusyThis ? 'animate-pulse' : ''}`} />
+                              {isBusyThis
+                                ? 'Membuka PDF…'
+                                : isArrangeOnly
+                                  ? `Cetak PDF (${tiktokOrderNos.length})`
+                                  : `Buka PDF (${tiktokOrderNos.length})`}
+                            </button>
                           )}
                         </div>
                       </div>
@@ -605,10 +856,13 @@ export default function RiwayatPrintModal({
                       <th className="py-2.5 px-3 font-bold">Isi Barang / SKU</th>
                       <th className="py-2.5 px-3 font-bold">Dicetak Oleh</th>
                       <th className="py-2.5 px-3 font-bold text-center">Cetak</th>
+                      <th className="py-2.5 px-3 font-bold text-right">PDF</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#F0ECE2]">
-                    {data!.printed_orders.map((row) => (
+                    {data!.printed_orders.map((row) => {
+                      const canOpenSingle = row.channel === 'tiktok' && /^\d{8,}$/.test(row.order_no);
+                      return (
                       <tr key={row.order_no} className="hover:bg-[#FAF8F4]">
                         <td className="py-2.5 px-3 whitespace-nowrap text-[11px] font-medium text-[#524F48]">
                           {formatWibDateTime(row.printed_at)}
@@ -687,8 +941,31 @@ export default function RiwayatPrintModal({
                             {row.print_count}x
                           </span>
                         </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          {canOpenSingle ? (
+                            <button
+                              type="button"
+                              disabled={pdfBusyKey !== null}
+                              onClick={() =>
+                                setReprintPrompt({
+                                  key: `ord_${row.order_no}`,
+                                  title: `Pesanan ${row.order_no}`,
+                                  orderNos: [row.order_no],
+                                  reason: 'PDF gagal terbuka / pop-up diblokir browser',
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#DDD7CB] bg-[#FAF9F6] hover:bg-[#F3F0EA] text-[#1C1B19] text-[10.5px] font-semibold disabled:opacity-50"
+                              title="Buka ulang PDF Label Resi A6 untuk pesanan ini"
+                            >
+                              <Printer className="w-3 h-3 text-[#524F48]" />
+                              PDF
+                            </button>
+                          ) : (
+                            <span className="text-[10.5px] text-stone-400">-</span>
+                          )}
+                        </td>
                       </tr>
-                    ))}
+                    );})}
                   </tbody>
                 </table>
               </div>
