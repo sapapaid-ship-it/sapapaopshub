@@ -1347,11 +1347,11 @@ export default function WarehouseScannerHub({
       {/* ================================================================== */}
       {activeSection === 'batal_telat' && (
         <div className="space-y-5">
-          {/* Header Action Radar */}
-          <div className="bg-gradient-to-br from-amber-50 via-white to-rose-50 rounded-3xl border border-amber-200 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          {/* Header Action Radar — Warm Stone Gradient Tenang */}
+          <div className="bg-gradient-to-br from-white via-[#FAF8F4] to-[#F3EFE7] rounded-3xl border border-[#E5E1D8] p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="space-y-1 max-w-2xl">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[11px] font-bold">
-                <AlertTriangle className="w-3.5 h-3.5" />
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#F1EDE5] border border-[#DDD7CB] text-slate-700 text-[11px] font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5 text-slate-600" />
                 Tahap 3 · Radar Batal Telat &amp; Gagal Scan Jasa Kirim
               </div>
               <h2 className="text-lg font-extrabold text-slate-900">
@@ -1367,7 +1367,7 @@ export default function WarehouseScannerHub({
                 type="button"
                 disabled={recheckingLive || !canWrite}
                 onClick={handleRecheckLateCancelsLive}
-                className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-extrabold shadow-sm disabled:opacity-60 transition-colors"
+                className="inline-flex items-center gap-2 px-4 py-3 rounded-2xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs sm:text-sm font-bold shadow-xs disabled:opacity-60 transition-colors"
               >
                 <RefreshCw className={`w-4 h-4 ${recheckingLive ? 'animate-spin' : ''}`} />
                 {recheckingLive
@@ -1377,9 +1377,9 @@ export default function WarehouseScannerHub({
               <button
                 type="button"
                 onClick={() => onChangeSection('validasi')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold"
+                className="inline-flex items-center gap-1.5 px-3.5 py-3 rounded-2xl bg-white hover:bg-[#F3F0EA] border border-[#DFDAD0] text-slate-800 text-xs font-semibold"
               >
-                <ScanBarcode className="w-4 h-4 text-emerald-400" />
+                <ScanBarcode className="w-4 h-4 text-slate-600" />
                 Buka Validasi Merah → Hijau
               </button>
             </div>
@@ -1577,46 +1577,50 @@ export default function WarehouseScannerHub({
       {/* ================================================================== */}
       {activeSection === 'validasi' && (
         <div className="space-y-5">
-          {/* 4 KPI BESAR MERAH VS HIJAU */}
+          {/* 4 KPI MERAH VS HIJAU — Lembut di Mata namun Jelas Kontrasnya */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <button
               type="button"
               onClick={() => setValColorFilter('red')}
-              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+              className={`text-left rounded-2xl p-4 border transition-all ${
                 valColorFilter === 'red'
-                  ? 'bg-rose-600 text-white border-rose-700 shadow-md shadow-rose-600/20'
-                  : 'bg-rose-50 border-rose-300 text-rose-950 hover:border-rose-500'
+                  ? 'bg-gradient-to-br from-rose-700 to-rose-800 text-white border-rose-800 shadow-sm'
+                  : 'bg-gradient-to-b from-white to-rose-50/60 border-rose-200/90 text-slate-900 hover:border-rose-300'
               }`}
             >
-              <div className="flex items-center justify-between text-xs font-extrabold">
-                <span>🔴 MERAH · BELUM DATANG</span>
-                <AlertTriangle className="w-4 h-4" />
+              <div className="flex items-center justify-between text-xs font-bold">
+                <span className={valColorFilter === 'red' ? 'text-rose-100' : 'text-rose-700'}>
+                  🔴 MERAH · BELUM DATANG
+                </span>
+                <AlertTriangle className={`w-4 h-4 ${valColorFilter === 'red' ? 'text-rose-200' : 'text-rose-500'}`} />
               </div>
               <p className="mt-1.5 text-3xl font-black tabular-nums">
                 {summary.red_validation_count}
               </p>
-              <p className="text-[11px] opacity-85 mt-0.5 tabular-nums">
-                Paket belum sampai kantor · Nilai {formatRupiah(summary.total_refund_at_risk_red)}
+              <p className="text-[11px] opacity-80 mt-0.5 tabular-nums">
+                Belum sampai kantor · {formatRupiah(summary.total_refund_at_risk_red)}
               </p>
             </button>
 
             <button
               type="button"
               onClick={() => setValColorFilter('green')}
-              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+              className={`text-left rounded-2xl p-4 border transition-all ${
                 valColorFilter === 'green'
-                  ? 'bg-emerald-600 text-white border-emerald-700 shadow-md shadow-emerald-600/20'
-                  : 'bg-emerald-50 border-emerald-300 text-emerald-950 hover:border-emerald-500'
+                  ? 'bg-gradient-to-br from-emerald-700 to-emerald-800 text-white border-emerald-800 shadow-sm'
+                  : 'bg-gradient-to-b from-white to-emerald-50/60 border-emerald-200/90 text-slate-900 hover:border-emerald-300'
               }`}
             >
-              <div className="flex items-center justify-between text-xs font-extrabold">
-                <span>🟢 HIJAU · APPROVED DATANG</span>
-                <CheckCircle2 className="w-4 h-4" />
+              <div className="flex items-center justify-between text-xs font-bold">
+                <span className={valColorFilter === 'green' ? 'text-emerald-100' : 'text-emerald-700'}>
+                  🟢 HIJAU · APPROVED DATANG
+                </span>
+                <CheckCircle2 className={`w-4 h-4 ${valColorFilter === 'green' ? 'text-emerald-200' : 'text-emerald-600'}`} />
               </div>
               <p className="mt-1.5 text-3xl font-black tabular-nums">
                 {summary.green_validation_count}
               </p>
-              <p className="text-[11px] opacity-85 mt-0.5">
+              <p className="text-[11px] opacity-80 mt-0.5">
                 Hari ini approved: <strong>+{summary.green_today_count} paket</strong>
               </p>
             </button>
@@ -1624,15 +1628,15 @@ export default function WarehouseScannerHub({
             <button
               type="button"
               onClick={() => setValColorFilter('batal_red')}
-              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+              className={`text-left rounded-2xl p-4 border transition-all ${
                 valColorFilter === 'batal_red'
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white border-slate-200 text-slate-900 hover:border-rose-300'
+                  ? 'bg-gradient-to-br from-[#23211E] to-[#131211] text-white border-[#131211]'
+                  : 'bg-gradient-to-b from-white to-[#FAF8F4] border-[#E5E1D8] text-slate-900 hover:border-[#CFC9BC]'
               }`}
             >
-              <div className="flex items-center justify-between text-xs font-bold opacity-80">
+              <div className="flex items-center justify-between text-xs font-semibold opacity-80">
                 <span>Batal / Gagal Kirim (Merah)</span>
-                <Package className="w-4 h-4 text-rose-500" />
+                <Package className="w-4 h-4 opacity-70" />
               </div>
               <p className="mt-1.5 text-3xl font-black tabular-nums">{summary.red_batal_count}</p>
               <p className="text-[11px] opacity-75 mt-0.5">
@@ -1643,37 +1647,37 @@ export default function WarehouseScannerHub({
             <button
               type="button"
               onClick={() => setValColorFilter('overdue_red')}
-              className={`text-left rounded-2xl p-4 border-2 transition-all ${
+              className={`text-left rounded-2xl p-4 border transition-all ${
                 valColorFilter === 'overdue_red'
-                  ? 'bg-orange-600 text-white border-orange-700'
-                  : 'bg-orange-50/70 border-orange-200 text-orange-950 hover:border-orange-400'
+                  ? 'bg-gradient-to-br from-[#23211E] to-[#131211] text-white border-[#131211]'
+                  : 'bg-gradient-to-b from-white to-[#FAF8F4] border-[#E5E1D8] text-slate-900 hover:border-[#CFC9BC]'
               }`}
             >
-              <div className="flex items-center justify-between text-xs font-extrabold">
-                <span>🚨 Overdue &gt;7 Hari (Klaim)</span>
-                <ShieldAlert className="w-4 h-4" />
+              <div className="flex items-center justify-between text-xs font-semibold opacity-80">
+                <span>Overdue &gt;7 Hari (Klaim Kurir)</span>
+                <ShieldAlert className="w-4 h-4 opacity-70" />
               </div>
               <p className="mt-1.5 text-3xl font-black tabular-nums">
                 {summary.red_overdue_7d_count}
               </p>
-              <p className="text-[11px] opacity-80 mt-0.5">
-                Merah &gt;7 hari belum datang — segera klaim ekspedisi
+              <p className="text-[11px] opacity-75 mt-0.5">
+                Merah &gt;7 hari belum datang — segera klaim
               </p>
             </button>
           </div>
 
-          {/* STASIUN SCANNER VALIDASI FISIK (SCAN = OTOMATIS APPROVE HIJAU!) */}
-          <div className="bg-white rounded-3xl border-2 border-emerald-600 shadow-sm overflow-hidden">
-            <div className="bg-gradient-to-r from-emerald-700 to-teal-700 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          {/* STASIUN SCANNER VALIDASI FISIK — Obsidian Velvet Header Tenang */}
+          <div className="bg-white rounded-3xl border border-[#DAD4C8] shadow-sm overflow-hidden">
+            <div className="bg-gradient-to-r from-[#1F1E1C] via-[#171615] to-[#11100F] text-[#FAF9F6] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <span className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center">
-                  <ScanBarcode className="w-5 h-5 text-white" />
+                <span className="w-9 h-9 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center">
+                  <ScanBarcode className="w-5 h-5 text-emerald-400" />
                 </span>
                 <div>
-                  <h2 className="text-sm sm:text-base font-extrabold">
+                  <h2 className="text-sm sm:text-base font-bold">
                     Scanner Validasi Fisik Paket Retur, Pengembalian &amp; Batal (Merah → Hijau)
                   </h2>
-                  <p className="text-[11px] text-emerald-100">
+                  <p className="text-[11px] text-stone-300">
                     Tembak resi paket yang baru datang dari jasa kirim — jika cocok langsung <strong>OTOMATIS APPROVED HIJAU</strong> &amp; stok masuk! Yang belum datang tetap <strong>MERAH</strong>.
                   </p>
                 </div>
@@ -1683,10 +1687,10 @@ export default function WarehouseScannerHub({
                 <button
                   type="button"
                   onClick={() => setFocusLock(!focusLock)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border ${
                     focusLock
-                      ? 'bg-white text-emerald-800 border-white'
-                      : 'bg-white/15 text-white border-white/30'
+                      ? 'bg-white text-slate-900 border-white'
+                      : 'bg-white/10 text-stone-200 border-white/20'
                   }`}
                 >
                   {focusLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
@@ -1695,7 +1699,7 @@ export default function WarehouseScannerHub({
                 <button
                   type="button"
                   onClick={() => setSoundEnabled(!soundEnabled)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border bg-white/15 text-white border-white/30"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border bg-white/10 text-stone-200 border-white/20"
                 >
                   {soundEnabled ? (
                     <Volume2 className="w-3.5 h-3.5" />

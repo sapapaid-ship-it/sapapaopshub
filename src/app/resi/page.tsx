@@ -1901,22 +1901,22 @@ export default function ResiPage() {
         </div>
       </div>
 
-      {/* Tabs Alur Kerja Gudang Utama + Rekap */}
+      {/* Tabs Alur Kerja Gudang Utama + Rekap — Monochrome Obsidian Tenang */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         <button
           onClick={() => selectTab('outbound')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
             tab === 'outbound'
-              ? 'bg-slate-900 text-white shadow-sm'
-              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-700 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <ScanBarcode className="w-4 h-4 text-emerald-400" />
+          <ScanBarcode className={`w-4 h-4 ${tab === 'outbound' ? 'text-stone-300' : 'text-slate-500'}`} />
           <span>1. Scan Resi Terkirim</span>
           {hubSummary && (
             <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
-                tab === 'outbound' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-800'
+              className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                tab === 'outbound' ? 'bg-white/15 text-white' : 'bg-slate-100 text-slate-700'
               }`}
             >
               {hubSummary.outbound_today}
@@ -1926,20 +1926,16 @@ export default function ResiPage() {
 
         <button
           onClick={() => selectTab('batal_telat')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
             tab === 'batal_telat'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 border border-slate-200 hover:bg-amber-50/70'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-700 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <AlertTriangle className="w-4 h-4" />
+          <AlertTriangle className={`w-4 h-4 ${tab === 'batal_telat' ? 'text-stone-300' : 'text-slate-500'}`} />
           <span>2. Cek Batal Telat Kurir</span>
           {hubSummary && hubSummary.late_cancel_count > 0 && (
-            <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
-                tab === 'batal_telat' ? 'bg-white text-amber-800' : 'bg-amber-600 text-white'
-              }`}
-            >
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums bg-amber-600/90 text-white">
               {hubSummary.late_cancel_count}
             </span>
           )}
@@ -1947,22 +1943,20 @@ export default function ResiPage() {
 
         <button
           onClick={() => selectTab('validasi')}
-          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+          className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
             tab === 'validasi'
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 border border-slate-200 hover:bg-emerald-50/70'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-700 border border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <PackageCheck className="w-4 h-4" />
+          <PackageCheck className={`w-4 h-4 ${tab === 'validasi' ? 'text-stone-300' : 'text-slate-500'}`} />
           <span>3. Validasi Retur &amp; Batal (Merah → Hijau)</span>
           {hubSummary && (
             <span
-              className={`px-2 py-0.5 rounded-full text-[11px] font-black tabular-nums ${
+              className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
                 hubSummary.red_validation_count > 0
-                  ? tab === 'validasi'
-                    ? 'bg-rose-500 text-white'
-                    : 'bg-rose-600 text-white'
-                  : 'bg-emerald-100 text-emerald-800'
+                  ? 'bg-rose-600/90 text-white'
+                  : 'bg-emerald-600/90 text-white'
               }`}
             >
               {hubSummary.red_validation_count} Merah
@@ -1974,8 +1968,8 @@ export default function ResiPage() {
           onClick={() => selectTab('shipments')}
           className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'shipments'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
           <Layers className="w-4 h-4" />
@@ -1986,8 +1980,8 @@ export default function ResiPage() {
           onClick={() => selectTab('paket_harian')}
           className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'paket_harian'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
           <Truck className="w-4 h-4" />
@@ -1998,8 +1992,8 @@ export default function ResiPage() {
           onClick={() => selectTab('returan_valid')}
           className={`inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-colors ${
             tab === 'returan_valid'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              ? 'bg-gradient-to-b from-[#282623] to-[#151413] text-white shadow-xs'
+              : 'bg-white/90 text-slate-600 border border-slate-200 hover:bg-slate-50'
           }`}
         >
           <ShieldCheck className="w-4 h-4" />

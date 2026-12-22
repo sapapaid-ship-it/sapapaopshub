@@ -70,9 +70,9 @@ export default function PesananPage() {
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Link
             href="/resi?tab=outbound"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs transition-colors"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs transition-colors"
           >
-            <ScanBarcode className="w-4 h-4 text-emerald-400" />
+            <ScanBarcode className="w-4 h-4 text-stone-300" />
             <span>Scan Resi Terkirim</span>
             {badges && (
               <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-white/15 text-[10px] tabular-nums">
@@ -83,13 +83,9 @@ export default function PesananPage() {
 
           <Link
             href="/resi?tab=batal_telat"
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors ${
-              (badges?.late_cancel_count ?? 0) > 0
-                ? 'bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-900'
-                : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-700'
-            }`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border bg-white hover:bg-[#F3F0EA] border-[#E2DDD3] text-slate-800 text-xs font-semibold transition-colors"
           >
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+            <AlertTriangle className="w-3.5 h-3.5 text-slate-500" />
             <span>Cek Batal Telat</span>
             {badges && badges.late_cancel_count > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-amber-600 text-white text-[10px] tabular-nums">
@@ -100,20 +96,16 @@ export default function PesananPage() {
 
           <Link
             href="/resi?tab=validasi"
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-bold transition-colors ${
-              (badges?.red_validation_count ?? 0) > 0
-                ? 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-800'
-                : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
-            }`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border bg-white hover:bg-[#F3F0EA] border-[#E2DDD3] text-slate-800 text-xs font-semibold transition-colors"
           >
-            <PackageCheck className="w-3.5 h-3.5" />
+            <PackageCheck className="w-3.5 h-3.5 text-slate-500" />
             <span>Validasi Retur &amp; Batal</span>
             {badges && (
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-black tabular-nums ${
+                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
                   badges.red_validation_count > 0
-                    ? 'bg-rose-600 text-white'
-                    : 'bg-emerald-600 text-white'
+                    ? 'bg-rose-600/90 text-white'
+                    : 'bg-emerald-600/90 text-white'
                 }`}
               >
                 {badges.red_validation_count > 0

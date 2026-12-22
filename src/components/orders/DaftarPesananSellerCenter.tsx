@@ -206,42 +206,42 @@ const STAGE_TABS: Array<{
     key: 'semua',
     label: 'Semua Pesanan',
     badgeCls: 'bg-slate-100 text-slate-700',
-    activeCls: 'border-indigo-600 text-indigo-700 bg-indigo-50/70',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: ShoppingBag,
   },
   {
     key: 'perlu_dikirim',
     label: 'Perlu Dikirim',
-    badgeCls: 'bg-amber-100 text-amber-800',
-    activeCls: 'border-amber-500 text-amber-800 bg-amber-50/70',
+    badgeCls: 'bg-slate-100 text-slate-700',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: Clock,
   },
   {
     key: 'dikirim',
     label: 'Dikirim',
-    badgeCls: 'bg-sky-100 text-sky-800',
-    activeCls: 'border-sky-500 text-sky-800 bg-sky-50/70',
+    badgeCls: 'bg-slate-100 text-slate-700',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: Truck,
   },
   {
     key: 'selesai',
     label: 'Selesai',
-    badgeCls: 'bg-emerald-100 text-emerald-800',
-    activeCls: 'border-emerald-500 text-emerald-800 bg-emerald-50/70',
+    badgeCls: 'bg-slate-100 text-slate-700',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: CheckCircle2,
   },
   {
     key: 'retur',
     label: 'Pengembalian / Retur',
-    badgeCls: 'bg-orange-100 text-orange-800',
-    activeCls: 'border-orange-500 text-orange-800 bg-orange-50/70',
+    badgeCls: 'bg-slate-100 text-slate-700',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: RotateCcw,
   },
   {
     key: 'dibatalkan',
     label: 'Dibatalkan',
-    badgeCls: 'bg-rose-100 text-rose-800',
-    activeCls: 'border-rose-500 text-rose-800 bg-rose-50/70',
+    badgeCls: 'bg-slate-100 text-slate-700',
+    activeCls: 'border-slate-900 text-slate-900 bg-white',
     icon: XCircle,
   },
 ];
@@ -733,12 +733,12 @@ export default function DaftarPesananSellerCenter({
 
   return (
     <div className="space-y-5">
-      {/* 5 KPI Seller Center Modern: Omzet | Potongan % | Dana Cair | Biaya Ads | Net Profit */}
+      {/* 5 KPI Seller Center Tenang — Warm Stone Soft Gradient + Obsidian Hero */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
-        <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
+        <div className="bg-gradient-to-b from-white to-[#FAF8F4] rounded-2xl border border-[#E5E1D8] p-4 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-slate-500">Omzet Aktual ({summary.total_orders})</span>
-            <span className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+            <span className="w-7 h-7 rounded-lg bg-[#F3F0EA] text-slate-700 flex items-center justify-center">
               <ShoppingBag className="w-3.5 h-3.5" />
             </span>
           </div>
@@ -750,31 +750,31 @@ export default function DaftarPesananSellerCenter({
           </p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
+        <div className="bg-gradient-to-b from-white to-[#FAF8F4] rounded-2xl border border-[#E5E1D8] p-4 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-slate-500">Biaya Admin &amp; Program</span>
-            <span className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
+            <span className="w-7 h-7 rounded-lg bg-[#F3F0EA] text-slate-700 flex items-center justify-center">
               <Percent className="w-3.5 h-3.5" />
             </span>
           </div>
-          <p className="mt-1.5 text-xl font-bold text-amber-700 tabular-nums">
+          <p className="mt-1.5 text-xl font-bold text-slate-900 tabular-nums">
             -{formatRupiah(summary.total_admin_fee)}
           </p>
-          <p className="mt-0.5 text-[11px] font-semibold text-amber-700">
+          <p className="mt-0.5 text-[11px] font-medium text-slate-500">
             Rata-rata {summary.avg_fee_pct}% dari omzet
           </p>
           {(summary.total_affiliate_fee ?? 0) > 0 && (
-            <p className="mt-0.5 text-[10.5px] font-semibold text-violet-700 tabular-nums">
+            <p className="mt-0.5 text-[10.5px] font-medium text-slate-600 tabular-nums">
               Termasuk Afiliasi -{formatRupiah(summary.total_affiliate_fee ?? 0)} (
               {summary.avg_affiliate_pct ?? 0}%)
             </p>
           )}
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
+        <div className="bg-gradient-to-b from-white to-[#FAF8F4] rounded-2xl border border-[#E5E1D8] p-4 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-slate-500">Dana Cair Bersih</span>
-            <span className="w-7 h-7 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center">
+            <span className="w-7 h-7 rounded-lg bg-[#F3F0EA] text-slate-700 flex items-center justify-center">
               <Wallet className="w-3.5 h-3.5" />
             </span>
           </div>
@@ -786,14 +786,14 @@ export default function DaftarPesananSellerCenter({
           </p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200/80 p-4 shadow-xs">
+        <div className="bg-gradient-to-b from-white to-[#FAF8F4] rounded-2xl border border-[#E5E1D8] p-4 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold text-slate-500">Biaya Iklan / Ads</span>
-            <span className="w-7 h-7 rounded-lg bg-fuchsia-50 text-fuchsia-600 flex items-center justify-center">
+            <span className="w-7 h-7 rounded-lg bg-[#F3F0EA] text-slate-700 flex items-center justify-center">
               <Megaphone className="w-3.5 h-3.5" />
             </span>
           </div>
-          <p className="mt-1.5 text-xl font-bold text-fuchsia-700 tabular-nums">
+          <p className="mt-1.5 text-xl font-bold text-slate-900 tabular-nums">
             -{formatRupiah(summary.total_ads)}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
@@ -801,17 +801,17 @@ export default function DaftarPesananSellerCenter({
           </p>
         </div>
 
-        <div className="bg-gradient-to-br from-indigo-600 to-violet-700 text-white rounded-2xl p-4 shadow-sm">
+        <div className="bg-gradient-to-br from-[#23211E] via-[#181715] to-[#11100F] text-[#FAF9F6] rounded-2xl p-4 shadow-sm border border-white/10">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-indigo-100">Laba Bersih Riil</span>
-            <span className="w-7 h-7 rounded-lg bg-white/15 text-white flex items-center justify-center">
+            <span className="text-[11px] font-semibold text-stone-300">Laba Bersih Riil</span>
+            <span className="w-7 h-7 rounded-lg bg-white/10 text-stone-100 flex items-center justify-center">
               <TrendingUp className="w-3.5 h-3.5" />
             </span>
           </div>
-          <p className="mt-1.5 text-xl font-bold tabular-nums">
+          <p className="mt-1.5 text-xl font-bold tabular-nums text-white">
             {formatRupiah(summary.net_profit_after_ads)}
           </p>
-          <p className="mt-0.5 text-[11px] text-indigo-100 font-medium">
+          <p className="mt-0.5 text-[11px] text-stone-300 font-medium">
             Margin Riil: {summary.margin_after_ads_pct ?? 0}% (Cair − HPP − Ads)
           </p>
         </div>
@@ -1192,7 +1192,7 @@ export default function DaftarPesananSellerCenter({
                 type="button"
                 onClick={() => handleSyncApi('orders')}
                 disabled={syncingAction !== null}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs disabled:opacity-60 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs disabled:opacity-60 transition-colors"
               >
                 <Sparkles className={`w-3.5 h-3.5 ${syncingAction === 'orders' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'orders' ? 'Menarik Order…' : 'Sync Order API'}
@@ -1201,36 +1201,36 @@ export default function DaftarPesananSellerCenter({
                 type="button"
                 onClick={() => handleSyncApi('finance')}
                 disabled={syncingAction !== null}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-800 text-xs font-semibold disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-700 text-xs font-semibold disabled:opacity-60"
                 title="Tarik rincian potongan aktual & GMV Max Ads dari TikTok Finance API"
               >
-                <Percent className={`w-3.5 h-3.5 ${syncingAction === 'finance' ? 'animate-spin' : ''}`} />
+                <Percent className={`w-3.5 h-3.5 text-slate-500 ${syncingAction === 'finance' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'finance' ? 'Sync Biaya…' : 'Sync Biaya & Ads'}
               </button>
               <button
                 type="button"
                 onClick={() => handleSyncApi('returns')}
                 disabled={syncingAction !== null}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-800 text-xs font-semibold disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-700 text-xs font-semibold disabled:opacity-60"
                 title="Tarik paket Retur, Refund & Gagal Kirim/Batal untuk validasi fisik kantor"
               >
-                <RotateCcw className={`w-3.5 h-3.5 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
+                <RotateCcw className={`w-3.5 h-3.5 text-slate-500 ${syncingAction === 'returns' ? 'animate-spin' : ''}`} />
                 {syncingAction === 'returns' ? 'Sync Retur…' : 'Sync Retur & Gagal'}
               </button>
               <button
                 type="button"
                 onClick={handleExportExcel}
                 disabled={!data?.orders?.length}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-700 text-xs font-semibold disabled:opacity-50"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 text-slate-500" />
                 Excel
               </button>
               <button
                 type="button"
                 onClick={loadOrders}
                 disabled={loading}
-                className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
+                className="p-2 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-600"
                 title="Muat ulang daftar pesanan"
               >
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -1295,7 +1295,7 @@ export default function DaftarPesananSellerCenter({
                         : (data?.orders ?? []).filter((o) => o.channel === 'tiktok').slice(0, 20)
                     )
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs disabled:opacity-60"
                   title="Gabungkan & cetak PDF Label Resi Resmi J&T/GTL langsung dari TikTok API (Thermal 100x150mm)"
                 >
                   <Printer className="w-3.5 h-3.5" />
@@ -1319,10 +1319,10 @@ export default function DaftarPesananSellerCenter({
                               .slice(0, 20)
                       )
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#D8D2C6] bg-[#F5F3EE] hover:bg-[#EAE5DB] text-slate-800 text-xs font-semibold disabled:opacity-60"
                     title="Request Pickup massal ke TikTok Fulfillment API untuk pesanan Menunggu Pengiriman"
                   >
-                    <Truck className="w-3.5 h-3.5" />
+                    <Truck className="w-3.5 h-3.5 text-slate-600" />
                     {shippingActionBusy === 'arrange'
                       ? 'Mengatur Pickup...'
                       : 'Atur Pengiriman (Pickup)'}
@@ -1337,8 +1337,8 @@ export default function DaftarPesananSellerCenter({
                   }}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors ${
                     expandAllDetails
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      ? 'bg-[#1C1B19] text-white border-[#1C1B19]'
+                      : 'bg-white text-slate-700 border-[#E2DDD3] hover:bg-[#F3F0EA]'
                   }`}
                 >
                   <ReceiptText className="w-3.5 h-3.5" />
@@ -1353,9 +1353,9 @@ export default function DaftarPesananSellerCenter({
                         : (data?.orders ?? []).slice(0, 10)
                     )
                   }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-700 text-xs font-semibold"
                 >
-                  <Printer className="w-3.5 h-3.5" />
+                  <Printer className="w-3.5 h-3.5 text-slate-500" />
                   {selectedOrdersOnPage.length > 0
                     ? `Slip Internal (${selectedOrdersOnPage.length})`
                     : `Slip Internal (10)`}
