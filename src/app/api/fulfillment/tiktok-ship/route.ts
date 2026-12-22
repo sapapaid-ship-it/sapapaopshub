@@ -14,6 +14,7 @@ import {
   ensureFreshTikTokStore,
   upsertTikTokOrdersIntoOpsHub,
 } from '@/lib/tiktok-order-sync';
+import { markOrdersPrinted } from '@/lib/order-print-status';
 
 export const maxDuration = 60;
 
@@ -44,6 +45,7 @@ export async function POST(req: NextRequest) {
     handover_method?: 'PICKUP' | 'DROP_OFF';
     sort_by_sku?: boolean;
     include_picklist_cover?: boolean;
+    mark_printed?: boolean;
   };
   try {
     body = await req.json();
@@ -758,16 +760,39 @@ export async function POST(req: NextRequest) {
 
   const skippedCount = results.filter((r) => !r.label_ok).length;
   let pdfBase64: string | null = null;
+  let markedPrintedCount = 0;
   if (mergedCount > 0) {
     const mergedBytes = await mergedPdf.save();
     pdfBase64 = Buffer.from(mergedBytes).toString('base64');
+
+    if (body.mark_printed !== false) {
+      const printedOrderNos = results
+        .filter((r) => r.label_ok)
+        .flatMap((r) => r.order_nos);
+      if (printedOrderNos.length > 0) {
+        const markRes = await markOrdersPrinted(supabase, {
+          orderNos: printedOrderNos,
+          printedBy: user.full_name || user.username,
+          docType: 'label',
+        });
+        markedPrintedCount = markRes.updated;
+      }
+    }
   }
 
   await logActivity(user, {
     module: 'fulfillment',
     action: 'tiktok_print_official_labels',
     summary: `Cetak Label Resi Resmi TikTok (${docSize} ${docType}${sortBySku ? ' · Urut SKU/Warna' : ''}): ${mergedCount} paket digabung (${totalPages} halaman), ${skippedCount} dilewati.`,
-    metadata: { mergedCount, totalPages, skippedCount, arrangedCount, sortBySku, picklistCoverPages },
+    metadata: {
+      mergedCount,
+      totalPages,
+      skippedCount,
+      arrangedCount,
+      sortBySku,
+      picklistCoverPages,
+      markedPrintedCount,
+    },
   });
 
   const labelTypeText =
@@ -782,6 +807,7 @@ export async function POST(req: NextRequest) {
     picklist_summary: picklistSummary,
     arranged_count: arrangedCount,
     merged_count: mergedCount,
+    marked_printed_count: markedPrintedCount,
     total_pages: totalPages,
     skipped_count: skippedCount,
     scope_missing: scopeMissingForShip,

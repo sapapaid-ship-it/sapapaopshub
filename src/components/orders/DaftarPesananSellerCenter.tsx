@@ -30,6 +30,10 @@ import {
   ChevronDown,
   ChevronUp,
   ReceiptText,
+  LayoutList,
+  LayoutGrid,
+  ArrowUpDown,
+  PrinterCheck,
 } from 'lucide-react';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { getCourierTrackingUrl } from '@/lib/courier-detector';
@@ -67,7 +71,15 @@ interface SellerOrderCard {
   customer_phone: string | null;
   order_status: string;
   stage: Exclude<StageKey, 'semua'>;
+  sub_status?: 'awaiting_shipment' | 'awaiting_collection' | null;
   is_cod: boolean;
+  print_info?: {
+    is_printed: boolean;
+    printed_at: string | null;
+    printed_by: string | null;
+    print_count: number;
+    doc_type: 'label' | 'slip' | 'manual' | null;
+  };
   gross_amount: number;
   admin_fee: number;
   admin_fee_pct: number;
@@ -188,6 +200,9 @@ interface SellerCenterResponse {
     total_refund_at_risk: number;
   };
   pending_physical_returns?: PendingPhysicalReturnRow[];
+  print_counts?: { all: number; unprinted: number; printed: number };
+  sub_status_counts?: { all: number; awaiting_shipment: number; awaiting_collection: number };
+  content_counts?: { all: number; single: number; multi: number };
   couriers: string[];
   stores: string[];
   total: number;
@@ -299,6 +314,14 @@ export default function DaftarPesananSellerCenter({
   const [channel, setChannel] = useState<string>('all');
   const [courier, setCourier] = useState<string>('all');
   const [payment, setPayment] = useState<string>('all');
+  const [printStatus, setPrintStatus] = useState<'all' | 'unprinted' | 'printed'>('all');
+  const [subStatus, setSubStatus] = useState<'all' | 'awaiting_shipment' | 'awaiting_collection'>(
+    'all'
+  );
+  const [contentFilter, setContentFilter] = useState<'all' | 'single' | 'multi'>('all');
+  const [sortMode, setSortMode] = useState<'newest' | 'oldest' | 'sku' | 'amount_desc'>('newest');
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
+  const [markingPrintBusy, setMarkingPrintBusy] = useState(false);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
@@ -352,6 +375,10 @@ export default function DaftarPesananSellerCenter({
         channel,
         courier,
         payment,
+        print_status: printStatus,
+        sub_status: subStatus,
+        content: contentFilter,
+        sort: sortMode,
         q: debouncedSearch,
         page: String(page),
         limit: String(pageSize),
@@ -369,7 +396,19 @@ export default function DaftarPesananSellerCenter({
     } finally {
       if (abortRef.current === ctrl) setLoading(false);
     }
-  }, [stage, channel, courier, payment, debouncedSearch, page, pageSize]);
+  }, [
+    stage,
+    channel,
+    courier,
+    payment,
+    printStatus,
+    subStatus,
+    contentFilter,
+    sortMode,
+    debouncedSearch,
+    page,
+    pageSize,
+  ]);
 
   useEffect(() => {
     loadOrders();
@@ -413,6 +452,42 @@ export default function DaftarPesananSellerCenter({
       }
     } finally {
       setSyncingAction(null);
+    }
+  }
+
+  async function handleMarkPrintStatus(
+    orderNos: string[],
+    action: 'mark_printed' | 'mark_unprinted',
+    docType: 'label' | 'slip' | 'manual' = 'manual',
+    silent = false
+  ) {
+    if (orderNos.length === 0) return;
+    setMarkingPrintBusy(true);
+    if (!silent) setToast(null);
+    try {
+      const res = await fetch('/api/orders/seller-center', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, order_nos: orderNos, doc_type: docType }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        if (!silent) {
+          setToast({
+            type: 'success',
+            text:
+              json.message ||
+              (action === 'mark_printed'
+                ? `${orderNos.length} pesanan ditandai SUDAH DIPRINT.`
+                : `${orderNos.length} pesanan dikembalikan ke BELUM DIPRINT.`),
+          });
+        }
+        await loadOrders();
+      } else if (!silent) {
+        setToast({ type: 'error', text: json.error || 'Gagal memperbarui status print.' });
+      }
+    } finally {
+      setMarkingPrintBusy(false);
     }
   }
 
@@ -483,8 +558,9 @@ export default function DaftarPesananSellerCenter({
         window.open(url, '_blank', 'noopener,noreferrer');
         setToast({
           type: 'success',
-          text: json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`,
+          text: `${json.message || `Berhasil mencetak ${json.merged_count} Label Resi Resmi TikTok A6!`}${json.marked_printed_count ? ` (${json.marked_printed_count} pesanan otomatis ditandai Sudah Diprint)` : ''}`,
         });
+        await loadOrders();
       } else if (json.ok) {
         setToast({
           type: 'success',
@@ -634,6 +710,13 @@ export default function DaftarPesananSellerCenter({
         @media print{body{background:#fff;padding:0}.slip{margin-bottom:12px}}
       </style></head><body>${cardsHtml}<script>window.print();</script></body></html>`);
     w.document.close();
+    // Otomatis tandai pesanan yang dicetak Slip-nya sebagai Sudah Diprint
+    void handleMarkPrintStatus(
+      ordersToPrint.map((o) => o.order_no),
+      'mark_printed',
+      'slip',
+      true
+    );
   }
 
   async function handleExportExcel() {
@@ -645,6 +728,8 @@ export default function DaftarPesananSellerCenter({
       Toko: o.store_name,
       No_Pesanan: o.order_no,
       Status: STAGE_PILL[o.stage].label,
+      Status_Print: o.print_info?.is_printed ? 'Sudah Diprint' : 'Belum Diprint',
+      Waktu_Print: o.print_info?.printed_at || '-',
       Sumber_Biaya: o.fee_breakdown.source === 'actual_settlement' ? 'Aktual Settlement' : 'Estimasi',
       Pembeli: o.customer_name,
       Pembayaran: o.is_cod ? 'COD' : 'Non-COD',
@@ -710,6 +795,13 @@ export default function DaftarPesananSellerCenter({
     retur: 0,
     dibatalkan: 0,
   };
+  const printCounts = data?.print_counts ?? { all: 0, unprinted: 0, printed: 0 };
+  const subStatusCounts = data?.sub_status_counts ?? {
+    all: 0,
+    awaiting_shipment: 0,
+    awaiting_collection: 0,
+  };
+  const contentCounts = data?.content_counts ?? { all: 0, single: 0, multi: 0 };
   const summary = data?.summary ?? {
     total_omzet: 0,
     total_admin_fee: 0,
@@ -1128,17 +1220,163 @@ export default function DaftarPesananSellerCenter({
           })}
         </div>
 
-        {/* Filter & Action Toolbar */}
-        <div className="p-4 border-b border-slate-100 space-y-3">
+        {/* Filter & Action Toolbar — Persis TikTok Seller Center Kelola Pesanan */}
+        <div className="p-4 border-b border-[#EAE6DD] bg-gradient-to-b from-white to-[#FAF9F6] space-y-3">
+          {/* Baris 1: Status Label (Belum Diprint / Sudah Diprint) + Sub-Status + Urutkan + Mode Tampilan */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-[#6B675E] mr-1">
+                Status Label:
+              </span>
+              {[
+                { key: 'all' as const, label: 'Semua', count: printCounts.all },
+                { key: 'unprinted' as const, label: 'Belum Diprint', count: printCounts.unprinted },
+                { key: 'printed' as const, label: 'Sudah Diprint', count: printCounts.printed },
+              ].map((opt) => {
+                const active = printStatus === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      setPrintStatus(opt.key);
+                      setPage(1);
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                      active
+                        ? 'bg-[#1C1B19] text-[#FAF9F6] border-[#1C1B19] shadow-2xs'
+                        : 'bg-white text-[#3F3C37] border-[#E2DDD3] hover:bg-[#F4F1EA]'
+                    }`}
+                  >
+                    {opt.key === 'unprinted' && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          active ? 'bg-amber-300' : opt.count > 0 ? 'bg-amber-500' : 'bg-slate-300'
+                        }`}
+                      />
+                    )}
+                    {opt.key === 'printed' && (
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 ${active ? 'text-emerald-300' : 'text-emerald-600'}`}
+                      />
+                    )}
+                    <span>{opt.label}</span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full text-[10.5px] font-bold tabular-nums ${
+                        active ? 'bg-white/15 text-white' : 'bg-[#F3F0EA] text-[#524F48]'
+                      }`}
+                    >
+                      {opt.count.toLocaleString('id-ID')}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {(stage === 'perlu_dikirim' || stage === 'semua') && subStatusCounts.all > 0 && (
+                <>
+                  <span className="h-4 w-px bg-[#E2DDD3] mx-1 hidden sm:inline-block" />
+                  {[
+                    {
+                      key: 'awaiting_shipment' as const,
+                      label: 'Menunggu Pengiriman',
+                      count: subStatusCounts.awaiting_shipment,
+                    },
+                    {
+                      key: 'awaiting_collection' as const,
+                      label: 'Siap Pickup (Ada Resi)',
+                      count: subStatusCounts.awaiting_collection,
+                    },
+                  ].map((opt) => {
+                    const active = subStatus === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          setSubStatus(active ? 'all' : opt.key);
+                          setPage(1);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11.5px] font-semibold border transition-colors ${
+                          active
+                            ? 'bg-[#2C2A26] text-white border-[#2C2A26]'
+                            : 'bg-[#FAF9F6] text-[#524F48] border-[#E5E1D8] hover:bg-[#F3F0EA]'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className={`tabular-nums font-bold ${
+                            active ? 'text-stone-200' : 'text-[#1C1B19]'
+                          }`}
+                        >
+                          ({opt.count.toLocaleString('id-ID')})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-xs text-[#3F3C37]">
+                <ArrowUpDown className="w-3.5 h-3.5 text-[#7D786E]" />
+                <select
+                  value={sortMode}
+                  onChange={(e) => {
+                    setSortMode(e.target.value as typeof sortMode);
+                    setPage(1);
+                  }}
+                  aria-label="Urutkan pesanan"
+                  className="bg-transparent text-xs font-semibold text-[#1C1B19] focus:outline-none cursor-pointer"
+                >
+                  <option value="newest">Urut: Terbaru</option>
+                  <option value="oldest">Urut: Terlama (Prioritas)</option>
+                  <option value="sku">Urut: SKU / Produk A–Z</option>
+                  <option value="amount_desc">Urut: Nominal Tertinggi</option>
+                </select>
+              </div>
+
+              <div className="inline-flex rounded-xl border border-[#E2DDD3] bg-[#F4F1EA] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('table')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                    viewMode === 'table'
+                      ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-2xs'
+                      : 'text-[#524F48] hover:text-[#1C1B19]'
+                  }`}
+                  title="Tampilan Tabel Ringkas ala TikTok Seller Center"
+                >
+                  <LayoutList className="w-3.5 h-3.5" />
+                  Tabel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('cards')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                    viewMode === 'cards'
+                      ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-2xs'
+                      : 'text-[#524F48] hover:text-[#1C1B19]'
+                  }`}
+                  title="Tampilan Kartu Rinci"
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  Kartu
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Baris 2: Pencarian + Filter Channel/Kurir/Konten/Pembayaran + Sync & Ekspor */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1">
-              <div className="relative flex-1 min-w-[220px] max-w-md">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <div className="relative flex-1 min-w-[210px] max-w-sm">
+                <Search className="w-4 h-4 text-[#858076] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Cari No. Pesanan, No. Resi, Pembeli, SKU…"
-                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 bg-slate-50/50 focus:bg-white text-xs sm:text-sm"
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-[#E2DDD3] bg-white focus:border-[#1C1B19] text-xs sm:text-sm"
                 />
               </div>
 
@@ -1148,7 +1386,7 @@ export default function DaftarPesananSellerCenter({
                   setChannel(e.target.value);
                   setPage(1);
                 }}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700"
+                className="px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white text-xs font-medium text-[#2D2A26]"
               >
                 <option value="all">Semua Channel</option>
                 <option value="tiktok">TikTok Shop</option>
@@ -1163,7 +1401,7 @@ export default function DaftarPesananSellerCenter({
                   setCourier(e.target.value);
                   setPage(1);
                 }}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700"
+                className="px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white text-xs font-medium text-[#2D2A26]"
               >
                 <option value="all">Semua Kurir</option>
                 {(data?.couriers ?? []).map((c) => (
@@ -1174,12 +1412,25 @@ export default function DaftarPesananSellerCenter({
               </select>
 
               <select
+                value={contentFilter}
+                onChange={(e) => {
+                  setContentFilter(e.target.value as typeof contentFilter);
+                  setPage(1);
+                }}
+                className="px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white text-xs font-medium text-[#2D2A26]"
+              >
+                <option value="all">Konten Pesanan ({contentCounts.all})</option>
+                <option value="single">1 Produk ({contentCounts.single})</option>
+                <option value="multi">Multi-Produk / &gt;1 pcs ({contentCounts.multi})</option>
+              </select>
+
+              <select
                 value={payment}
                 onChange={(e) => {
                   setPayment(e.target.value);
                   setPage(1);
                 }}
-                className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-700"
+                className="px-3 py-2 rounded-xl border border-[#E2DDD3] bg-white text-xs font-medium text-[#2D2A26]"
               >
                 <option value="all">COD &amp; Non-COD</option>
                 <option value="cod">Hanya COD</option>
@@ -1254,8 +1505,40 @@ export default function DaftarPesananSellerCenter({
               </label>
 
               <div className="flex flex-wrap items-center gap-2">
+                {selectedOrdersOnPage.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={markingPrintBusy}
+                      onClick={() =>
+                        handleMarkPrintStatus(
+                          selectedOrdersOnPage.map((o) => o.order_no),
+                          'mark_printed',
+                          'manual'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-semibold disabled:opacity-50"
+                    >
+                      <PrinterCheck className="w-3.5 h-3.5" />
+                      Tandai Sudah Print ({selectedOrdersOnPage.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={markingPrintBusy}
+                      onClick={() =>
+                        handleMarkPrintStatus(
+                          selectedOrdersOnPage.map((o) => o.order_no),
+                          'mark_unprinted'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#524F48] text-[11px] font-semibold disabled:opacity-50"
+                    >
+                      Reset Belum Print
+                    </button>
+                  </>
+                )}
                 <label
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50/70 text-[11px] font-bold text-indigo-800 cursor-pointer select-none"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-[#F4F1EA] text-[11px] font-semibold text-[#2D2A26] cursor-pointer select-none"
                   title="Otomatis pisahkan & urutkan halaman resi per Barang/Warna/SKU + tambahkan halaman Picklist Ambil Rak di depan"
                 >
                   <input
@@ -1265,7 +1548,7 @@ export default function DaftarPesananSellerCenter({
                       setSortResiBySku(e.target.checked);
                       setIncludePicklistCover(e.target.checked);
                     }}
-                    className="w-3.5 h-3.5 rounded border-indigo-300 text-indigo-600"
+                    className="w-3.5 h-3.5 rounded border-[#BDB7AC] text-[#1C1B19]"
                   />
                   <span>Urut per SKU/Warna + Picklist Rak</span>
                 </label>
@@ -1278,7 +1561,7 @@ export default function DaftarPesananSellerCenter({
                         : 'SHIPPING_LABEL'
                     )
                   }
-                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-[11px] font-semibold text-slate-700"
+                  className="px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-[11px] font-semibold text-[#2D2A26]"
                   title="Format Label Resmi Thermal TikTok"
                 >
                   <option value="SHIPPING_LABEL">Label Resi A6 (100×150mm)</option>
@@ -1287,23 +1570,26 @@ export default function DaftarPesananSellerCenter({
                 <button
                   type="button"
                   disabled={shippingActionBusy !== null}
-                  onClick={() =>
+                  onClick={() => {
+                    const ttPageOrders = (data?.orders ?? []).filter((o) => o.channel === 'tiktok');
+                    const unprintedFirst = ttPageOrders.filter((o) => !o.print_info?.is_printed);
+                    const defaultTargets = (
+                      unprintedFirst.length > 0 ? unprintedFirst : ttPageOrders
+                    ).slice(0, 20);
                     handleTikTokFulfillmentAction(
                       'print_labels',
-                      selectedOrdersOnPage.length > 0
-                        ? selectedOrdersOnPage
-                        : (data?.orders ?? []).filter((o) => o.channel === 'tiktok').slice(0, 20)
-                    )
-                  }
+                      selectedOrdersOnPage.length > 0 ? selectedOrdersOnPage : defaultTargets
+                    );
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs disabled:opacity-60"
-                  title="Gabungkan & cetak PDF Label Resi Resmi J&T/GTL langsung dari TikTok API (Thermal 100x150mm)"
+                  title="Gabungkan & cetak PDF Label Resi Resmi J&T/GTL langsung dari TikTok API (Thermal 100x150mm) — otomatis ditandai Sudah Diprint"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   {shippingActionBusy === 'print'
                     ? 'Menggabungkan PDF...'
                     : selectedOrdersOnPage.length > 0
                       ? `Cetak Resi Resmi TikTok (${selectedOrdersOnPage.length})`
-                      : 'Cetak Resi Resmi (20 Teratas)'}
+                      : 'Cetak Resi Belum Print (20)'}
                 </button>
                 {canWrite && (stage === 'perlu_dikirim' || stage === 'semua') && (
                   <button
@@ -1448,8 +1734,8 @@ export default function DaftarPesananSellerCenter({
             </div>
           )}
 
-        {/* Daftar Kartu Pesanan */}
-        <div className="p-4 space-y-3">
+        {/* Daftar Pesanan — Default: Tabel Seller Center Ringkas (Persis TikTok) | Toggle: Kartu Rinci */}
+        <div className={viewMode === 'table' ? 'p-0' : 'p-4 space-y-3'}>
           {loading && !data ? (
             <div className="py-16 text-center text-sm text-slate-500">
               Memuat daftar pesanan Seller Center…
@@ -1458,11 +1744,520 @@ export default function DaftarPesananSellerCenter({
             <div className="py-16 text-center space-y-2">
               <Package className="w-10 h-10 text-slate-300 mx-auto" />
               <p className="text-sm font-semibold text-slate-700">
-                Belum ada pesanan pada tab ini
+                Belum ada pesanan pada filter ini
               </p>
               <p className="text-xs text-slate-500">
-                Ubah filter atau klik <strong>Sync Order API</strong> untuk menarik pesanan terbaru.
+                Ubah filter Status Label / Kurir atau klik <strong>Sync Order API</strong> untuk menarik pesanan terbaru.
               </p>
+            </div>
+          ) : viewMode === 'table' ? (
+            <div className="overflow-x-auto">
+              <div className="px-4 py-2 bg-[#FAF9F6] border-b border-[#EFECE4] flex items-center justify-between text-[11px] text-[#6B675E]">
+                <span>
+                  Menampilkan <strong className="text-[#1C1B19]">{data.total.toLocaleString('id-ID')}</strong> pesanan ditemukan
+                  {printStatus === 'unprinted'
+                    ? ' · Filter: Belum Diprint'
+                    : printStatus === 'printed'
+                      ? ' · Filter: Sudah Diprint'
+                      : ''}
+                </span>
+                <span className="hidden sm:inline">
+                  Klik <strong>Detail Biaya</strong> untuk melihat rincian potongan &amp; margin bersih per pesanan
+                </span>
+              </div>
+              <table className="w-full text-left border-collapse min-w-[980px]">
+                <thead>
+                  <tr className="bg-[#FAF9F6] border-b border-[#E5E1D8] text-[11px] font-semibold text-[#6B675E]">
+                    <th className="py-3 pl-4 pr-2 w-9">
+                      <input
+                        type="checkbox"
+                        checked={allOnPageSelected}
+                        onChange={toggleSelectAllPage}
+                        aria-label="Pilih semua pesanan"
+                        className="w-4 h-4 rounded border-[#CFC9BC] text-[#1C1B19] cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-3 px-2.5">Pesanan</th>
+                    <th className="py-3 px-2.5">Pembeli</th>
+                    <th className="py-3 px-2.5">Produk</th>
+                    <th className="py-3 px-2.5">Status Pesanan &amp; Label</th>
+                    <th className="py-3 px-2.5">Metode Pengiriman</th>
+                    <th className="py-3 px-2.5 text-right">Total &amp; Margin</th>
+                    <th className="py-3 pl-2.5 pr-4 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFECE4] text-xs bg-white">
+                  {data.orders.map((ord) => {
+                    const chStyle = CHANNEL_STYLE[ord.channel] || {
+                      label: ord.channel.toUpperCase(),
+                      cls: 'bg-slate-700 text-white',
+                    };
+                    const stPill = STAGE_PILL[ord.stage];
+                    const trackNo = ord.shipment?.tracking_no || '';
+                    const trackUrl =
+                      trackNo && ord.shipment?.courier
+                        ? getCourierTrackingUrl(ord.shipment.courier, trackNo)
+                        : null;
+                    const isBusy = updatingOrder === ord.order_no;
+                    const isSelected = selectedOrderNos.has(ord.order_no);
+                    const fb = ord.fee_breakdown;
+                    const isPrinted = Boolean(ord.print_info?.is_printed);
+                    const isExpanded = expandAllDetails || expandedDetailIds.has(ord.id);
+                    const printedTimeShort = ord.print_info?.printed_at
+                      ? new Date(ord.print_info.printed_at).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : '';
+                    const createdTimeShort = ord.created_at
+                      ? new Date(ord.created_at).toLocaleTimeString('id-ID', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : '';
+                    const stageLabelText =
+                      ord.stage === 'perlu_dikirim'
+                        ? ord.sub_status === 'awaiting_collection'
+                          ? 'Siap Pickup'
+                          : 'Menunggu Pengiriman'
+                        : stPill.label;
+
+                    return [
+                      <tr
+                        key={ord.id}
+                        className={`align-top transition-colors ${
+                          isSelected ? 'bg-[#F6F3EC]' : 'hover:bg-[#FAF9F6]'
+                        }`}
+                      >
+                        <td className="py-3.5 pl-4 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOrder(ord.order_no)}
+                            aria-label={`Pilih pesanan ${ord.order_no}`}
+                            className="w-4 h-4 rounded border-[#CFC9BC] text-[#1C1B19] cursor-pointer mt-0.5"
+                          />
+                        </td>
+
+                        {/* Kolom 1: Pesanan */}
+                        <td className="py-3.5 px-2.5 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(`ord-${ord.id}`, ord.order_no)}
+                              className="inline-flex items-center gap-1 font-mono font-bold text-[#1C1B19] hover:underline"
+                              title="Salin Nomor Pesanan"
+                            >
+                              <span>{ord.order_no}</span>
+                              {copiedId === `ord-${ord.id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3 h-3 text-[#9C968B]" />
+                              )}
+                            </button>
+                          </div>
+                          <div className="text-[11px] text-[#7D786E] mt-0.5 tabular-nums">
+                            {formatTanggalID(ord.order_date)}
+                            {createdTimeShort ? ` ${createdTimeShort}` : ''}
+                          </div>
+                          <div className="flex items-center gap-1 mt-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold tracking-wide ${chStyle.cls}`}
+                            >
+                              {chStyle.label}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold border ${
+                                ord.is_cod
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-[#F4F1EA] text-[#524F48] border-[#E5E1D8]'
+                              }`}
+                            >
+                              {ord.is_cod ? 'COD' : 'Non-COD'}
+                            </span>
+                          </div>
+                        </td>
+
+                        {/* Kolom 2: Pembeli */}
+                        <td className="py-3.5 px-2.5 max-w-[160px]">
+                          <div className="font-semibold text-[#1C1B19] truncate">
+                            {ord.customer_name}
+                          </div>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {ord.buyer_risk?.risk_level === 'blacklisted' && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[9.5px] font-bold">
+                                <ShieldAlert className="w-2.5 h-2.5" />
+                                BLACKLIST
+                              </span>
+                            )}
+                            {ord.buyer_risk?.risk_level === 'high' && (
+                              <span
+                                title={`Retur/Batal ${ord.buyer_risk.return_cancel_rate_pct}%`}
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200 text-[9.5px] font-bold"
+                              >
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                                Sering Retur
+                              </span>
+                            )}
+                            {ord.buyer_risk?.risk_level === 'medium' && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[9.5px] font-semibold">
+                                Pernah Retur
+                              </span>
+                            )}
+                            {ord.buyer_risk?.risk_level === 'loyal' && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[9.5px] font-semibold">
+                                <UserCheck className="w-2.5 h-2.5" />
+                                Loyal
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Kolom 3: Produk */}
+                        <td className="py-3.5 px-2.5 max-w-[260px]">
+                          <div className="text-[11px] font-semibold text-[#2D2A26] mb-1">
+                            {ord.items.length > 0 ? ord.items.length : 1} produk
+                            {ord.total_qty > 1 ? ` · ${ord.total_qty} pcs` : ''}
+                          </div>
+                          {ord.items.length > 0 ? (
+                            <div className="space-y-1">
+                              {ord.items.slice(0, 2).map((it) => (
+                                <div key={it.id} className="leading-tight">
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#F4F1EA] border border-[#E5E1D8] font-mono text-[10.5px] font-bold text-[#1C1B19]">
+                                    {it.sku}
+                                  </span>{' '}
+                                  <span className="font-bold text-[#1C1B19]">×{it.qty}</span>
+                                  {it.product_name && (
+                                    <p className="text-[10.5px] text-[#7D786E] truncate max-w-[240px] mt-0.5">
+                                      {it.product_name}
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                              {ord.items.length > 2 && (
+                                <p className="text-[10px] font-semibold text-[#6B675E]">
+                                  +{ord.items.length - 2} SKU lainnya
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-[#7D786E] italic">
+                              {ord.total_qty} pcs
+                            </p>
+                          )}
+                        </td>
+
+                        {/* Kolom 4: Status Pesanan & Label Print */}
+                        <td className="py-3.5 px-2.5 whitespace-nowrap">
+                          <div className="font-bold text-[#1C1B19] text-xs">{stageLabelText}</div>
+                          <div className="mt-1.5 flex flex-col items-start gap-1">
+                            {isPrinted ? (
+                              <span
+                                title={`Dicetak oleh ${ord.print_info?.printed_by || 'Tim'} · ${ord.print_info?.print_count || 1}x`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200"
+                              >
+                                <PrinterCheck className="w-3 h-3" />
+                                Sudah Diprint
+                                {printedTimeShort ? ` · ${printedTimeShort}` : ''}
+                                {(ord.print_info?.print_count ?? 1) > 1
+                                  ? ` (${ord.print_info?.print_count}x)`
+                                  : ''}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                                Belum Diprint
+                              </span>
+                            )}
+                            {(ord.stage === 'dikirim' || ord.stage === 'perlu_dikirim') && (
+                              <span className="text-[10px] text-[#7D786E]">
+                                {ord.days_in_transit === 0
+                                  ? 'Hari ini'
+                                  : `${ord.days_in_transit} hr ${ord.stage === 'dikirim' ? 'di jalan' : 'menunggu'}`}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Kolom 5: Metode Pengiriman */}
+                        <td className="py-3.5 px-2.5 whitespace-nowrap">
+                          <div className="font-semibold text-[#1C1B19]">
+                            {ord.shipment?.courier || 'Menunggu Kurir'}
+                          </div>
+                          {trackNo ? (
+                            <div className="flex items-center gap-1.5 mt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(`trk-${ord.id}`, trackNo)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F4F1EA] hover:bg-[#EAE5DB] font-mono text-[10.5px] font-semibold text-[#2D2A26]"
+                              >
+                                <span>{trackNo}</span>
+                                {copiedId === `trk-${ord.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3 text-[#9C968B]" />
+                                )}
+                              </button>
+                              {trackUrl && (
+                                <a
+                                  href={trackUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-[10.5px] font-semibold text-[#524F48] hover:text-[#1C1B19] inline-flex items-center gap-0.5"
+                                >
+                                  Lacak
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-[10.5px] text-amber-700 mt-0.5">Belum ada resi</p>
+                          )}
+                          {ord.return_info && (
+                            <div className="mt-1">
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                                  ord.return_info.office_scanned
+                                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                    : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                }`}
+                              >
+                                {ord.return_info.office_scanned ? '✓ Retur Masuk' : '⚠ Retur Belum Scan'}
+                              </span>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Kolom 6: Total & Margin */}
+                        <td className="py-3.5 px-2.5 text-right whitespace-nowrap tabular-nums">
+                          <div className="font-bold text-[#1C1B19] text-[13px]">
+                            {formatRupiah(ord.gross_amount)}
+                          </div>
+                          {ord.stage !== 'dibatalkan' && (
+                            <>
+                              <div className="text-[10.5px] text-[#6B675E] mt-0.5">
+                                Cair <strong className="text-[#2D2A26]">{formatRupiah(ord.net_amount)}</strong>
+                              </div>
+                              <div className="mt-1">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    ord.net_profit_after_ads >= 0
+                                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                      : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                  }`}
+                                >
+                                  {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                                  {formatRupiah(ord.net_profit_after_ads)} ({ord.margin_after_ads_pct}%)
+                                </span>
+                              </div>
+                            </>
+                          )}
+                        </td>
+
+                        {/* Kolom 7: Aksi Cepat */}
+                        <td className="py-3.5 pl-2.5 pr-4 text-right whitespace-nowrap">
+                          <div className="flex flex-col items-end gap-1">
+                            <div className="flex items-center gap-1">
+                              {ord.channel === 'tiktok' &&
+                                (ord.stage === 'perlu_dikirim' || ord.stage === 'dikirim') && (
+                                  <button
+                                    type="button"
+                                    disabled={shippingActionBusy !== null}
+                                    onClick={() => handleTikTokFulfillmentAction('print_labels', [ord])}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1C1B19] hover:bg-[#312F2B] text-[#FAF9F6] text-[10.5px] font-semibold disabled:opacity-50"
+                                    title="Cetak PDF Label Resi Resmi TikTok A6"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    {isPrinted ? 'Cetak Ulang' : 'Resi A6'}
+                                  </button>
+                                )}
+                              <button
+                                type="button"
+                                disabled={markingPrintBusy}
+                                onClick={() =>
+                                  handleMarkPrintStatus(
+                                    [ord.order_no],
+                                    isPrinted ? 'mark_unprinted' : 'mark_printed',
+                                    'manual'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#3F3C37] text-[10.5px] font-semibold disabled:opacity-50"
+                                title={
+                                  isPrinted
+                                    ? 'Kembalikan ke status Belum Diprint'
+                                    : 'Tandai pesanan ini Sudah Diprint secara manual'
+                                }
+                              >
+                                {isPrinted ? 'Reset Print' : '✓ Print'}
+                              </button>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              {ord.stage !== 'dibatalkan' && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleOrderDetail(ord.id)}
+                                  className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
+                                    isExpanded
+                                      ? 'bg-[#1C1B19] text-white border-[#1C1B19]'
+                                      : 'bg-[#FAF9F6] text-[#524F48] border-[#E5E1D8] hover:bg-[#F4F1EA]'
+                                  }`}
+                                >
+                                  Detail Biaya
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3 h-3" />
+                                  ) : (
+                                    <ChevronDown className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handlePrintOrders([ord])}
+                                className="px-2 py-0.5 rounded-md border border-[#E5E1D8] bg-white hover:bg-[#F4F1EA] text-[#524F48] text-[10px] font-semibold"
+                              >
+                                Slip
+                              </button>
+                              {canWrite && ord.stage === 'perlu_dikirim' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateStage(ord.order_no, 'dikirim')}
+                                  className="px-2 py-0.5 rounded-md border border-sky-200 bg-sky-50 hover:bg-sky-100 text-sky-800 text-[10px] font-semibold disabled:opacity-50"
+                                >
+                                  Dikirim
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>,
+                      ord.stage !== 'dibatalkan' && isExpanded ? (
+                        <tr key={`${ord.id}-detail`} className="bg-[#FAF9F6]">
+                          <td colSpan={8} className="px-5 py-4 border-t border-[#E5E1D8]">
+                            {(() => {
+                              const extraAdsDeducted = Math.max(
+                                0,
+                                ord.ads_cost - Number(fb.gmv_max_ads_fee || 0)
+                              );
+                              const grossProfitAfterHpp = ord.net_amount - ord.total_hpp;
+                              const hppPct =
+                                ord.gross_amount > 0
+                                  ? Number(((ord.total_hpp / ord.gross_amount) * 100).toFixed(1))
+                                  : 0;
+                              const grossProfitPct =
+                                ord.gross_amount > 0
+                                  ? Number(((grossProfitAfterHpp / ord.gross_amount) * 100).toFixed(1))
+                                  : 0;
+                              return (
+                                <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs tabular-nums">
+                                  <div className="lg:col-span-7 bg-white rounded-xl border border-[#E5E1D8] p-4 space-y-2">
+                                    <div className="flex items-center justify-between border-b border-[#EFECE4] pb-2">
+                                      <span className="text-xs font-bold text-[#1C1B19]">
+                                        Detail Penyelesaian Pembayaran (#{ord.order_no})
+                                      </span>
+                                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#F4F1EA] text-[#524F48]">
+                                        {fb.source === 'actual_settlement'
+                                          ? '✓ Aktual Settlement'
+                                          : 'Estimasi Tarif Toko'}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between font-bold text-[#1C1B19]">
+                                      <span>Total Pendapatan</span>
+                                      <span>{formatRupiah(fb.seller_revenue || ord.gross_amount)}</span>
+                                    </div>
+                                    <div className="pt-1.5 border-t border-[#EFECE4] space-y-1">
+                                      <div className="flex items-center justify-between font-bold text-[#1C1B19]">
+                                        <span>Total Biaya ({fb.total_fees_pct}%)</span>
+                                        <span className="text-rose-700">
+                                          {ord.admin_fee > 0 ? `-${formatRupiah(ord.admin_fee)}` : 'Rp 0'}
+                                        </span>
+                                      </div>
+                                      {fb.items.map((item) => (
+                                        <div
+                                          key={item.key}
+                                          className="flex items-center justify-between text-[#524F48] pl-3"
+                                        >
+                                          <span>
+                                            {item.label}{' '}
+                                            <span className="text-[10px] text-[#858076]">({item.pct}%)</span>
+                                          </span>
+                                          <span>-{formatRupiah(item.amount)}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                    <div className="pt-2 border-t border-[#E5E1D8] flex items-center justify-between font-bold text-[#1C1B19]">
+                                      <span>Total Penyelesaian (Dana Cair)</span>
+                                      <span>{formatRupiah(ord.net_amount)}</span>
+                                    </div>
+                                  </div>
+
+                                  <div className="lg:col-span-5 bg-white rounded-xl border border-[#E5E1D8] p-4 flex flex-col justify-between gap-3">
+                                    <div className="space-y-1.5">
+                                      <div className="text-xs font-bold text-[#1C1B19] border-b border-[#EFECE4] pb-2">
+                                        HPP, Ads &amp; Estimasi Laba Bersih
+                                      </div>
+                                      <div className="flex items-center justify-between text-[#524F48]">
+                                        <span>Dana Cair</span>
+                                        <strong className="text-[#1C1B19]">{formatRupiah(ord.net_amount)}</strong>
+                                      </div>
+                                      <div className="flex items-center justify-between text-[#524F48]">
+                                        <span>HPP Produk ({hppPct}%)</span>
+                                        <span className="text-rose-700 font-semibold">
+                                          -{formatRupiah(ord.total_hpp)}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-between text-[#524F48] pt-1 border-t border-dashed border-[#E5E1D8]">
+                                        <span>Laba Kotor ({grossProfitPct}%)</span>
+                                        <strong className="text-[#1C1B19]">
+                                          {grossProfitAfterHpp >= 0 ? '+' : ''}
+                                          {formatRupiah(grossProfitAfterHpp)}
+                                        </strong>
+                                      </div>
+                                      {ord.ads_cost > 0 && (
+                                        <div className="flex items-center justify-between text-[#524F48]">
+                                          <span>
+                                            {fb.gmv_max_ads_fee > 0
+                                              ? 'Tambahan Ads Harian'
+                                              : `Alokasi Ads (${ord.ads_pct}%)`}
+                                          </span>
+                                          <span className="font-semibold text-amber-800">
+                                            -{formatRupiah(extraAdsDeducted)}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <div
+                                      className={`rounded-xl p-3 border flex items-center justify-between ${
+                                        ord.net_profit_after_ads >= 0
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                          : 'bg-rose-50 border-rose-200 text-rose-900'
+                                      }`}
+                                    >
+                                      <div>
+                                        <div className="text-[10px] font-bold uppercase tracking-wide">
+                                          Laba Bersih Riil
+                                        </div>
+                                        <div className="text-[11px]">
+                                          Margin <strong>{ord.margin_after_ads_pct}%</strong>
+                                        </div>
+                                      </div>
+                                      <div className="text-sm font-black">
+                                        {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                                        {formatRupiah(ord.net_profit_after_ads)}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </td>
+                        </tr>
+                      ) : null,
+                    ];
+                  })}
+                </tbody>
+              </table>
             </div>
           ) : (
             data.orders.map((ord) => {
@@ -1532,6 +2327,16 @@ export default function DaftarPesananSellerCenter({
                       >
                         {ord.is_cod ? 'COD' : 'Non-COD'}
                       </span>
+                      {ord.print_info?.is_printed ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                          <PrinterCheck className="w-3 h-3" />
+                          Sudah Diprint
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                          Belum Diprint
+                        </span>
+                      )}
                       {ord.stage !== 'dibatalkan' && ord.channel !== 'reseller' && (
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
@@ -1835,6 +2640,20 @@ export default function DaftarPesananSellerCenter({
                         >
                           <Printer className="w-3 h-3" />
                           Slip
+                        </button>
+                        <button
+                          type="button"
+                          disabled={markingPrintBusy}
+                          onClick={() =>
+                            handleMarkPrintStatus(
+                              [ord.order_no],
+                              ord.print_info?.is_printed ? 'mark_unprinted' : 'mark_printed',
+                              'manual'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#DDD7CB] bg-[#FAF9F6] hover:bg-[#F4F1EA] text-[#3F3C37] text-[11px] font-semibold disabled:opacity-50"
+                        >
+                          {ord.print_info?.is_printed ? 'Reset Print' : '✓ Tandai Print'}
                         </button>
                         {canWrite && ord.stage === 'perlu_dikirim' && (
                           <button

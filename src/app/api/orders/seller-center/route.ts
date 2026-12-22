@@ -18,6 +18,13 @@ import {
   normalizeBuyerPhone,
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
+import {
+  getOrderPrintStatusMap,
+  markOrdersPrinted,
+  markOrdersUnprinted,
+  OrderPrintInfo,
+  PrintDocType,
+} from '@/lib/order-print-status';
 
 export type SellerCenterStage =
   | 'semua'
@@ -179,6 +186,9 @@ export async function GET(req: NextRequest) {
         total_refund_at_risk: 0,
       },
       pending_physical_returns: [],
+      print_counts: { all: 0, unprinted: 0, printed: 0 },
+      sub_status_counts: { all: 0, awaiting_shipment: 0, awaiting_collection: 0 },
+      content_counts: { all: 0, single: 0, multi: 0 },
       couriers: [],
       stores: [],
       total: 0,
@@ -192,6 +202,20 @@ export async function GET(req: NextRequest) {
   const channel = (sp.get('channel') || 'all').toLowerCase();
   const courierFilter = (sp.get('courier') || 'all').trim();
   const paymentFilter = (sp.get('payment') || 'all').toLowerCase();
+  const printStatusFilter = (sp.get('print_status') || 'all').toLowerCase() as
+    | 'all'
+    | 'unprinted'
+    | 'printed';
+  const subStatusFilter = (sp.get('sub_status') || 'all').toLowerCase() as
+    | 'all'
+    | 'awaiting_shipment'
+    | 'awaiting_collection';
+  const contentFilter = (sp.get('content') || 'all').toLowerCase() as 'all' | 'single' | 'multi';
+  const sortMode = (sp.get('sort') || 'newest').toLowerCase() as
+    | 'newest'
+    | 'oldest'
+    | 'sku'
+    | 'amount_desc';
   const dateFrom = (sp.get('date_from') || '').trim();
   const dateTo = (sp.get('date_to') || '').trim();
   const q = (sp.get('q') || '').trim().toLowerCase();
@@ -206,6 +230,7 @@ export async function GET(req: NextRequest) {
     { data: feeSettingsRaw },
     { data: adsRows },
     { data: profilesRaw },
+    printStatusMap,
   ] = await Promise.all([
     fetchAllRows<OrderDbRow>(
       (from, to) => {
@@ -260,6 +285,7 @@ export async function GET(req: NextRequest) {
     supabase
       .from('customer_profiles')
       .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
+    getOrderPrintStatusMap(supabase),
   ]);
 
   const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
@@ -526,15 +552,39 @@ export async function GET(req: NextRequest) {
       const daysInTransit = daysBetweenWib(ship?.shipped_at || o.order_date, todayWib);
       const buyerRisk = getBuyerRiskForOrder(o.customer_name, o.customer_phone);
 
-      // Parse estimasi pcs dari item_summary agar agregasi in_transit tidak perlu query semua order_items
-      const approxPcs = ship?.item_summary
+      // Parse estimasi pcs & jumlah SKU dari item_summary agar filter Konten Pesanan cepat
+      const itemSummaryParts = ship?.item_summary
         ? ship.item_summary
             .split(',')
-            .reduce((acc, part) => {
-              const m = part.trim().match(/^(\d+)\s*x/i);
-              return acc + (m ? Number(m[1]) : 1);
-            }, 0) || 1
+            .map((p) => p.trim())
+            .filter(Boolean)
+        : [];
+      const approxPcs = itemSummaryParts.length > 0
+        ? itemSummaryParts.reduce((acc, part) => {
+            const m = part.match(/^(\d+)\s*x/i);
+            return acc + (m ? Number(m[1]) : 1);
+          }, 0) || 1
         : 1;
+      const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
+      const printInfo: OrderPrintInfo = printStatusMap.get(o.order_no.trim()) ?? {
+        is_printed: false,
+        printed_at: null,
+        printed_by: null,
+        print_count: 0,
+        doc_type: null,
+      };
+      const hasRealTracking = Boolean(
+        ship?.tracking_no &&
+          !ship.tracking_no.startsWith('ORD-') &&
+          !ship.tracking_no.startsWith('TT-')
+      );
+      const subStatus: 'awaiting_shipment' | 'awaiting_collection' | null =
+        computedStage === 'perlu_dikirim'
+          ? hasRealTracking
+            ? 'awaiting_collection'
+            : 'awaiting_shipment'
+          : null;
+      const skuSortKey = (ship?.item_summary || cleanNote || o.order_no).toUpperCase();
 
       return {
         order: o,
@@ -551,6 +601,10 @@ export async function GET(req: NextRequest) {
         daysInTransit,
         buyerRisk,
         approxPcs,
+        isMultiItem,
+        printInfo,
+        subStatus,
+        skuSortKey,
         ship,
         ret,
         stage: computedStage,
@@ -730,8 +784,68 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  const stageFiltered =
+  const stageBase =
     stage === 'semua' ? baseRows : baseRows.filter((r) => r.stage === stage);
+
+  // Hitung badge filter Seller Center (Status Label Print, Sub-Status Perlu Dikirim, Konten Pesanan)
+  const printCounts = {
+    all: stageBase.length,
+    unprinted: 0,
+    printed: 0,
+  };
+  const subStatusCounts = {
+    all: 0,
+    awaiting_shipment: 0,
+    awaiting_collection: 0,
+  };
+  const contentCounts = {
+    all: stageBase.length,
+    single: 0,
+    multi: 0,
+  };
+  for (const r of stageBase) {
+    if (r.printInfo.is_printed) printCounts.printed += 1;
+    else printCounts.unprinted += 1;
+
+    if (r.subStatus) {
+      subStatusCounts.all += 1;
+      if (r.subStatus === 'awaiting_shipment') subStatusCounts.awaiting_shipment += 1;
+      else subStatusCounts.awaiting_collection += 1;
+    }
+
+    if (r.isMultiItem) contentCounts.multi += 1;
+    else contentCounts.single += 1;
+  }
+
+  const stageFiltered = stageBase.filter((r) => {
+    if (printStatusFilter === 'printed' && !r.printInfo.is_printed) return false;
+    if (printStatusFilter === 'unprinted' && r.printInfo.is_printed) return false;
+    if (subStatusFilter === 'awaiting_shipment' && r.subStatus !== 'awaiting_shipment') {
+      return false;
+    }
+    if (subStatusFilter === 'awaiting_collection' && r.subStatus !== 'awaiting_collection') {
+      return false;
+    }
+    if (contentFilter === 'single' && r.isMultiItem) return false;
+    if (contentFilter === 'multi' && !r.isMultiItem) return false;
+    return true;
+  });
+
+  if (sortMode === 'oldest') {
+    stageFiltered.sort((a, b) =>
+      String(a.order.created_at || a.order.order_date).localeCompare(
+        String(b.order.created_at || b.order.order_date)
+      )
+    );
+  } else if (sortMode === 'sku') {
+    stageFiltered.sort((a, b) =>
+      a.skuSortKey.localeCompare(b.skuSortKey, 'id', { numeric: true })
+    );
+  } else if (sortMode === 'amount_desc') {
+    stageFiltered.sort(
+      (a, b) => Number(b.order.gross_amount || 0) - Number(a.order.gross_amount || 0)
+    );
+  }
 
   let totalOmzet = 0;
   let totalAdminFee = 0;
@@ -762,7 +876,13 @@ export async function GET(req: NextRequest) {
   }
 
   const isSubsetView =
-    stage !== 'semua' || Boolean(q) || courierFilter !== 'all' || paymentFilter !== 'all';
+    stage !== 'semua' ||
+    Boolean(q) ||
+    courierFilter !== 'all' ||
+    paymentFilter !== 'all' ||
+    printStatusFilter !== 'all' ||
+    subStatusFilter !== 'all' ||
+    contentFilter !== 'all';
 
   const effectiveFrom = dateFrom || minOrderDate;
   const effectiveTo = dateTo || maxOrderDate;
@@ -831,7 +951,9 @@ export async function GET(req: NextRequest) {
       customer_phone: r.order.customer_phone,
       order_status: r.order.status,
       stage: r.stage,
+      sub_status: r.subStatus,
       is_cod: r.isCod,
+      print_info: r.printInfo,
       gross_amount: gross,
       admin_fee: r.effectiveFees,
       admin_fee_pct: isDead ? 0 : r.feeBreakdown.total_fees_pct,
@@ -916,6 +1038,9 @@ export async function GET(req: NextRequest) {
       total_refund_at_risk: totalRefundAtRisk,
     },
     pending_physical_returns: pendingPhysicalReturns,
+    print_counts: printCounts,
+    sub_status_counts: subStatusCounts,
+    content_counts: contentCounts,
     couriers: Array.from(couriersSet).sort(),
     stores: Array.from(storesSet).sort(),
     total: stageFiltered.length,
@@ -934,9 +1059,70 @@ export async function PATCH(req: NextRequest) {
   }
 
   const body = (await req.json().catch(() => ({}))) as {
+    action?: 'update_stage' | 'mark_printed' | 'mark_unprinted';
     order_no?: string;
+    order_nos?: string[];
+    doc_type?: PrintDocType;
     target_stage?: 'perlu_dikirim' | 'dikirim' | 'selesai' | 'retur' | 'dibatalkan';
   };
+
+  // Aksi baru: Tandai Sudah Diprint / Reset Belum Diprint (Single & Massal)
+  if (body.action === 'mark_printed' || body.action === 'mark_unprinted') {
+    const targetNos = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(body.order_nos) ? body.order_nos : []),
+          ...(body.order_no ? [body.order_no] : []),
+        ]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (targetNos.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pilih minimal 1 nomor pesanan terlebih dahulu.' },
+        { status: 400 }
+      );
+    }
+
+    if (body.action === 'mark_printed') {
+      const res = await markOrdersPrinted(supabase, {
+        orderNos: targetNos,
+        printedBy: user.full_name || user.username,
+        docType: body.doc_type || 'manual',
+      });
+      await logActivity(user, {
+        module: 'resi',
+        action: 'mark_orders_printed',
+        target_id: targetNos.slice(0, 3).join(','),
+        summary: `Menandai ${res.updated} pesanan sebagai SUDAH DIPRINT (${body.doc_type || 'manual'})`,
+        metadata: { count: res.updated, doc_type: body.doc_type || 'manual' },
+      });
+      return NextResponse.json({
+        ok: true,
+        action: 'mark_printed',
+        updated: res.updated,
+        printed_at: res.printed_at,
+        message: `${res.updated} pesanan ditandai SUDAH DIPRINT.`,
+      });
+    }
+
+    const res = await markOrdersUnprinted(supabase, targetNos);
+    await logActivity(user, {
+      module: 'resi',
+      action: 'mark_orders_unprinted',
+      target_id: targetNos.slice(0, 3).join(','),
+      summary: `Reset ${targetNos.length} pesanan kembali ke BELUM DIPRINT`,
+      metadata: { count: res.updated },
+    });
+    return NextResponse.json({
+      ok: true,
+      action: 'mark_unprinted',
+      updated: res.updated,
+      message: `${targetNos.length} pesanan dikembalikan ke status BELUM DIPRINT.`,
+    });
+  }
+
   const orderNo = String(body.order_no || '').trim();
   const target = body.target_stage;
   if (!orderNo || !target) {
