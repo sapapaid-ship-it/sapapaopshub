@@ -484,12 +484,12 @@ export async function buildMultiChannelStockPlan(
         } else {
           riskReason = `Etalase (${lastPushed}) lebih tinggi dari target aman (${safeTargetStock})`;
         }
-      } else if (lastPushed === null && rawWarehouseStock <= safetyBuffer) {
+      } else if (lastPushed === null && afterLocksAvail <= safetyBuffer) {
         isOversellRisk = true;
         riskReason =
-          rawWarehouseStock === 0
-            ? 'Stok gudang KOSONG (0) & belum pernah di-push (rawan etalase masih > 0!)'
-            : `Stok tipis (${rawWarehouseStock} ≤ buffer ${safetyBuffer}) & belum pernah di-push`;
+          afterLocksAvail === 0
+            ? 'Stok tersedia KOSONG (0) & belum pernah di-push (rawan etalase masih > 0!)'
+            : `Stok tersedia tipis (${afterLocksAvail} ≤ buffer ${safetyBuffer}) & belum pernah di-push`;
       }
 
       if (needsPush) deltaCount += 1;
@@ -975,17 +975,24 @@ export async function applyWebhookOrderStockDeductionAndSync(
         deductedVariants = movRows.length;
       }
     } else if (orderIsCancelled && alreadyDeducted && !alreadyRestored) {
-      // Hanya auto-kembalikan stok jika paket BELUM dikirim (belum di-scan gudang / status masih pending_scan atau cancelled)
+      // Hanya auto-kembalikan stok jika paket BELUM pernah di-scan keluar oleh staf gudang!
       const { data: shipRow } = await supabase
         .from('shipments')
         .select('delivery_status, scanned_by')
         .eq('order_no', orderNo)
         .limit(1)
         .maybeSingle();
+      const scannedByVal = String(shipRow?.scanned_by || '').trim().toLowerCase();
+      const isApiScanner =
+        !scannedByVal ||
+        scannedByVal === 'api_tiktok' ||
+        scannedByVal === 'api_shopee' ||
+        scannedByVal === 'excel-import' ||
+        scannedByVal === 'pdf_label';
       const notShippedYet =
         !shipRow ||
-        shipRow.delivery_status === 'pending_scan' ||
-        shipRow.delivery_status === 'cancelled';
+        (isApiScanner &&
+          (shipRow.delivery_status === 'pending_scan' || shipRow.delivery_status === 'cancelled'));
 
       if (notShippedYet) {
         const movRows = Array.from(qtyByVariant.entries()).map(([vid, qty]) => ({

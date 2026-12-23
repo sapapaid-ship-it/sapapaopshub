@@ -98,7 +98,7 @@ export default function SkuProfitAnalyticsPanel() {
     'profit' | 'omzet' | 'qty' | 'return_rate' | 'days_of_stock' | 'margin'
   >('profit');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(30);
+  const [pageSize, setPageSize] = useState(50);
   const [data, setData] = useState<SkuAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -157,8 +157,14 @@ export default function SkuProfitAnalyticsPanel() {
     return out;
   }, [data, filterTag, search, sortBy]);
 
+  useEffect(() => {
+    setPage(1);
+  }, [days, channel, filterTag, search]);
+
   const pagedItems = useMemo(() => {
-    const start = (page - 1) * pageSize;
+    if (pageSize <= 0) return filteredItems;
+    const safePage = Math.min(page, Math.max(1, Math.ceil(filteredItems.length / pageSize)));
+    const start = (safePage - 1) * pageSize;
     return filteredItems.slice(start, start + pageSize);
   }, [filteredItems, page, pageSize]);
 

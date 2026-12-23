@@ -6,6 +6,8 @@ import { requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
 import { Channel } from '@/lib/types';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 
 export const maxDuration = 60;
 
@@ -221,6 +223,7 @@ export async function GET(req: NextRequest) {
       admin_fee: number;
       net_amount: number;
       total_hpp: number;
+      notes?: string | null;
     }
 
     const [variantsRes, ordersRes, returnsRes, feeRes] = await Promise.all([
@@ -240,9 +243,9 @@ export async function GET(req: NextRequest) {
           let q = supabase
             .from('orders')
             .select(
-              'id, order_no, channel, store_name, gross_amount, admin_fee, net_amount, total_hpp, order_items(variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal)'
+              'id, order_no, channel, store_name, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal)'
             )
-            .neq('status', 'cancelled')
+            .not('status', 'in', '("cancelled","returned")')
             .gte('order_date', startDate)
             .lte('order_date', endDate)
             .order('id', { ascending: true })
@@ -268,6 +271,7 @@ export async function GET(req: NextRequest) {
             .select('order_no, sku, variant_id, qty')
             .neq('status', 'rejected')
             .gte('created_at', `${startDate}T00:00:00+07:00`)
+            .lte('created_at', `${endDate}T23:59:59.999+07:00`)
             .order('id', { ascending: true })
             .range(from, to);
           if (
@@ -342,6 +346,7 @@ export async function GET(req: NextRequest) {
         admin_fee: Number(o.admin_fee || 0),
         net_amount: Number(o.net_amount || 0),
         total_hpp: Number(o.total_hpp || 0),
+        notes: typeof o.notes === 'string' ? o.notes : null,
       });
 
       const rawItems = Array.isArray(o.order_items)
@@ -441,25 +446,32 @@ export async function GET(req: NextRequest) {
             ? it.qty / totalOrderQty
             : 1 / items.length;
 
+      const chLower = String(ord.channel || '').toLowerCase();
+      const gmvMaxOrder =
+        chLower === 'tiktok'
+          ? Number(decodeOrderNotesWithFees(ord.notes, chLower).breakdown?.gmv_max_ads_fee || 0)
+          : 0;
+      const ordAdminExGmv = Math.max(0, ord.admin_fee - gmvMaxOrder);
+      const ordNetExGmv = ord.net_amount + gmvMaxOrder;
       const itemGross =
         ord.gross_amount > 0 ? ord.gross_amount * weight : rawSubtotals[i];
-      const itemAdmin = ord.admin_fee * weight;
+      const itemAdmin = ordAdminExGmv * weight;
       const itemNet =
-        ord.net_amount > 0 ? ord.net_amount * weight : itemGross - itemAdmin;
+        ord.net_amount > 0 ? ordNetExGmv * weight : itemGross - itemAdmin;
 
       const effectiveUnitHpp =
         it.unit_hpp > 0
           ? it.unit_hpp
           : matchedVar
-            ? matchedVar.hpp + matchedVar.packing_cost
+            ? matchedVar.hpp
             : 0;
       const itemHpp =
         effectiveUnitHpp > 0
           ? effectiveUnitHpp * it.qty
           : ord.total_hpp * weight;
-      const opsPackUnit = opsPackByCh.has(String(ord.channel || '').toLowerCase())
-        ? opsPackByCh.get(String(ord.channel || '').toLowerCase())!
-        : 1750;
+      const opsPackUnit = opsPackByCh.has(chLower)
+        ? opsPackByCh.get(chLower)!
+        : DEFAULT_OPS_PACKING_PER_PCS;
       const itemOpsPacking = opsPackUnit * it.qty;
       const itemProfit = itemNet - itemHpp - itemOpsPacking;
 

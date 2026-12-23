@@ -478,16 +478,11 @@ export async function POST(req: NextRequest) {
       .eq('platform', targetPlatform)
       .gte('ad_date', parsed.period_start)
       .lte('ad_date', parsed.period_end)
-      .limit(50);
-    const hasDailyApiAds = (existingApiAds ?? []).some((row) => {
-      const k = String(row.settlement_batch_key || '');
-      return (
-        k.startsWith('shopee_ads_daily_') ||
-        k.startsWith('tiktok_gmv_max_') ||
-        k.startsWith('tiktok_marketing_api_') ||
-        k.startsWith('daily_extra_ads_tiktok_')
-      );
-    });
+      .or(
+        'settlement_batch_key.ilike.shopee_ads_daily_%,settlement_batch_key.ilike.tiktok_gmv_max_%,settlement_batch_key.ilike.tiktok_marketing_api_%,settlement_batch_key.ilike.daily_extra_ads_tiktok_%'
+      )
+      .limit(1);
+    const hasDailyApiAds = Boolean(existingApiAds && existingApiAds.length > 0);
 
     if (parsed.channel === 'shopee') {
       const topup = Number(parsed.ads_breakdown.shopee_ads_topup || 0);

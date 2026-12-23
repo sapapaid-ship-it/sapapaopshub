@@ -94,6 +94,7 @@ export async function uploadProductThumb(
   const ready = await ensureProductImageBucket(supabase);
   if (!ready) return null;
   const cleanPath = path.replace(/^\/+/, '');
+  if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\\')) return null;
   const { error } = await supabase.storage
     .from(PRODUCT_IMAGE_BUCKET)
     .upload(cleanPath, bytes, {

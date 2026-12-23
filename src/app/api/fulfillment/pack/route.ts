@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { stripFeeMarkerFromNotes } from '@/lib/marketplace-fees';
 import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
 import { isMissingTableError } from '@/lib/marketplace-connectors';
 import { isPlaceholderBuyer, normalizeBuyerName } from '@/lib/buyer-risk';
@@ -97,7 +98,8 @@ export async function GET(req: NextRequest) {
 
     if (ord) {
       if (!customerName && ord.customer_name) customerName = ord.customer_name;
-      if (!orderNote && ord.notes) orderNote = ord.notes;
+      const cleanOrdNote = ord.notes ? stripFeeMarkerFromNotes(ord.notes) : '';
+      if (!orderNote && cleanOrdNote) orderNote = cleanOrdNote;
 
       const { data: oiRows } = await supabase
         .from('order_items')

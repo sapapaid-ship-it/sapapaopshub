@@ -89,7 +89,7 @@ export async function GET(req: NextRequest) {
               .select('id, order_date, channel, status, order_items(sku, product_name, qty, unit_price, unit_hpp)')
               .gte('order_date', monthStart)
               .lte('order_date', monthEnd)
-              .neq('status', 'cancelled')
+              .not('status', 'in', '("cancelled","returned")')
               .order('order_date', { ascending: true })
               .order('id', { ascending: true })
               .range(from, to);

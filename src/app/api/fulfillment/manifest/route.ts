@@ -4,6 +4,8 @@ import { requirePermission } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
 
+export const maxDuration = 60;
+
 interface ManifestShipment {
   id: string;
   tracking_no: string;

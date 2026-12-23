@@ -390,10 +390,14 @@ export default function FulfillmentPage() {
         setIsRecording(false);
         const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
         recordedChunksRef.current = [];
-        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-        const filename = `PACKING_${trackingNo.replace(/[^A-Z0-9]/gi, '')}_${stamp}.webm`;
+        const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
+        const stamp = wibNow.toISOString().slice(0, 19).replace(/[:T]/g, '-');
+        const filename = `PACKING_${trackingNo.replace(/[^A-Z0-9]/gi, '')}_${stamp}WIB.webm`;
         const url = URL.createObjectURL(blob);
-        setLastVideoUrl({ url, filename });
+        setLastVideoUrl((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { url, filename };
+        });
 
         // Auto-download ke folder Downloads komputer gudang (arsip bukti anti-komplain!)
         const a = document.createElement('a');
@@ -523,17 +527,26 @@ export default function FulfillmentPage() {
     );
   }, [picklist, pickSearch]);
 
+  function escHtml(val: unknown): string {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function handlePrintPicklist() {
     const rowsHtml = filteredPicklist
       .map(
         (p, idx) => `
       <tr>
         <td style="text-align:center">${idx + 1}</td>
-        <td style="font-weight:700;font-family:monospace">${p.rack_location}</td>
-        <td style="font-family:monospace;font-weight:700">${p.sku}</td>
-        <td>${p.product_name} (${p.color} / ${p.size})</td>
-        <td style="text-align:right;font-weight:800;font-size:14px">${p.total_qty}</td>
-        <td style="text-align:right">${p.stock_qty}</td>
+        <td style="font-weight:700;font-family:monospace">${escHtml(p.rack_location)}</td>
+        <td style="font-family:monospace;font-weight:700">${escHtml(p.sku)}</td>
+        <td>${escHtml(p.product_name)} (${escHtml(p.color)} / ${escHtml(p.size)})</td>
+        <td style="text-align:right;font-weight:800;font-size:14px">${Number(p.total_qty || 0)}</td>
+        <td style="text-align:right">${Number(p.stock_qty || 0)}</td>
         <td style="text-align:center;font-size:16px">&#9744;</td>
       </tr>`
       )
@@ -541,7 +554,7 @@ export default function FulfillmentPage() {
 
     const w = window.open('', '_blank', 'width=900,height=700');
     if (!w) return;
-    w.document.write(`<!DOCTYPE html><html><head><title>Picklist Gudang SAPAPA.ID</title>
+    w.document.write(`<!DOCTYPE html><html><head><title>Picklist Gudang SAPAOPSHUB</title>
       <style>
         body { font-family: Arial, sans-serif; font-size: 12px; color: #111; padding: 18px; }
         h1 { font-size: 17px; margin: 0 0 4px 0; }
@@ -552,8 +565,8 @@ export default function FulfillmentPage() {
         @media print { button { display: none; } }
       </style></head><body>
       <button onclick="window.print()" style="margin-bottom:12px;padding:6px 12px;cursor:pointer">Cetak Picklist</button>
-      <h1>LEMBAR PICKLIST GUDANG (WAVE PICKING) — SAPAPA.ID</h1>
-      <div class="meta">Tanggal: ${pickDate} | Filter: ${pickStatus} | Total Pesanan: ${pickSummary.total_orders} | Total SKU: ${filteredPicklist.length} | Total Ambil: <strong>${filteredPicklist.reduce((a, b) => a + b.total_qty, 0)} pcs</strong></div>
+      <h1>LEMBAR PICKLIST GUDANG (WAVE PICKING) — SAPAOPSHUB</h1>
+      <div class="meta">Tanggal: ${escHtml(pickDate)} | Filter: ${escHtml(pickStatus)} | Total Pesanan: ${Number(pickSummary.total_orders || 0)} | Total SKU: ${filteredPicklist.length} | Total Ambil: <strong>${filteredPicklist.reduce((a, b) => a + b.total_qty, 0)} pcs</strong></div>
       <table>
         <thead><tr><th>No</th><th>Rak</th><th>SKU</th><th>Produk / Warna / Size</th><th>Qty Ambil</th><th>Stok</th><th>Cek</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
@@ -568,18 +581,18 @@ export default function FulfillmentPage() {
         (s, idx) => `
       <tr>
         <td style="text-align:center">${idx + 1}</td>
-        <td style="font-family:monospace;font-weight:700">${s.tracking_no}</td>
-        <td style="font-family:monospace">${s.order_no || '-'}</td>
-        <td>${s.store_name || 'SAPAPA'} (${s.channel.toUpperCase()})</td>
-        <td>${s.customer_name || '-'}</td>
-        <td>${new Date(s.shipped_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}</td>
+        <td style="font-family:monospace;font-weight:700">${escHtml(s.tracking_no)}</td>
+        <td style="font-family:monospace">${escHtml(s.order_no || '-')}</td>
+        <td>${escHtml(s.store_name || 'SAPAPA')} (${escHtml(s.channel.toUpperCase())})</td>
+        <td>${escHtml(s.customer_name || '-')}</td>
+        <td>${escHtml(new Date(s.shipped_at).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }))}</td>
       </tr>`
       )
       .join('');
 
     const w = window.open('', '_blank', 'width=900,height=700');
     if (!w) return;
-    w.document.write(`<!DOCTYPE html><html><head><title>Manifest Serah Terima ${group.courier}</title>
+    w.document.write(`<!DOCTYPE html><html><head><title>Manifest Serah Terima ${escHtml(group.courier)}</title>
       <style>
         body { font-family: Arial, sans-serif; font-size: 11.5px; color: #111; padding: 20px; }
         h1 { font-size: 16px; margin: 0 0 4px 0; }
@@ -593,15 +606,15 @@ export default function FulfillmentPage() {
         @media print { button { display: none; } }
       </style></head><body>
       <button onclick="window.print()" style="margin-bottom:12px;padding:6px 12px;cursor:pointer">Cetak Berita Acara</button>
-      <h1>MANIFEST SERAH TERIMA PAKET (HANDOVER) — SAPAPA.ID</h1>
-      <div class="meta">Tanggal: <strong>${manifestDate}</strong> | Ekspedisi: <strong>${group.courier}</strong> | Total Paket Diserahkan: <strong>${group.total_packages} paket</strong></div>
+      <h1>MANIFEST SERAH TERIMA PAKET (HANDOVER) — SAPAOPSHUB</h1>
+      <div class="meta">Tanggal: <strong>${escHtml(manifestDate)}</strong> | Ekspedisi: <strong>${escHtml(group.courier)}</strong> | Total Paket Diserahkan: <strong>${Number(group.total_packages || 0)} paket</strong></div>
       <table>
         <thead><tr><th>No</th><th>Nomor Resi</th><th>No. Pesanan</th><th>Toko / Channel</th><th>Penerima</th><th>Jam Scan</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
       <div class="sigs">
         <div class="sig"><div>Diserahkan Oleh (Gudang SAPAPA)</div><div class="line">Admin Gudang</div></div>
-        <div class="sig"><div>Diterima Oleh (Kurir ${group.courier})</div><div class="line">Nama &amp; Tanda Tangan Kurir</div></div>
+        <div class="sig"><div>Diterima Oleh (Kurir ${escHtml(group.courier)})</div><div class="line">Nama &amp; Tanda Tangan Kurir</div></div>
       </div>
       </body></html>`);
     w.document.close();

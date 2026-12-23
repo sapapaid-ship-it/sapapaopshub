@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   buildStandalonePicklistPdfBytes,
@@ -222,7 +222,7 @@ interface BlockedPrintItem {
 }
 
 export async function POST(req: NextRequest) {
-  const { user, errorResponse } = await requirePermission('resi');
+  const { user, errorResponse } = await requireRole(['owner', 'admin_gudang', 'admin_toko', 'staff_packing'], 'resi');
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -844,6 +844,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (eligiblePackagesRaw.length === 0 && blockedDuplicates.length > 0) {
+      if (liveOrdersToSyncDb.length > 0) {
+        try {
+          await upsertTikTokOrdersIntoOpsHub(supabase, store, liveOrdersToSyncDb, {
+            skipAutoMarkSellerCenterPrint: true,
+          });
+          invalidateServerCache('seller-center:');
+        } catch {
+          // Jangan halangi respons 409 jika sync cleanup gagal sementara
+        }
+      }
       const first = blockedDuplicates[0];
       return NextResponse.json(
         {

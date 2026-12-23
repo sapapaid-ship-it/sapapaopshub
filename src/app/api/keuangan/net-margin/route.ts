@@ -359,8 +359,9 @@ export async function GET(req: NextRequest) {
     if (/gaji|payroll|bonus|karyawan|kasbon/.test(text)) opex.gaji += amt;
     else if (/host|live|affiliate/.test(text)) {
       if (!hasHostTableEntries) opex.host_live += amt;
-    } else if (/pack|plastik|lakban|polymailer|label|bubble/.test(text)) opex.packaging += amt;
-    else if (/sewa|listrik|wifi|internet|gudang|kantor/.test(text)) opex.sewa += amt;
+    } else if (/pack|plastik|lakban|polymailer|label|bubble/.test(text)) {
+      if (stores.reduce((s, r) => s + r.biaya_ops_packing, 0) === 0) opex.packaging += amt;
+    } else if (/sewa|listrik|wifi|internet|gudang|kantor/.test(text)) opex.sewa += amt;
     else opex.lain_lain += amt;
   }
   opex.total = opex.gaji + opex.host_live + opex.packaging + opex.sewa + opex.lain_lain;

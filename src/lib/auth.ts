@@ -36,7 +36,10 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   // Verifikasi ringan (cache 30 dtk, langsung di-invalidate saat edit/hapus user)
   // agar akun yang dinonaktifkan atau diubah role-nya langsung tercabut tanpa menunggu 7 hari!
   const supabase = getSupabaseAdmin();
-  if (supabase && session.id > 0) {
+  if (supabase) {
+    if (!Number.isInteger(session.id) || session.id <= 0) {
+      return null;
+    }
     try {
       const liveUser = await getOrComputeCached(
         `auth:user:${session.id}`,

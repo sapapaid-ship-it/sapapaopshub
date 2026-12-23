@@ -122,17 +122,23 @@ export async function GET() {
 
   if (!isOwner && payload.body.ok && Array.isArray((payload.body as { stores?: unknown[] }).stores)) {
     const cleanStores = ((payload.body as { stores: Array<Record<string, unknown>> }).stores).map(
-      (s) => ({
-        ...s,
-        last_sync_note:
-          typeof s.last_sync_note === 'string'
-            ? s.last_sync_note
-                .replace(/\s*·\s*Shopee Ads Hari Ini:[^·.]*/gi, '')
-                .replace(/\s*·\s*Finance:[^·.]*/gi, '')
-                .replace(/\s*·\s*Escrow Aktual:[^·.]*/gi, '')
-                .trim()
-            : s.last_sync_note,
-      })
+      (s) => {
+        const rawNote = typeof s.last_sync_note === 'string' ? s.last_sync_note : '';
+        const cleaned = /Sync Finance|Sync Escrow|GMV Max|Shopee Ads|ROAS|Saldo|Afiliasi|potongan aktual/i.test(
+          rawNote
+        )
+          ? rawNote
+              .replace(/\s*·\s*Shopee Ads[^·]*/gi, '')
+              .replace(/\s*·\s*Finance:[^·]*/gi, '')
+              .replace(/\s*·\s*Escrow Aktual:[^·]*/gi, '')
+              .replace(/^Sync (Finance|Escrow)[^|]*/gi, 'Sinkronisasi berhasil')
+              .trim()
+          : rawNote;
+        return {
+          ...s,
+          last_sync_note: typeof s.last_sync_note === 'string' ? cleaned : s.last_sync_note,
+        };
+      }
     );
     return NextResponse.json(
       { ...payload.body, stores: cleanStores },

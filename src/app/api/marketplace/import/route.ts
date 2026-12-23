@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 import { loadCatalogMatcher } from '@/lib/sku-matcher';
 import {
   canonicalizeTrackingForCourier,
@@ -664,7 +666,6 @@ export async function POST(req: NextRequest) {
     let totalHpp = 0;
     const itemPayloads: PreparedOrderBatch['itemPayloads'] = [];
     const movementPayloads: PreparedOrderBatch['movementPayloads'] = [];
-    const opsPackingPerPcs = feeMap.get(first.channel)?.ops_packing_cost ?? 0;
 
     for (const item of items) {
       const skuUpper = String(item.sku || '').trim().toUpperCase();
@@ -677,8 +678,8 @@ export async function POST(req: NextRequest) {
           color: item.color,
           size: item.size,
         }).matched;
-      const unitHpp =
-        (matched ? matched.hpp + matched.packing_cost : 0) + opsPackingPerPcs;
+      // Simpan HPP murni (tanpa ops_packing_cost) agar tidak double-deduct dengan tarif Rp 1.750/pcs di seluruh laporan laba!
+      const unitHpp = matched ? matched.hpp : 0;
       const subtotal = Number(item.gross_amount || 0);
       const unitPrice = qty > 0 ? subtotal / qty : subtotal;
 
@@ -876,6 +877,22 @@ export async function POST(req: NextRequest) {
     const batch = existingSyncsToRun.slice(i, i + 20);
     await Promise.all(batch.map((s) => syncShipmentFromOrder(s)));
   }
+
+  const affectedVariantIds = Array.from(
+    new Set(
+      preparedOrders
+        .flatMap((p) => p.movementPayloads)
+        .map((m) => String(m.variant_id || ''))
+        .filter(Boolean)
+    )
+  );
+  if (affectedVariantIds.length > 0) {
+    await triggerAutoStockSyncSafe(supabase, {
+      variantIds: affectedVariantIds,
+      triggerSource: 'excel_import_orders',
+    });
+  }
+  invalidateServerCache();
 
   await logActivity(auth.user, {
     module: 'upload',

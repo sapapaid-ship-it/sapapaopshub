@@ -5,6 +5,8 @@ import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 
+export const maxDuration = 60;
+
 export interface EmployeePayrollRow {
   employee_name: string;
   username: string | null;

@@ -18,6 +18,8 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 
+export const maxDuration = 60;
+
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
 }
@@ -193,11 +195,15 @@ export async function GET(req: NextRequest) {
               { pageSize: 1000, maxRows: 10000, concurrency: 2 }
             ),
             !hasStoreFilter
-              ? supabase
-                  .from('hosts_affiliates')
-                  .select('base_fee, commission_amount')
-                  .gte('session_date', monthStartDate)
-                  .lte('session_date', monthEndDate)
+              ? fetchAllRows<{ base_fee?: number; commission_amount?: number }>((from, to) =>
+                  supabase
+                    .from('hosts_affiliates')
+                    .select('id, base_fee, commission_amount')
+                    .gte('session_date', monthStartDate)
+                    .lte('session_date', monthEndDate)
+                    .order('id', { ascending: true })
+                    .range(from, to)
+                )
               : Promise.resolve({ data: [], error: null }),
           ]);
 
@@ -434,14 +440,15 @@ export async function GET(req: NextRequest) {
     const affInOrder = Number(fb?.affiliate_commission || 0);
     const adminExAdsAndAff = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder - affInOrder);
     const net = Number(ord.net_amount || 0);
+    const netExGmvMax = net + gmvMaxInOrder;
     const hpp = Number(ord.total_hpp || 0);
-    const estProfit = Number(ord.estimated_profit ?? net - hpp) - opsPackingOrder;
+    const estProfit = netExGmvMax - hpp - opsPackingOrder;
 
     prev.total_order += 1;
     prev.total_pcs += orderPcs;
     prev.omzet_kotor += gross;
     prev.potongan_admin += adminExAdsAndAff + affInOrder;
-    prev.dana_bersih += net;
+    prev.dana_bersih += netExGmvMax;
     prev.total_hpp += hpp;
     prev.estimasi_profit += estProfit;
     channelMap.set(ch, prev);

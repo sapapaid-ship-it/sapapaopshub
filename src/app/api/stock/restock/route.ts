@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+
+export const maxDuration = 60;
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
@@ -108,7 +110,8 @@ export async function GET(req: NextRequest) {
         (from, to) =>
           supabase
             .from('product_variants')
-            .select('id, sku, color, size, hpp, stock_qty, min_stock_alert, products!inner(name, category)')
+            .select('id, sku, color, size, hpp, stock_qty, min_stock_alert, products!inner(name, category, is_active)')
+            .eq('products.is_active', true)
             .order('sku', { ascending: true })
             .order('id', { ascending: true })
             .range(from, to),
@@ -122,7 +125,7 @@ export async function GET(req: NextRequest) {
           supabase
             .from('orders')
             .select('id, order_items(variant_id, sku, qty)')
-            .neq('status', 'cancelled')
+            .not('status', 'in', '("cancelled","returned")')
             .gte('order_date', startDate)
             .lte('order_date', today)
             .order('id', { ascending: true })

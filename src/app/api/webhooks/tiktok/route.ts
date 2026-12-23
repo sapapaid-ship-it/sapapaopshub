@@ -154,9 +154,10 @@ export async function POST(req: NextRequest) {
                 patch.shipped_at = new Date().toISOString();
               }
               await supabase.from('shipments').update(patch).eq('id', existingShip.id);
-              invalidateServerCache('seller-center:resp:');
+              invalidateServerCache('seller-center:');
               invalidateServerCache('resi:');
               invalidateServerCache('paket-rekap:');
+              invalidateServerCache('fulfillment:');
             }
             return NextResponse.json({ ok: true, received: true, fast_path: `tiktok_${targetDelivery}` });
           }
@@ -177,6 +178,9 @@ export async function POST(req: NextRequest) {
           );
           invalidateServerCache('seller-center:');
           invalidateServerCache('resi:');
+          invalidateServerCache('dashboard:');
+          invalidateServerCache('paket-rekap:');
+          invalidateServerCache('fulfillment:');
           itemsProcessed = Math.max(1, upsertRes.orders_upserted + upsertRes.shipments_upserted);
           const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
             sourceStore: fresh.store,

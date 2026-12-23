@@ -51,11 +51,13 @@ const ID_MONTHS: Record<string, number> = {
 export function parseIndonesianOrExcelDate(raw: unknown): string | null {
   if (raw === null || raw === undefined || raw === '') return null;
   if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    const wib = new Date(raw.getTime() + 12 * 3600 * 1000);
+    const wib = new Date(raw.getTime() + 7 * 3600 * 1000);
     return wib.toISOString().slice(0, 10);
   }
   if (typeof raw === 'number' && raw > 35000 && raw < 65000) {
-    const dt = new Date(Math.round((raw - 25569) * 86400 * 1000) + 12 * 3600 * 1000);
+    // Integer part of Excel serial date represents local calendar day; floor avoids shifting afternoon times to next day!
+    const daySerial = Math.floor(raw);
+    const dt = new Date((daySerial - 25569) * 86400 * 1000);
     if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
   }
   const s = cleanStr(raw);

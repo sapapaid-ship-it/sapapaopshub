@@ -203,8 +203,9 @@ export async function POST(req: NextRequest) {
             const patch: Record<string, unknown> = { tracking_no: cleanTrk };
             if (detCourier && detCourier !== 'Lainnya') patch.courier = detCourier;
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
-            invalidateServerCache('seller-center:resp:');
+            invalidateServerCache('seller-center:');
             invalidateServerCache('resi:');
+            invalidateServerCache('fulfillment:');
           }
           shouldWriteSyncLog = false;
           return NextResponse.json({ ok: true, received: true, fast_path: 'code_4_tracking_update' });
@@ -245,9 +246,10 @@ export async function POST(req: NextRequest) {
               patch.shipped_at = new Date().toISOString();
             }
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
-            invalidateServerCache('seller-center:resp:');
+            invalidateServerCache('seller-center:');
             invalidateServerCache('resi:');
             invalidateServerCache('paket-rekap:');
+            invalidateServerCache('fulfillment:');
           }
           shouldWriteSyncLog = false;
           return NextResponse.json({ ok: true, received: true, fast_path: `code_3_${targetDelivery}` });

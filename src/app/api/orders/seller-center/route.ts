@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requirePermission, requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
@@ -21,6 +21,8 @@ import {
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 import { applyAdsPpn } from '@/lib/ads-tax';
+
+export const maxDuration = 60;
 import {
   appendPrintHistoryEntry,
   getAutoSyncSellerCenterPrintSetting,
@@ -55,6 +57,7 @@ interface OrderDbRow {
   total_hpp: number;
   notes: string | null;
   created_at: string;
+  order_items?: Array<{ qty?: number }> | null;
 }
 
 interface OrderItemDbRow {
@@ -257,8 +260,10 @@ export async function GET(req: NextRequest) {
   const explicitDateFrom = (sp.get('date_from') || '').trim();
   const explicitDateTo = (sp.get('date_to') || '').trim();
   const q = (sp.get('q') || '').trim().toLowerCase();
-  const page = Math.max(1, Number(sp.get('page') || 1));
-  const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 30)));
+  const parsedPage = Number(sp.get('page') || 1);
+  const parsedLimit = Number(sp.get('limit') || 30);
+  const page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
+  const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(10, Math.floor(parsedLimit))) : 30;
   const todayWib = getTodayDateWIB();
 
   // Default window 7 hari terakhir (seperti TikTok/Shopee Seller Center) agar initial load < 1 detik
@@ -291,7 +296,7 @@ export async function GET(req: NextRequest) {
     // Tetap select `notes` di server untuk non-owner agar deteksi COD & [TO_RETURN] tetap akurat
     // (blok ||FEE:... selalu di-strip sebelum dikirim ke client!).
     const orderSelectCols =
-      'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at';
+      'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at, order_items(qty)';
 
     const [dataset, printMeta] = await Promise.all([
       getOrComputeCached(datasetCacheKey, 120_000, async () => {
@@ -653,7 +658,8 @@ export async function GET(req: NextRequest) {
       const omzetByChannelAll = new Map<string, number>();
       if (isOwner) {
         for (const o of ordersList) {
-          if (String(o.status || '').toLowerCase() === 'cancelled') continue;
+          const stLow = String(o.status || '').toLowerCase();
+          if (stLow === 'cancelled' || stLow === 'returned') continue;
           const ch = String(o.channel || 'tiktok').toLowerCase();
           const g = Number(o.gross_amount || 0);
           if (o.order_date) {
@@ -760,17 +766,24 @@ export async function GET(req: NextRequest) {
 
         const itemSummaryParts = ship?.item_summary
           ? ship.item_summary
-              .split(',')
+              .split(/[,;]/)
               .map((p) => p.trim())
               .filter(Boolean)
           : [];
-        const approxPcs =
+        const embeddedItems = Array.isArray(o.order_items) ? o.order_items : [];
+        const embeddedPcs = embeddedItems.reduce(
+          (acc, it) => acc + Math.max(0, Number(it.qty || 0)),
+          0
+        );
+        const summaryPcs =
           itemSummaryParts.length > 0
             ? itemSummaryParts.reduce((acc, part) => {
-                const m = part.match(/^(\d+)\s*x/i);
-                return acc + (m ? Number(m[1]) : 1);
+                const mFront = part.match(/^(\d+)\s*x/i);
+                const mBack = part.match(/\(x(\d+)\)/i);
+                return acc + (mFront ? Number(mFront[1]) : mBack ? Number(mBack[1]) : 1);
               }, 0) || 1
             : 1;
+        const approxPcs = embeddedPcs > 0 ? embeddedPcs : summaryPcs;
         const feeRowCh = feeSettingByChannel.get(ch);
         const opsPackPerPcs = feeRowCh
           ? Math.max(0, Number(feeRowCh.ops_packing_cost ?? 0))
@@ -1504,6 +1517,12 @@ export async function PATCH(req: NextRequest) {
   };
 
   if (body.action === 'toggle_auto_sync_sc_print') {
+    if (user.role !== 'owner') {
+      return NextResponse.json(
+        { ok: false, error: 'Forbidden: Pengaturan global Auto-Sync Print hanya untuk Owner.' },
+        { status: 403 }
+      );
+    }
     const nextEnabled = Boolean(body.enabled);
     await setAutoSyncSellerCenterPrintSetting(supabase, nextEnabled);
     await logActivity(user, {
@@ -1520,8 +1539,15 @@ export async function PATCH(req: NextRequest) {
       auto_sync_sc_print: nextEnabled,
       message: nextEnabled
         ? 'Auto-Sync Print Seller Center AKTIF: pesanan Siap Pickup yang diatur di Seller Center otomatis ditandai Sudah Diprint.'
-        : 'Auto-Sync Print Seller Center NONAKTIF: status print hanya berubah saat dicetak/ditandai di Ops Hub.',
+        : 'Auto-Sync Print Seller Center NONAKTIF: status print hanya berubah saat dicetak/ditandai di SAPAOPSHUB.',
     });
+  }
+
+  if (user.role === 'admin_cs') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Role Admin CS hanya memiliki akses baca pesanan & pelacakan resi.' },
+      { status: 403 }
+    );
   }
 
   // Aksi 1-klik: Samakan baseline — tandai semua pesanan "Siap Pickup (Ada Resi)" yang belum diprint sebagai Sudah Diprint

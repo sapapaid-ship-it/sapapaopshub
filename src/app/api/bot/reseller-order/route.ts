@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { verifyBotApiKey } from '@/lib/bot-auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 interface BotOrderItemInput {
   sku: string;
@@ -220,6 +222,18 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+
+  await triggerAutoStockSyncSafe(supabase, {
+    variantIds: Array.from(new Set(resolvedItems.map((ri) => String(ri.variant_id)))),
+    triggerSource: 'bot_reseller_order',
+  });
+  invalidateServerCache('stock:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('operations:');
+  invalidateServerCache('fulfillment:');
 
   return NextResponse.json({
     ok: true,

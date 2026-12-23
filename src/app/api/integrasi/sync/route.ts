@@ -29,10 +29,12 @@ export const maxDuration = 60;
 
 function stripFinancialNoteForNonOwner(text: string | null | undefined): string {
   if (!text) return '';
-  return String(text)
-    .replace(/\s*·\s*Shopee Ads Hari Ini:[^·.]*/gi, '')
-    .replace(/\s*·\s*Finance:[^·.]*/gi, '')
-    .replace(/\s*·\s*Escrow Aktual:[^·.]*/gi, '')
+  const raw = String(text);
+  if (/^Sync (Finance|Escrow)/i.test(raw)) return 'Sinkronisasi selesai.';
+  return raw
+    .replace(/\s*·\s*Shopee Ads[^·]*/gi, '')
+    .replace(/\s*·\s*Finance:[^·]*/gi, '')
+    .replace(/\s*·\s*Escrow Aktual:[^·]*/gi, '')
     .trim();
 }
 
@@ -552,6 +554,9 @@ export async function POST(req: NextRequest) {
           const note = finRes.ok
             ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.${rtSuffix}`
             : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
+          const publicNote = finRes.ok
+            ? `Sync Finance TikTok (${finRes.statements_checked} statement) selesai.`
+            : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
 
           await Promise.all([
             supabase
@@ -559,7 +564,7 @@ export async function POST(req: NextRequest) {
               .update({
                 last_sync_at: nowIso,
                 last_sync_status: status,
-                last_sync_note: note,
+                last_sync_note: publicNote,
                 updated_at: nowIso,
               })
               .eq('id', store.id),
@@ -593,6 +598,9 @@ export async function POST(req: NextRequest) {
           const note = finRes.ok
             ? `Sync Escrow & Ads Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).${adsSuffix}`
             : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
+          const publicNote = finRes.ok
+            ? `Sync Escrow Shopee (${finRes.orders_scanned} order dipindai) selesai.`
+            : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
 
           await Promise.all([
             supabase
@@ -600,7 +608,7 @@ export async function POST(req: NextRequest) {
               .update({
                 last_sync_at: nowIso,
                 last_sync_status: status,
-                last_sync_note: note,
+                last_sync_note: publicNote,
                 updated_at: nowIso,
               })
               .eq('id', store.id),

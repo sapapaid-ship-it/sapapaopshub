@@ -501,6 +501,16 @@ export async function POST(req: NextRequest) {
     },
   });
 
+  if (applyNow) {
+    invalidateServerCache('stock:');
+    invalidateServerCache('produk:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('operations:');
+    invalidateServerCache('fulfillment:');
+  }
+
   return NextResponse.json({
     ok: true,
     opname_id: created.id,

@@ -23,6 +23,8 @@ import {
 } from '@/lib/offline-invoice';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
+export const maxDuration = 60;
+
 export async function GET() {
   const auth = await requireRole(
     ['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'],
@@ -163,21 +165,9 @@ export async function GET() {
 
   const resellerOrders = rawResOrders.map((o) => {
     const orderNo = String(o.order_no || '');
-    const totalAmount = Number(o.gross_amount || 0);
+    const rawGross = Number(o.gross_amount || 0);
     const rawNotes = String(o.notes || '');
     const storeName = String(o.store_name || '');
-    const cashPaid = paidByOrderNo.get(orderNo) ?? 0;
-    const isMarkedUnpaid =
-      rawNotes.includes('TEMPO') || rawNotes.includes('DP Rp') || rawNotes.includes('Belum Bayar');
-    const paidAmount =
-      cashPaid > 0
-        ? Math.min(totalAmount, cashPaid)
-        : isMarkedUnpaid
-          ? 0
-          : totalAmount;
-    const remainingAmount = Math.max(0, totalAmount - paidAmount);
-    const paymentStatus: 'lunas' | 'dp' | 'tempo' =
-      remainingAmount <= 0 ? 'lunas' : paidAmount > 0 ? 'dp' : 'tempo';
 
     const rawItems = Array.isArray(o.order_items)
       ? (o.order_items as Array<Record<string, unknown>>)
@@ -196,10 +186,28 @@ export async function GET() {
       };
     });
 
-    const itemsSubFallback = items.reduce((s, it) => s + it.subtotal, 0) || totalAmount;
+    const itemsSubFallback = items.reduce((s, it) => s + it.subtotal, 0) || rawGross;
     const meta = decodeOfflineOrderMeta(rawNotes, storeName, orderNo, itemsSubFallback);
+    const totalAmount =
+      meta.sub > 0 ? Math.max(0, meta.sub - meta.disc + meta.ship) : rawGross;
+
+    const cashPaid = paidByOrderNo.get(orderNo) ?? 0;
+    const isMarkedUnpaid =
+      rawNotes.includes('TEMPO') || rawNotes.includes('DP Rp') || rawNotes.includes('Belum Bayar');
+    const paidAmount =
+      cashPaid > 0
+        ? Math.min(totalAmount, cashPaid)
+        : isMarkedUnpaid
+          ? 0
+          : totalAmount;
+    const remainingAmount = Math.max(0, totalAmount - paidAmount);
+    const paymentStatus: 'lunas' | 'dp' | 'tempo' =
+      remainingAmount <= 0 ? 'lunas' : paidAmount > 0 ? 'dp' : 'tempo';
+
     const totalHppVal = isOwner ? Number(o.total_hpp || 0) : 0;
-    const revenueExShip = Math.max(0, totalAmount - meta.ship);
+    // gross_amount pada POST sudah = itemsNetRevenue (tanpa ongkir) -> jangan potong ongkir dua kali!
+    const revenueExShip =
+      meta.sub > 0 ? Math.max(0, meta.sub - meta.disc) : rawGross;
     const estProfit = isOwner ? revenueExShip - totalHppVal : 0;
 
     return {
@@ -870,20 +878,8 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requirePermission('resi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'staff_packing'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
-  invalidateServerCache('operations:');
-  invalidateServerCache('stock:');
-  invalidateServerCache('dashboard:');
-  invalidateServerCache('dashboard-insights:');
-  invalidateServerCache('keuangan:');
-  invalidateServerCache('seller-center:');
-  invalidateServerCache('produk:');
-  invalidateServerCache('stock:');
-  invalidateServerCache('resi:');
-  invalidateServerCache('dashboard:');
-  invalidateServerCache('dashboard-insights:');
-  invalidateServerCache('keuangan:');
 
   let body: { return_id?: string; status?: ReturnStatus; validated_by?: string };
   try {
@@ -915,6 +911,14 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Data retur tidak ditemukan.' }, { status: 404 });
   }
 
+  // Kunci proteksi anti-double-restock: retur yang SUDAH valid_restock tidak boleh dibalikkan statusnya!
+  if (existing.status === 'valid_restock') {
+    return NextResponse.json(
+      { ok: false, error: 'Retur ini sudah pernah di-restock ke gudang dan terkunci permanen untuk mencegah double-restock.' },
+      { status: 409 }
+    );
+  }
+
   // Wajib scan barcode fisik di kantor sebelum boleh Valid Restock (sama seperti PATCH /api/resi)
   if (
     body.status === 'valid_restock' &&
@@ -939,7 +943,6 @@ export async function PATCH(req: NextRequest) {
     })
     .eq('id', body.return_id);
 
-  // Atomic guard: cegah klik ganda menggandakan restock return_restock!
   if (body.status === 'valid_restock') {
     updQuery = updQuery.neq('status', 'valid_restock');
   }
@@ -956,32 +959,92 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  // Jika transisi berhasil menjadi valid_restock -> kembalikan stok otomatis tepat 1 kali!
-  if (
-    existing.status !== 'valid_restock' &&
-    body.status === 'valid_restock' &&
-    existing.variant_id
-  ) {
-    const { error: mvErr } = await supabase.from('inventory_movements').insert({
-      variant_id: existing.variant_id,
-      movement_type: 'return_restock',
-      qty_change: Number(existing.qty),
-      reference_type: 'return',
-      reference_id: existing.return_no,
-      notes: `Restock otomatis retur valid ${existing.return_no}`,
-      created_by: body.validated_by || auth.user.full_name || 'Admin Ops',
-    });
-    if (mvErr) {
-      return NextResponse.json(
-        { ok: false, error: `Status diperbarui tapi gagal tambah stok: ${mvErr.message}` },
-        { status: 500 }
-      );
+  // Jika transisi berhasil menjadi valid_restock -> cek idempotency lintas jalur & restock per order_items (multi-SKU aman!)
+  if (existing.status !== 'valid_restock' && body.status === 'valid_restock') {
+    const refIds = Array.from(
+      new Set(
+        [String(existing.return_no || ''), String(existing.order_no || ''), String(existing.original_tracking_no || '')].filter(
+          (x) => x && !x.startsWith('SCAN-')
+        )
+      )
+    );
+    let alreadyRestocked = false;
+    if (refIds.length > 0) {
+      const { data: prevMvs } = await supabase
+        .from('inventory_movements')
+        .select('id')
+        .in('reference_id', refIds)
+        .in('reference_type', ['return', 'cancel_scan', 'webhook_cancel_auto'])
+        .gt('qty_change', 0)
+        .limit(1);
+      alreadyRestocked = Boolean(prevMvs && prevMvs.length > 0);
     }
-    await triggerAutoStockSyncSafe(supabase, {
-      variantIds: [String(existing.variant_id)],
-      triggerSource: 'operations_return_restock',
-    });
+
+    if (!alreadyRestocked) {
+      let restockItems: Array<{ variant_id: string; sku: string; qty: number }> = [];
+      if (existing.order_no && !String(existing.order_no).startsWith('SCAN-')) {
+        const { data: ordRow } = await supabase
+          .from('orders')
+          .select('id')
+          .eq('order_no', String(existing.order_no))
+          .maybeSingle();
+        if (ordRow?.id) {
+          const { data: oiRows } = await supabase
+            .from('order_items')
+            .select('variant_id, sku, qty')
+            .eq('order_id', ordRow.id);
+          restockItems = (oiRows ?? [])
+            .filter((it) => Boolean(it.variant_id))
+            .map((it) => ({
+              variant_id: String(it.variant_id),
+              sku: String(it.sku || 'UNKNOWN'),
+              qty: Math.max(1, Number(it.qty || 1)),
+            }));
+        }
+      }
+      if (restockItems.length === 0 && existing.variant_id) {
+        restockItems = [
+          {
+            variant_id: String(existing.variant_id),
+            sku: String(existing.sku || 'UNKNOWN'),
+            qty: Math.max(1, Number(existing.qty || 1)),
+          },
+        ];
+      }
+      if (restockItems.length > 0) {
+        const movRows = restockItems.map((it) => ({
+          variant_id: it.variant_id,
+          movement_type: 'return_restock',
+          qty_change: it.qty,
+          reference_type: 'return',
+          reference_id: existing.return_no,
+          notes: `Restock otomatis retur valid ${existing.return_no} (${it.sku})`,
+          created_by: body.validated_by || auth.user.full_name || 'Admin Ops',
+        }));
+        const { error: mvErr } = await supabase.from('inventory_movements').insert(movRows);
+        if (mvErr) {
+          return NextResponse.json(
+            { ok: false, error: `Status diperbarui tapi gagal tambah stok: ${mvErr.message}` },
+            { status: 500 }
+          );
+        }
+        await triggerAutoStockSyncSafe(supabase, {
+          variantIds: Array.from(new Set(restockItems.map((it) => it.variant_id))),
+          triggerSource: 'operations_return_restock',
+        });
+      }
+    }
   }
+
+  invalidateServerCache('operations:');
+  invalidateServerCache('stock:');
+  invalidateServerCache('resi:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('fulfillment:');
 
   return NextResponse.json({
     ok: true,

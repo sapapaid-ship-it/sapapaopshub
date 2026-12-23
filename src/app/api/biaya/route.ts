@@ -24,6 +24,9 @@ import {
   syncDailyExtraAdsSpend,
 } from '@/lib/daily-extra-ads';
 import { applyAdsPpn, calcAdsPpnTax } from '@/lib/ads-tax';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+
+export const maxDuration = 60;
 
 interface OrderForBiaya {
   id: string;
@@ -38,6 +41,7 @@ interface OrderForBiaya {
   net_amount: number;
   total_hpp: number;
   notes: string | null;
+  order_items?: Array<{ qty?: number }> | null;
 }
 
 export async function GET() {
@@ -98,7 +102,7 @@ export async function GET() {
         (from, to) =>
           supabase
             .from('orders')
-            .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+            .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(qty)')
             .gte('order_date', `${monthPrefix}-01`)
             .not('status', 'in', '("cancelled","returned")')
             .order('order_date', { ascending: false })
@@ -173,6 +177,7 @@ export async function GET() {
   let totalFeesMonth = 0;
   let totalNetMonth = 0;
   let totalHppMonth = 0;
+  let totalOpsPackingMonth = 0;
   let totalGmvMaxInOrders = 0;
   let totalAffiliateMonth = 0;
 
@@ -189,10 +194,22 @@ export async function GET() {
         feeSetting: feeSettingMap.get(ch) ?? null,
       });
 
+    const oItems = Array.isArray(o.order_items) ? o.order_items : [];
+    const orderPcs = Math.max(
+      1,
+      oItems.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
+    );
+    const feeCfg = feeSettingMap.get(ch);
+    const opsPackUnit = feeCfg
+      ? Math.max(0, Number(feeCfg.ops_packing_cost ?? 0))
+      : DEFAULT_OPS_PACKING_PER_PCS;
+    const opsPacking = orderPcs * opsPackUnit;
+
     omzetMonth += gross;
     totalFeesMonth += fb.total_fees;
     totalNetMonth += fb.net_settlement;
     totalHppMonth += hpp;
+    totalOpsPackingMonth += opsPacking;
     // Hanya TikTok yang memotong GMV Max Ads di dalam settlement DAN mencatatnya terpisah di ad_spends
     if (ch === 'tiktok') {
       totalGmvMaxInOrders += Number(fb.gmv_max_ads_fee || 0);
@@ -201,7 +218,7 @@ export async function GET() {
     if (o.order_date) {
       omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + gross);
     }
-    return { order: o, channel: ch, gross, hpp, fb };
+    return { order: o, channel: ch, gross, hpp, opsPacking, fb };
   });
 
   for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
@@ -232,11 +249,18 @@ export async function GET() {
   // Hitung per-channel agar GMV Max TikTok TIDAK pernah menelan biaya Shopee/Meta Ads! (incl. PPN 11%)
   const tiktokAdsTableMonth = adsTotalByChannelRaw.get('tiktok') || 0;
   const nonTiktokAdsTableMonth = Math.max(0, totalAdsTableMonth - tiktokAdsTableMonth);
+  const tiktokAdsBeforePpnMonth = monthAdsRows
+    .filter((a) => String((a as Record<string, unknown>).platform || '').toLowerCase().includes('tiktok'))
+    .reduce((s, a) => s + Number(a.spend_amount || 0), 0);
+  const nonTiktokAdsBeforePpnMonth = Math.max(0, totalAdsBeforePpnMonth - tiktokAdsBeforePpnMonth);
   const tiktokAdsEffective = Math.max(tiktokAdsTableMonth, applyAdsPpn(totalGmvMaxInOrders));
   const totalAdsEffective = tiktokAdsEffective + nonTiktokAdsTableMonth;
+  const totalAdsBeforePpnEffective =
+    Math.max(tiktokAdsBeforePpnMonth, totalGmvMaxInOrders) + nonTiktokAdsBeforePpnMonth;
   const extraAdsNotInOrderFees =
     Math.max(0, tiktokAdsEffective - totalGmvMaxInOrders) + nonTiktokAdsTableMonth;
-  const netProfitAfterAdsMonth = totalNetMonth - totalHppMonth - extraAdsNotInOrderFees;
+  const netProfitAfterAdsMonth =
+    totalNetMonth - totalHppMonth - totalOpsPackingMonth - extraAdsNotInOrderFees;
   const roasMonth =
     totalAdsEffective > 0 ? Number((omzetMonth / totalAdsEffective).toFixed(2)) : 0;
   const acosMonth =
@@ -247,7 +271,7 @@ export async function GET() {
     omzetMonth > 0 ? Number(((netProfitAfterAdsMonth / omzetMonth) * 100).toFixed(1)) : 0;
 
   // Preview 25 pesanan terbaru dengan alokasi Biaya Ads & Margin Riil per pesanan
-  const orderMarginPreview = decodedOrders.slice(0, 25).map(({ order, channel, gross, hpp, fb }) => {
+  const orderMarginPreview = decodedOrders.slice(0, 25).map(({ order, channel, gross, hpp, opsPacking, fb }) => {
     const alloc = allocateOrderAdsCost({
       channel,
       orderDate: order.order_date,
@@ -261,7 +285,7 @@ export async function GET() {
       rollingChannelExtraAds: adsExtraByChannel.get(channel) || 0,
       rollingChannelOmzet: omzetByChannel.get(channel) || 0,
     });
-    const netProfit = fb.net_settlement - hpp - alloc.extra_ads_deduct_from_net;
+    const netProfit = fb.net_settlement - hpp - opsPacking - alloc.extra_ads_deduct_from_net;
     const marginPct = gross > 0 ? Number(((netProfit / gross) * 100).toFixed(1)) : 0;
     return {
       order_no: order.order_no,
@@ -270,6 +294,7 @@ export async function GET() {
       customer_name: order.customer_name || 'Customer',
       gross_amount: gross,
       total_hpp: hpp,
+      ops_packing_cost: opsPacking,
       marketplace_fee: fb.total_fees,
       marketplace_fee_pct: fb.total_fees_pct,
       fee_source: fb.source,
@@ -357,14 +382,15 @@ export async function GET() {
         fee_settings: feeSettingsList,
         month_summary: {
           total_ads: totalAdsEffective,
-          total_ads_before_ppn: totalAdsBeforePpnMonth,
-          ads_ppn_amount: Math.max(0, totalAdsEffective - totalAdsBeforePpnMonth),
+          total_ads_before_ppn: totalAdsBeforePpnEffective,
+          ads_ppn_amount: Math.max(0, totalAdsEffective - totalAdsBeforePpnEffective),
           omzet_kotor: omzetMonth,
           total_marketplace_fees: totalFeesMonth,
           total_affiliate_fees: totalAffiliateMonth,
           affiliate_pct:
             omzetMonth > 0 ? Number(((totalAffiliateMonth / omzetMonth) * 100).toFixed(2)) : 0,
           total_hpp: totalHppMonth,
+          total_ops_packing: totalOpsPackingMonth,
           roas: roasMonth,
           acos_pct: acosMonth,
           order_count: decodedOrders.length,

@@ -20,7 +20,10 @@ const TRACKED_ACTIVITY_ACTIONS = [
   'tiktok_arrange_and_print_labels',
   'tiktok_print_official_labels',
   'tiktok_arrange_shipment',
+  'shopee_arrange_and_print_labels',
+  'shopee_print_official_labels',
   'shopee_arrange_shipment',
+  'shopee_reprint_label_override',
   'tiktok_reprint_label_override',
   'mark_orders_printed',
   'mark_orders_unprinted',
@@ -43,16 +46,16 @@ function mapActivityToBatch(row: {
   let action: PrintHistoryActionType = 'print_labels';
   let label = 'Print Resi Resmi';
 
-  if (rawAction === 'tiktok_arrange_and_print_labels') {
+  if (rawAction === 'tiktok_arrange_and_print_labels' || rawAction === 'shopee_arrange_and_print_labels') {
     action = 'arrange_and_print';
     label = 'Atur & Print Massal';
   } else if (rawAction === 'tiktok_arrange_shipment' || rawAction === 'shopee_arrange_shipment') {
     action = 'arrange_shipment';
     label = rawAction === 'shopee_arrange_shipment' ? 'Atur Pengiriman Shopee' : 'Atur Pengiriman Saja';
-  } else if (rawAction === 'tiktok_reprint_label_override') {
+  } else if (rawAction === 'tiktok_reprint_label_override' || rawAction === 'shopee_reprint_label_override') {
     action = 'reprint_override';
     label = 'Cetak Ulang Terkontrol';
-  } else if (rawAction === 'tiktok_print_official_labels') {
+  } else if (rawAction === 'tiktok_print_official_labels' || rawAction === 'shopee_print_official_labels') {
     action = 'print_labels';
     label = 'Print Label Resi';
   } else if (rawAction === 'mark_orders_printed') {
@@ -216,26 +219,36 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Generate Picklist PDF A4 on-the-fly untuk batch lama yang belum punya arsip storage!
+    // Generate Picklist PDF A4 on-the-fly untuk batch lama yang belum punya arsip storage (chunk per 200 order!)
     let rows: ThermalPicklistRow[] = [];
     if (target.order_nos.length > 0) {
-      const { data: ordRows } = await supabase
-        .from('orders')
-        .select('order_no, order_items(variant_id, sku, product_name, qty)')
-        .in('order_no', target.order_nos.slice(0, 200));
+      const ordRows: Array<{
+        order_no: string;
+        order_items?: Array<{ variant_id?: string | null; sku?: string; product_name?: string; qty?: number }>;
+      }> = [];
+      for (let i = 0; i < target.order_nos.length; i += 200) {
+        const { data: chunkOrds } = await supabase
+          .from('orders')
+          .select('order_no, order_items(variant_id, sku, product_name, qty)')
+          .in('order_no', target.order_nos.slice(i, i + 200));
+        if (chunkOrds) {
+          ordRows.push(...(chunkOrds as typeof ordRows));
+        }
+      }
 
       const variantIds = new Set<string>();
-      for (const o of (ordRows ?? []) as Array<{ order_items?: Array<{ variant_id?: string | null }> }>) {
+      for (const o of ordRows) {
         for (const it of o.order_items ?? []) {
           if (it.variant_id) variantIds.add(String(it.variant_id));
         }
       }
       const varMetaMap = new Map<string, { color: string; size: string; rack: string }>();
-      if (variantIds.size > 0) {
+      const varIdList = Array.from(variantIds);
+      for (let i = 0; i < varIdList.length; i += 200) {
         const { data: vRows } = await supabase
           .from('product_variants')
           .select('id, color, size, rack_location')
-          .in('id', Array.from(variantIds));
+          .in('id', varIdList.slice(i, i + 200));
         for (const v of (vRows ?? []) as Array<{ id: string; color?: string; size?: string; rack_location?: string }>) {
           varMetaMap.set(v.id, {
             color: String(v.color || ''),
@@ -246,10 +259,7 @@ export async function GET(req: NextRequest) {
       }
 
       const agg = new Map<string, ThermalPicklistRow>();
-      for (const o of (ordRows ?? []) as Array<{
-        order_no: string;
-        order_items?: Array<{ variant_id?: string | null; sku?: string; product_name?: string; qty?: number }>;
-      }>) {
+      for (const o of ordRows) {
         const seen = new Set<string>();
         for (const it of o.order_items ?? []) {
           const vm = it.variant_id ? varMetaMap.get(String(it.variant_id)) : undefined;
@@ -329,7 +339,8 @@ export async function GET(req: NextRequest) {
     | 'ops_hub'
     | 'reprint'
     | 'seller_center';
-  const orderLimit = Math.min(300, Math.max(30, Number(sp.get('limit') || 150)));
+  const rawLimit = Number(sp.get('limit') || 150);
+  const orderLimit = Number.isFinite(rawLimit) ? Math.min(300, Math.max(30, Math.floor(rawLimit))) : 150;
   const todayWib = getTodayDateWIB();
 
   const [storedBatches, activityRes, printMap] = await Promise.all([
@@ -362,6 +373,7 @@ export async function GET(req: NextRequest) {
     const actMs = Date.parse(mapped.created_at);
     const isDup = storedBatches.some((b) => {
       if (b.action !== mapped.action) return false;
+      if (b.channel && mapped.channel && b.channel !== mapped.channel) return false;
       const bMs = Date.parse(b.created_at);
       return Number.isFinite(actMs) && Number.isFinite(bMs) && Math.abs(bMs - actMs) <= 15_000;
     });

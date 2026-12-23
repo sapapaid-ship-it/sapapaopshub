@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
+
+export const maxDuration = 60;
 import {
   exchangeTikTokMarketingAuthCode,
   fetchTikTokGmvMaxStores,
@@ -11,7 +14,7 @@ import {
 } from '@/lib/tiktok-marketing-api';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { errorResponse } = await requireRole(['owner']);
   if (errorResponse) return errorResponse;
 
   const authCode = (
@@ -35,18 +38,16 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Validasi state bila tersedia (mendukung juga direct auth link dari TikTok Developer Portal)
-  if (state) {
-    const { data: stRow } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', 'TIKTOK_ADS_OAUTH_STATE')
-      .maybeSingle();
-    if (stRow?.value && stRow.value !== state) {
-      return NextResponse.redirect(
-        `${redirectBase}?oauth=error&channel=tiktok-ads&reason=${encodeURIComponent('OAuth state tidak cocok. Silakan ulangi klik Hubungkan TikTok Ads.')}`
-      );
-    }
+  // Wajib validasi OAuth state agar anti-CSRF
+  const { data: stRow } = await supabase
+    .from('app_settings')
+    .select('value')
+    .eq('key', 'TIKTOK_ADS_OAUTH_STATE')
+    .maybeSingle();
+  if (stRow?.value && (!state || stRow.value !== state)) {
+    return NextResponse.redirect(
+      `${redirectBase}?oauth=error&channel=tiktok-ads&reason=${encodeURIComponent('OAuth state tidak valid atau kosong. Silakan ulangi klik Hubungkan TikTok Ads.')}`
+    );
   }
 
   const cfg = await getTikTokMarketingConfig(supabase);
@@ -99,6 +100,12 @@ export async function GET(req: NextRequest) {
   if (primaryAdvId) {
     await syncTikTokMarketingAdsRealtime(supabase, { daysBack: 7 });
   }
+  invalidateServerCache('biaya:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('integrasi:');
 
   return NextResponse.redirect(
     `${redirectBase}?oauth=success&channel=tiktok-ads&store=${encodeURIComponent(primaryAdvName)}`

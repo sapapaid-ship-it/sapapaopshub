@@ -8,6 +8,8 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 
+export const maxDuration = 60;
+
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
 }

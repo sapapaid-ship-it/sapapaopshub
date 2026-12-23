@@ -3,10 +3,12 @@ import { SessionUser } from './types';
 export const SESSION_COOKIE_NAME = 'sapapa_session';
 
 function getAuthSecret(): string {
-  return (
-    process.env.AUTH_SECRET ||
-    'sapapa-dev-fallback-secret-change-in-production-32chars'
-  );
+  const secret = process.env.AUTH_SECRET?.trim();
+  if (secret && secret.length >= 16) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('AUTH_SECRET environment variable must be configured in production.');
+  }
+  return 'sapapa-dev-fallback-secret-change-in-production-32chars';
 }
 
 function toBase64Url(bytes: Uint8Array): string {

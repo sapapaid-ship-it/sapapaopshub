@@ -25,19 +25,52 @@ import type { MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
 
 export const maxDuration = 60;
 
+function isSafeExternalImageUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.startsWith('[') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchAndFingerprintToStorage(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>,
   rawUrl: string,
   prefix: string
 ): Promise<ProductMediaRef | null> {
-  if (!rawUrl) return null;
+  if (!rawUrl || !isSafeExternalImageUrl(rawUrl)) return null;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10_000);
-    const res = await fetch(rawUrl, { signal: ctrl.signal });
+    const res = await fetch(rawUrl, { signal: ctrl.signal, redirect: 'follow' });
     clearTimeout(timer);
     if (!res.ok) return null;
+    if (res.url && !isSafeExternalImageUrl(res.url)) return null;
+    const cType = String(res.headers.get('content-type') || '').toLowerCase();
+    if (cType && !cType.startsWith('image/') && !cType.includes('octet-stream')) return null;
+    const contentLen = Number(res.headers.get('content-length') || 0);
+    if (contentLen > 6 * 1024 * 1024) return null;
     const rawBuf = Buffer.from(await res.arrayBuffer());
+    if (rawBuf.length === 0 || rawBuf.length > 6 * 1024 * 1024) return null;
     const fp = await computeImageFingerprint(rawBuf);
     if (!fp) {
       return {
@@ -112,8 +145,10 @@ export async function GET(req: NextRequest) {
       (from, to) =>
         supabase
           .from('product_variants')
-          .select('id, product_id, sku, color, size, stock_qty, products(name)')
+          .select('id, product_id, sku, color, size, stock_qty, products!inner(name, is_active)')
+          .eq('products.is_active', true)
           .order('sku', { ascending: true })
+          .order('id', { ascending: true })
           .range(from, to),
       { pageSize: 1000, maxRows: 5000, concurrency: 3 }
     ),
@@ -359,9 +394,22 @@ export async function POST(req: NextRequest) {
     const productId = String(body.product_id || '').trim();
     const variantId = String(body.variant_id || '').trim();
     const imageUrl = String(body.image_url || '').trim();
+    const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
     if (!imageUrl || (!productId && !variantId)) {
       return NextResponse.json(
         { ok: false, error: 'URL foto dan product_id/variant_id wajib diisi.' },
+        { status: 400 }
+      );
+    }
+    if ((productId && !safeIdRe.test(productId)) || (variantId && !safeIdRe.test(variantId))) {
+      return NextResponse.json(
+        { ok: false, error: 'Format product_id/variant_id tidak valid.' },
+        { status: 400 }
+      );
+    }
+    if (!isSafeExternalImageUrl(imageUrl)) {
+      return NextResponse.json(
+        { ok: false, error: 'URL foto harus menggunakan HTTPS publik yang valid.' },
         { status: 400 }
       );
     }

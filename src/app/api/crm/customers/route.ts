@@ -13,6 +13,8 @@ import {
   normalizeBuyerPhone,
 } from '@/lib/buyer-risk';
 
+export const maxDuration = 60;
+
 export async function GET(req: NextRequest) {
   const { user, errorResponse } = await requirePermission('crm');
   if (errorResponse) return errorResponse;
@@ -40,8 +42,14 @@ export async function GET(req: NextRequest) {
   const filter = (sp.get('filter') || 'all').toLowerCase();
   const q = (sp.get('q') || '').trim().toLowerCase();
   const wantAll = sp.get('all') === '1';
-  const page = Math.max(1, Number(sp.get('page') || 1));
-  const limit = wantAll ? 50000 : Math.min(500, Math.max(20, Number(sp.get('limit') || 200)));
+  const parsedPage = Number(sp.get('page') || 1);
+  const parsedLimit = Number(sp.get('limit') || 200);
+  const page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
+  const limit = wantAll
+    ? 50000
+    : Number.isFinite(parsedLimit)
+      ? Math.min(500, Math.max(20, Math.floor(parsedLimit)))
+      : 200;
 
   const cached = await getOrComputeCached('crm:customers:all', 120_000, async () => {
     // 1. Agregasi seluruh pesanan nyata dari orders + returns + profiles secara PARALEL PENUH (zero 5000-row truncation!)

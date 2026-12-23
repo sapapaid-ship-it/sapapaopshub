@@ -242,12 +242,15 @@ export async function POST(req: NextRequest) {
   const escapedProductName = productName.replace(/[%_\\]/g, '\\$&');
   const { data: existingProd } = await supabase
     .from('products')
-    .select('id')
+    .select('id, is_active')
     .ilike('name', escapedProductName)
     .maybeSingle();
 
   if (existingProd) {
     productId = existingProd.id;
+    if (existingProd.is_active === false) {
+      await setManualProductArchiveStatus(supabase, [String(existingProd.id)], true);
+    }
   } else {
     const { data: newProd, error: prodErr } = await supabase
       .from('products')

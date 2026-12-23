@@ -15,6 +15,8 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 
+export const maxDuration = 60;
+
 function getPrevMonthStr(ym: string): string {
   const [y, m] = ym.split('-').map(Number);
   if (!y || !m) return ym;
@@ -26,8 +28,10 @@ export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 
-  const monthParam =
-    req.nextUrl.searchParams.get('month') || getTodayDateWIB().slice(0, 7);
+  const rawMonthParam = req.nextUrl.searchParams.get('month') || '';
+  const monthParam = /^\d{4}-\d{2}$/.test(rawMonthParam)
+    ? rawMonthParam
+    : getTodayDateWIB().slice(0, 7);
   const startParam = req.nextUrl.searchParams.get('start') || '';
   const endParam = req.nextUrl.searchParams.get('end') || '';
 
@@ -298,13 +302,17 @@ export async function GET(req: NextRequest) {
       0
     );
     const komisiHost = hostTableTotal + totalAffiliateFromOrders;
-    // Kecualikan arus kas non-opex (pembelian konveksi, top-up ads, prive, pindah buku, gaji host jika sudah di hosts_affiliates)
+    // Kecualikan arus kas non-opex (pembelian konveksi, top-up ads, prive, pindah buku, gaji host jika sudah di hosts_affiliates,
+    // serta pembelian perlengkapan packing bila standar biaya Ops & Packing per pcs sudah memotong Laba Rugi agar tidak double-count!)
     const biayaOperasional = (cfRes.data ?? []).reduce((s, c) => {
       const txt = `${c.category || ''} ${c.description || ''}`.toLowerCase();
       if (/konveksi|top.?up.?ads|iklan|prive|pindah.?buku|transfer.?rekening/.test(txt)) {
         return s;
       }
       if (hostTableTotal > 0 && /gaji.?host|komisi.?host|host.?live/.test(txt)) {
+        return s;
+      }
+      if (biayaOpsPacking > 0 && /pack|plastik|lakban|polymailer|label|bubble/.test(txt)) {
         return s;
       }
       return s + Number(c.amount || 0);

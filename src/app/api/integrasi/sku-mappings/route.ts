@@ -18,6 +18,8 @@ import {
   MasterVariantForResolver,
   resolveMarketplaceLineItem,
 } from '@/lib/omnichannel-sku-resolver';
+
+export const maxDuration = 60;
 import { loadProductImagesMap } from '@/lib/product-image-store';
 
 const VALID_CHANNELS: OmnichannelChannel[] = ['shopee', 'tiktok', 'lazada', 'tokopedia'];

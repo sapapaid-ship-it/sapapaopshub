@@ -371,10 +371,7 @@ export default function ProdukMarginPage() {
   );
 
   const archivedProductCount = useMemo(
-    () =>
-      new Set(
-        archivedVariants.filter((v) => v.is_active === false).map((v) => v.product_id)
-      ).size || new Set(archivedVariants.map((v) => v.product_id)).size,
+    () => new Set(archivedVariants.map((v) => v.product_id)).size,
     [archivedVariants]
   );
 
@@ -526,7 +523,7 @@ export default function ProdukMarginPage() {
   }
 
   function selectAllVariantsOfProduct(prodName: string) {
-    const matching = activeViewVariants.filter((v) => v.product_name === prodName);
+    const matching = filtered.filter((v) => v.product_name === prodName);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       for (const v of matching) next.add(v.id);
@@ -1957,6 +1954,7 @@ export default function ProdukMarginPage() {
                 setCatalogView('live');
                 setFilterProduct('all');
                 setSelectedIds(new Set());
+                setInlineEditMode(false);
                 setProdPage(1);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
@@ -1984,6 +1982,7 @@ export default function ProdukMarginPage() {
                 setCatalogView('archived');
                 setFilterProduct('all');
                 setSelectedIds(new Set());
+                setInlineEditMode(false);
                 setProdPage(1);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
@@ -2018,6 +2017,8 @@ export default function ProdukMarginPage() {
                   type="button"
                   onClick={() => {
                     setArchiveSubFilter(sf.id as 'all' | 'habis' | 'tidak_live');
+                    setFilterProduct('all');
+                    setSelectedIds(new Set());
                     setProdPage(1);
                   }}
                   className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${

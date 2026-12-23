@@ -1032,7 +1032,9 @@ export default function WarehouseScannerHub({
   }, [data, valColorFilter, valSearch]);
 
   const pagedValidation = useMemo(() => {
-    const start = (valPage - 1) * valPageSize;
+    if (valPageSize <= 0) return filteredValidation;
+    const safePage = Math.min(valPage, Math.max(1, Math.ceil(filteredValidation.length / valPageSize)));
+    const start = (safePage - 1) * valPageSize;
     return filteredValidation.slice(start, start + valPageSize);
   }, [filteredValidation, valPage, valPageSize]);
 

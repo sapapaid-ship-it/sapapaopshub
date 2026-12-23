@@ -5,6 +5,8 @@ import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 
+export const maxDuration = 60;
+
 interface ShipmentPickRow {
   id: string;
   tracking_no: string;
@@ -228,9 +230,11 @@ export async function GET(req: NextRequest) {
 
   const nowMs = Date.now();
   let totalPcs = 0;
+  let activeOrdersCount = 0;
 
   for (const s of shipments) {
     if (s.order_no && deadOrderNoSet.has(s.order_no)) continue;
+    activeOrdersCount += 1;
     // Cek SLA untuk pesanan pending_scan
     if (s.delivery_status === 'pending_scan') {
       const createdMs = new Date(s.created_at).getTime();
@@ -325,7 +329,7 @@ export async function GET(req: NextRequest) {
       picklist,
       sla_alerts: slaAlerts,
       summary: {
-        total_orders: shipments.length,
+        total_orders: activeOrdersCount,
         total_skus: picklist.length,
         total_pcs: totalPcs,
         shortage_skus: picklist.filter((p) => p.shortage > 0 && p.sku !== 'UNLINKED').length,

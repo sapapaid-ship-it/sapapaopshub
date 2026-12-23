@@ -201,7 +201,7 @@ export default function AutoStockSyncPanel({ onMutated }: { onMutated?: () => vo
   );
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(25);
+  const [pageSize, setPageSize] = useState(50);
 
   // Stock Lock Form
   const [showLockForm, setShowLockForm] = useState(false);
@@ -286,7 +286,9 @@ export default function AutoStockSyncPanel({ onMutated }: { onMutated?: () => vo
   }, [items, storeFilter, statusFilter, search]);
 
   const pagedItems = useMemo(() => {
-    const start = (page - 1) * pageSize;
+    if (pageSize <= 0) return filteredItems;
+    const safePage = Math.min(page, Math.max(1, Math.ceil(filteredItems.length / pageSize)));
+    const start = (safePage - 1) * pageSize;
     return filteredItems.slice(start, start + pageSize);
   }, [filteredItems, page, pageSize]);
 

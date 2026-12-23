@@ -56,7 +56,10 @@ interface VariantRow {
   harga_jual_tiktok: number | null;
   harga_fix: number | null;
   stock_qty: number;
-  products: { name?: string; category?: string } | Array<{ name?: string; category?: string }> | null;
+  products:
+    | { name?: string; category?: string; is_active?: boolean | null }
+    | Array<{ name?: string; category?: string; is_active?: boolean | null }>
+    | null;
 }
 
 interface ReturnRow {
@@ -167,7 +170,7 @@ export async function GET(req: NextRequest) {
               .select(
                 'id, order_no, channel, order_date, status, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal)'
               )
-              .neq('status', 'cancelled')
+              .not('status', 'in', '("cancelled","returned")')
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to);
@@ -181,7 +184,7 @@ export async function GET(req: NextRequest) {
           (from, to) =>
             supabase
               .from('product_variants')
-              .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_jual_shopee, harga_fix, stock_qty, products(name, category)')
+              .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_jual_shopee, harga_fix, stock_qty, products(name, category, is_active)')
               .order('id', { ascending: true })
               .range(from, to),
           { pageSize: 1000, maxRows: 5000, initialParallel: true }
@@ -327,6 +330,7 @@ export async function GET(req: NextRequest) {
     return {
       name: String(p?.name || v.sku),
       category: String(p?.category || 'Fashion'),
+      isActive: p?.is_active !== false,
     };
   };
 
@@ -334,6 +338,7 @@ export async function GET(req: NextRequest) {
     key: string;
     variant_id: string | null;
     product_id: string | null;
+    is_active: boolean;
     sku: string;
     product_name: string;
     category: string;
@@ -365,6 +370,7 @@ export async function GET(req: NextRequest) {
       key: `v:${v.id}`,
       variant_id: v.id,
       product_id: v.product_id,
+      is_active: meta.isActive,
       sku: v.sku,
       product_name: meta.name,
       category: meta.category,
@@ -400,6 +406,7 @@ export async function GET(req: NextRequest) {
         key: k,
         variant_id: null,
         product_id: null,
+        is_active: true,
         sku: cleanSku,
         product_name: prodName || cleanSku,
         category: 'Lainnya',
@@ -581,9 +588,9 @@ export async function GET(req: NextRequest) {
     const daysOfStock =
       avgDailyQty > 0 ? Math.floor(b.stock_qty / avgDailyQty) : b.stock_qty > 0 ? 999 : 0;
 
-    // Saran PO Konveksi: target cakupan 21 hari jual jika sisa stok <= 14 hari (dibulatkan ke kelipatan 12 pcs / 1 lusin)
+    // Saran PO Konveksi: HANYA untuk produk aktif/live (produk arsip tidak disarankan PO!)
     let suggestedPoQty = 0;
-    if (avgDailyQty >= 0.4 && daysOfStock <= 14) {
+    if (b.is_active && avgDailyQty >= 0.4 && daysOfStock <= 14) {
       const rawNeed = Math.max(0, Math.ceil(avgDailyQty * 21) - b.stock_qty);
       suggestedPoQty = rawNeed > 0 ? Math.max(12, Math.ceil(rawNeed / 12) * 12) : 0;
     }
@@ -601,7 +608,7 @@ export async function GET(req: NextRequest) {
       tags.push('thin_margin');
       thinMarginCount += 1;
     }
-    if (avgDailyQty >= 0.4 && daysOfStock <= 14) {
+    if (b.is_active && avgDailyQty >= 0.4 && daysOfStock <= 14) {
       tags.push('urgent_po');
       urgentPoCount += 1;
     }
@@ -609,12 +616,12 @@ export async function GET(req: NextRequest) {
       tags.push('missing_hpp');
       missingHppSoldCount += 1;
     }
-    if (b.qty_sold === 0 && b.stock_qty >= 100) {
+    if (b.is_active && b.qty_sold === 0 && b.stock_qty >= 100) {
       tags.push('slow_moving');
     }
 
-    // Hanya tampilkan SKU yang punya penjualan, retur, atau stok signifikan agar tabel cepat & relevan
-    if (b.qty_sold === 0 && b.return_count === 0 && b.stock_qty < 50) continue;
+    // Hanya tampilkan SKU yang punya penjualan, retur, atau produk live berstok signifikan
+    if (b.qty_sold === 0 && b.return_count === 0 && (!b.is_active || b.stock_qty < 50)) continue;
 
     if (b.qty_sold > 0) {
       totalQtySold += b.qty_sold;
@@ -678,16 +685,18 @@ export async function GET(req: NextRequest) {
     )
     .slice(0, 5);
   const urgentRestockSkus = [...soldItems]
-    .filter((i) => i.avg_daily_qty >= 0.4)
+    .filter((i) => i.tags.includes('urgent_po') || i.suggested_po_qty > 0)
     .sort((a, b) => a.days_of_stock - b.days_of_stock || b.avg_daily_qty - a.avg_daily_qty)
     .slice(0, 10);
+
+  const activeCatalogCount = variants.filter((v) => getProdMeta(v).isActive).length;
 
       return {
         ok: true,
         summary: {
           period_label: daysNum > 0 ? `${daysNum} Hari Terakhir` : 'Semua Periode',
           active_trading_days: activeTradingDays,
-          total_skus_catalog: variants.length,
+          total_skus_catalog: activeCatalogCount,
           total_skus_sold: soldItems.length,
           total_qty_sold: totalQtySold,
           total_omzet: totalOmzet,

@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   createShopeeShippingDocument,
@@ -73,7 +73,7 @@ interface BlockedPrintItem {
 }
 
 export async function POST(req: NextRequest) {
-  const { user, errorResponse } = await requirePermission('resi');
+  const { user, errorResponse } = await requireRole(['owner', 'admin_gudang', 'admin_toko', 'staff_packing'], 'resi');
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -908,18 +908,27 @@ export async function POST(req: NextRequest) {
         documentType: docType,
       });
 
-      // Fallback otomatis ke NORMAL_AIR_WAYBILL bila kurir tertentu tidak mendukung THERMAL_AIR_WAYBILL
+      // Fallback otomatis ke NORMAL_AIR_WAYBILL HANYA bila kurir benar-benar tidak mendukung THERMAL_AIR_WAYBILL
       const fallbackNormalJobs: ShopeePkgJob[] = [];
-      if (createRes.ok && createRes.results.length > 0) {
+      if (!createRes.ok) {
+        const batchErr = createRes.error || 'Gagal membuat dokumen pengiriman Shopee.';
+        for (const j of printableJobs) {
+          j.docFailReason = batchErr;
+        }
+      } else if (createRes.results.length > 0) {
         for (const cr of createRes.results) {
           if (cr.fail_error || cr.fail_message) {
             const job = printableJobs.find((j) => j.orderSn === cr.order_sn);
             if (job) {
               const errMsg = String(cr.fail_message || cr.fail_error || '');
-              if (docType === 'THERMAL_AIR_WAYBILL' && !errMsg.toLowerCase().includes('already')) {
+              const isThermalUnsupported =
+                docType === 'THERMAL_AIR_WAYBILL' &&
+                /thermal|document.?type|not\s*support|invalid.?shipping.?document/i.test(errMsg) &&
+                !errMsg.toLowerCase().includes('already');
+              if (isThermalUnsupported) {
                 job.docType = 'NORMAL_AIR_WAYBILL';
                 fallbackNormalJobs.push(job);
-              } else {
+              } else if (!errMsg.toLowerCase().includes('already')) {
                 job.docFailReason = errMsg;
               }
             }
@@ -1242,10 +1251,10 @@ export async function POST(req: NextRequest) {
     await logActivity(user, {
       module: 'fulfillment',
       action: allowReprint
-        ? 'tiktok_reprint_label_override'
+        ? 'shopee_reprint_label_override'
         : action === 'arrange_and_print'
-          ? 'tiktok_arrange_and_print_labels'
-          : 'tiktok_print_official_labels',
+          ? 'shopee_arrange_and_print_labels'
+          : 'shopee_print_official_labels',
       summary: historySummary,
       metadata: {
         channel: 'shopee',

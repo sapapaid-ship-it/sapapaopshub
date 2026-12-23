@@ -48,7 +48,14 @@ export async function GET(req: NextRequest) {
   }
 
   // Lazy-load PDF lampiran PO hanya saat tombol "PDF" diklik (hindari payload 10-50MB pada list!)
+  // Lampiran invoice berisi harga/HPP supplier -> khusus Owner!
   if (pdfId) {
+    if (!isOwner) {
+      return NextResponse.json(
+        { ok: false, error: 'Forbidden: Lampiran invoice/PDF konveksi hanya dapat diakses oleh Owner.' },
+        { status: 403 }
+      );
+    }
     const { data: pdfRow, error: pdfErr } = await supabase
       .from('konveksi_purchases')
       .select('id, po_number, pdf_file_name, pdf_data_url')

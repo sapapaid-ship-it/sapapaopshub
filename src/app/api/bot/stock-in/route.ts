@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyBotApiKey } from '@/lib/bot-auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function POST(req: NextRequest) {
   const authError = verifyBotApiKey(req);
@@ -71,6 +73,17 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
+
+  await triggerAutoStockSyncSafe(supabase, {
+    variantIds: [String(variant.id)],
+    triggerSource: 'bot_stock_in',
+  });
+  invalidateServerCache('stock:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('fulfillment:');
 
   const newStock = Number(variant.stock_qty) + qty;
   const prod = variant.products as unknown as { name: string } | null;

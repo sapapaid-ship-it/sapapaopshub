@@ -191,8 +191,8 @@ export async function GET(req: NextRequest) {
     } else if (mv.movement_type === 'in' && q > 0) {
       row.masuk += q;
     } else if (mv.movement_type === 'adjustment') {
-      if (q > 0) row.masuk += q;
-      else if (q < 0) row.total_keluar += Math.abs(q);
+      if (q > 0 && refType !== 'tiktok_pull_stock') row.masuk += q;
+      else if (q < 0 && refType !== 'tiktok_pull_stock') row.total_keluar += Math.abs(q);
     }
   }
 
