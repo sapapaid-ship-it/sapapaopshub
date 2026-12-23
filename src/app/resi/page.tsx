@@ -337,7 +337,9 @@ export default function ResiPage() {
   const [editIssueTag, setEditIssueTag] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // Filter Resi Terkirim (9 kriteria lengkap)
+  // Filter Resi Terkirim (10 kriteria lengkap + rentang cepat agar ringan di HP)
+  const [resiWindow, setResiWindow] = useState<'7' | '14' | '30' | 'all'>('7');
+  const [loadingResiWindow, setLoadingResiWindow] = useState(false);
   const [filterDate, setFilterDate] = useState('');
   const [filterStore, setFilterStore] = useState<string>('all');
   const [filterChannel, setFilterChannel] = useState<string>('all');
@@ -414,14 +416,19 @@ export default function ResiPage() {
       ? overrideCourier
       : detectCourier(scanTracking);
 
-  async function loadResi(useCache = false) {
+  async function loadResi(
+    useCache = false,
+    windowOverride?: '7' | '14' | '30' | 'all'
+  ) {
+    const win = windowOverride ?? resiWindow;
+    const cacheKey = `resi:data:${win}`;
     if (useCache) {
       const cached = getClientCache<{
         is_demo?: boolean;
         shipments?: ShipmentRow[];
         returns?: ReturnRow[];
         summary?: ResiSummary | null;
-      }>('resi:data', 90_000);
+      }>(cacheKey, 90_000);
       if (cached) {
         setIsDemo(Boolean(cached.is_demo));
         setShipments(cached.shipments ?? []);
@@ -430,9 +437,11 @@ export default function ResiPage() {
       }
     }
 
+    setLoadingResiWindow(true);
     try {
+      const queryUrl = win === 'all' ? '/api/resi?all=1' : `/api/resi?days=${win}`;
       const [res, meUser] = await Promise.all([
-        fetch('/api/resi', { cache: 'no-store' }),
+        fetch(queryUrl, { cache: 'no-store' }),
         fetchSessionMe(),
       ]);
       if (meUser) {
@@ -447,10 +456,12 @@ export default function ResiPage() {
         setShipments(json.shipments ?? []);
         setReturns(json.returns ?? []);
         setSummary(json.summary ?? null);
-        setClientCache('resi:data', json);
+        setClientCache(cacheKey, json);
       }
     } catch (err) {
       console.error(err);
+    } finally {
+      setLoadingResiWindow(false);
     }
   }
 
@@ -2589,6 +2600,22 @@ export default function ResiPage() {
                     className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-full"
                   />
                 </div>
+                <select
+                  value={resiWindow}
+                  disabled={loadingResiWindow}
+                  onChange={(e) => {
+                    const next = e.target.value as '7' | '14' | '30' | 'all';
+                    setResiWindow(next);
+                    loadResi(true, next);
+                  }}
+                  title="Rentang data resi yang dimuat (7 Hari paling ringan & cepat di HP)"
+                  className="px-3 py-1.5 rounded-xl border border-indigo-200 bg-indigo-50/60 text-indigo-900 text-sm font-semibold disabled:opacity-60"
+                >
+                  <option value="7">Rentang: 7 Hari (Cepat)</option>
+                  <option value="14">Rentang: 14 Hari</option>
+                  <option value="30">Rentang: 30 Hari</option>
+                  <option value="all">Rentang: Semua Riwayat</option>
+                </select>
                 <input
                   type="date"
                   value={filterDate}

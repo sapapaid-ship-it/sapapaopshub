@@ -86,7 +86,7 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const payload = await getOrComputeCached(`keuangan:net-margin:${month}`, 45_000, async () => {
+  const payload = await getOrComputeCached(`keuangan:net-margin:${month}`, 120_000, async () => {
     const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
       fetchAllRows<{
         order_no?: string;
@@ -108,7 +108,7 @@ export async function GET(req: NextRequest) {
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, concurrency: 4 }
       ),
       fetchAllRows<{
         order_no?: string | null;

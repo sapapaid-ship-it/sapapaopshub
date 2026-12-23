@@ -43,7 +43,7 @@ export async function GET(req: NextRequest) {
   const page = Math.max(1, Number(sp.get('page') || 1));
   const limit = wantAll ? 50000 : Math.min(500, Math.max(20, Number(sp.get('limit') || 200)));
 
-  const cached = await getOrComputeCached('crm:customers:all', 45_000, async () => {
+  const cached = await getOrComputeCached('crm:customers:all', 120_000, async () => {
     // 1. Agregasi seluruh pesanan nyata dari orders + returns + profiles secara PARALEL PENUH (zero 5000-row truncation!)
     const [{ data: orderRows }, { data: returnRows }, profRes] = await Promise.all([
       fetchAllRows<{
@@ -63,7 +63,7 @@ export async function GET(req: NextRequest) {
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, concurrency: 4 }
       ),
       fetchAllRows<{
         channel?: string | null;

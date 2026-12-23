@@ -24,8 +24,8 @@ export async function fetchAllRows<T = Record<string, unknown>>(
 ): Promise<{ data: T[]; error: { message: string } | null }> {
   const pageSize = options?.pageSize ?? 1000;
   const maxRows = options?.maxRows ?? 25000;
-  // Batasi konkurensi maksimal 3 agar instance Postgres Supabase tidak pernah kehabisan CPU/koneksi
-  const concurrency = Math.max(1, Math.min(3, options?.concurrency ?? 2));
+  // Batasi konkurensi maksimal 4 agar cepat tanpa membebani CPU/koneksi Postgres
+  const concurrency = Math.max(1, Math.min(4, options?.concurrency ?? 3));
   const all: T[] = [];
 
   // SELALU cek halaman pertama dulu (1 query saja) agar tabel/rentang <= 1.000 baris

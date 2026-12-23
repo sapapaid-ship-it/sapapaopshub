@@ -154,7 +154,7 @@ export async function GET(req: NextRequest) {
 
   const payload = await getOrComputeCached(
     `produk:sku-analytics:${daysParam}:${channelFilter}`,
-    45_000,
+    120_000,
     async () => {
       const [ordersRes, variantsRes, returnsRes, feeRes, adsRes] = await Promise.all([
         fetchAllRows<OrderRow & { order_items?: OrderItemRow[] | null }>(
@@ -172,7 +172,7 @@ export async function GET(req: NextRequest) {
             if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
             return q;
           },
-          { pageSize: 1000, maxRows: 50000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, concurrency: 4 }
         ),
         fetchAllRows<VariantRow & { harga_jual_shopee?: number | null }>(
           (from, to) =>
@@ -204,14 +204,17 @@ export async function GET(req: NextRequest) {
           spend_amount?: number;
           settlement_batch_key?: string | null;
         }>(
-          (from, to) =>
-            supabase
+          (from, to) => {
+            let q = supabase
               .from('ad_spends')
               .select('id, ad_date, platform, spend_amount, settlement_batch_key')
               .order('ad_date', { ascending: false })
               .order('id', { ascending: false })
-              .range(from, to),
-          { pageSize: 1000, maxRows: 5000 }
+              .range(from, to);
+            if (startDate) q = q.gte('ad_date', shiftDateYmd(startDate, -7));
+            return q;
+          },
+          { pageSize: 1000, maxRows: 5000, concurrency: 3 }
         ),
       ]);
 

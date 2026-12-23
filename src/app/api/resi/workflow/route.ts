@@ -206,14 +206,83 @@ export async function GET(req: NextRequest) {
   const summaryOnly = req.nextUrl.searchParams.get('summary_only') === '1';
   const isOwner = auth.user.role === 'owner';
   const todayWib = getTodayDateWIB();
+  const todayStartIsoWib = `${todayWib}T00:00:00+07:00`;
   const sevenDaysAgoIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
   const cacheHeaders = { 'Cache-Control': 'private, no-store', Vary: 'Cookie' };
 
-  // FAST PATH untuk badge header (?summary_only=1) — cache 60 dtk & konkurensi aman untuk Postgres Nano!
+  // Helper query tertarget: tarik HANYA paket pending_scan + outbound hari ini + paket scan staff/issue 7 hari
+  // (memangkas 5.700 baris scan -> ~700-1.000 baris tanpa kehilangan 1 data pun!)
+  async function fetchRelevantWorkflowShipments<T extends { id: string }>(
+    selectCols: string
+  ): Promise<T[]> {
+    const [pendingRes, todayRes, issueRes, staffRes] = await Promise.all([
+      fetchAllRows<T>(
+        (from, to) =>
+          supabase!
+            .from('shipments')
+            .select(selectCols)
+            .eq('delivery_status', 'pending_scan')
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, concurrency: 3 }
+      ),
+      fetchAllRows<T>(
+        (from, to) =>
+          supabase!
+            .from('shipments')
+            .select(selectCols)
+            .gte('shipped_at', todayStartIsoWib)
+            .order('shipped_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, concurrency: 3 }
+      ),
+      fetchAllRows<T>(
+        (from, to) =>
+          supabase!
+            .from('shipments')
+            .select(selectCols)
+            .gte('shipped_at', sevenDaysAgoIso)
+            .not('issue_tag', 'is', null)
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000, concurrency: 2 }
+      ),
+      fetchAllRows<T>(
+        (from, to) =>
+          supabase!
+            .from('shipments')
+            .select(selectCols)
+            .gte('shipped_at', sevenDaysAgoIso)
+            .not('scanned_by', 'is', null)
+            .not('scanned_by', 'ilike', 'api_%')
+            .not('scanned_by', 'ilike', 'auto_%')
+            .not('scanned_by', 'ilike', '%menunggu scan%')
+            .not(
+              'scanned_by',
+              'in',
+              '("","system","sync","tiktok_sync","shopee_sync","import_excel")'
+            )
+            .order('shipped_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, concurrency: 3 }
+      ),
+    ]);
+    const merged = new Map<string, T>();
+    for (const batch of [todayRes.data, staffRes.data, issueRes.data, pendingRes.data]) {
+      for (const row of batch ?? []) {
+        if (!merged.has(row.id)) merged.set(row.id, row);
+      }
+    }
+    return Array.from(merged.values());
+  }
+
+  // FAST PATH untuk badge header (?summary_only=1) — cache 60 dtk & query tertarget super ringan!
   if (summaryOnly) {
     const summaryData = await getOrComputeCached(`resi:workflow:summary:${todayWib}`, 60_000, async () => {
-      const [{ data: shipLite }, { data: retLite }, printStatusMap] = await Promise.all([
-        fetchAllRows<{
+      const [shipLite, { data: retLite }, printStatusMap] = await Promise.all([
+        fetchRelevantWorkflowShipments<{
           id: string;
           tracking_no: string;
           order_no: string | null;
@@ -224,17 +293,7 @@ export async function GET(req: NextRequest) {
           issue_tag: string | null;
           created_at: string;
         }>(
-          (from, to) =>
-            supabase
-              .from('shipments')
-              .select(
-                'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
-              )
-              .or(`shipped_at.gte.${sevenDaysAgoIso},delivery_status.eq.pending_scan`)
-              .order('shipped_at', { ascending: false })
-              .order('id', { ascending: false })
-              .range(from, to),
-          { pageSize: 1000, maxRows: 20000, concurrency: 3 }
+          'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
         ),
         fetchAllRows<{
           id: string;
@@ -259,7 +318,7 @@ export async function GET(req: NextRequest) {
               )
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+          { pageSize: 1000, maxRows: 10000, concurrency: 3 }
         ),
         getOrderPrintStatusMap(supabase),
       ]);
@@ -271,8 +330,9 @@ export async function GET(req: NextRequest) {
               (s) =>
                 s.order_no &&
                 (isStaffScanned(s.scanned_by) ||
-                  printStatusMap.has(String(s.order_no)) ||
-                  toWibYmd(s.shipped_at || s.created_at) === todayWib)
+                  toWibYmd(s.shipped_at || s.created_at) === todayWib ||
+                  (s.delivery_status === 'pending_scan' &&
+                    printStatusMap.has(String(s.order_no))))
             )
             .map((s) => String(s.order_no))
         )
@@ -349,9 +409,7 @@ export async function GET(req: NextRequest) {
         }
         if (
           !staff &&
-          s.delivery_status !== 'cancelled' &&
-          s.delivery_status !== 'returned' &&
-          s.delivery_status !== 'delivered' &&
+          s.delivery_status === 'pending_scan' &&
           !isCancelledOrd &&
           s.order_no &&
           printStatusMap.has(String(s.order_no)) &&
@@ -411,9 +469,9 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 45_000, async () => {
-    const [{ data: recentShipments }, { data: allReturns }, printStatusMap] = await Promise.all([
-      fetchAllRows<{
+  const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 60_000, async () => {
+    const [recentShipments, { data: allReturns }, printStatusMap] = await Promise.all([
+      fetchRelevantWorkflowShipments<{
         id: string;
         tracking_no: string;
         order_no: string | null;
@@ -430,17 +488,7 @@ export async function GET(req: NextRequest) {
         issue_tag: string | null;
         created_at: string;
       }>(
-        (from, to) =>
-          supabase
-            .from('shipments')
-            .select(
-              'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
-            )
-            .or(`shipped_at.gte.${sevenDaysAgoIso},delivery_status.eq.pending_scan`)
-            .order('shipped_at', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 25000, concurrency: 3 }
+        'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
       ),
       fetchAllRows<{
         id: string;
@@ -480,7 +528,7 @@ export async function GET(req: NextRequest) {
             .order('created_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 15000, initialParallel: true }
+        { pageSize: 1000, maxRows: 15000, concurrency: 3 }
       ),
       getOrderPrintStatusMap(supabase),
     ]);
@@ -494,7 +542,8 @@ export async function GET(req: NextRequest) {
           return (
             toWibYmd(s.shipped_at || s.created_at) === todayWib ||
             isStaffScanned(s.scanned_by) ||
-            printStatusMap.has(String(s.order_no))
+            (s.delivery_status === 'pending_scan' &&
+              printStatusMap.has(String(s.order_no)))
           );
         })
         .map((s) => String(s.order_no || '').trim())
@@ -594,11 +643,11 @@ export async function GET(req: NextRequest) {
       ord?.status === 'cancelled' ||
       ord?.status === 'returned';
 
-    // Antrian Sudah Diprint (Belum Divalidasi Scanner Gudang)
+    // Antrian Sudah Diprint (Belum Divalidasi Scanner Gudang) — HANYA paket pending_scan (belum dikirim/pickup!)
     if (
       !isStaffScanned(s.scanned_by) &&
       !isCancelOrRet &&
-      s.delivery_status !== 'delivered' &&
+      s.delivery_status === 'pending_scan' &&
       s.order_no &&
       printStatusMap.has(s.order_no) &&
       isRealTrackingNo(s.tracking_no) &&

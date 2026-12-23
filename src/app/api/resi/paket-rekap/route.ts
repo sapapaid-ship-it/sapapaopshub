@@ -112,7 +112,7 @@ export async function GET(req: NextRequest) {
 
   const { shipRes, ordersMonthRes, historyRes } = await getOrComputeCached(
     `paket-rekap:${shipFetchStart}:${yearEnd}:${orderFetchStart}:${orderFetchEnd}`,
-    45_000,
+    120_000,
     async () => {
       const [sRes, oRes, hRes] = await Promise.all([
         fetchAllRows<{
@@ -134,7 +134,7 @@ export async function GET(req: NextRequest) {
               .order('shipped_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 100000, initialParallel: true }
+          { pageSize: 1000, maxRows: 100000, concurrency: 4 }
         ),
         fetchAllRows<{
           id: string;
@@ -153,7 +153,7 @@ export async function GET(req: NextRequest) {
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 50000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, concurrency: 4 }
         ),
         supabase
           .from('daily_package_recaps')
