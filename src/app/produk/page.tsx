@@ -33,6 +33,9 @@ import {
   RefreshCw,
   Camera,
   Image as ImageIcon,
+  Archive,
+  ArchiveRestore,
+  Radio,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -75,7 +78,7 @@ const EMPTY_VARIANT: DraftVariant = {
   color: '',
   size: 'All Size',
   hpp: '60000',
-  packing_cost: '2500',
+  packing_cost: '0',
   harga_jual_shopee: '129000',
   harga_jual_tiktok: '125000',
   harga_jual_lazada: '129000',
@@ -109,6 +112,9 @@ type BulkAdjustMode = 'set' | 'delta_rp' | 'delta_pct';
 
 export default function ProdukMarginPage() {
   const [activeTab, setActiveTab] = useState<'master' | 'sku_profit' | 'sales' | 'matrix_gilfan'>('master');
+  const [catalogView, setCatalogView] = useState<'live' | 'archived'>('live');
+  const [archiveSubFilter, setArchiveSubFilter] = useState<'all' | 'habis' | 'tidak_live'>('all');
+  const [archivingBusy, setArchivingBusy] = useState(false);
   const [variants, setVariants] = useState<ProductVariantWithProduct[]>([]);
   const [feeSettings, setFeeSettings] = useState<Record<Channel, MarketplaceFeeSetting>>(
     DEFAULT_MARKETPLACE_FEES
@@ -130,7 +136,7 @@ export default function ProdukMarginPage() {
     source?: string | null;
   } | null>(null);
   const [calcHpp, setCalcHpp] = useState('65000');
-  const [calcPacking, setCalcPacking] = useState('2500');
+  const [calcPacking, setCalcPacking] = useState('0');
   const [calcAdsPerPcs, setCalcAdsPerPcs] = useState('5000');
   const [calcTargetMargin, setCalcTargetMargin] = useState('25');
   const [calcPrice, setCalcPrice] = useState('129000');
@@ -349,17 +355,61 @@ export default function ProdukMarginPage() {
     );
   }
 
+  const liveVariants = useMemo(
+    () => variants.filter((v) => v.is_live_marketplace !== false),
+    [variants]
+  );
+
+  const archivedVariants = useMemo(
+    () => variants.filter((v) => v.is_live_marketplace === false),
+    [variants]
+  );
+
+  const liveProductCount = useMemo(
+    () => new Set(liveVariants.map((v) => v.product_id)).size,
+    [liveVariants]
+  );
+
+  const archivedProductCount = useMemo(
+    () =>
+      new Set(
+        archivedVariants.filter((v) => v.is_active === false).map((v) => v.product_id)
+      ).size || new Set(archivedVariants.map((v) => v.product_id)).size,
+    [archivedVariants]
+  );
+
+  const habisArchiveCount = useMemo(
+    () => archivedVariants.filter((v) => v.archive_reason === 'habis').length,
+    [archivedVariants]
+  );
+
+  const tidakLiveArchiveCount = useMemo(
+    () => archivedVariants.filter((v) => v.archive_reason !== 'habis').length,
+    [archivedVariants]
+  );
+
+  const activeViewVariants = useMemo(() => {
+    if (catalogView === 'live') return liveVariants;
+    if (archiveSubFilter === 'habis') {
+      return archivedVariants.filter((v) => v.archive_reason === 'habis');
+    }
+    if (archiveSubFilter === 'tidak_live') {
+      return archivedVariants.filter((v) => v.archive_reason !== 'habis');
+    }
+    return archivedVariants;
+  }, [catalogView, archiveSubFilter, liveVariants, archivedVariants]);
+
   const productNames = useMemo(
     () =>
-      Array.from(new Set(variants.map((v) => v.product_name).filter(Boolean))).sort((a, b) =>
-        a.localeCompare(b, 'id')
-      ),
-    [variants]
+      Array.from(
+        new Set(activeViewVariants.map((v) => v.product_name).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b, 'id')),
+    [activeViewVariants]
   );
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase();
-    return variants
+    return activeViewVariants
       .filter((v) => {
         if (filterProduct !== 'all' && v.product_name !== filterProduct) {
           return false;
@@ -418,7 +468,38 @@ export default function ProdukMarginPage() {
             return 0;
         }
       });
-  }, [variants, filterProduct, search, sortBy, sortDir, feeSettings]);
+  }, [activeViewVariants, filterProduct, search, sortBy, sortDir, feeSettings]);
+
+  async function handleToggleArchiveProducts(params: {
+    productIds?: string[];
+    variantIds?: string[];
+    isActive: boolean;
+  }) {
+    setArchivingBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/produk', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'set_archive_status',
+          product_ids: params.productIds,
+          variant_ids: params.variantIds,
+          is_active: params.isActive,
+        }),
+      });
+      const json = await res.json();
+      if (json.ok) {
+        setFeedback({ type: 'success', text: json.message });
+        setSelectedIds(new Set());
+        await loadData(false);
+      } else {
+        setFeedback({ type: 'error', text: json.error || 'Gagal mengubah status arsip.' });
+      }
+    } finally {
+      setArchivingBusy(false);
+    }
+  }
 
   function toggleSelect(id: string) {
     setSelectedIds((prev) => {
@@ -445,7 +526,7 @@ export default function ProdukMarginPage() {
   }
 
   function selectAllVariantsOfProduct(prodName: string) {
-    const matching = variants.filter((v) => v.product_name === prodName);
+    const matching = activeViewVariants.filter((v) => v.product_name === prodName);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       for (const v of matching) next.add(v.id);
@@ -1011,7 +1092,18 @@ export default function ProdukMarginPage() {
           }`}
         >
           <Package className="w-4 h-4" />
-          Master Produk &amp; Edit Massal ({variants.length} SKU)
+          Master Produk Live ({liveVariants.length} SKU)
+          {archivedVariants.length > 0 && (
+            <span
+              className={`text-[11px] px-1.5 py-0.5 rounded-md font-semibold ${
+                activeTab === 'master'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-100 text-slate-500'
+              }`}
+            >
+              {archivedVariants.length} Arsip
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -1811,30 +1903,152 @@ export default function ProdukMarginPage() {
                   ? 'Contoh: ketik 5000 untuk naik +Rp 5.000 atau -3000 untuk turun -Rp 3.000.'
                   : 'Nilai yang diisi akan diterapkan ke seluruh SKU terpilih.'}
             </span>
-            <button
-              type="submit"
-              disabled={savingBulk}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 shadow-xs"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingBulk
-                ? 'Menyimpan...'
-                : `Terapkan ke ${selectedIds.size} SKU Terpilih`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={archivingBusy}
+                onClick={() =>
+                  handleToggleArchiveProducts({
+                    variantIds: Array.from(selectedIds),
+                    isActive: catalogView === 'archived',
+                  })
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border shadow-xs disabled:opacity-50 ${
+                  catalogView === 'archived'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
+                    : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                }`}
+              >
+                {catalogView === 'archived' ? (
+                  <>
+                    <ArchiveRestore className="w-3.5 h-3.5" />
+                    Aktifkan Terpilih
+                  </>
+                ) : (
+                  <>
+                    <Archive className="w-3.5 h-3.5" />
+                    Arsipkan Terpilih
+                  </>
+                )}
+              </button>
+              <button
+                type="submit"
+                disabled={savingBulk}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-60 shadow-xs"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingBulk
+                  ? 'Menyimpan...'
+                  : `Terapkan ke ${selectedIds.size} SKU Terpilih`}
+              </button>
+            </div>
           </div>
         </form>
       )}
 
       {/* Tabel Master Produk & Margin */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Filter Live Marketplace vs Arsip OpsHub */}
+        <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setCatalogView('live');
+                setFilterProduct('all');
+                setSelectedIds(new Set());
+                setProdPage(1);
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+                catalogView === 'live'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Radio className="w-3.5 h-3.5" />
+              Live di Marketplace
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold ${
+                  catalogView === 'live'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-emerald-50 text-emerald-700'
+                }`}
+              >
+                {liveProductCount} produk · {liveVariants.length} SKU
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setCatalogView('archived');
+                setFilterProduct('all');
+                setSelectedIds(new Set());
+                setProdPage(1);
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+                catalogView === 'archived'
+                  ? 'bg-slate-800 text-white shadow-xs'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              Arsip OpsHub (Habis / Tidak Live)
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold ${
+                  catalogView === 'archived'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {archivedProductCount} produk · {archivedVariants.length} SKU
+              </span>
+            </button>
+          </div>
+
+          {catalogView === 'archived' ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {[
+                { id: 'all', label: `Semua Arsip (${archivedVariants.length})` },
+                { id: 'habis', label: `Habis / Stok 0 (${habisArchiveCount})` },
+                { id: 'tidak_live', label: `Tidak Live (${tidakLiveArchiveCount})` },
+              ].map((sf) => (
+                <button
+                  key={sf.id}
+                  type="button"
+                  onClick={() => {
+                    setArchiveSubFilter(sf.id as 'all' | 'habis' | 'tidak_live');
+                    setProdPage(1);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${
+                    archiveSubFilter === sf.id
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {sf.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="text-[11px] text-slate-500">
+              Hanya menampilkan produk yang <strong>LIVE &amp; berstok aktif</strong> di TikTok Shop / Shopee. Produk habis &amp; non-aktif otomatis diarsipkan tanpa menghapus riwayat order.
+            </span>
+          )}
+        </div>
+
         <div className="p-4 border-b border-slate-200 space-y-3">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                Daftar Produk &amp; Simulasi Margin ({filtered.length} SKU)
+                {catalogView === 'live'
+                  ? `Master Produk Live Marketplace (${filtered.length} SKU)`
+                  : `Arsip Produk OpsHub (${filtered.length} SKU)`}
               </h2>
               <p className="text-xs text-slate-500">
-                Produk TikTok &amp; Shopee disamakan otomatis ke 1 Master SKU (stok terpusat); harga katalog di bawah adalah acuan — setiap pesanan tetap mencatat harga jual &amp; potongan admin aktual masing-masing order. Centang SKU untuk Edit Massal, aktifkan Mode Tabel Langsung, atau Export/Import Excel.
+                {catalogView === 'live'
+                  ? 'Produk TikTok & Shopee disamakan otomatis ke 1 Master SKU (stok terpusat); harga katalog di bawah adalah acuan — setiap pesanan tetap mencatat harga jual & potongan admin aktual masing-masing order.'
+                  : 'Produk habis (stok 0) atau sudah tidak tampil di etalase TikTok/Shopee disimpan aman di sini agar riwayat order, retur & laporan HPP tetap utuh. Klik Aktifkan bila ingin dimunculkan kembali.'}
               </p>
             </div>
 
@@ -2153,6 +2367,23 @@ export default function ProdukMarginPage() {
                                 SHP{v.shopee_links && v.shopee_links > 1 ? ` ×${v.shopee_links}` : ''}
                               </span>
                             )}
+                            {catalogView === 'archived' && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                                  v.archive_reason === 'habis'
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                    : v.archive_reason === 'arsip_manual'
+                                      ? 'bg-rose-100 text-rose-700 border border-rose-200'
+                                      : 'bg-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {v.archive_reason === 'habis'
+                                  ? 'Habis (Stok 0)'
+                                  : v.archive_reason === 'arsip_manual'
+                                    ? 'Arsip Manual'
+                                    : 'Tidak Live'}
+                              </span>
+                            )}
                             {isRowModified && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 text-[10px] font-bold">
                                 Diubah
@@ -2313,10 +2544,16 @@ export default function ProdukMarginPage() {
                       <>
                         <td className="px-4 py-3 text-right">
                           <div className="font-semibold text-slate-800">
-                            {formatRupiah(v.hpp + pack)}
+                            {formatRupiah(
+                              v.hpp + pack + Number(feeSettings.shopee?.ops_packing_cost || 0)
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500">
-                            ({formatRupiah(v.hpp)} + {formatRupiah(pack)})
+                            HPP {formatRupiah(v.hpp)}
+                            {pack > 0 ? ` + Pack ${formatRupiah(pack)}` : ''}
+                            {Number(feeSettings.shopee?.ops_packing_cost || 0) > 0
+                              ? ` + Ops/Pack ${formatRupiah(Number(feeSettings.shopee?.ops_packing_cost || 0))}`
+                              : ''}
                           </div>
                         </td>
                         <td className="px-4 py-3">
@@ -2347,14 +2584,45 @@ export default function ProdukMarginPage() {
                           {renderMarginBadge(v.harga_reseller, v.hpp, pack, 'reseller')}
                         </td>
                         <td className="px-4 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setEditingVariant(v)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            Edit
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingVariant(v)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={archivingBusy}
+                              onClick={() =>
+                                handleToggleArchiveProducts({
+                                  productIds: [v.product_id],
+                                  isActive: catalogView === 'archived',
+                                })
+                              }
+                              title={
+                                catalogView === 'archived'
+                                  ? `Aktifkan kembali "${v.product_name}" ke Master Produk Live`
+                                  : `Arsipkan "${v.product_name}" ke Arsip OpsHub`
+                              }
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold disabled:opacity-50 ${
+                                catalogView === 'archived'
+                                  ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'
+                                  : 'bg-slate-50 text-slate-500 hover:bg-amber-50 hover:text-amber-700 border border-slate-200'
+                              }`}
+                            >
+                              {catalogView === 'archived' ? (
+                                <>
+                                  <ArchiveRestore className="w-3.5 h-3.5" />
+                                  Aktifkan
+                                </>
+                              ) : (
+                                <Archive className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </td>
                       </>
                     )}

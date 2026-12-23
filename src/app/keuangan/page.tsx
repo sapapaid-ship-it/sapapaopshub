@@ -241,8 +241,12 @@ export default function KeuanganPage() {
         ['(-) Potongan Retur Valid', -income.potongan_retur],
         ['(-) Biaya Marketplace', -income.biaya_marketplace],
         ['PENDAPATAN BERSIH', income.pendapatan_bersih],
-        ['(-) Total HPP & Packing', -income.total_hpp],
+        ['(-) Total HPP', -income.total_hpp],
         ['LABA KOTOR (GROSS PROFIT)', income.laba_kotor],
+        [
+          `(-) Biaya Ops & Packing (${(income.total_pcs_sold ?? 0).toLocaleString('id-ID')} pcs)`,
+          -(income.biaya_ops_packing ?? 0),
+        ],
         ['(-) Biaya Ads / Iklan', -income.biaya_ads],
         ['(-) Komisi Host & Affiliate', -income.komisi_host],
         ['(-) Biaya Operasional Lainnya', -income.biaya_operasional],
@@ -543,6 +547,19 @@ export default function KeuanganPage() {
                 <div className="font-bold text-slate-700 uppercase text-xs tracking-wider pt-4 pb-1">
                   Beban Operasional &amp; Pemasaran
                 </div>
+                {(income.biaya_ops_packing ?? 0) > 0 && (
+                  <div className="flex justify-between pl-4 text-rose-600">
+                    <span>
+                      (-) Biaya Operasional &amp; Packing / Pcs{' '}
+                      {(income.total_pcs_sold ?? 0) > 0 && (
+                        <span className="text-xs text-slate-400">
+                          ({(income.total_pcs_sold ?? 0).toLocaleString('id-ID')} pcs terjual)
+                        </span>
+                      )}
+                    </span>
+                    <span>-{formatRupiah(income.biaya_ops_packing ?? 0)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between pl-4 text-rose-600">
                   <span>(-) Biaya Ads / Iklan</span>
                   <span>-{formatRupiah(income.biaya_ads)}</span>

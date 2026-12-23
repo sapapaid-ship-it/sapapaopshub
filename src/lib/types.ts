@@ -85,6 +85,11 @@ export interface ProductVariantWithProduct {
   category: string;
   tiktok_links?: number;
   shopee_links?: number;
+  is_active?: boolean;
+  is_live_marketplace?: boolean;
+  archive_reason?: 'live' | 'habis' | 'tidak_live' | 'arsip_manual';
+  tiktok_live_stock?: number | null;
+  shopee_live_stock?: number | null;
   image_url?: string | null;
   full_image_url?: string | null;
   image_source?: 'tiktok' | 'shopee' | 'manual' | null;
@@ -118,6 +123,8 @@ export interface DailyProfitSummary {
   biaya_marketplace: number;
   biaya_afiliasi?: number;
   total_hpp: number;
+  biaya_ops_packing?: number;
+  total_pcs?: number;
   total_ads: number;
   biaya_host: number;
   profit_bersih_real: number;
@@ -282,6 +289,8 @@ export interface IncomeStatementData {
   pendapatan_bersih: number;
   total_hpp: number;
   laba_kotor: number;
+  biaya_ops_packing?: number;
+  total_pcs_sold?: number;
   biaya_ads: number;
   komisi_host: number;
   biaya_operasional: number;

@@ -537,10 +537,16 @@ export default function DashboardPage() {
                   )}
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Total HPP (+Pack)</span>
+                  <span className="text-slate-500 block">Total HPP &amp; Ops/Pack</span>
                   <span className="font-semibold text-rose-600 text-sm">
-                    -{formatRupiah(p?.total_hpp ?? 0)}
+                    -{formatRupiah((p?.total_hpp ?? 0) + (p?.biaya_ops_packing ?? 0))}
                   </span>
+                  {(p?.biaya_ops_packing ?? 0) > 0 && (
+                    <span className="text-[10px] text-slate-400 block">
+                      HPP {formatRupiah(p?.total_hpp ?? 0)} + Ops/Pack {formatRupiah(p?.biaya_ops_packing ?? 0)}
+                      {(p?.total_pcs ?? 0) > 0 ? ` (${(p?.total_pcs ?? 0).toLocaleString('id-ID')} pcs)` : ''}
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-slate-500 block">Biaya Ads</span>

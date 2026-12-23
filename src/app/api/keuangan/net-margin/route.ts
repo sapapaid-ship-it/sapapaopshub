@@ -5,6 +5,7 @@ import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 
 export const maxDuration = 60;
 
@@ -87,7 +88,7 @@ export async function GET(req: NextRequest) {
   }
 
   const payload = await getOrComputeCached(`keuangan:net-margin:${month}`, 120_000, async () => {
-    const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+    const [ordersRes, retRes, adsRes, hostRes, cfRes, feeRes] = await Promise.all([
       fetchAllRows<{
         order_no?: string;
         channel: string;
@@ -98,11 +99,12 @@ export async function GET(req: NextRequest) {
         net_amount: number;
         total_hpp: number;
         notes?: string | null;
+        order_items?: Array<{ qty?: number }> | null;
       }>(
         (from, to) =>
           supabase
             .from('orders')
-            .select('id, order_no, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+            .select('id, order_no, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(qty)')
             .gte('order_date', startDate)
             .lte('order_date', endDate)
             .order('order_date', { ascending: false })
@@ -173,13 +175,24 @@ export async function GET(req: NextRequest) {
             .range(from, to),
         { pageSize: 1000, maxRows: 10000 }
       ),
+      supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
     ]);
+
+  const opsPackByCh = new Map<string, number>();
+  for (const f of ((feeRes?.data ?? []) as Array<{ channel?: string; ops_packing_cost?: number | null }>)) {
+    if (f.channel) opsPackByCh.set(String(f.channel).toLowerCase(), Math.max(0, Number(f.ops_packing_cost ?? 0)));
+  }
+  const getOpsPack = (ch: string) => {
+    const key = String(ch || 'shopee').toLowerCase();
+    return opsPackByCh.has(key) ? opsPackByCh.get(key)! : DEFAULT_OPS_PACKING_PER_PCS;
+  };
 
   interface StoreMarginRow {
     key: string;
     store_label: string;
     channel: string;
     order_count: number;
+    pcs_sold: number;
     cancelled_count: number;
     cancelled_value: number;
     cancel_rate_pct: number;
@@ -188,6 +201,7 @@ export async function GET(req: NextRequest) {
     refund_retur: number;
     pendapatan_bersih: number;
     hpp: number;
+    biaya_ops_packing: number;
     laba_kotor: number;
     biaya_iklan: number;
     acos_pct: number;
@@ -203,6 +217,7 @@ export async function GET(req: NextRequest) {
       store_label: s.label,
       channel: s.channel,
       order_count: 0,
+      pcs_sold: 0,
       cancelled_count: 0,
       cancelled_value: 0,
       cancel_rate_pct: 0,
@@ -211,6 +226,7 @@ export async function GET(req: NextRequest) {
       refund_retur: 0,
       pendapatan_bersih: 0,
       hpp: 0,
+      biaya_ops_packing: 0,
       laba_kotor: 0,
       biaya_iklan: 0,
       acos_pct: 0,
@@ -229,6 +245,7 @@ export async function GET(req: NextRequest) {
         store_label: norm.label,
         channel: norm.channel,
         order_count: 0,
+        pcs_sold: 0,
         cancelled_count: 0,
         cancelled_value: 0,
         cancel_rate_pct: 0,
@@ -237,6 +254,7 @@ export async function GET(req: NextRequest) {
         refund_retur: 0,
         pendapatan_bersih: 0,
         hpp: 0,
+        biaya_ops_packing: 0,
         laba_kotor: 0,
         biaya_iklan: 0,
         acos_pct: 0,
@@ -272,6 +290,13 @@ export async function GET(req: NextRequest) {
       : 0;
     row.potongan_marketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMaxInOrder);
     row.hpp += Number(o.total_hpp || 0);
+    const oItems = Array.isArray(o.order_items) ? o.order_items : [];
+    const orderPcs = Math.max(
+      1,
+      oItems.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
+    );
+    row.pcs_sold += orderPcs;
+    row.biaya_ops_packing += orderPcs * getOpsPack(o.channel);
   }
 
   // Hanya potong retur tervalidasi yang order induknya belum di-exclude sebagai cancelled/returned (cegah double-deduction RTS!)
@@ -305,7 +330,7 @@ export async function GET(req: NextRequest) {
     r.cancel_rate_pct = totalAttempt > 0 ? Number(((r.cancelled_count / totalAttempt) * 100).toFixed(1)) : 0;
     r.pendapatan_bersih = r.omzet_kotor - r.potongan_marketplace - r.refund_retur;
     r.laba_kotor = r.pendapatan_bersih - r.hpp;
-    r.laba_bersih = r.laba_kotor - r.biaya_iklan;
+    r.laba_bersih = r.laba_kotor - r.biaya_ops_packing - r.biaya_iklan;
     r.net_margin_pct = r.omzet_kotor > 0 ? Number(((r.laba_bersih / r.omzet_kotor) * 100).toFixed(1)) : 0;
     r.acos_pct = r.omzet_kotor > 0 ? Number(((r.biaya_iklan / r.omzet_kotor) * 100).toFixed(1)) : 0;
     r.roas = r.biaya_iklan > 0 ? Number((r.omzet_kotor / r.biaya_iklan).toFixed(2)) : 0;
@@ -338,6 +363,8 @@ export async function GET(req: NextRequest) {
   const potonganMarketplace = stores.reduce((s, r) => s + r.potongan_marketplace, 0);
   const refundRetur = stores.reduce((s, r) => s + r.refund_retur, 0);
   const hppTotal = stores.reduce((s, r) => s + r.hpp, 0);
+  const opsPackingTotal = stores.reduce((s, r) => s + r.biaya_ops_packing, 0);
+  const pcsTotal = stores.reduce((s, r) => s + r.pcs_sold, 0);
   const biayaIklan = stores.reduce((s, r) => s + r.biaya_iklan, 0);
   const labaBersihMarketplace = stores.reduce((s, r) => s + r.laba_bersih, 0);
   const paketBatal = stores.reduce((s, r) => s + r.cancelled_count, 0);
@@ -355,6 +382,8 @@ export async function GET(req: NextRequest) {
         potongan_marketplace: potonganMarketplace,
         refund_retur: refundRetur,
         hpp: hppTotal,
+        biaya_ops_packing: opsPackingTotal,
+        pcs_sold: pcsTotal,
         biaya_iklan: biayaIklan,
         laba_bersih_marketplace: labaBersihMarketplace,
         net_margin_pct: omzetKotor > 0 ? Number(((labaBersihMarketplace / omzetKotor) * 100).toFixed(1)) : 0,

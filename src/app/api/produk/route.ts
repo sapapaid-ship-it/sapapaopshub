@@ -6,6 +6,11 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { loadProductImagesMap } from '@/lib/product-image-store';
+import {
+  classifyVariantLiveStatus,
+  loadLiveCatalogSnapshot,
+  setManualProductArchiveStatus,
+} from '@/lib/product-live-archive';
 
 export const maxDuration = 60;
 
@@ -40,6 +45,7 @@ export async function GET() {
         harga_reseller,
         stock_qty,
         min_stock_alert,
+        created_at,
         products!inner (
           name,
           category,
@@ -47,7 +53,7 @@ export async function GET() {
         )
       `;
 
-    const [variantsRes, feeRes, mapsRes, imgMap] = await Promise.all([
+    const [variantsRes, feeRes, mapsRes, imgMap, liveSnap] = await Promise.all([
       fetchAllRows<Record<string, unknown>>(
         (from, to) =>
           supabase
@@ -72,6 +78,7 @@ export async function GET() {
         { pageSize: 1000, maxRows: 10000, concurrency: 2 }
       ),
       loadProductImagesMap(supabase),
+      loadLiveCatalogSnapshot(supabase),
     ]);
 
     if (variantsRes.error) {
@@ -91,13 +98,40 @@ export async function GET() {
       }
     }
 
+    const liveProductIds = new Set<string>();
+    const archivedProductIds = new Set<string>();
+    let liveVariantCount = 0;
+    let archivedVariantCount = 0;
+    let habisVariantCount = 0;
+    let tidakLiveVariantCount = 0;
+
     const variants = (variantsRes.data ?? []).map((v: Record<string, unknown>) => {
-      const prod = v.products as { name: string; category: string } | null;
+      const prod = v.products as { name: string; category: string; is_active?: boolean | null } | null;
       const vid = String(v.id);
       const pid = String(v.product_id);
       const ttCount = tiktokLinksByVar.get(vid) || 0;
       const shCount = shopeeLinksByVar.get(vid) || 0;
       const media = imgMap.by_variant_id[vid] || imgMap.by_product_id[pid] || null;
+      const stockQty = Number(v.stock_qty);
+      const liveInfo = classifyVariantLiveStatus({
+        variantId: vid,
+        productId: pid,
+        stockQty,
+        productIsActive: prod?.is_active !== false,
+        createdAt: v.created_at ? String(v.created_at) : null,
+        snapshot: liveSnap,
+      });
+
+      if (liveInfo.is_live_marketplace) {
+        liveProductIds.add(pid);
+        liveVariantCount += 1;
+      } else {
+        archivedVariantCount += 1;
+        if (liveInfo.archive_reason === 'habis') habisVariantCount += 1;
+        else tidakLiveVariantCount += 1;
+      }
+      if (!liveInfo.is_active) archivedProductIds.add(pid);
+
       return {
         id: v.id,
         product_id: v.product_id,
@@ -111,12 +145,17 @@ export async function GET() {
         harga_jual_lazada: Number(v.harga_jual_lazada ?? v.harga_fix ?? 0),
         harga_fix: Number(v.harga_fix),
         harga_reseller: Number(v.harga_reseller),
-        stock_qty: Number(v.stock_qty),
+        stock_qty: stockQty,
         min_stock_alert: Number(v.min_stock_alert),
         product_name: prod?.name ?? '-',
         category: prod?.category ?? 'Fashion',
         tiktok_links: ttCount,
         shopee_links: shCount,
+        is_active: liveInfo.is_active,
+        is_live_marketplace: liveInfo.is_live_marketplace,
+        archive_reason: liveInfo.archive_reason,
+        tiktok_live_stock: liveInfo.tiktok_live_stock,
+        shopee_live_stock: liveInfo.shopee_live_stock,
         image_url: media?.url || null,
         full_image_url: media?.full_url || media?.url || null,
         image_source: media?.source || null,
@@ -129,6 +168,15 @@ export async function GET() {
       variants,
       fee_settings: feeRes.data?.length ? feeRes.data : DEMO_FEE_SETTINGS,
       photo_stats: imgMap.stats,
+      catalog_summary: {
+        live_products: liveProductIds.size,
+        live_variants: liveVariantCount,
+        archived_products: archivedProductIds.size,
+        archived_variants: archivedVariantCount,
+        habis_variants: habisVariantCount,
+        tidak_live_variants: tidakLiveVariantCount,
+        last_reconciled_at: liveSnap.updated_at || null,
+      },
     };
   });
 
@@ -304,8 +352,10 @@ export async function PATCH(req: NextRequest) {
 
   let body: Partial<VariantInput> & {
     variant_id?: string;
-    action?: 'bulk_set' | 'bulk_rows';
+    action?: 'bulk_set' | 'bulk_rows' | 'set_archive_status';
     variant_ids?: string[];
+    product_ids?: string[];
+    is_active?: boolean;
     fields?: {
       hpp?: number;
       packing_cost?: number;
@@ -326,6 +376,62 @@ export async function PATCH(req: NextRequest) {
   }
 
   const supabase = getSupabaseAdmin();
+
+  // MODE 0: Arsipkan / Aktifkan Kembali produk secara manual dari Master Produk
+  if (body.action === 'set_archive_status') {
+    const targetActive = Boolean(body.is_active);
+    let targetProductIds = Array.isArray(body.product_ids)
+      ? Array.from(new Set(body.product_ids.filter(Boolean)))
+      : [];
+
+    if (!supabase) {
+      return NextResponse.json({
+        ok: true,
+        is_demo: true,
+        updated_products: targetProductIds.length || (body.variant_ids?.length ?? 0),
+        message: `Mode Demo: Status produk berhasil diubah menjadi ${targetActive ? 'Live' : 'Arsip'}.`,
+      });
+    }
+
+    if (targetProductIds.length === 0 && Array.isArray(body.variant_ids) && body.variant_ids.length > 0) {
+      const vidList = Array.from(new Set(body.variant_ids.filter(Boolean)));
+      const foundPids = new Set<string>();
+      for (let i = 0; i < vidList.length; i += 200) {
+        const { data: rows } = await supabase
+          .from('product_variants')
+          .select('product_id')
+          .in('id', vidList.slice(i, i + 200));
+        for (const r of rows ?? []) {
+          if (r.product_id) foundPids.add(String(r.product_id));
+        }
+      }
+      targetProductIds = Array.from(foundPids);
+    }
+
+    if (targetProductIds.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pilih minimal 1 produk untuk diarsipkan atau diaktifkan.' },
+        { status: 400 }
+      );
+    }
+
+    const updated = await setManualProductArchiveStatus(supabase, targetProductIds, targetActive);
+    await logActivity(auth.user, {
+      module: 'produk',
+      action: targetActive ? 'unarchive_products' : 'archive_products',
+      target_id: `${updated} produk`,
+      summary: `${targetActive ? 'Mengaktifkan kembali' : 'Mengarsipkan'} ${updated} produk di Master Produk`,
+      metadata: { product_ids: targetProductIds, is_active: targetActive },
+    });
+
+    return NextResponse.json({
+      ok: true,
+      updated_products: updated,
+      message: targetActive
+        ? `${updated} produk berhasil diaktifkan kembali ke Master Produk Live.`
+        : `${updated} produk berhasil dipindahkan ke Arsip OpsHub.`,
+    });
+  }
 
   // MODE 1: Edit Massal Seragam (set nilai yang sama ke banyak variant_ids sekaligus)
   if (body.action === 'bulk_set') {

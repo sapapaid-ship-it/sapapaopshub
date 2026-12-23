@@ -753,15 +753,6 @@ export async function GET(req: NextRequest) {
         const adsCost = adsAlloc.ads_cost;
         const adsSource = adsAlloc.ads_source;
         const adsPct = adsAlloc.ads_pct;
-        const estProfitBeforeExtraAds = !isOwner || isDeadOrder ? 0 : effectiveNet - hpp;
-        const netProfitAfterAds =
-          !isOwner || isDeadOrder
-            ? 0
-            : estProfitBeforeExtraAds - adsAlloc.extra_ads_deduct_from_net;
-        const marginAfterAdsPct =
-          isOwner && !isDeadOrder && gross > 0
-            ? Number(((netProfitAfterAds / gross) * 100).toFixed(1))
-            : 0;
 
         const daysInTransit = daysBetweenWib(ship?.shipped_at || o.order_date, todayWib);
         const buyerRisk = getBuyerRiskForOrder(o.customer_name, o.customer_phone);
@@ -779,6 +770,21 @@ export async function GET(req: NextRequest) {
                 return acc + (m ? Number(m[1]) : 1);
               }, 0) || 1
             : 1;
+        const feeRowCh = feeSettingByChannel.get(ch);
+        const opsPackPerPcs = feeRowCh
+          ? Math.max(0, Number(feeRowCh.ops_packing_cost ?? 0))
+          : 1750;
+        const opsPackingCost = !isOwner || isDeadOrder ? 0 : approxPcs * opsPackPerPcs;
+        const estProfitBeforeExtraAds =
+          !isOwner || isDeadOrder ? 0 : effectiveNet - hpp - opsPackingCost;
+        const netProfitAfterAds =
+          !isOwner || isDeadOrder
+            ? 0
+            : estProfitBeforeExtraAds - adsAlloc.extra_ads_deduct_from_net;
+        const marginAfterAdsPct =
+          isOwner && !isDeadOrder && gross > 0
+            ? Number(((netProfitAfterAds / gross) * 100).toFixed(1))
+            : 0;
         const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
         const hasRealTracking = Boolean(
           ship?.tracking_no &&
@@ -815,6 +821,7 @@ export async function GET(req: NextRequest) {
           adsCost,
           adsSource,
           adsPct,
+          opsPackingCost,
           estProfitBeforeExtraAds,
           netProfitAfterAds,
           marginAfterAdsPct,
@@ -1206,6 +1213,7 @@ export async function GET(req: NextRequest) {
   let totalAffiliateFee = 0;
   let totalNetSettlement = 0;
   let totalHpp = 0;
+  let totalOpsPacking = 0;
   let totalOrderGmvMaxAds = 0;
   let totalAllocatedAds = 0;
   let totalAllocatedNetProfitAfterAds = 0;
@@ -1223,6 +1231,7 @@ export async function GET(req: NextRequest) {
       totalAffiliateFee += Number(r.feeBreakdown.affiliate_commission || 0);
       totalNetSettlement += r.effectiveNet;
       totalHpp += Number(r.order.total_hpp || 0);
+      totalOpsPacking += r.opsPackingCost;
       if (r.order.channel.toLowerCase() === 'tiktok') {
         totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
       }
@@ -1272,7 +1281,7 @@ export async function GET(req: NextRequest) {
     totalOmzet > 0 ? Number(((totalAdminFee / totalOmzet) * 100).toFixed(2)) : 0;
   const acosPct = totalOmzet > 0 ? Number(((totalAds / totalOmzet) * 100).toFixed(2)) : 0;
   const roas = totalAds > 0 ? Number((totalOmzet / totalAds).toFixed(2)) : 0;
-  const estProfit = totalNetSettlement - totalHpp;
+  const estProfit = totalNetSettlement - totalHpp - totalOpsPacking;
   const netProfitAfterAds = isSubsetView
     ? totalAllocatedNetProfitAfterAds
     : estProfit - extraAdsNotInOrderFees;
@@ -1346,6 +1355,7 @@ export async function GET(req: NextRequest) {
       admin_fee_pct: isOwner && !isDead ? r.feeBreakdown.total_fees_pct : 0,
       net_amount: isOwner ? r.effectiveNet : 0,
       total_hpp: isOwner ? hpp : 0,
+      ops_packing_cost: isOwner ? r.opsPackingCost : 0,
       est_profit: isOwner ? r.estProfitBeforeExtraAds : 0,
       ads_cost: isOwner ? r.adsCost : 0,
       ads_source: isOwner ? r.adsSource : ('none' as const),
@@ -1402,6 +1412,7 @@ export async function GET(req: NextRequest) {
         avg_fee_pct: isOwner ? avgFeePct : 0,
         total_net_settlement: isOwner ? totalNetSettlement : 0,
         total_hpp: isOwner ? totalHpp : 0,
+        total_ops_packing: isOwner ? totalOpsPacking : 0,
         total_ads: isOwner ? totalAds : 0,
         acos_pct: isOwner ? acosPct : 0,
         roas: isOwner ? roas : 0,

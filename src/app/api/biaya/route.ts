@@ -493,6 +493,7 @@ export async function POST(req: NextRequest) {
     metadata: { platform: body.platform, spend_amount: spend },
   });
   invalidateServerCache('biaya:');
+  invalidateServerCache('fee:');
   invalidateServerCache('keuangan:');
   invalidateServerCache('dashboard:');
   invalidateServerCache('dashboard-insights:');
@@ -552,6 +553,7 @@ export async function PUT(req: NextRequest) {
   }
 
   invalidateServerCache('biaya:');
+  invalidateServerCache('fee:');
   invalidateServerCache('keuangan:');
   invalidateServerCache('dashboard:');
   invalidateServerCache('dashboard-insights:');

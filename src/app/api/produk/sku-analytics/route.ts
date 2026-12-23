@@ -9,6 +9,7 @@ import {
   ChannelFeeSettingRow,
   decodeOrderNotesWithFees,
 } from '@/lib/marketplace-fees';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 
 export const maxDuration = 60;
@@ -94,6 +95,7 @@ export interface SkuAnalyticsItem {
   omzet: number;
   marketplace_fees: number;
   total_hpp: number;
+  ops_packing_cost: number;
   ads_cost: number;
   net_settlement: number;
   net_profit_after_ads: number;
@@ -344,6 +346,7 @@ export async function GET(req: NextRequest) {
     omzet: number;
     marketplace_fees: number;
     total_hpp: number;
+    ops_packing_cost: number;
     ads_cost: number;
     extra_ads_deducted: number;
     net_settlement: number;
@@ -377,6 +380,7 @@ export async function GET(req: NextRequest) {
       omzet: 0,
       marketplace_fees: 0,
       total_hpp: 0,
+      ops_packing_cost: 0,
       ads_cost: 0,
       extra_ads_deducted: 0,
       net_settlement: 0,
@@ -408,6 +412,7 @@ export async function GET(req: NextRequest) {
         omzet: 0,
         marketplace_fees: 0,
         total_hpp: 0,
+        ops_packing_cost: 0,
         ads_cost: 0,
         extra_ads_deducted: 0,
         net_settlement: 0,
@@ -491,6 +496,11 @@ export async function GET(req: NextRequest) {
         Number(it.unit_hpp || 0) > 0
           ? Number(it.unit_hpp) * qty
           : bucket.hpp_unit * qty;
+      const feeRowForCh = feeSettingByChannel.get(ch);
+      const opsPackUnit = feeRowForCh
+        ? Math.max(0, Number(feeRowForCh.ops_packing_cost ?? 0))
+        : DEFAULT_OPS_PACKING_PER_PCS;
+      const itemOpsPacking = qty * opsPackUnit;
 
       bucket.qty_sold += qty;
       bucket.order_ids.add(o.id);
@@ -500,6 +510,7 @@ export async function GET(req: NextRequest) {
       bucket.ads_cost += itemAdsCost;
       bucket.extra_ads_deducted += itemExtraAds;
       bucket.total_hpp += itemHpp;
+      bucket.ops_packing_cost += itemOpsPacking;
     }
   }
 
@@ -539,6 +550,7 @@ export async function GET(req: NextRequest) {
   let totalOmzet = 0;
   let totalFees = 0;
   let totalHpp = 0;
+  let totalOpsPacking = 0;
   let totalAds = 0;
   let totalReturnValue = 0;
   let totalNetProfitAfterAds = 0;
@@ -553,9 +565,10 @@ export async function GET(req: NextRequest) {
     const fees = Math.round(b.marketplace_fees);
     const netSett = Math.round(b.net_settlement);
     const hpp = Math.round(b.total_hpp);
+    const opsPacking = Math.round(b.ops_packing_cost);
     const ads = Math.round(b.ads_cost);
     const extraAds = Math.round(b.extra_ads_deducted);
-    const netProfitAfterAds = netSett - hpp - extraAds;
+    const netProfitAfterAds = netSett - hpp - opsPacking - extraAds;
     const netMarginPct = omzet > 0 ? Number(((netProfitAfterAds / omzet) * 100).toFixed(1)) : 0;
     const profitPerPcs = b.qty_sold > 0 ? Math.round(netProfitAfterAds / b.qty_sold) : 0;
     const returnRatePct =
@@ -607,6 +620,7 @@ export async function GET(req: NextRequest) {
       totalOmzet += omzet;
       totalFees += fees;
       totalHpp += hpp;
+      totalOpsPacking += opsPacking;
       totalAds += ads;
       totalNetProfitAfterAds += netProfitAfterAds;
     }
@@ -629,6 +643,7 @@ export async function GET(req: NextRequest) {
       omzet,
       marketplace_fees: fees,
       total_hpp: hpp,
+      ops_packing_cost: opsPacking,
       ads_cost: ads,
       net_settlement: netSett,
       net_profit_after_ads: netProfitAfterAds,
@@ -677,6 +692,7 @@ export async function GET(req: NextRequest) {
           total_omzet: totalOmzet,
           total_marketplace_fees: totalFees,
           total_hpp: totalHpp,
+          total_ops_packing: totalOpsPacking,
           total_ads: totalAds,
           total_return_value: totalReturnValue,
           total_net_profit_after_ads: totalNetProfitAfterAds,

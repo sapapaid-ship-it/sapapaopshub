@@ -1116,6 +1116,8 @@ export interface TikTokStockPullSummary {
   mappings_linked: number;
   unmatched_skus: number;
   total_stock_synced: number;
+  live_item_ids?: string[];
+  live_stock_by_variant?: Record<string, number>;
   error?: string;
 }
 
@@ -1453,7 +1455,7 @@ export async function syncTikTokStockToOpsHub(
           name: prodName,
           category: deriveCategoryFromTitle(sample.title),
           description: `Auto-sync dari TikTok Shop (${sample.title.slice(0, 140)})`,
-          is_active: true,
+          is_active: items.some((x) => x.qty > 0),
         })
         .select('id')
         .single();
@@ -1626,6 +1628,11 @@ export async function syncTikTokStockToOpsHub(
     );
   }
 
+  const liveStockByVariant: Record<string, number> = {};
+  for (const entry of resolvedStockByVariantId.values()) {
+    liveStockByVariant[entry.variantId] = entry.qty;
+  }
+
   return {
     ok: true,
     products_fetched: detailedProducts.length,
@@ -1638,6 +1645,8 @@ export async function syncTikTokStockToOpsHub(
     mappings_linked: totalExistingLinked + variantsCreated,
     unmatched_skus: unmatchedSkus,
     total_stock_synced: totalStockSynced,
+    live_item_ids: productIds,
+    live_stock_by_variant: liveStockByVariant,
   };
 }
 

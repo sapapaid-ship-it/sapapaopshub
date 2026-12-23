@@ -12,6 +12,7 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 import { BalanceSheetGroup, IncomeStatementData } from '@/lib/types';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 
 function getPrevMonthStr(ym: string): string {
   const [y, m] = ym.split('-').map(Number);
@@ -145,7 +146,7 @@ export async function GET(req: NextRequest) {
       `keuangan:pnl:${pStart}:${pEnd}`,
       120_000,
       async () => {
-        const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
+        const [ordersRes, retRes, adsRes, hostRes, cfRes, feeRes] = await Promise.all([
           fetchAllRows<{
             order_no?: string;
             channel: string;
@@ -153,11 +154,12 @@ export async function GET(req: NextRequest) {
             admin_fee: number;
             total_hpp: number;
             notes?: string | null;
+            order_items?: Array<{ qty?: number }> | null;
           }>(
             (from, to) =>
               supabase
                 .from('orders')
-                .select('id, order_no, channel, gross_amount, admin_fee, total_hpp, notes')
+                .select('id, order_no, channel, gross_amount, admin_fee, total_hpp, notes, order_items(qty)')
                 .not('status', 'in', '("cancelled","returned")')
                 .gte('order_date', pStart)
                 .lte('order_date', pEnd)
@@ -214,12 +216,13 @@ export async function GET(req: NextRequest) {
                 .order('id', { ascending: true })
                 .range(from, to)
           ),
+          supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
         ]);
-        return { ordersRes, retRes, adsRes, hostRes, cfRes };
+        return { ordersRes, retRes, adsRes, hostRes, cfRes, feeRes };
       }
     );
 
-    const { ordersRes, retRes, adsRes, hostRes, cfRes } = calcRes;
+    const { ordersRes, retRes, adsRes, hostRes, cfRes, feeRes } = calcRes;
     const dbErr =
       ordersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error;
     if (dbErr) {
@@ -240,15 +243,36 @@ export async function GET(req: NextRequest) {
     const omzetLazada = sumCh('lazada');
     const omzetReseller = sumCh('reseller');
     const pendapatanKotor = omzetShopee + omzetTiktok + omzetLazada + omzetReseller;
+    const opsPackByCh = new Map<string, number>();
+    for (const f of ((feeRes?.data ?? []) as Array<{ channel?: string; ops_packing_cost?: number | null }>)) {
+      if (f.channel) opsPackByCh.set(String(f.channel).toLowerCase(), Math.max(0, Number(f.ops_packing_cost ?? 0)));
+    }
+    const getOpsPack = (ch: string) =>
+      opsPackByCh.has(ch) ? opsPackByCh.get(ch)! : DEFAULT_OPS_PACKING_PER_PCS;
+
     let biayaMarketplace = 0;
     let totalAffiliateFromOrders = 0;
-    for (const o of orders as Array<{ channel: string; admin_fee: number; notes?: string | null }>) {
+    let biayaOpsPacking = 0;
+    let totalPcsSold = 0;
+    for (const o of orders as Array<{
+      channel: string;
+      admin_fee: number;
+      notes?: string | null;
+      order_items?: Array<{ qty?: number }> | null;
+    }>) {
       const ch = String(o.channel || '').toLowerCase();
       const fb = decodeOrderNotesWithFees(o.notes, ch).breakdown;
       const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
       const aff = Number(fb?.affiliate_commission || 0);
       totalAffiliateFromOrders += aff;
       biayaMarketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMax - aff);
+      const items = Array.isArray(o.order_items) ? o.order_items : [];
+      const orderPcs = Math.max(
+        1,
+        items.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
+      );
+      totalPcsSold += orderPcs;
+      biayaOpsPacking += orderPcs * getOpsPack(ch);
     }
     const totalHpp = orders.reduce(
       (s: number, o: { total_hpp: number }) => s + Number(o.total_hpp || 0),
@@ -283,7 +307,7 @@ export async function GET(req: NextRequest) {
 
     const pendapatanBersih = pendapatanKotor - potonganRetur - biayaMarketplace;
     const labaKotor = pendapatanBersih - totalHpp;
-    const labaBersih = labaKotor - biayaAds - komisiHost - biayaOperasional;
+    const labaBersih = labaKotor - biayaOpsPacking - biayaAds - komisiHost - biayaOperasional;
 
     return {
       error: null,
@@ -299,6 +323,8 @@ export async function GET(req: NextRequest) {
         pendapatan_bersih: pendapatanBersih,
         total_hpp: totalHpp,
         laba_kotor: labaKotor,
+        biaya_ops_packing: biayaOpsPacking,
+        total_pcs_sold: totalPcsSold,
         biaya_ads: biayaAds,
         komisi_host: komisiHost,
         biaya_operasional: biayaOperasional,

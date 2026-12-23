@@ -9,6 +9,7 @@ interface StoreMarginRow {
   store_label: string;
   channel: string;
   order_count: number;
+  pcs_sold?: number;
   cancelled_count: number;
   cancelled_value: number;
   cancel_rate_pct: number;
@@ -17,6 +18,7 @@ interface StoreMarginRow {
   refund_retur: number;
   pendapatan_bersih: number;
   hpp: number;
+  biaya_ops_packing?: number;
   laba_kotor: number;
   biaya_iklan: number;
   acos_pct: number;
@@ -42,6 +44,8 @@ interface NetMarginResponse {
     potongan_marketplace: number;
     refund_retur: number;
     hpp: number;
+    biaya_ops_packing?: number;
+    pcs_sold?: number;
     biaya_iklan: number;
     laba_bersih_marketplace: number;
     net_margin_pct: number;
@@ -99,6 +103,8 @@ export default function NetMarginStoresPanel() {
           'Refund / Retur': s.refund_retur,
           'Pendapatan Bersih': s.pendapatan_bersih,
           HPP: s.hpp,
+          'Pcs Terjual': s.pcs_sold ?? 0,
+          'Ops & Packing': s.biaya_ops_packing ?? 0,
           'Laba Kotor': s.laba_kotor,
           'Biaya Iklan': s.biaya_iklan,
           'ACOS %': s.acos_pct,
@@ -155,11 +161,15 @@ export default function NetMarginStoresPanel() {
 
       {data && (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-2.5">
             {[
               { label: 'Omzet Kotor', val: formatRupiah(data.summary.omzet_kotor) },
               { label: 'Potongan MP', val: formatRupiah(data.summary.potongan_marketplace) },
               { label: 'HPP', val: formatRupiah(data.summary.hpp) },
+              {
+                label: 'Ops & Packing',
+                val: formatRupiah(data.summary.biaya_ops_packing ?? 0),
+              },
               { label: 'Biaya Iklan', val: formatRupiah(data.summary.biaya_iklan) },
               { label: 'Laba Bersih MP', val: formatRupiah(data.summary.laba_bersih_marketplace) },
               { label: 'Net Margin %', val: `${data.summary.net_margin_pct}%` },
@@ -188,6 +198,7 @@ export default function NetMarginStoresPanel() {
                     <th className="py-2.5 px-2 text-right">Potongan MP</th>
                     <th className="py-2.5 px-2 text-right">Retur</th>
                     <th className="py-2.5 px-2 text-right">HPP</th>
+                    <th className="py-2.5 px-2 text-right">Ops &amp; Pack</th>
                     <th className="py-2.5 px-2 text-right">Iklan (ACOS / ROAS)</th>
                     <th className="py-2.5 px-2 text-right">Laba Bersih</th>
                     <th className="py-2.5 px-3 text-right">Net Margin</th>
@@ -219,6 +230,14 @@ export default function NetMarginStoresPanel() {
                       </td>
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums">
                         {formatRupiah(s.hpp)}
+                      </td>
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums text-amber-800">
+                        {formatRupiah(s.biaya_ops_packing ?? 0)}
+                        {(s.pcs_sold ?? 0) > 0 && (
+                          <div className="text-[10px] text-[#6B675E]">
+                            {(s.pcs_sold ?? 0).toLocaleString('id-ID')} pcs
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-2 text-right font-mono tabular-nums">
                         {formatRupiah(s.biaya_iklan)}

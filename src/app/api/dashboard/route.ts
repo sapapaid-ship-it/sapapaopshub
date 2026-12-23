@@ -15,6 +15,7 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 import { Channel, DailyProfitSummary, DailyReportRow, LowStockAlertRow } from '@/lib/types';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
@@ -130,6 +131,27 @@ export async function GET(req: NextRequest) {
   const monthStartDate = `${monthPrefix}-01`;
   const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
 
+  // Tarik tarif ops_packing_cost / pcs per channel (cached 2 menit)
+  const opsPackingByChannel = canSeeFinance
+    ? await getOrComputeCached('fee:ops-packing-map', 120_000, async () => {
+        const { data: feeRows } = await supabase
+          .from('marketplace_fee_settings')
+          .select('channel, ops_packing_cost');
+        const m: Record<string, number> = {};
+        for (const r of (feeRows ?? []) as Array<{ channel?: string; ops_packing_cost?: number | null }>) {
+          if (r.channel) m[String(r.channel).toLowerCase()] = Math.max(0, Number(r.ops_packing_cost ?? 0));
+        }
+        return m;
+      })
+    : ({} as Record<string, number>);
+
+  const getOpsPackingPerPcs = (ch: string): number => {
+    const key = String(ch || 'shopee').toLowerCase();
+    return Object.prototype.hasOwnProperty.call(opsPackingByChannel, key)
+      ? opsPackingByChannel[key]
+      : DEFAULT_OPS_PACKING_PER_PCS;
+  };
+
   // Pisahkan agregasi BULANAN (18.000+ order) ke cache 5 menit tersendiri agar pindah filter Hari Ini / Kemarin / 7 Hari
   // tidak pernah menarik ulang 18.000+ baris order bulan ini!
   const monthSummaryAgg = canSeeFinance
@@ -142,7 +164,7 @@ export async function GET(req: NextRequest) {
               (from, to) => {
                 let q = supabase
                   .from('orders')
-                  .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
+                  .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes, order_items(qty)')
                   .not('status', 'in', '("cancelled","returned")')
                   .gte('order_date', monthStartDate)
                   .lte('order_date', monthEndDate)
@@ -182,16 +204,27 @@ export async function GET(req: NextRequest) {
           let adminFee = 0;
           let affiliateFee = 0;
           let hpp = 0;
+          let opsPacking = 0;
+          let totalPcs = 0;
           for (const ord of (mOrd.data ?? []) as Array<Record<string, unknown>>) {
             const ch = String(ord.channel || 'shopee').toLowerCase();
             const gross = Number(ord.gross_amount || 0);
             const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
             const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
             const aff = Number(fb?.affiliate_commission || 0);
+            const items = Array.isArray(ord.order_items)
+              ? (ord.order_items as Array<{ qty?: number }>)
+              : [];
+            const orderPcs = Math.max(
+              1,
+              items.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
+            );
             omzet += gross;
             adminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
             affiliateFee += aff;
             hpp += Number(ord.total_hpp || 0);
+            totalPcs += orderPcs;
+            opsPacking += orderPcs * getOpsPackingPerPcs(ch);
           }
           const ads = ((mAds.data ?? []) as Array<{ spend_amount?: number }>).reduce(
             (s, a) => s + Number(a.spend_amount || 0),
@@ -203,10 +236,10 @@ export async function GET(req: NextRequest) {
                 (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
                 0
               );
-          return { omzet, adminFee, affiliateFee, hpp, ads, host };
+          return { omzet, adminFee, affiliateFee, hpp, opsPacking, totalPcs, ads, host };
         }
       )
-    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, ads: 0, host: 0 };
+    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, opsPacking: 0, totalPcs: 0, ads: 0, host: 0 };
 
   const {
     ordersPeriodRes,
@@ -363,6 +396,8 @@ export async function GET(req: NextRequest) {
   let periodAdminFee = 0;
   let periodAffiliateFee = 0;
   let periodTotalHpp = 0;
+  let periodOpsPacking = 0;
+  let periodTotalPcs = 0;
 
   for (const ord of (ordersPeriodRes.data ?? []) as Array<Record<string, unknown>>) {
     const ch = String(ord.channel || 'shopee') as Channel;
@@ -381,7 +416,11 @@ export async function GET(req: NextRequest) {
     const items = Array.isArray(ord.order_items)
       ? (ord.order_items as Array<{ qty?: number }>)
       : [];
-    const orderPcs = items.reduce((s, it) => s + Number(it.qty || 0), 0);
+    const orderPcs = Math.max(
+      1,
+      items.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
+    );
+    const opsPackingOrder = canSeeFinance ? orderPcs * getOpsPackingPerPcs(ch) : 0;
 
     const gross = Number(ord.gross_amount || 0);
     // Pisahkan potongan GMV Max Ads khusus TikTok (sudah di `ad_spends`) & Komisi Afiliasi (tampil terpisah agar transparan)
@@ -391,7 +430,7 @@ export async function GET(req: NextRequest) {
     const adminExAdsAndAff = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder - affInOrder);
     const net = Number(ord.net_amount || 0);
     const hpp = Number(ord.total_hpp || 0);
-    const estProfit = Number(ord.estimated_profit ?? net - hpp);
+    const estProfit = Number(ord.estimated_profit ?? net - hpp) - opsPackingOrder;
 
     prev.total_order += 1;
     prev.total_pcs += orderPcs;
@@ -406,6 +445,8 @@ export async function GET(req: NextRequest) {
     periodAdminFee += adminExAdsAndAff;
     periodAffiliateFee += affInOrder;
     periodTotalHpp += hpp;
+    periodOpsPacking += opsPackingOrder;
+    periodTotalPcs += orderPcs;
   }
 
   const aggregatedChannels = Array.from(channelMap.values());
@@ -427,6 +468,8 @@ export async function GET(req: NextRequest) {
     biaya_marketplace: periodAdminFee,
     biaya_afiliasi: periodAffiliateFee,
     total_hpp: periodTotalHpp,
+    biaya_ops_packing: periodOpsPacking,
+    total_pcs: periodTotalPcs,
     total_ads: totalAdsPeriod,
     biaya_host: totalHostPeriod,
     profit_bersih_real:
@@ -434,6 +477,7 @@ export async function GET(req: NextRequest) {
       periodAdminFee -
       periodAffiliateFee -
       periodTotalHpp -
+      periodOpsPacking -
       totalAdsPeriod -
       totalHostPeriod,
     roas:
@@ -446,6 +490,8 @@ export async function GET(req: NextRequest) {
   const monthAdminFee = monthSummaryAgg.adminFee;
   const monthAffiliateFee = monthSummaryAgg.affiliateFee;
   const monthHpp = monthSummaryAgg.hpp;
+  const monthOpsPacking = monthSummaryAgg.opsPacking;
+  const monthTotalPcs = monthSummaryAgg.totalPcs;
   const monthAdsTotal = monthSummaryAgg.ads;
   const monthHostTotal = monthSummaryAgg.host;
 
@@ -455,10 +501,18 @@ export async function GET(req: NextRequest) {
     biaya_marketplace: monthAdminFee,
     biaya_afiliasi: monthAffiliateFee,
     total_hpp: monthHpp,
+    biaya_ops_packing: monthOpsPacking,
+    total_pcs: monthTotalPcs,
     total_ads: monthAdsTotal,
     biaya_host: monthHostTotal,
     profit_bersih_real:
-      monthOmzet - monthAdminFee - monthAffiliateFee - monthHpp - monthAdsTotal - monthHostTotal,
+      monthOmzet -
+      monthAdminFee -
+      monthAffiliateFee -
+      monthHpp -
+      monthOpsPacking -
+      monthAdsTotal -
+      monthHostTotal,
     roas: monthAdsTotal > 0 ? Number((monthOmzet / monthAdsTotal).toFixed(2)) : 0,
   };
 

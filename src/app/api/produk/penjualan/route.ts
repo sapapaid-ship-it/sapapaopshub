@@ -223,7 +223,7 @@ export async function GET(req: NextRequest) {
       total_hpp: number;
     }
 
-    const [variantsRes, ordersRes, returnsRes] = await Promise.all([
+    const [variantsRes, ordersRes, returnsRes, feeRes] = await Promise.all([
       fetchAllRows<Record<string, unknown>>(
         (from, to) =>
           supabase
@@ -280,7 +280,13 @@ export async function GET(req: NextRequest) {
         },
         { pageSize: 1000, maxRows: 10000, initialParallel: true }
       ),
+      supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
     ]);
+
+    const opsPackByCh = new Map<string, number>();
+    for (const f of ((feeRes?.data ?? []) as Array<{ channel?: string; ops_packing_cost?: number | null }>)) {
+      if (f.channel) opsPackByCh.set(String(f.channel).toLowerCase(), Math.max(0, Number(f.ops_packing_cost ?? 0)));
+    }
 
     if (variantsRes.error) {
       return { ok: false as const, error: variantsRes.error.message };
@@ -451,7 +457,11 @@ export async function GET(req: NextRequest) {
         effectiveUnitHpp > 0
           ? effectiveUnitHpp * it.qty
           : ord.total_hpp * weight;
-      const itemProfit = itemNet - itemHpp;
+      const opsPackUnit = opsPackByCh.has(String(ord.channel || '').toLowerCase())
+        ? opsPackByCh.get(String(ord.channel || '').toLowerCase())!
+        : 1750;
+      const itemOpsPacking = opsPackUnit * it.qty;
+      const itemProfit = itemNet - itemHpp - itemOpsPacking;
 
       const bucketKey =
         groupBy === 'sku'

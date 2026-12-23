@@ -1551,6 +1551,8 @@ export interface ShopeeProductSyncSummary {
   mappings_upserted: number;
   unmatched_models: number;
   unmatched_samples: string[];
+  live_item_ids?: string[];
+  live_stock_by_variant?: Record<string, number>;
   error?: string;
 }
 
@@ -1679,6 +1681,7 @@ export async function syncShopeeProductsToOpsHub(
   const unmatchedSamples: string[] = [];
   const matchedVariantIds = new Set<string>();
   const bestPriceByVariantId = new Map<string, { price: number; stock: number }>();
+  const liveStockByVariant: Record<string, number> = {};
   const mappingUpserts: Array<{
     existingId?: string;
     payload: Record<string, unknown>;
@@ -1779,6 +1782,8 @@ export async function syncShopeeProductsToOpsHub(
       }
 
       matchedVariantIds.add(matchedVariantId);
+      const prevShLive = liveStockByVariant[matchedVariantId] ?? 0;
+      liveStockByVariant[matchedVariantId] = Math.max(prevShLive, u.stock);
 
       // Catat harga katalog Shopee paling aktif (prioritaskan listing yang ada stoknya)
       if (u.price > 0) {
@@ -1877,6 +1882,8 @@ export async function syncShopeeProductsToOpsHub(
     mappings_upserted: seenMappingKeys.size,
     unmatched_models: unmatchedModels,
     unmatched_samples: unmatchedSamples,
+    live_item_ids: baseItems.map((b) => String(b.item_id || '')).filter(Boolean),
+    live_stock_by_variant: liveStockByVariant,
   };
 }
 

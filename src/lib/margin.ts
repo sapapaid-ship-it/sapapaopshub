@@ -1,5 +1,7 @@
 import { Channel, MarketplaceFeeSetting } from './types';
 
+export const DEFAULT_OPS_PACKING_PER_PCS = 1750;
+
 export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = {
   shopee: {
     id: 'fee-shopee',
@@ -7,7 +9,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 6.5,
     extra_program_fee_pct: 4.0,
     fixed_fee_per_order: 1250,
-    ops_packing_cost: 0,
+    ops_packing_cost: DEFAULT_OPS_PACKING_PER_PCS,
   },
   tiktok: {
     id: 'fee-tiktok',
@@ -15,7 +17,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 5.5,
     extra_program_fee_pct: 3.5,
     fixed_fee_per_order: 1000,
-    ops_packing_cost: 0,
+    ops_packing_cost: DEFAULT_OPS_PACKING_PER_PCS,
   },
   lazada: {
     id: 'fee-lazada',
@@ -23,7 +25,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 6.0,
     extra_program_fee_pct: 3.0,
     fixed_fee_per_order: 1000,
-    ops_packing_cost: 0,
+    ops_packing_cost: DEFAULT_OPS_PACKING_PER_PCS,
   },
   reseller: {
     id: 'fee-reseller',
@@ -31,7 +33,7 @@ export const DEFAULT_MARKETPLACE_FEES: Record<Channel, MarketplaceFeeSetting> = 
     admin_fee_pct: 0,
     extra_program_fee_pct: 0,
     fixed_fee_per_order: 0,
-    ops_packing_cost: 0,
+    ops_packing_cost: DEFAULT_OPS_PACKING_PER_PCS,
   },
 };
 
