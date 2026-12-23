@@ -2160,7 +2160,7 @@ export default function DaftarPesananSellerCenter({
                     setHandoverMethod(e.target.value === 'DROP_OFF' ? 'DROP_OFF' : 'PICKUP')
                   }
                   className="px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-[11px] font-semibold text-[#2D2A26]"
-                  title="Metode serah terima paket saat Atur Pengiriman Massal ke TikTok"
+                  title="Metode serah terima paket saat Atur Pengiriman Massal ke Marketplace (TikTok & Shopee)"
                 >
                   <option value="PICKUP">Serah Terima: Pickup</option>
                   <option value="DROP_OFF">Serah Terima: Drop-Off</option>
@@ -2175,7 +2175,7 @@ export default function DaftarPesananSellerCenter({
                     )
                   }
                   className="px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-[11px] font-semibold text-[#2D2A26]"
-                  title="Format Label Resmi Thermal TikTok"
+                  title="Format Label Resmi Thermal Marketplace (TikTok & Shopee)"
                 >
                   <option value="SHIPPING_LABEL">Label Resi A6 (100×150mm)</option>
                   <option value="SHIPPING_LABEL_AND_PACKING_SLIP">Resi + Packing Slip A6</option>
@@ -2888,8 +2888,8 @@ export default function DaftarPesananSellerCenter({
                                       title={
                                         ord.stage === 'perlu_dikirim' &&
                                         ord.sub_status === 'awaiting_shipment'
-                                          ? '1-Klik: Atur Pengiriman ke TikTok + langsung cetak Label Resi A6'
-                                          : 'Cetak PDF Label Resi Resmi TikTok A6'
+                                          ? `1-Klik: Atur Pengiriman ke ${ord.channel === 'shopee' ? 'Shopee' : 'TikTok'} + langsung cetak Label Resi A6`
+                                          : `Cetak PDF Label Resi Resmi ${ord.channel === 'shopee' ? 'Shopee' : 'TikTok'} A6`
                                       }
                                     >
                                       <Printer className="w-3 h-3" />
@@ -3449,7 +3449,7 @@ export default function DaftarPesananSellerCenter({
                                 ? 'bg-indigo-600 text-white border-indigo-600'
                                 : 'border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800'
                             }`}
-                            title="Lihat Detail penyelesaian pembayaran persis TikTok Seller Center + HPP & Estimasi Laba"
+                            title="Lihat Detail penyelesaian pembayaran persis Seller Center + HPP & Estimasi Laba"
                           >
                             <ReceiptText className="w-3 h-3" />
                             Detail Biaya
@@ -3487,7 +3487,7 @@ export default function DaftarPesananSellerCenter({
                                   )
                                 }
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold disabled:opacity-50"
-                                title="1-Klik Atur Pengiriman & Cetak Label Resi Resmi TikTok A6"
+                                title={`1-Klik Atur Pengiriman & Cetak Label Resi Resmi ${ord.channel === 'shopee' ? 'Shopee' : 'TikTok'} A6`}
                               >
                                 <Printer className="w-3 h-3" />
                                 {ord.stage === 'perlu_dikirim' &&
@@ -3596,14 +3596,13 @@ export default function DaftarPesananSellerCenter({
                     </div>
                   )}
 
-                  {/* Panel "Detail penyelesaian pembayaran" (Persis TikTok Seller Center) + HPP, Biaya Ads & Estimasi Laba */}
+                  {/* Panel "Detail penyelesaian pembayaran" (Persis Seller Center) + HPP, Biaya Ads & Estimasi Laba */}
                   {canSeeProfit &&
                     ord.stage !== 'dibatalkan' &&
                     (expandAllDetails || expandedDetailIds.has(ord.id)) && (() => {
-                      const extraAdsDeducted = Math.max(
-                        0,
-                        ord.ads_cost - Number(fb.gmv_max_ads_fee || 0)
-                      );
+                      const tiktokGmvInFees =
+                        ord.channel === 'tiktok' ? Number(fb.gmv_max_ads_fee || 0) : 0;
+                      const extraAdsDeducted = Math.max(0, ord.ads_cost - tiktokGmvInFees);
                       const grossProfitAfterHpp = ord.net_amount - ord.total_hpp;
                       const hppPct =
                         ord.gross_amount > 0
@@ -3733,18 +3732,20 @@ export default function DaftarPesananSellerCenter({
                                 <div className="space-y-0.5">
                                   <div className="flex items-center justify-between text-fuchsia-800">
                                     <span>
-                                      {fb.gmv_max_ads_fee > 0
+                                      {tiktokGmvInFees > 0
                                         ? `Tambahan Ads Harian (di luar GMV Max)`
-                                        : `Estimasi Biaya Ads (${ord.ads_pct}%)`}
+                                        : ord.channel === 'shopee'
+                                          ? `Alokasi Biaya Shopee Ads (${ord.ads_pct}%)`
+                                          : `Estimasi Biaya Ads (${ord.ads_pct}%)`}
                                     </span>
                                     <span className="font-semibold">
                                       -{formatRupiah(extraAdsDeducted)}
                                     </span>
                                   </div>
-                                  {fb.gmv_max_ads_fee > 0 && (
+                                  {tiktokGmvInFees > 0 && (
                                     <p className="text-[10px] text-slate-400">
                                       Total beban Ads pesanan: {formatRupiah(ord.ads_cost)} (
-                                      {ord.ads_pct}%) — GMV Max {formatRupiah(fb.gmv_max_ads_fee)}{' '}
+                                      {ord.ads_pct}%) — GMV Max {formatRupiah(tiktokGmvInFees)}{' '}
                                       sudah termasuk di Total Biaya.
                                     </p>
                                   )}

@@ -135,7 +135,7 @@ export async function GET(req: NextRequest) {
             }
             return q;
           },
-          { pageSize: 1000, maxRows: fetchAllHistory ? 5000 : 1000 }
+          { pageSize: 1000, maxRows: fetchAllHistory ? 50000 : 20000, initialParallel: true }
         ),
         fetchAllRows<Record<string, unknown>>(
           (from, to) =>
@@ -145,7 +145,7 @@ export async function GET(req: NextRequest) {
               .order('created_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 3000 }
+          { pageSize: 1000, maxRows: 15000, initialParallel: true }
         ),
         supabase.from('v_resi_summary').select('*').maybeSingle(),
       ]);

@@ -207,10 +207,17 @@ export async function POST(req: NextRequest) {
         .range(from, to)
     );
 
-    const { data: existingMaps, error: exErr } = await supabase
-      .from('sku_mappings')
-      .select('marketplace_sku, store_id, channel')
-      .eq('channel', channel);
+    const { data: existingMaps, error: exErr } = await fetchAllRows<{
+      marketplace_sku: string;
+      store_id: string | null;
+      channel: string;
+    }>((from, to) =>
+      supabase
+        .from('sku_mappings')
+        .select('marketplace_sku, store_id, channel')
+        .eq('channel', channel)
+        .range(from, to)
+    );
 
     if (exErr) {
       if (isMissingTableError(exErr)) {
@@ -270,6 +277,8 @@ export async function POST(req: NextRequest) {
       action: 'auto_map_sku',
       summary: `Auto-mapping ${inserted} Master SKU ke channel ${channel.toUpperCase()}`,
     });
+    invalidateServerCache('integrasi:sku-mappings');
+    invalidateServerCache('produk:');
 
     return NextResponse.json({
       ok: true,
@@ -292,7 +301,9 @@ export async function POST(req: NextRequest) {
           .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_jual_shopee, harga_fix, products(name)')
           .range(from, to)
       ),
-      supabase.from('sku_mappings').select('*'),
+      fetchAllRows<SkuMappingRecord>((from, to) =>
+        supabase.from('sku_mappings').select('*').range(from, to)
+      ),
     ]);
 
     const tiktokIndex = buildOmnichannelSkuIndex(
@@ -504,6 +515,8 @@ export async function POST(req: NextRequest) {
     target_id: data.id,
     summary: `Memetakan ${marketplaceSku} (${channel.toUpperCase()}, ${data.mapping_type}) -> ${cleanComponents.map((c) => `${c.qty}x ${c.sku}`).join(' + ')}`,
   });
+  invalidateServerCache('integrasi:sku-mappings');
+  invalidateServerCache('produk:');
 
   return NextResponse.json({ ok: true, mapping: data });
 }
@@ -548,6 +561,8 @@ export async function PATCH(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+  invalidateServerCache('integrasi:sku-mappings');
+  invalidateServerCache('produk:');
 
   return NextResponse.json({ ok: true, mapping: data });
 }
@@ -577,6 +592,8 @@ export async function DELETE(req: NextRequest) {
     target_id: id,
     summary: `Menghapus SKU mapping ID ${id}`,
   });
+  invalidateServerCache('integrasi:sku-mappings');
+  invalidateServerCache('produk:');
 
   return NextResponse.json({ ok: true });
 }

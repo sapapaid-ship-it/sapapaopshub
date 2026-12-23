@@ -233,7 +233,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
         .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, products(name)')
         .range(from, to)
     ),
-    supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+    fetchAllRows<SkuMappingRecord>((from, to) =>
+      supabase.from('sku_mappings').select('*').eq('channel', 'tiktok').range(from, to)
+    ),
     supabase.from('marketplace_fee_settings').select('*').eq('channel', 'tiktok').maybeSingle(),
   ]);
   const tiktokFeeSetting = (feeSettingRow ?? null) as ChannelFeeSettingRow | null;
@@ -1748,6 +1750,7 @@ export async function syncTikTokFinanceSettlements(
               gross_amount: p.gross_amount,
               admin_fee: p.admin_fee,
               net_amount: p.net_amount,
+              settlement_status: 'settled',
               notes: p.notes,
             })
             .eq('id', p.id)
@@ -1852,7 +1855,9 @@ export async function syncTikTokReturnsAndFailedPackages(
         .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, products(name)')
         .range(from, to)
     ),
-    supabase.from('sku_mappings').select('*').eq('channel', 'tiktok'),
+    fetchAllRows<SkuMappingRecord>((from, to) =>
+      supabase.from('sku_mappings').select('*').eq('channel', 'tiktok').range(from, to)
+    ),
     fetchAllRows<{
       id: string;
       return_no: string;

@@ -75,16 +75,21 @@ export async function GET() {
     });
   }
 
-  const { adsRes, feeRes, ordersMonthRes, settledTtRes, dailyExtraCfg } =
+  const { adsRes, feeRes, ordersMonthRes, settledTtRes, settledShpRes, dailyExtraCfg } =
     await getOrComputeCached(`biaya:${monthPrefix}`, 30_000, async () => {
-      const [aRes, fRes, oRes, stRes, cfg] = await Promise.all([
-        supabase
-          .from('ad_spends')
-          .select('*, products(name)')
-          .gte('ad_date', `${monthPrefix}-01`)
-          .order('ad_date', { ascending: false })
-          .order('created_at', { ascending: false })
-          .limit(1000),
+      const [aRes, fRes, oRes, stRes, shRes, cfg] = await Promise.all([
+        fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('ad_spends')
+              .select('*, products(name)')
+              .gte('ad_date', `${monthPrefix}-01`)
+              .order('ad_date', { ascending: false })
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 10000 }
+        ),
         supabase
           .from('marketplace_fee_settings')
           .select('*')
@@ -99,12 +104,20 @@ export async function GET() {
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, initialParallel: true }
         ),
         supabase
           .from('orders')
           .select('notes')
           .eq('channel', 'tiktok')
+          .neq('status', 'cancelled')
+          .ilike('notes', '%"s":"a"%')
+          .order('order_date', { ascending: false })
+          .limit(600),
+        supabase
+          .from('orders')
+          .select('notes')
+          .eq('channel', 'shopee')
           .neq('status', 'cancelled')
           .ilike('notes', '%"s":"a"%')
           .order('order_date', { ascending: false })
@@ -116,6 +129,7 @@ export async function GET() {
         feeRes: fRes,
         ordersMonthRes: oRes,
         settledTtRes: stRes,
+        settledShpRes: shRes,
         dailyExtraCfg: cfg,
       };
     });
@@ -185,7 +199,7 @@ export async function GET() {
     const ch = String(o.channel || 'tiktok').toLowerCase();
     const gross = Number(o.gross_amount || 0);
     const hpp = Number(o.total_hpp || 0);
-    const dec = decodeOrderNotesWithFees(o.notes);
+    const dec = decodeOrderNotesWithFees(o.notes, ch);
     const fb =
       dec.breakdown ||
       buildEstimatedOrderFeeBreakdown({
@@ -198,7 +212,10 @@ export async function GET() {
     totalFeesMonth += fb.total_fees;
     totalNetMonth += fb.net_settlement;
     totalHppMonth += hpp;
-    totalGmvMaxInOrders += Number(fb.gmv_max_ads_fee || 0);
+    // Hanya TikTok yang memotong GMV Max Ads di dalam settlement DAN mencatatnya terpisah di ad_spends
+    if (ch === 'tiktok') {
+      totalGmvMaxInOrders += Number(fb.gmv_max_ads_fee || 0);
+    }
     totalAffiliateMonth += Number(fb.affiliate_commission || 0);
     if (o.order_date) {
       omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + gross);
@@ -210,10 +227,11 @@ export async function GET() {
     let sumFullOmz = 0;
     let sumFullAds = 0;
     let sumFullExtra = 0;
+    const minFullOmz = ch === 'shopee' ? 3_000_000 : 10_000_000;
     for (const dt of dtSet) {
       const k = `${ch}|${dt}`;
       const omz = omzetByChanDate.get(k) || 0;
-      if (omz >= 10_000_000) {
+      if (omz >= minFullOmz) {
         sumFullOmz += omz;
         sumFullAds += adsTotalByChanDate.get(k) || 0;
         sumFullExtra += adsExtraByChanDate.get(k) || 0;
@@ -249,7 +267,7 @@ export async function GET() {
       orderDate: order.order_date,
       grossAmount: gross,
       isDeadOrder: false,
-      actualGmvMaxAds: Number(fb.gmv_max_ads_fee || 0),
+      actualGmvMaxAds: channel === 'tiktok' ? Number(fb.gmv_max_ads_fee || 0) : 0,
       dayTotalAds: adsTotalByChanDate.get(`${channel}|${order.order_date}`) || 0,
       dayExtraAds: adsExtraByChanDate.get(`${channel}|${order.order_date}`) || 0,
       dayOmzet: omzetByChanDate.get(`${channel}|${order.order_date}`) || 0,
@@ -278,56 +296,67 @@ export async function GET() {
     };
   });
 
-  // Telemetri aktual potongan TikTok dari pesanan yang sudah settlement resmi
-  let sRev = 0,
-    sPc = 0,
-    sDc = 0,
-    sPf = 0,
-    sSf = 0,
-    sFx = 0,
-    sTx = 0,
-    sAd = 0,
-    sAf = 0,
-    sOt = 0,
-    sTf = 0,
-    sCnt = 0;
-  for (const row of (settledTtRes.data ?? []) as Array<{ notes?: string | null }>) {
-    const { breakdown } = decodeOrderNotesWithFees(row.notes);
-    if (!breakdown || breakdown.source !== 'actual_settlement') continue;
-    sCnt += 1;
-    sRev += breakdown.seller_revenue;
-    sPc += breakdown.platform_commission;
-    sDc += breakdown.dynamic_commission;
-    sPf += breakdown.program_cashback_fee;
-    sSf += breakdown.shipping_program_fee;
-    sFx += breakdown.fixed_process_fee;
-    sTx += breakdown.pph22_tax;
-    sAd += breakdown.gmv_max_ads_fee;
-    sAf += breakdown.affiliate_commission;
-    sOt += breakdown.other_fee;
-    sTf += breakdown.total_fees;
-  }
-  const toPct = (v: number) => (sRev > 0 ? Number(((v / sRev) * 100).toFixed(2)) : 0);
-  const actualTiktokTelemetry =
-    sCnt > 0
-      ? {
-          settled_count: sCnt,
-          total_revenue: sRev,
-          platform_commission_pct: toPct(sPc),
-          dynamic_commission_pct: toPct(sDc),
-          program_cashback_pct: toPct(sPf),
-          shipping_program_pct: toPct(sSf),
-          pph22_pct: toPct(sTx),
-          other_pct: toPct(sOt),
-          avg_fixed_fee: Math.round(sFx / sCnt),
-          gmv_max_ads_pct: toPct(sAd),
-          affiliate_pct: toPct(sAf),
-          non_ads_marketplace_pct: toPct(sPc + sDc + sPf + sSf + sTx + sOt),
-          recommended_admin_pct: toPct(sPc),
-          recommended_program_pct: toPct(sDc + sPf + sSf + sTx + sOt),
-          total_all_fees_pct: toPct(sTf),
-        }
-      : null;
+  // Telemetri aktual potongan Shopee dari pesanan yang sudah Escrow resmi
+  const computeTelemetry = (rows: Array<{ notes?: string | null }>, ch: string) => {
+    let rev = 0,
+      pc = 0,
+      dc = 0,
+      pf = 0,
+      sf = 0,
+      fx = 0,
+      tx = 0,
+      ad = 0,
+      af = 0,
+      ot = 0,
+      tf = 0,
+      cnt = 0;
+    for (const row of rows) {
+      const { breakdown } = decodeOrderNotesWithFees(row.notes, ch);
+      if (!breakdown || breakdown.source !== 'actual_settlement') continue;
+      cnt += 1;
+      rev += breakdown.seller_revenue;
+      pc += breakdown.platform_commission;
+      dc += breakdown.dynamic_commission;
+      pf += breakdown.program_cashback_fee;
+      sf += breakdown.shipping_program_fee;
+      fx += breakdown.fixed_process_fee;
+      tx += breakdown.pph22_tax;
+      ad += breakdown.gmv_max_ads_fee;
+      af += breakdown.affiliate_commission;
+      ot += breakdown.other_fee;
+      tf += breakdown.total_fees;
+    }
+    const pct = (v: number) => (rev > 0 ? Number(((v / rev) * 100).toFixed(2)) : 0);
+    if (cnt === 0) return null;
+    const isShopee = ch === 'shopee';
+    const extraNonAds = isShopee ? dc + pf + sf + tx + ad + ot : dc + pf + sf + tx + ot;
+    return {
+      settled_count: cnt,
+      total_revenue: rev,
+      platform_commission_pct: pct(pc),
+      dynamic_commission_pct: pct(dc),
+      program_cashback_pct: pct(pf),
+      shipping_program_pct: pct(sf),
+      pph22_pct: pct(tx),
+      other_pct: pct(ot),
+      avg_fixed_fee: Math.round(fx / cnt),
+      gmv_max_ads_pct: pct(ad),
+      affiliate_pct: pct(af),
+      non_ads_marketplace_pct: pct(pc + extraNonAds),
+      recommended_admin_pct: pct(pc),
+      recommended_program_pct: pct(extraNonAds),
+      total_all_fees_pct: pct(tf),
+    };
+  };
+
+  const actualTiktokTelemetry = computeTelemetry(
+    (settledTtRes.data ?? []) as Array<{ notes?: string | null }>,
+    'tiktok'
+  );
+  const actualShopeeTelemetry = computeTelemetry(
+    (settledShpRes.data ?? []) as Array<{ notes?: string | null }>,
+    'shopee'
+  );
 
   return NextResponse.json({
     ok: true,
@@ -350,6 +379,7 @@ export async function GET() {
       margin_after_ads_pct: marginAfterAdsPct,
     },
     actual_tiktok_telemetry: actualTiktokTelemetry,
+    actual_shopee_telemetry: actualShopeeTelemetry,
     order_margin_preview: orderMarginPreview,
     daily_extra_ads_config: dailyExtraCfg,
   }, { headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=60' } });
@@ -390,7 +420,9 @@ export async function POST(req: NextRequest) {
     const saved = await saveDailyExtraAdsConfig(supabase, {
       tiktok_daily_extra_ads: Number(body.tiktok_daily_extra_ads ?? 0),
       tiktok_ads_mode: body.tiktok_ads_mode === 'extra_only' ? 'extra_only' : 'total_target',
-      shopee_daily_extra_ads: Number(body.shopee_daily_extra_ads ?? 0),
+      ...(body.shopee_daily_extra_ads !== undefined
+        ? { shopee_daily_extra_ads: Number(body.shopee_daily_extra_ads) }
+        : {}),
     });
     const syncRes = await syncDailyExtraAdsSpend(supabase);
     const modeLabel =
@@ -432,9 +464,17 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  const platform = String(body.platform || 'shopee_ads');
+  const defaultStoreName = platform.includes('shopee')
+    ? 'SAPAPA GROUP'
+    : platform.includes('tiktok')
+      ? 'TikTok SAPAPA'
+      : null;
+
   const { error } = await supabase.from('ad_spends').insert({
     ad_date: body.ad_date || getTodayDateWIB(),
-    platform: body.platform || 'shopee_ads',
+    platform,
+    store_name: defaultStoreName,
     product_id: body.product_id || null,
     campaign_name: body.campaign_name || null,
     spend_amount: spend,

@@ -44,6 +44,7 @@ function roundPct(amount: number, base: number): number {
 }
 
 function buildLineItems(b: {
+  channel?: string;
   seller_revenue: number;
   platform_commission: number;
   dynamic_commission: number;
@@ -55,7 +56,11 @@ function buildLineItems(b: {
   gmv_max_ads_fee: number;
   other_fee: number;
 }): FeeLineItem[] {
-  // Urutan & penamaan persis mengikuti "Detail penyelesaian pembayaran" TikTok Seller Center Indonesia
+  const ch = String(b.channel || '').trim().toLowerCase();
+  const isShopee = ch === 'shopee' || ch === 'sh';
+  const isTiktok = ch === 'tiktok' || ch === 'tt';
+
+  // Urutan & penamaan mengikuti Detail Penyelesaian Pembayaran Seller Center tiap channel
   const rows: Array<{
     key: string;
     label: string;
@@ -64,19 +69,19 @@ function buildLineItems(b: {
   }> = [
     {
       key: 'platform_commission',
-      label: 'Biaya komisi platform',
+      label: isShopee ? 'Biaya Administrasi Shopee' : 'Biaya komisi platform',
       amount: Math.round(Math.abs(b.platform_commission)),
       category: 'admin',
     },
     {
       key: 'shipping_program_fee',
-      label: 'Ongkir',
+      label: isShopee ? 'Biaya Ongkir / Proteksi Pengiriman' : 'Ongkir',
       amount: Math.round(Math.abs(b.shipping_program_fee)),
       category: 'shipping',
     },
     {
       key: 'affiliate_commission',
-      label: 'Komisi Afiliasi',
+      label: isShopee ? 'Komisi Afiliasi (AMS Shopee)' : 'Komisi Afiliasi',
       amount: Math.round(Math.abs(b.affiliate_commission)),
       category: 'affiliate',
     },
@@ -88,7 +93,11 @@ function buildLineItems(b: {
     },
     {
       key: 'program_cashback_fee',
-      label: 'Biaya layanan Program Growth Xtra',
+      label: isShopee
+        ? 'Biaya Layanan Program (XTRA / Promo)'
+        : isTiktok
+          ? 'Biaya layanan Program Growth Xtra'
+          : 'Biaya layanan program',
       amount: Math.round(Math.abs(b.program_cashback_fee)),
       category: 'program',
     },
@@ -106,9 +115,13 @@ function buildLineItems(b: {
     },
     {
       key: 'gmv_max_ads_fee',
-      label: 'Biaya Ads (GMV Max)',
+      label: isShopee
+        ? 'Biaya Teknis / Layanan Escrow'
+        : isTiktok
+          ? 'Biaya Ads (GMV Max)'
+          : 'Biaya Ads / Layanan',
       amount: Math.round(Math.abs(b.gmv_max_ads_fee)),
-      category: 'ads',
+      category: isShopee ? 'program' : 'ads',
     },
     {
       key: 'other_fee',
@@ -326,6 +339,7 @@ export function parseShopeeEscrowDetail(
   const netSettlement = escrowAmount > 0 ? escrowAmount : Math.max(0, sellerRevenue - totalFees);
 
   const items = buildLineItems({
+    channel: 'shopee',
     seller_revenue: sellerRevenue,
     platform_commission: platformCommission,
     dynamic_commission: 0,
@@ -464,6 +478,7 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   const netSettlement = Math.max(0, revenue - totalFees);
 
   const items = buildLineItems({
+    channel: ch,
     seller_revenue: revenue,
     platform_commission: platformCommission,
     dynamic_commission: dynamicCommission,
@@ -535,7 +550,10 @@ export function stripFeeMarkerFromNotes(rawNotes: string | null | undefined): st
   return (idx >= 0 ? str.slice(0, idx) : str).trim();
 }
 
-export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
+export function decodeOrderNotesWithFees(
+  rawNotes: string | null | undefined,
+  channelHint?: string | null
+): {
   cleanNote: string;
   breakdown: OrderFeeBreakdown | null;
 } {
@@ -546,6 +564,14 @@ export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
   const jsonPart = str.slice(idx + FEE_MARKER.length).trim();
   try {
     const c = JSON.parse(jsonPart) as Record<string, unknown>;
+    const inferredChannel =
+      channelHint ||
+      (typeof c.ch === 'string' ? c.ch : '') ||
+      (cleanNote.toLowerCase().includes('shopee')
+        ? 'shopee'
+        : cleanNote.toLowerCase().includes('tiktok')
+          ? 'tiktok'
+          : '');
     const sr = Number(c.sr || 0);
     const pc = Number(c.pc || 0);
     const dc = Number(c.dc || 0);
@@ -564,6 +590,7 @@ export function decodeOrderNotesWithFees(rawNotes: string | null | undefined): {
     const tf = Number(c.tf || pc + dc + pf + sf + fx + txVal + af + ad + ot);
     const ns = Number(c.ns ?? Math.max(0, sr - tf));
     const items = buildLineItems({
+      channel: inferredChannel,
       seller_revenue: sr,
       platform_commission: pc,
       dynamic_commission: dc,

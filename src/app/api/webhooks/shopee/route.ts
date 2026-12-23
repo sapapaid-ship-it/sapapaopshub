@@ -4,8 +4,12 @@ import {
   MarketplaceStoreRecord,
   verifyShopeeWebhookSignatureCandidates,
 } from '@/lib/marketplace-connectors';
-import { syncSingleShopeeOrderBySn } from '@/lib/shopee-order-sync';
+import {
+  syncShopeeReturnsAndFailedPackages,
+  syncSingleShopeeOrderBySn,
+} from '@/lib/shopee-order-sync';
 import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 function buildWebhookUrlCandidates(req: NextRequest): string[] {
   const urls: string[] = [req.nextUrl.toString()];
@@ -137,33 +141,67 @@ export async function POST(req: NextRequest) {
       matchedStore &&
       matchedStore.auto_sync_orders &&
       matchedStore.status === 'connected' &&
-      orderSn &&
       [3, 4, 15, 29].includes(eventCodeNum)
     ) {
       // code 3 = Order Status Update, code 4 = Tracking No Push, code 15/29 = Return/Reverse event
-      const syncRes = await syncSingleShopeeOrderBySn(
-        supabase,
-        matchedStore,
-        orderSn,
-        pushedTrackingNo || null
-      );
-      if (syncRes.ok) {
-        itemsProcessed = Math.max(1, syncRes.orders_upserted + syncRes.shipments_upserted);
-        const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
-          sourceStore: matchedStore,
-          orderNo: orderSn,
-          isCancelledEvent: false,
-        });
-        const stockSyncSuffix =
-          autoStock.deducted_variants > 0
-            ? ` | Auto-Sync Stok: -${autoStock.deducted_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
-            : autoStock.restored_variants > 0
-              ? ` | Auto-Restore Batal: +${autoStock.restored_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
-              : '';
-        syncNote = `Webhook Shopee code ${eventCode} order ${orderSn}${pushedTrackingNo ? ` (resi ${pushedTrackingNo})` : ''}: ${syncRes.orders_upserted} order & ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${stockSyncSuffix}`;
-      } else {
-        syncNote = `Webhook Shopee code ${eventCode} order ${orderSn} diterima, namun sync detail tertunda: ${syncRes.error || 'API error'}`;
+      const rawPushStatus = String(dataObj.status || dataObj.order_status || '').toUpperCase();
+      const isCancelledPush =
+        rawPushStatus === 'CANCELLED' ||
+        rawPushStatus === 'IN_CANCEL' ||
+        rawPushStatus === 'TO_RETURN' ||
+        eventCodeNum === 15 ||
+        eventCodeNum === 29;
+      const parts: string[] = [];
+
+      if (orderSn) {
+        const syncRes = await syncSingleShopeeOrderBySn(
+          supabase,
+          matchedStore,
+          orderSn,
+          pushedTrackingNo || null
+        );
+        if (syncRes.ok) {
+          itemsProcessed = Math.max(1, syncRes.orders_upserted + syncRes.shipments_upserted);
+          const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
+            sourceStore: matchedStore,
+            orderNo: orderSn,
+            isCancelledEvent: isCancelledPush,
+          });
+          const stockSyncSuffix =
+            autoStock.deducted_variants > 0
+              ? ` | Auto-Sync Stok: -${autoStock.deducted_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+              : autoStock.restored_variants > 0
+                ? ` | Auto-Restore Batal: +${autoStock.restored_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`
+                : '';
+          parts.push(
+            `Webhook Shopee code ${eventCode} order ${orderSn}${pushedTrackingNo ? ` (resi ${pushedTrackingNo})` : ''}: ${syncRes.orders_upserted} order & ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${stockSyncSuffix}`
+          );
+        } else {
+          parts.push(
+            `Webhook Shopee code ${eventCode} order ${orderSn} diterima, namun sync detail tertunda: ${syncRes.error || 'API error'}`
+          );
+        }
       }
+
+      // Sinkronkan tabel `returns` langsung bila menerima event Retur/Reverse (code 15 / 29) atau status TO_RETURN/CANCELLED
+      if (eventCodeNum === 15 || eventCodeNum === 29 || rawPushStatus === 'TO_RETURN') {
+        const retRes = await syncShopeeReturnsAndFailedPackages(supabase, matchedStore, 3);
+        if (retRes.ok) {
+          parts.push(
+            `Retur Shopee synced: +${retRes.returns_inserted} retur, +${retRes.rts_cancelled_inserted} batal/RTS.`
+          );
+        }
+      }
+
+      if (parts.length > 0) syncNote = parts.join(' | ');
+      invalidateServerCache('seller-center:');
+      invalidateServerCache('resi:');
+      invalidateServerCache('paket-rekap:');
+      invalidateServerCache('dashboard:');
+      invalidateServerCache('dashboard-insights:');
+      invalidateServerCache('keuangan:');
+      invalidateServerCache('produk:');
+      invalidateServerCache('integrasi:');
     }
 
     await supabase.from('marketplace_sync_logs').insert({

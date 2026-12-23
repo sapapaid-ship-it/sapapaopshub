@@ -172,13 +172,13 @@ export async function GET(req: NextRequest) {
             if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
             return q;
           },
-          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, initialParallel: true }
         ),
-        fetchAllRows<VariantRow>(
+        fetchAllRows<VariantRow & { harga_jual_shopee?: number | null }>(
           (from, to) =>
             supabase
               .from('product_variants')
-              .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, stock_qty, products(name, category)')
+              .select('id, product_id, sku, color, size, hpp, harga_jual_tiktok, harga_jual_shopee, harga_fix, stock_qty, products(name, category)')
               .order('id', { ascending: true })
               .range(from, to),
           { pageSize: 1000, maxRows: 5000, initialParallel: true }
@@ -195,14 +195,24 @@ export async function GET(req: NextRequest) {
             if (channelFilter !== 'all') q = q.eq('channel', channelFilter);
             return q;
           },
-          { pageSize: 1000, maxRows: 5000, initialParallel: true }
+          { pageSize: 1000, maxRows: 15000, initialParallel: true }
         ),
         supabase.from('marketplace_fee_settings').select('*'),
-        supabase
-          .from('ad_spends')
-          .select('ad_date, platform, spend_amount, settlement_batch_key')
-          .order('ad_date', { ascending: false })
-          .limit(300),
+        fetchAllRows<{
+          ad_date?: string;
+          platform?: string;
+          spend_amount?: number;
+          settlement_batch_key?: string | null;
+        }>(
+          (from, to) =>
+            supabase
+              .from('ad_spends')
+              .select('id, ad_date, platform, spend_amount, settlement_batch_key')
+              .order('ad_date', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000 }
+        ),
       ]);
 
       const orders = ordersRes.data ?? [];
@@ -274,10 +284,11 @@ export async function GET(req: NextRequest) {
     let sumFullOmz = 0;
     let sumFullAds = 0;
     let sumFullExtra = 0;
+    const minFullOmz = ch === 'shopee' ? 3_000_000 : 10_000_000;
     for (const dt of dtSet) {
       const k = `${ch}|${dt}`;
       const omz = omzetByChanDate.get(k) || 0;
-      if (omz >= 10_000_000) {
+      if (omz >= minFullOmz) {
         sumFullOmz += omz;
         sumFullAds += adsTotalByChanDate.get(k) || 0;
         sumFullExtra += adsExtraByChanDate.get(k) || 0;
@@ -354,7 +365,10 @@ export async function GET(req: NextRequest) {
       size: v.size || '-',
       stock_qty: Number(v.stock_qty || 0),
       hpp_unit: Number(v.hpp || 0),
-      live_price: Number(v.harga_jual_tiktok || v.harga_fix || 0),
+      live_price:
+        channelFilter === 'shopee'
+          ? Number(v.harga_jual_shopee || v.harga_fix || v.harga_jual_tiktok || 0)
+          : Number(v.harga_jual_tiktok || v.harga_jual_shopee || v.harga_fix || 0),
       qty_sold: 0,
       order_ids: new Set(),
       omzet: 0,
@@ -418,7 +432,7 @@ export async function GET(req: NextRequest) {
 
     const ch = String(o.channel || 'tiktok').toLowerCase();
     const gross = Number(o.gross_amount || 0);
-    const dec = decodeOrderNotesWithFees(o.notes);
+    const dec = decodeOrderNotesWithFees(o.notes, ch);
     const fb =
       dec.breakdown ||
       buildEstimatedOrderFeeBreakdown({
@@ -432,7 +446,7 @@ export async function GET(req: NextRequest) {
       orderDate: o.order_date,
       grossAmount: gross,
       isDeadOrder: false,
-      actualGmvMaxAds: Number(fb.gmv_max_ads_fee || 0),
+      actualGmvMaxAds: ch === 'tiktok' ? Number(fb.gmv_max_ads_fee || 0) : 0,
       dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
       dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,
       dayOmzet: omzetByChanDate.get(`${ch}|${o.order_date}`) || 0,

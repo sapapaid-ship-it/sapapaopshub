@@ -152,7 +152,12 @@ export async function POST(req: NextRequest) {
   let remainingUnprintedCount: number | null = null;
 
   if (autoSelectBatch && rawOrderNos.length === 0) {
-    const [{ data: shOrders }, { data: shShips }, { data: shReturns }] = await Promise.all([
+    // Ambil pesanan 45 hari terakhir (terbaru lebih dulu agar pertumbuhan historis >10k tidak pernah memotong pesanan baru!),
+    // lalu balikkan ke urutan FIFO saat memilih batch print!
+    const cutoff45d = new Date(Date.now() - 45 * 86400 * 1000 + 7 * 3600 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const [{ data: shOrdersDesc }, { data: shShips }, { data: shReturns }] = await Promise.all([
       fetchAllRows<{ order_no: string; status: string; order_date: string; created_at: string }>(
         (from, to) =>
           supabase
@@ -160,10 +165,11 @@ export async function POST(req: NextRequest) {
             .select('order_no, status, order_date, created_at')
             .eq('channel', 'shopee')
             .neq('status', 'cancelled')
-            .order('order_date', { ascending: true })
-            .order('created_at', { ascending: true })
+            .gte('order_date', cutoff45d)
+            .order('order_date', { ascending: false })
+            .order('created_at', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000 }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{ order_no: string | null; tracking_no: string | null; delivery_status: string; courier: string | null }>(
         (from, to) =>
@@ -172,18 +178,22 @@ export async function POST(req: NextRequest) {
             .select('order_no, tracking_no, delivery_status, courier')
             .eq('channel', 'shopee')
             .not('order_no', 'is', null)
+            .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000 }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
-      fetchAllRows<{ order_no: string | null }>((from, to) =>
-        supabase
-          .from('returns')
-          .select('order_no')
-          .eq('channel', 'shopee')
-          .not('order_no', 'is', null)
-          .range(from, to)
+      fetchAllRows<{ order_no: string | null }>(
+        (from, to) =>
+          supabase
+            .from('returns')
+            .select('order_no')
+            .eq('channel', 'shopee')
+            .not('order_no', 'is', null)
+            .range(from, to),
+        { pageSize: 1000, maxRows: 15000 }
       ),
     ]);
+    const shOrders = [...shOrdersDesc].reverse();
 
     const shipByOrder = new Map<
       string,

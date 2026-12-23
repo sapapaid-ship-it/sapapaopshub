@@ -75,6 +75,23 @@ export default function BiayaPage() {
     recommended_program_pct: number;
     total_all_fees_pct: number;
   } | null>(null);
+  const [actualShopeeTelemetry, setActualShopeeTelemetry] = useState<{
+    settled_count: number;
+    total_revenue: number;
+    platform_commission_pct: number;
+    dynamic_commission_pct: number;
+    program_cashback_pct: number;
+    shipping_program_pct: number;
+    pph22_pct?: number;
+    other_pct: number;
+    avg_fixed_fee: number;
+    gmv_max_ads_pct: number;
+    affiliate_pct: number;
+    non_ads_marketplace_pct: number;
+    recommended_admin_pct: number;
+    recommended_program_pct: number;
+    total_all_fees_pct: number;
+  } | null>(null);
   const [orderMarginPreview, setOrderMarginPreview] = useState<
     Array<{
       order_no: string;
@@ -125,6 +142,7 @@ export default function BiayaPage() {
         setFeeSettings(json.fee_settings ?? []);
         if (json.month_summary) setMonthSummary((prev) => ({ ...prev, ...json.month_summary }));
         setActualTelemetry(json.actual_tiktok_telemetry ?? null);
+        setActualShopeeTelemetry(json.actual_shopee_telemetry ?? null);
         setOrderMarginPreview(json.order_margin_preview ?? []);
         if (json.daily_extra_ads_config?.tiktok_daily_extra_ads !== undefined) {
           setDailyExtraTiktok(String(json.daily_extra_ads_config.tiktok_daily_extra_ads));
@@ -350,6 +368,20 @@ export default function BiayaPage() {
     await handleSaveFee(updated);
   }
 
+  async function handleApplyActualShopeeFee() {
+    if (!actualShopeeTelemetry) return;
+    const currentShp = feeSettings.find((f) => f.channel === 'shopee');
+    const updated: MarketplaceFeeSetting = {
+      id: currentShp?.id ?? 'shopee',
+      channel: 'shopee',
+      admin_fee_pct: actualShopeeTelemetry.recommended_admin_pct,
+      extra_program_fee_pct: actualShopeeTelemetry.recommended_program_pct,
+      fixed_fee_per_order: actualShopeeTelemetry.avg_fixed_fee || 1250,
+      ops_packing_cost: currentShp?.ops_packing_cost ?? 0,
+    };
+    await handleSaveFee(updated);
+  }
+
   const filteredAds = adSpends.filter((a) => {
     if (filterDate && a.ad_date !== filterDate) return false;
     if (filterPlatform !== 'all' && a.platform !== filterPlatform) return false;
@@ -437,13 +469,13 @@ export default function BiayaPage() {
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-indigo-50/70 border border-indigo-200 rounded-2xl p-4">
             <div className="text-xs sm:text-sm text-indigo-950">
-              <strong>Auto-Sync Biaya Ads GMV Max + Real-Time TikTok Marketing API:</strong> Potongan
-              GMV Max ditarik otomatis dari TikTok Finance API; untuk menarik{' '}
-              <strong>spend Ads hari ini secara real-time</strong>, hubungkan{' '}
+              <strong>Auto-Sync Biaya Ads Omnichannel (Shopee Ads V2 Live + TikTok GMV Max):</strong>{' '}
+              Spend harian <strong>Shopee Ads (CPC)</strong> dan potongan <strong>Escrow/Finance</strong>{' '}
+              ditarik otomatis langsung dari API resmi Shopee &amp; TikTok. Untuk TikTok (di luar GMV Max), sistem memakai target harian Rp 1,5 jt–2,0 jt/hari di bawah atau{' '}
               <Link href="/integrasi" className="underline font-bold text-indigo-700">
                 TikTok Marketing API di menu Integrasi
-              </Link>{' '}
-              (selama belum OAuth, sistem memakai target harian Rp 1,5 jt–2,0 jt/hari di bawah).
+              </Link>
+              .
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <Link
@@ -894,6 +926,53 @@ export default function BiayaPage() {
               >
                 <CheckCircle2 className="w-4 h-4" />
                 Terapkan Tarif Aktual TikTok
+              </button>
+            </div>
+          )}
+
+          {actualShopeeTelemetry && (
+            <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-sm font-bold text-orange-950">
+                  <Sparkles className="w-4 h-4 text-orange-600" />
+                  Tarif Aktual Toko Shopee (Dari {actualShopeeTelemetry.settled_count} Pesanan Escrow Resmi)
+                </div>
+                <div className="flex flex-wrap gap-2 text-xs text-orange-900">
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    Biaya Admin Shopee: <strong>{actualShopeeTelemetry.platform_commission_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    Program XTRA/Layanan: <strong>{actualShopeeTelemetry.program_cashback_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    Ongkir/Proteksi: <strong>{actualShopeeTelemetry.shipping_program_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    Biaya pemrosesan: <strong>{formatRupiah(actualShopeeTelemetry.avg_fixed_fee)}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    PPh 22: <strong>{actualShopeeTelemetry.pph22_pct ?? 0}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-white border border-orange-200 font-semibold">
+                    Teknis/Escrow: <strong>{actualShopeeTelemetry.gmv_max_ads_pct}%</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-fuchsia-50 border border-fuchsia-200 text-fuchsia-800 font-semibold">
+                    + Komisi Afiliasi AMS {actualShopeeTelemetry.affiliate_pct}%
+                  </span>
+                </div>
+                <p className="text-[11px] text-orange-800">
+                  Tarif rekomendasi Shopee: Admin <strong>{actualShopeeTelemetry.recommended_admin_pct}%</strong> + Program/Teknis/PPh{' '}
+                  <strong>{actualShopeeTelemetry.recommended_program_pct}%</strong> ={' '}
+                  <strong>{actualShopeeTelemetry.non_ads_marketplace_pct}% + {formatRupiah(actualShopeeTelemetry.avg_fixed_fee)}/order</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleApplyActualShopeeFee}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-xs shrink-0"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                Terapkan Tarif Aktual Shopee
               </button>
             </div>
           )}

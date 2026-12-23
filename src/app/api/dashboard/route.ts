@@ -20,7 +20,7 @@ function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
 }
 
-const DEFAULT_STORES = ['SAPAPA', 'By.Fanna', 'your.outwear'];
+const DEFAULT_STORES = ['SAPAPA GROUP', 'TikTok SAPAPA', 'SAPAPA'];
 
 let cachedStoresList: { stores: string[]; expiresAt: number } | null = null;
 
@@ -30,7 +30,11 @@ async function getCachedStores(
   if (cachedStoresList && cachedStoresList.expiresAt > Date.now()) {
     return cachedStoresList.stores;
   }
-  const [ordSt, shpSt] = await Promise.all([
+  const [mpSt, ordSt, shpSt] = await Promise.all([
+    supabase
+      .from('marketplace_stores')
+      .select('store_name')
+      .not('store_name', 'is', null),
     supabase
       .from('orders')
       .select('store_name')
@@ -45,6 +49,9 @@ async function getCachedStores(
       .limit(300),
   ]);
   const storeSet = new Set<string>(DEFAULT_STORES);
+  for (const r of (mpSt.data ?? []) as Array<{ store_name?: string }>) {
+    if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
+  }
   for (const r of (ordSt.data ?? []) as Array<{ store_name?: string }>) {
     if (r.store_name && r.store_name.trim()) storeSet.add(r.store_name.trim());
   }
@@ -156,7 +163,7 @@ export async function GET(req: NextRequest) {
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
         },
-        { pageSize: 1000, maxRows: 25000 }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       );
 
       const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
@@ -164,6 +171,7 @@ export async function GET(req: NextRequest) {
           let q = supabase
             .from('shipments')
             .select('id, courier, store_name')
+            .in('delivery_status', ['shipped', 'delivered', 'returned'])
             .gte('shipped_at', startIsoWib)
             .lte('shipped_at', endIsoWib)
             .order('id', { ascending: true })
@@ -171,17 +179,23 @@ export async function GET(req: NextRequest) {
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
         },
-        { pageSize: 1000, maxRows: 25000 }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       );
 
-      let adsPeriodQuery = supabase
-        .from('ad_spends')
-        .select('spend_amount, store_name')
-        .gte('ad_date', startDate)
-        .lte('ad_date', endDate);
-      if (hasStoreFilter) {
-        adsPeriodQuery = adsPeriodQuery.eq('store_name', storeFilter);
-      }
+      const adsPeriodQuery = fetchAllRows<{ spend_amount?: number; store_name?: string }>(
+        (from, to) => {
+          let q = supabase
+            .from('ad_spends')
+            .select('id, spend_amount, store_name')
+            .gte('ad_date', startDate)
+            .lte('ad_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 10000 }
+      );
 
       const monthOrdersPromise = canSeeFinance
         ? fetchAllRows<Record<string, unknown>>(
@@ -197,18 +211,24 @@ export async function GET(req: NextRequest) {
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;
             },
-            { pageSize: 1000, maxRows: 25000, initialParallel: true }
+            { pageSize: 1000, maxRows: 50000, initialParallel: true }
           )
         : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
-      let monthAdsQuery = supabase
-        .from('ad_spends')
-        .select('spend_amount, store_name')
-        .gte('ad_date', monthStartDate)
-        .lte('ad_date', monthEndDate);
-      if (hasStoreFilter) {
-        monthAdsQuery = monthAdsQuery.eq('store_name', storeFilter);
-      }
+      const monthAdsQuery = fetchAllRows<{ spend_amount?: number; store_name?: string }>(
+        (from, to) => {
+          let q = supabase
+            .from('ad_spends')
+            .select('id, spend_amount, store_name')
+            .gte('ad_date', monthStartDate)
+            .lte('ad_date', monthEndDate)
+            .order('id', { ascending: true })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 10000 }
+      );
 
       const [
         oPer,
@@ -326,9 +346,9 @@ export async function GET(req: NextRequest) {
     const orderPcs = items.reduce((s, it) => s + Number(it.qty || 0), 0);
 
     const gross = Number(ord.gross_amount || 0);
-    // Pisahkan potongan GMV Max Ads (sudah di `ad_spends`) & Komisi Afiliasi (tampil terpisah agar transparan)
-    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown;
-    const gmvMaxInOrder = Number(fb?.gmv_max_ads_fee || 0);
+    // Pisahkan potongan GMV Max Ads khusus TikTok (sudah di `ad_spends`) & Komisi Afiliasi (tampil terpisah agar transparan)
+    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
+    const gmvMaxInOrder = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
     const affInOrder = Number(fb?.affiliate_commission || 0);
     const adminExAdsAndAff = Math.max(0, Number(ord.admin_fee || 0) - gmvMaxInOrder - affInOrder);
     const net = Number(ord.net_amount || 0);
@@ -389,9 +409,10 @@ export async function GET(req: NextRequest) {
   let monthAffiliateFee = 0;
   let monthHpp = 0;
   for (const ord of (monthOrdersRes.data ?? []) as Array<Record<string, unknown>>) {
+    const ch = String(ord.channel || 'shopee').toLowerCase();
     const gross = Number(ord.gross_amount || 0);
-    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null).breakdown;
-    const gmvMax = Number(fb?.gmv_max_ads_fee || 0);
+    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
+    const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
     const aff = Number(fb?.affiliate_commission || 0);
     monthOmzet += gross;
     monthAdminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);

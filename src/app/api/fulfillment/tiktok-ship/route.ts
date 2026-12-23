@@ -296,7 +296,10 @@ export async function POST(req: NextRequest) {
 
   // Mode Massal Otomatis: pilih hingga N pesanan TikTok "Perlu Dikirim" yang 100% BELUM DIPRINT & tidak terkunci staff lain!
   if (orderNos.length === 0 && body.auto_select_unprinted_batch) {
-    const [{ data: pendingShips }, { data: ttOrders }, { data: activeReturns }] = await Promise.all([
+    const cutoff45d = new Date(Date.now() - 45 * 86400 * 1000 + 7 * 3600 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const [{ data: pendingShips }, { data: ttOrdersDesc }, { data: activeReturns }] = await Promise.all([
       fetchAllRows<{
         order_no: string | null;
         tracking_no: string | null;
@@ -311,7 +314,7 @@ export async function POST(req: NextRequest) {
             .not('order_no', 'is', null)
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{
         order_no: string;
@@ -325,10 +328,11 @@ export async function POST(req: NextRequest) {
             .select('order_no, status, order_date, created_at')
             .eq('channel', 'tiktok')
             .neq('status', 'cancelled')
-            .order('order_date', { ascending: true })
-            .order('created_at', { ascending: true })
+            .gte('order_date', cutoff45d)
+            .order('order_date', { ascending: false })
+            .order('created_at', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{ order_no: string | null }>(
         (from, to) =>
@@ -337,9 +341,10 @@ export async function POST(req: NextRequest) {
             .select('order_no')
             .not('order_no', 'is', null)
             .range(from, to),
-        { pageSize: 1000, maxRows: 5000 }
+        { pageSize: 1000, maxRows: 15000 }
       ),
     ]);
+    const ttOrders = [...(ttOrdersDesc ?? [])].reverse();
 
     const shipByOrder = new Map<
       string,

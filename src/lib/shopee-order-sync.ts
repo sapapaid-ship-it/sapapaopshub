@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { detectCourier } from './courier-detector';
+import { detectCourier, normalizeCourierName } from './courier-detector';
 import { getTodayDateWIB } from './format';
 import {
   fetchShopeeAdsDailyPerformance,
@@ -62,7 +62,7 @@ export interface NormalizedShopeeOrder {
   shopeeStatus: string;
   isCancelled: boolean;
   isReturnRequested: boolean;
-  targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
+  targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled';
   orderDate: string;
   shippedAtIso: string;
   hasRealShipTimestamp: boolean;
@@ -129,14 +129,16 @@ export function normalizeShopeeOrderPayload(params: {
 
   const isCancelled = shopeeStatus === 'CANCELLED' || shopeeStatus === 'IN_CANCEL';
   const isReturnRequested = shopeeStatus === 'TO_RETURN';
-  const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled' =
+  const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled' =
     isCancelled
       ? 'cancelled'
-      : shopeeStatus === 'COMPLETED'
-        ? 'delivered'
-        : shopeeStatus === 'SHIPPED' || shopeeStatus === 'TO_CONFIRM_RECEIVE'
-          ? 'shipped'
-          : 'pending_scan';
+      : isReturnRequested
+        ? 'returned'
+        : shopeeStatus === 'COMPLETED'
+          ? 'delivered'
+          : shopeeStatus === 'SHIPPED' || shopeeStatus === 'TO_CONFIRM_RECEIVE'
+            ? 'shipped'
+            : 'pending_scan';
   const orderDate = toWibDate(rawOrder.create_time);
   const realShipIso =
     targetDeliveryStatus === 'shipped' || targetDeliveryStatus === 'delivered'
@@ -199,9 +201,9 @@ export function normalizeShopeeOrderPayload(params: {
       ''
   ).trim();
 
-  const courier = canonicalTracking
-    ? detectCourier(canonicalTracking)
-    : rawCarrier || 'Lainnya';
+  const detectedFromTrack = canonicalTracking ? detectCourier(canonicalTracking) : 'Lainnya';
+  const courier =
+    detectedFromTrack !== 'Lainnya' ? detectedFromTrack : normalizeCourierName(rawCarrier);
 
   const groupedItems = new Map<
     string,
@@ -793,6 +795,12 @@ export async function upsertShopeeOrdersIntoOpsHub(
       ) {
         shipPatch.delivery_status = 'cancelled';
       } else if (
+        norm.targetDeliveryStatus === 'returned' &&
+        existingShip.delivery_status !== 'returned' &&
+        existingShip.delivery_status !== 'cancelled'
+      ) {
+        shipPatch.delivery_status = 'returned';
+      } else if (
         norm.targetDeliveryStatus === 'delivered' &&
         (existingShip.delivery_status === 'pending_scan' ||
           existingShip.delivery_status === 'shipped')
@@ -836,11 +844,13 @@ export async function upsertShopeeOrdersIntoOpsHub(
     );
   }
 
-  // 4. Pastikan order tanpa tracking namun sudah SHIPPED/COMPLETED tidak terjebak di "Perlu Dikirim"
+  // 4. Pastikan order tanpa tracking namun sudah SHIPPED/COMPLETED/TO_RETURN tidak terjebak di "Perlu Dikirim"
   const noTrackingDoneOrders = normList.filter(
     (n) =>
       !n.canonicalTracking &&
-      (n.targetDeliveryStatus === 'delivered' || n.targetDeliveryStatus === 'shipped')
+      (n.targetDeliveryStatus === 'delivered' ||
+        n.targetDeliveryStatus === 'shipped' ||
+        n.targetDeliveryStatus === 'returned')
   );
   if (noTrackingDoneOrders.length > 0) {
     const ntInserts: Array<Record<string, unknown>> = [];
@@ -850,7 +860,9 @@ export async function upsertShopeeOrdersIntoOpsHub(
       if (ex) {
         if (
           ex.delivery_status === 'pending_scan' ||
-          (ex.delivery_status === 'shipped' && n.targetDeliveryStatus === 'delivered')
+          (ex.delivery_status === 'shipped' &&
+            (n.targetDeliveryStatus === 'delivered' || n.targetDeliveryStatus === 'returned')) ||
+          (ex.delivery_status === 'delivered' && n.targetDeliveryStatus === 'returned')
         ) {
           ntUpdates.push({ id: ex.id, status: n.targetDeliveryStatus });
         }
@@ -859,7 +871,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
           tracking_no: `SHP-${n.orderNo}`,
           order_no: n.orderNo,
           channel: 'shopee',
-          courier: n.courier || 'Shopee Logistics',
+          courier: normalizeCourierName(n.courier),
           delivery_status: n.targetDeliveryStatus,
           shipped_at: n.shippedAtIso,
           scanned_by: 'api_shopee',
@@ -1380,8 +1392,25 @@ export async function syncShopeeFinanceSettlements(
         .order('order_date', { ascending: false })
         .order('created_at', { ascending: false })
         .range(from, to),
-    { pageSize: 1000, maxRows: 3000 }
+    { pageSize: 1000, maxRows: 25000, initialParallel: true }
   );
+
+  // Cek pesanan yang sudah berstatus delivered agar Escrow-nya langsung ditandai settlement_status='settled'
+  const deliveredOrderNos = new Set<string>();
+  const { data: delivShips } = await fetchAllRows<{ order_no: string | null }>(
+    (from, to) =>
+      supabase
+        .from('shipments')
+        .select('order_no')
+        .eq('channel', 'shopee')
+        .eq('delivery_status', 'delivered')
+        .not('order_no', 'is', null)
+        .range(from, to),
+    { pageSize: 1000, maxRows: 25000, initialParallel: true }
+  );
+  for (const s of delivShips ?? []) {
+    if (s.order_no) deliveredOrderNos.add(String(s.order_no).trim());
+  }
 
   const candidates = (recentOrders ?? [])
     .map((o) => ({
@@ -1431,6 +1460,7 @@ export async function syncShopeeFinanceSettlements(
             admin_fee: parsed.total_fees,
             net_amount: parsed.net_settlement,
             notes: encodeOrderNotesWithFees(ord.decoded.cleanNote, parsed),
+            ...(deliveredOrderNos.has(ord.order_no) ? { settlement_status: 'settled' } : {}),
           })
           .eq('id', ord.id)
       );
@@ -1995,10 +2025,16 @@ export async function syncShopeeReturnsAndFailedPackages(
       ordInfo?.customer_name || (userObj.username ? String(userObj.username) : null);
     const origTracking = shipInfo?.tracking_no || null;
     const canonicalRetTracking = rawRetTracking ? canonicalizeTrackingForCourier(rawRetTracking) : null;
+    const retDetected = canonicalRetTracking ? detectCourier(canonicalRetTracking) : 'Lainnya';
+    const origDetected = origTracking ? detectCourier(origTracking) : 'Lainnya';
     const courier =
-      (canonicalRetTracking ? detectCourier(canonicalRetTracking) : '') ||
-      shipInfo?.courier ||
-      (origTracking ? detectCourier(origTracking) : 'Shopee Logistics');
+      retDetected !== 'Lainnya'
+        ? retDetected
+        : shipInfo?.courier
+          ? normalizeCourierName(shipInfo.courier)
+          : origDetected !== 'Lainnya'
+            ? origDetected
+            : 'SPX Express';
 
     const sku = resolved?.sku || fallbackItem?.sku || sellerSku || 'UNKNOWN';
     const variantId = resolved?.variant_id || fallbackItem?.variant_id || null;

@@ -19,7 +19,7 @@ function getDaysAgoWIB(todayStr: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-const DEFAULT_STORES = ['SAPAPA.ID', 'By.Fanna', 'Fanna.Official', 'TikTok SAPAPA', 'Lazada Fanna'];
+const DEFAULT_STORES = ['SAPAPA GROUP', 'TikTok SAPAPA', 'SAPAPA.ID', 'By.Fanna', 'Fanna.Official', 'Lazada Fanna'];
 
 export interface ProductSalesVariantRow {
   sku: string;
@@ -259,7 +259,7 @@ export async function GET(req: NextRequest) {
           }
           return q;
         },
-        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<Record<string, unknown>>(
         (from, to) => {

@@ -526,7 +526,12 @@ export async function buildMultiChannelStockPlan(
     const isLiveReady =
       st.mode !== 'manual' &&
       st.status === 'connected' &&
-      Boolean(st.access_token && st.shop_id);
+      Boolean(st.access_token && st.shop_id && st.app_secret) &&
+      (st.channel === 'shopee'
+        ? Boolean(st.partner_id)
+        : st.channel === 'tiktok'
+          ? Boolean(st.app_key)
+          : true);
 
     storeStats.push({
       store_id: st.id,
@@ -665,7 +670,14 @@ export async function syncVariantStockAcrossChannels(
         store_name: store.store_name,
         channel: store.channel,
         mode:
-          store.mode !== 'manual' && store.status === 'connected' && Boolean(store.access_token && store.shop_id)
+          store.mode !== 'manual' &&
+          store.status === 'connected' &&
+          Boolean(store.access_token && store.shop_id && store.app_secret) &&
+          (store.channel === 'shopee'
+            ? Boolean(store.partner_id)
+            : store.channel === 'tiktok'
+              ? Boolean(store.app_key)
+              : true)
             ? 'live'
             : 'simulasi_antrean',
         eligible_count: 0,
@@ -691,7 +703,12 @@ export async function syncVariantStockAcrossChannels(
     const isLiveConnected =
       store.mode !== 'manual' &&
       store.status === 'connected' &&
-      Boolean(store.access_token && store.shop_id);
+      Boolean(store.access_token && store.shop_id && store.app_secret) &&
+      (store.channel === 'shopee'
+        ? Boolean(store.partner_id)
+        : store.channel === 'tiktok'
+          ? Boolean(store.app_key)
+          : true);
 
     // Resolve & cache TikTok warehouse_id 1x per store sebelum push paralel
     let tiktokWarehouseId: string | null = null;
@@ -706,6 +723,15 @@ export async function syncVariantStockAcrossChannels(
     const succeededUpdates: Array<{ mapping_id: string; stock: number }> = [];
 
     await runWithConcurrency(eligibleRows, concurrency, async (row) => {
+      if (isLiveConnected && !row.marketplace_item_id) {
+        failed += 1;
+        if (errors.length < 8) {
+          errors.push(
+            `${row.marketplace_sku}: marketplace_item_id kosong — jalankan Sinkron Katalog ${store.channel.toUpperCase()} terlebih dulu.`
+          );
+        }
+        return;
+      }
       if (isLiveConnected && row.marketplace_item_id) {
         let pushRes: { ok: boolean; message: string } = {
           ok: false,

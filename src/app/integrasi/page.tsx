@@ -853,7 +853,7 @@ export default function IntegrasiPage() {
                     }
                     className="w-full px-3 py-2 rounded-xl border border-[#E6E3DC] text-xs bg-white"
                   >
-                    <option value="manual">Manual / Menunggu NIB &amp; API</option>
+                    <option value="manual">Manual / Belum OAuth</option>
                     <option value="sandbox">Sandbox / Testing API</option>
                     <option value="live">Live Production API</option>
                   </select>
@@ -1145,7 +1145,7 @@ export default function IntegrasiPage() {
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-stone-200 bg-stone-50 text-[11px] font-semibold text-stone-800 hover:bg-stone-100"
                             >
                               <Sparkles className="w-3 h-3" />
-                              {st.channel === 'shopee' ? 'Escrow & Biaya Live' : 'Biaya & Ads Live'}
+                              {st.channel === 'shopee' ? 'Escrow, Biaya & Ads Live' : 'Biaya & Ads Live'}
                             </button>
                           )}
                           <button
@@ -1199,7 +1199,7 @@ export default function IntegrasiPage() {
               URL Callback &amp; Webhook Siap Salin (Untuk Portal Shopee &amp; TikTok Shop)
             </h3>
             <p className="text-xs text-[#6B675E]">
-              Tempel URL berikut saat mengisi form App di <strong>open.shopee.com</strong> &amp; <strong>partner.tiktokshop.com</strong> setelah NIB kamu terbit. Verifikasi tanda tangan HMAC-SHA256 sudah aktif otomatis di server.
+              Tempel URL berikut saat mengisi form App di <strong>open.shopee.com</strong> &amp; <strong>partner.tiktokshop.com</strong>. Verifikasi tanda tangan HMAC-SHA256 sudah aktif otomatis di server.
             </p>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {[

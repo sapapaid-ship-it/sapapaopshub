@@ -32,7 +32,7 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   }
 
   // GTL (GoTo Logistics / Tokopedia-TikTok forward GTL... & TikTok return TG... / TKP...)
-  if (code.startsWith('GTL') || /^(?:TG|TKP)\d{8,}$/.test(code)) {
+  if (code.startsWith('GTL') || /^TG\d{8,}$/.test(code) || /^TKP[0-9A-Z-]{6,}$/.test(code)) {
     return 'GTL (GoTo Logistics)';
   }
 
@@ -95,6 +95,33 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   return 'Lainnya';
 }
 
+/**
+ * Normalisasi nama ekspedisi mentah dari API marketplace (mis. "SPX Hemat", "SPX Standard",
+ * "JNE Reguler", "Pos Reguler", "SPX Instant") ke nama kurir kanonik `COURIER_LIST`.
+ */
+export function normalizeCourierName(rawCarrier: string | null | undefined): DetectedCourier {
+  const c = String(rawCarrier || '').trim().toLowerCase();
+  if (!c) return 'Lainnya';
+  if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr') || c.includes('trucking')) {
+    return 'Cargo';
+  }
+  if (c.includes('instant') || c.includes('sameday') || c.includes('same day') || c.includes('gosend') || c.includes('grab')) {
+    return 'Instant';
+  }
+  if (c.includes('spx') || c.includes('shopee')) return 'SPX Express';
+  if (c.includes('j&t') || c.includes('jnt') || c.includes('jet')) return 'J&T Express';
+  if (c.includes('gtl') || c.includes('goto')) return 'GTL (GoTo Logistics)';
+  if (c.includes('jne')) return 'JNE';
+  if (c.includes('sicepat')) return 'SiCepat';
+  if (c.includes('pos')) return 'Pos Indonesia';
+  if (c.includes('ninja')) return 'Ninja Xpress';
+  if (c.includes('lazada') || c.includes('lex')) return 'Lazada Logistics (LEX)';
+  if (c.includes('anter') || c.includes('antar')) return 'AnterAja';
+  if (c.includes('id express') || c === 'ide') return 'ID Express';
+  if (c.includes('wahana')) return 'Wahana';
+  return 'Lainnya';
+}
+
 export const TOTAL_PAKET_COURIER_COLUMNS = [
   { key: 'spx', label: 'Shopee Express' },
   { key: 'jnt', label: 'JNT' },
@@ -114,20 +141,23 @@ export type TotalPaketCourierKey = (typeof TOTAL_PAKET_COURIER_COLUMNS)[number][
 
 export function mapCourierToTotalPaketBucket(courier: string): TotalPaketCourierKey {
   const c = String(courier || '').trim().toLowerCase();
+  // Cek Cargo & Instant lebih dulu agar "J&T Cargo", "JNE Trucking (JTR)", dan "SPX Instant" masuk bucket yang tepat!
+  if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr') || c.includes('trucking')) {
+    return 'cargo';
+  }
+  if (c.includes('instant') || c.includes('gosend') || c.includes('grab') || c.includes('sameday') || c.includes('same day')) {
+    return 'instant';
+  }
   if (c.includes('spx') || c.includes('shopee')) return 'spx';
   if (c.includes('j&t') || c.includes('jnt') || c.includes('jet')) return 'jnt';
   if (c.includes('ninja')) return 'ninja';
   if (c.includes('jne')) return 'jne';
   if (c.includes('pos')) return 'pos';
   if (c.includes('lazada') || c.includes('lex')) return 'lazada';
-  if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr')) return 'cargo';
   if (c.includes('wahana')) return 'wahana';
   if (c.includes('gtl') || c.includes('goto')) return 'gtl';
   if (c.includes('sicepat') || c.includes('anter') || c.includes('antar')) {
     return 'sicepat_anteraja';
-  }
-  if (c.includes('instant') || c.includes('gosend') || c.includes('grab') || c.includes('sameday')) {
-    return 'instant';
   }
   return 'lainnya';
 }

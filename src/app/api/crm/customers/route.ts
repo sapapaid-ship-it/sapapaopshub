@@ -63,9 +63,10 @@ export async function GET(req: NextRequest) {
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{
+        channel?: string | null;
         buyer_username?: string | null;
         return_kind?: string | null;
         order_no?: string | null;
@@ -78,15 +79,21 @@ export async function GET(req: NextRequest) {
         (from, to) =>
           supabase
             .from('returns')
-            .select('id, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+            .select('id, channel, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        { pageSize: 1000, maxRows: 15000, initialParallel: true }
       ),
-      supabase
-        .from('customer_profiles')
-        .select('*')
-        .order('updated_at', { ascending: false }),
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('customer_profiles')
+            .select('*')
+            .order('updated_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
     ]);
 
     const { data: profData, error: profErr } = profRes;
@@ -139,7 +146,7 @@ export async function GET(req: NextRequest) {
     returnInfoByKey.set(key, cur);
   };
 
-  const returnOnlyBuyers = new Map<string, { name: string; phone: string | null }>();
+  const returnOnlyBuyers = new Map<string, { name: string; phone: string | null; channels: Set<string> }>();
   for (const r of returnRows) {
     const fromOrder = r.order_no ? orderLookupByNo.get(String(r.order_no).trim()) : undefined;
     const rawName = String(r.buyer_username || fromOrder?.customer_name || '').trim();
@@ -147,8 +154,12 @@ export async function GET(req: NextRequest) {
     const key = buildBuyerIdentityKey(rawName, rawPhone);
     if (!key) continue;
     addReturnForKey(key, r);
-    if (!returnOnlyBuyers.has(key)) {
-      returnOnlyBuyers.set(key, { name: rawName, phone: rawPhone });
+    const ch = String(r.channel || 'tiktok').toLowerCase();
+    const prev = returnOnlyBuyers.get(key);
+    if (!prev) {
+      returnOnlyBuyers.set(key, { name: rawName, phone: rawPhone, channels: new Set([ch]) });
+    } else {
+      prev.channels.add(ch);
     }
   }
 
@@ -283,7 +294,7 @@ export async function GET(req: NextRequest) {
       customer_key: key,
       customer_name: prof?.customer_name || buyerMeta.name,
       phone: prof?.phone || buyerMeta.phone,
-      channels: new Set(['tiktok']),
+      channels: buyerMeta.channels.size > 0 ? buyerMeta.channels : new Set(['tiktok']),
       total_orders: retInfo.count,
       completed_orders: 0,
       cancelled_orders: retInfo.rts_count,

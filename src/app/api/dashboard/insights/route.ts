@@ -121,7 +121,7 @@ export async function GET(req: NextRequest) {
             (from, to) => {
               let q = supabase
                 .from('orders')
-                .select('id, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
+                .select('id, channel, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
                 .neq('status', 'cancelled')
                 .gte('order_date', trendStart)
                 .lte('order_date', endDate)
@@ -130,7 +130,7 @@ export async function GET(req: NextRequest) {
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;
             },
-            { pageSize: 1000, maxRows: 25000, initialParallel: true }
+            { pageSize: 1000, maxRows: 50000, initialParallel: true }
           )
         : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
@@ -166,14 +166,19 @@ export async function GET(req: NextRequest) {
       );
 
       const [uRet, negSet, konvDue, lowStk, unregOi, tOrd, tAds, tHost] = await Promise.all([
-        supabase
-          .from('returns')
-          .select(
-            'id, order_no, return_tracking_no, channel, marketplace_status, refund_amount, created_at'
-          )
-          .eq('arrival_status', 'belum_datang')
-          .order('created_at', { ascending: false })
-          .limit(400),
+        fetchAllRows<Record<string, unknown>>(
+          (from, to) =>
+            supabase
+              .from('returns')
+              .select(
+                'id, order_no, return_tracking_no, channel, marketplace_status, refund_amount, created_at'
+              )
+              .eq('arrival_status', 'belum_datang')
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 5000 }
+        ),
         canSeeRekonsiliasi
           ? supabase
               .from('settlement_items')
@@ -227,6 +232,9 @@ export async function GET(req: NextRequest) {
       st.includes('selesai dikirim ke penjual') ||
       st.includes('pengiriman pengembalian barang selesai') ||
       st === 'completed' ||
+      st === 'accepted' ||
+      st === 'refund_paid' ||
+      st === 'processing_complete' ||
       st.includes('hilang') ||
       st.includes('rusak')
     );
@@ -337,11 +345,15 @@ export async function GET(req: NextRequest) {
     const d = String(o.order_date || '').slice(0, 10);
     const slot = dailyMap.get(d);
     if (!slot) continue;
+    const ch = String(o.channel || '').toLowerCase();
     slot.omzet += Number(o.gross_amount || 0);
-    const gmvMax = Number(
-      decodeOrderNotesWithFees(typeof o.notes === 'string' ? o.notes : null).breakdown
-        ?.gmv_max_ads_fee || 0
-    );
+    const gmvMax =
+      ch === 'tiktok'
+        ? Number(
+            decodeOrderNotesWithFees(typeof o.notes === 'string' ? o.notes : null, ch).breakdown
+              ?.gmv_max_ads_fee || 0
+          )
+        : 0;
     slot.admin_fee += Math.max(0, Number(o.admin_fee || 0) - gmvMax);
     slot.hpp += Number(o.total_hpp || 0);
   }

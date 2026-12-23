@@ -276,9 +276,10 @@ export function allocateOrderAdsCost(params: {
     return { ads_cost: 0, extra_ads_deduct_from_net: 0, ads_source: 'none', ads_pct: 0 };
   }
 
-  // Gunakan rasio harian hanya jika hari itu sudah memiliki omzet representatif (>= Rp 10 jt),
-  // bila masih pagi hari / parsial, gunakan rasio rolling 7-14 hari penuh agar ACOS per pesanan akurat!
-  const useDayRate = params.dayOmzet >= 10_000_000 && params.dayTotalAds > 0;
+  // Gunakan rasio harian hanya jika hari itu sudah memiliki omzet representatif (Shopee >= Rp 3 jt, TikTok >= Rp 10 jt),
+  // bila masih pagi hari / parsial, gunakan rasio rolling hari penuh agar ACOS per pesanan akurat!
+  const minFullDayOmzet = channel === 'shopee' ? 3_000_000 : 10_000_000;
+  const useDayRate = params.dayOmzet >= minFullDayOmzet && params.dayTotalAds > 0;
   const totalRate = useDayRate
     ? params.dayTotalAds / params.dayOmzet
     : params.rollingChannelOmzet > 0
@@ -293,10 +294,15 @@ export function allocateOrderAdsCost(params: {
   const clampedTotalRate = Math.min(0.45, Math.max(0, totalRate));
   const clampedExtraRate = Math.min(0.45, Math.max(0, extraRate));
 
-  if (actualGmvMaxAds > 0) {
+  // Hanya TikTok yang memotong GMV Max Ads di settlement DAN mencatatnya terpisah di ad_spends (`tiktok_gmv_max_*`).
+  // Untuk Shopee, `ads_escrow_top_up_fee_or_technical_support_fee` masuk potongan Escrow, sementara Shopee CPC Ads
+  // dicatat terpisah di `ad_spends` (`shopee_ads_daily_*`), sehingga tidak boleh dianggap GMV Max TikTok.
+  const effectiveGmvMax = channel === 'tiktok' ? actualGmvMaxAds : 0;
+
+  if (effectiveGmvMax > 0) {
     // GMV Max sudah terpotong di net_settlement; hanya alokasikan tambahan biaya Ads luar settlement!
     const extraAds = Math.round(grossAmount * clampedExtraRate);
-    const totalOrderAds = actualGmvMaxAds + extraAds;
+    const totalOrderAds = effectiveGmvMax + extraAds;
     return {
       ads_cost: totalOrderAds,
       extra_ads_deduct_from_net: extraAds,

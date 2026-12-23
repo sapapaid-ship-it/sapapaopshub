@@ -93,20 +93,30 @@ export async function GET(req: NextRequest) {
             if (store !== 'all') q = q.eq('store_name', store);
             return q;
           },
-          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, initialParallel: true }
         );
 
-        const [batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp] =
+        const [batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp, mpStores] =
           await Promise.all([
             batchQuery,
             alertPromise,
             adjQuery,
             shpPromise,
             supabase.from('settlement_batches').select('store_name'),
-            supabase.from('shipments').select('store_name').limit(1000),
+            supabase.from('shipments').select('store_name').order('shipped_at', { ascending: false }).limit(1000),
+            supabase.from('marketplace_stores').select('store_name').not('store_name', 'is', null),
           ]);
 
-        return { batchRes, alertRes, adjRes, shpRes, allStoresBatch, allStoresShp };
+        return {
+          batchRes,
+          alertRes,
+          adjRes,
+          shpRes,
+          allStoresBatch: {
+            data: [...(allStoresBatch.data ?? []), ...(mpStores.data ?? [])],
+          },
+          allStoresShp,
+        };
       }
     );
 

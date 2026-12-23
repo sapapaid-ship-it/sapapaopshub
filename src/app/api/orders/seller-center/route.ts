@@ -269,7 +269,7 @@ export async function GET(req: NextRequest) {
           if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
           return qOrd;
         },
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<ShipmentDbRow>(
         (from, to) => {
@@ -284,7 +284,7 @@ export async function GET(req: NextRequest) {
           if (channel !== 'all') qShp = qShp.eq('channel', channel);
           return qShp;
         },
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<ReturnDbRow>(
         (from, to) =>
@@ -296,17 +296,33 @@ export async function GET(req: NextRequest) {
             .order('created_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 5000 }
+        { pageSize: 1000, maxRows: 15000 }
       ),
       supabase.from('marketplace_fee_settings').select('*'),
-      supabase
-        .from('ad_spends')
-        .select('ad_date, platform, spend_amount, settlement_batch_key')
-        .order('ad_date', { ascending: false })
-        .limit(300),
-        supabase
-          .from('customer_profiles')
-          .select('customer_key, phone, is_cod_blacklist, blacklist_reason'),
+      fetchAllRows<{
+        ad_date?: string;
+        platform?: string;
+        spend_amount?: number;
+        settlement_batch_key?: string | null;
+      }>(
+        (from, to) =>
+          supabase
+            .from('ad_spends')
+            .select('id, ad_date, platform, spend_amount, settlement_batch_key')
+            .order('ad_date', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 5000 }
+      ),
+      fetchAllRows<CustomerProfileRow>(
+        (from, to) =>
+          supabase
+            .from('customer_profiles')
+            .select('customer_key, phone, is_cod_blacklist, blacklist_reason')
+            .order('customer_key', { ascending: true })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000 }
+      ),
         getOrderPrintStatusMap(supabase),
         getAutoSyncSellerCenterPrintSetting(supabase),
       ]);
@@ -505,10 +521,11 @@ export async function GET(req: NextRequest) {
     let sumFullOmz = 0;
     let sumFullAds = 0;
     let sumFullExtra = 0;
+    const minFullOmz = ch === 'shopee' ? 3_000_000 : 10_000_000;
     for (const dt of dtSet) {
       const k = `${ch}|${dt}`;
       const omz = omzetByChanDate.get(k) || 0;
-      if (omz >= 10_000_000) {
+      if (omz >= minFullOmz) {
         sumFullOmz += omz;
         sumFullAds += adsTotalByChanDate.get(k) || 0;
         sumFullExtra += adsExtraByChanDate.get(k) || 0;
@@ -535,7 +552,7 @@ export async function GET(req: NextRequest) {
         retByOrderNo.get(o.order_no.trim()) ||
         (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
       const computedStage = resolveStage(o, ship, ret);
-      const decoded = decodeOrderNotesWithFees(o.notes);
+      const decoded = decodeOrderNotesWithFees(o.notes, o.channel);
       const cleanNote = decoded.cleanNote;
       const isCod =
         cleanNote.toUpperCase().includes('COD') &&
@@ -565,7 +582,7 @@ export async function GET(req: NextRequest) {
         orderDate: o.order_date,
         grossAmount: gross,
         isDeadOrder,
-        actualGmvMaxAds: Number(feeBreakdown.gmv_max_ads_fee || 0),
+        actualGmvMaxAds: ch === 'tiktok' ? Number(feeBreakdown.gmv_max_ads_fee || 0) : 0,
         dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
         dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,
         dayOmzet: omzetByChanDate.get(`${ch}|${o.order_date}`) || 0,
@@ -1217,7 +1234,7 @@ export async function PATCH(req: NextRequest) {
           if (chFilter !== 'all') q = q.eq('channel', chFilter);
           return q;
         },
-        { pageSize: 1000, maxRows: 5000 }
+        { pageSize: 1000, maxRows: 15000 }
       ),
       getOrderPrintStatusMap(supabase),
     ]);

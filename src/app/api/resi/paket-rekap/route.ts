@@ -130,7 +130,7 @@ export async function GET(req: NextRequest) {
               .order('shipped_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          { pageSize: 1000, maxRows: 100000, initialParallel: true }
         ),
         fetchAllRows<{
           id: string;
@@ -150,7 +150,7 @@ export async function GET(req: NextRequest) {
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 25000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, initialParallel: true }
         ),
         supabase
           .from('daily_package_recaps')
@@ -235,7 +235,18 @@ export async function GET(req: NextRequest) {
     const uniqKey = (s.order_no || s.tracking_no).trim();
     if (!entry.uniqueKeys.has(uniqKey)) {
       entry.uniqueKeys.add(uniqKey);
-      const bucket = mapCourierToTotalPaketBucket(s.courier || detectCourier(s.tracking_no));
+      const rawCourier = String(s.courier || '').trim();
+      const genericCourier =
+        !rawCourier ||
+        rawCourier.toLowerCase() === 'lainnya' ||
+        rawCourier.toLowerCase() === 'shopee logistics' ||
+        rawCourier.toLowerCase().includes('reguler (cashless)');
+      const resolvedCourier = genericCourier
+        ? detectCourier(s.tracking_no) !== 'Lainnya'
+          ? detectCourier(s.tracking_no)
+          : rawCourier || 'Lainnya'
+        : rawCourier;
+      const bucket = mapCourierToTotalPaketBucket(resolvedCourier);
       const pcs = s.order_no ? orderQtyMap.get(s.order_no) ?? 1 : 1;
       const ch = String(s.channel || 'shopee').toLowerCase();
       entry.counts[bucket] += 1;

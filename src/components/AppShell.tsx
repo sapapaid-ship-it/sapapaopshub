@@ -149,7 +149,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     permKey: 'rekonsiliasi',
     href: '/rekonsiliasi',
-    label: 'Rekonsiliasi Shopee/Manual',
+    label: 'Rekonsiliasi & Settlement',
     shortLabel: 'Rekon',
     section: 'Keuangan & Admin',
     icon: Scale,

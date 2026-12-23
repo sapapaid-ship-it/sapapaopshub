@@ -9,7 +9,7 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 export const maxDuration = 60;
 
 const CANONICAL_STORES: Array<{ key: string; label: string; channel: string }> = [
-  { key: 'shopee|sapapa.id', label: 'Shopee SAPAPA.ID', channel: 'shopee' },
+  { key: 'shopee|sapapa.id', label: 'Shopee SAPAPA GROUP', channel: 'shopee' },
   { key: 'shopee|by.fanna', label: 'Shopee By.Fanna', channel: 'shopee' },
   { key: 'shopee|fanna.official', label: 'Shopee Fanna.Official', channel: 'shopee' },
   { key: 'tiktok|sapapa', label: 'TikTok SAPAPA', channel: 'tiktok' },
@@ -32,7 +32,7 @@ function normalizeStoreKey(channel: string, storeName: string | null | undefined
     if (low.includes('fanna.official') || low.includes('fanna official')) {
       return CANONICAL_STORES[2];
     }
-    if (!low || low === 'sapapa' || low.includes('sapapa.id')) {
+    if (!low || low.includes('sapapa')) {
       return CANONICAL_STORES[0];
     }
     return { key: `shopee|${low}`, label: `Shopee ${raw}`, channel: 'shopee' };
@@ -106,7 +106,7 @@ export async function GET(req: NextRequest) {
             .lte('order_date', endDate)
             .order('id', { ascending: true })
             .range(from, to),
-        { pageSize: 1000, maxRows: 25000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{
         channel: string;
@@ -123,7 +123,7 @@ export async function GET(req: NextRequest) {
             .neq('status', 'rejected')
             .order('id', { ascending: true })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
       ),
       fetchAllRows<{
         platform: string;
@@ -256,8 +256,12 @@ export async function GET(req: NextRequest) {
     }
     row.order_count += 1;
     row.omzet_kotor += gross;
-    // Pisahkan GMV Max Ads yang sudah termasuk dalam `admin_fee` settlement agar tidak double-count dengan tabel `ad_spends`
-    const gmvMaxInOrder = Number(decodeOrderNotesWithFees(o.notes).breakdown?.gmv_max_ads_fee || 0);
+    // Pisahkan GMV Max Ads khusus TikTok yang sudah tercatat di `ad_spends` agar tidak double-count.
+    // Untuk Shopee, biaya teknis/escrow adalah bagian potongan marketplace (terpisah dari Shopee CPC Ads di `ad_spends`).
+    const isTiktokOrder = String(o.channel || '').toLowerCase() === 'tiktok';
+    const gmvMaxInOrder = isTiktokOrder
+      ? Number(decodeOrderNotesWithFees(o.notes, o.channel).breakdown?.gmv_max_ads_fee || 0)
+      : 0;
     row.potongan_marketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMaxInOrder);
     row.hpp += Number(o.total_hpp || 0);
   }

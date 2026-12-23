@@ -11,6 +11,7 @@ import {
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
 import {
+  fetchShopeeOrderDetails,
   fetchTikTokOrderDetail,
   MarketplaceStoreRecord,
 } from '@/lib/marketplace-connectors';
@@ -18,6 +19,10 @@ import {
   ensureFreshTikTokStore,
   syncTikTokReturnsAndFailedPackages,
 } from '@/lib/tiktok-order-sync';
+import {
+  ensureFreshShopeeStore,
+  syncShopeeReturnsAndFailedPackages,
+} from '@/lib/shopee-order-sync';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
 export const maxDuration = 60;
@@ -69,6 +74,7 @@ function classifyReturnCategory(row: {
     kind === 'batal_gagal_kirim' ||
     kind === 'failed_delivery' ||
     retNo.startsWith('TT-RTS-') ||
+    retNo.startsWith('SHP-RTS-') ||
     retNo.startsWith('BATAL-') ||
     reason.includes('batal') ||
     reason.includes('gagal kirim') ||
@@ -98,6 +104,21 @@ async function getConnectedTikTokStore(
   const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
   if (!raw) return null;
   const ready = await ensureFreshTikTokStore(supabase, raw);
+  return ready.ok ? ready.store : null;
+}
+
+async function getConnectedShopeeStore(
+  supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+): Promise<MarketplaceStoreRecord | null> {
+  const { data: stores } = await supabase
+    .from('marketplace_stores')
+    .select('*')
+    .eq('channel', 'shopee')
+    .eq('status', 'connected')
+    .limit(1);
+  const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
+  if (!raw) return null;
+  const ready = await ensureFreshShopeeStore(supabase, raw);
   return ready.ok ? ready.store : null;
 }
 
@@ -165,7 +186,7 @@ export async function GET(req: NextRequest) {
               .gte('created_at', sevenDaysAgoIso)
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 20000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, initialParallel: true }
         ),
         fetchAllRows<{
           id: string;
@@ -190,7 +211,7 @@ export async function GET(req: NextRequest) {
               )
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 10000, initialParallel: true }
+          { pageSize: 1000, maxRows: 15000, initialParallel: true }
         ),
       ]);
 
@@ -281,6 +302,8 @@ export async function GET(req: NextRequest) {
             (lastSt === '' ||
               lastSt.includes('AWAITING_COLLECTION') ||
               lastSt.includes('AWAITING_SHIPMENT') ||
+              lastSt.includes('READY_TO_SHIP') ||
+              lastSt.includes('PROCESSED') ||
               lastSt.includes('BELUM DISCAN KURIR') ||
               lastSt.includes('MENUNGGU PICKUP'))
           ) {
@@ -345,7 +368,7 @@ export async function GET(req: NextRequest) {
             .order('shipped_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{
         id: string;
@@ -385,7 +408,7 @@ export async function GET(req: NextRequest) {
             .order('created_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000, initialParallel: true }
+        { pageSize: 1000, maxRows: 15000, initialParallel: true }
       ),
     ]);
 
@@ -700,8 +723,10 @@ export async function POST(req: NextRequest) {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
   invalidateServerCache('resi:workflow:');
-  invalidateServerCache('resi:paket-rekap:');
+  invalidateServerCache('paket-rekap:');
+  invalidateServerCache('resi:');
   invalidateServerCache('seller-center:');
+  invalidateServerCache('dashboard:');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -962,7 +987,7 @@ export async function POST(req: NextRequest) {
       ? matchedRet?.reason || 'Pesanan berstatus DIBATALKAN di sistem'
       : '';
 
-    // 5. LIVE TIKTOK CANCEL GUARD (cepat, max 2.5 detik agar scanner tetap ngebut!)
+    // 5. LIVE MARKETPLACE CANCEL GUARD — TikTok & Shopee (cepat, max 2.5 detik agar scanner tetap ngebut!)
     if (
       !isCancelled &&
       checkLiveTikTok &&
@@ -999,6 +1024,47 @@ export async function POST(req: NextRequest) {
         }
       } catch {
         // Jangan gagalkan scan jika TikTok API sedang timeout
+      }
+    } else if (
+      !isCancelled &&
+      checkLiveTikTok &&
+      resolvedChannel === 'shopee' &&
+      linkedOrderNos.some((o) => /^[A-Z0-9]{10,24}$/i.test(o))
+    ) {
+      try {
+        const shopeeStore = await getConnectedShopeeStore(supabase);
+        if (shopeeStore) {
+          const shopeeSns = linkedOrderNos.filter((o) => /^[A-Z0-9]{10,24}$/i.test(o));
+          const livePromise = fetchShopeeOrderDetails({
+            store: shopeeStore,
+            orderSnList: shopeeSns,
+          });
+          const timeoutPromise = new Promise<null>((resolve) =>
+            setTimeout(() => resolve(null), 2500)
+          );
+          const det = await Promise.race([livePromise, timeoutPromise]);
+          if (det && det.ok) {
+            const cancelledLive = det.orders.find((o) => {
+              const st = String(o.order_status || '').toUpperCase();
+              return st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN';
+            });
+            if (cancelledLive) {
+              isCancelled = true;
+              const liveSt = String(cancelledLive.order_status || '').toUpperCase();
+              cancelReason = `Dibatalkan/Retur LIVE di Shopee (${liveSt}${cancelledLive.cancel_reason ? `: ${String(cancelledLive.cancel_reason)}` : ''})`;
+              if (!dryRun && liveSt !== 'TO_RETURN') {
+                for (const sn of shopeeSns) {
+                  await supabase
+                    .from('orders')
+                    .update({ status: 'cancelled' })
+                    .eq('order_no', sn);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Jangan gagalkan scan jika Shopee API sedang timeout
       }
     }
 
@@ -1133,63 +1199,108 @@ export async function POST(req: NextRequest) {
   }
 
   // ==========================================================================
-  // ACTION 2: CEK ULANG BATAL TELAT & GAGAL SCAN JASA KIRIM (LIVE TIKTOK)
+  // ACTION 2: CEK ULANG BATAL TELAT & GAGAL SCAN JASA KIRIM (LIVE TIKTOK & SHOPEE)
   // ==========================================================================
   if (action === 'recheck_late_cancels_live') {
-    const store = await getConnectedTikTokStore(supabase);
-    if (!store) {
+    const [ttStore, shpStore] = await Promise.all([
+      getConnectedTikTokStore(supabase),
+      getConnectedShopeeStore(supabase),
+    ]);
+    if (!ttStore && !shpStore) {
       return NextResponse.json(
-        { ok: false, error: 'Toko TikTok Shop belum terhubung OAuth.' },
+        { ok: false, error: 'Belum ada toko TikTok Shop maupun Shopee yang terhubung OAuth.' },
         { status: 400 }
       );
     }
 
     const fiveDaysAgo = new Date(Date.now() - 5 * 86400 * 1000).toISOString();
-    const { data: recentTtShipments } = await supabase
-      .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, scanned_by, shipped_at, item_summary')
-      .eq('channel', 'tiktok')
-      .in('delivery_status', ['shipped', 'pending_scan'])
-      .gte('created_at', fiveDaysAgo)
-      .order('shipped_at', { ascending: false })
-      .limit(300);
-
-    // Prioritaskan paket yang sudah discan oleh tim gudang + paket shipped 5 hari terakhir
-    const candidateRows = ((recentTtShipments ?? []) as Array<{
+    const { data: recentShipments } = await fetchAllRows<{
       id: string;
       tracking_no: string;
       order_no: string | null;
+      channel: string;
       courier: string | null;
       delivery_status: string;
       scanned_by: string | null;
       shipped_at: string | null;
       item_summary: string | null;
-    }>).filter((s) => s.order_no && /^\d{8,}$/.test(String(s.order_no)));
+    }>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select('id, tracking_no, order_no, channel, courier, delivery_status, scanned_by, shipped_at, item_summary')
+          .in('channel', ['tiktok', 'shopee'])
+          .in('delivery_status', ['shipped', 'pending_scan'])
+          .gte('created_at', fiveDaysAgo)
+          .order('shipped_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000 }
+    );
 
-    // Urutkan agar yang discan staf gudang dicek pertama
-    candidateRows.sort((a, b) => {
-      const aStaff = isStaffScanned(a.scanned_by) ? 0 : 1;
-      const bStaff = isStaffScanned(b.scanned_by) ? 0 : 1;
-      return aStaff - bStaff;
-    });
+    const ttCandidates = recentShipments.filter(
+      (s) => s.channel === 'tiktok' && s.order_no && /^\d{8,}$/.test(String(s.order_no))
+    );
+    const shpCandidates = recentShipments.filter(
+      (s) => s.channel === 'shopee' && s.order_no && /^[A-Z0-9]{10,24}$/i.test(String(s.order_no))
+    );
 
-    const uniqueOrderIds = Array.from(
-      new Set(candidateRows.map((s) => String(s.order_no)))
-    ).slice(0, 250);
+    const sortStaffFirst = <T extends { scanned_by: string | null }>(arr: T[]) =>
+      arr.sort((a, b) => (isStaffScanned(a.scanned_by) ? 0 : 1) - (isStaffScanned(b.scanned_by) ? 0 : 1));
+    sortStaffFirst(ttCandidates);
+    sortStaffFirst(shpCandidates);
 
-    const liveStatusByOrder = new Map<string, { status: string; cancelReason: string }>();
-    for (let i = 0; i < uniqueOrderIds.length; i += 50) {
-      const chunk = uniqueOrderIds.slice(i, i + 50);
-      const det = await fetchTikTokOrderDetail({ store, orderIds: chunk });
-      if (det.ok) {
-        for (const o of det.orders) {
-          const oid = String(o.id || o.order_id || '').trim();
-          const st = String(o.status || '').toUpperCase();
-          if (oid) {
-            liveStatusByOrder.set(oid, {
-              status: st,
-              cancelReason: String(o.cancel_reason || '').trim(),
-            });
+    const ttOrderIds = ttStore
+      ? Array.from(new Set(ttCandidates.map((s) => String(s.order_no)))).slice(0, 250)
+      : [];
+    const shpOrderSns = shpStore
+      ? Array.from(new Set(shpCandidates.map((s) => String(s.order_no)))).slice(0, 250)
+      : [];
+
+    const liveStatusByOrder = new Map<
+      string,
+      { channel: 'tiktok' | 'shopee'; status: string; cancelReason: string }
+    >();
+
+    if (ttStore && ttOrderIds.length > 0) {
+      for (let i = 0; i < ttOrderIds.length; i += 50) {
+        const det = await fetchTikTokOrderDetail({
+          store: ttStore,
+          orderIds: ttOrderIds.slice(i, i + 50),
+        });
+        if (det.ok) {
+          for (const o of det.orders) {
+            const oid = String(o.id || o.order_id || '').trim();
+            const st = String(o.status || '').toUpperCase();
+            if (oid) {
+              liveStatusByOrder.set(oid, {
+                channel: 'tiktok',
+                status: st,
+                cancelReason: String(o.cancel_reason || '').trim(),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (shpStore && shpOrderSns.length > 0) {
+      for (let i = 0; i < shpOrderSns.length; i += 50) {
+        const det = await fetchShopeeOrderDetails({
+          store: shpStore,
+          orderSnList: shpOrderSns.slice(i, i + 50),
+        });
+        if (det.ok) {
+          for (const o of det.orders) {
+            const sn = String(o.order_sn || '').trim();
+            const st = String(o.order_status || '').toUpperCase();
+            if (sn) {
+              liveStatusByOrder.set(sn, {
+                channel: 'shopee',
+                status: st,
+                cancelReason: String(o.cancel_reason || o.cancel_by || '').trim(),
+              });
+            }
           }
         }
       }
@@ -1200,17 +1311,23 @@ export async function POST(req: NextRequest) {
     let courierNotPickedUpCount = 0;
     let courierConfirmedInTransit = 0;
     const nowMs = Date.now();
+    const allCandidates = [...ttCandidates, ...shpCandidates];
 
-    for (const s of candidateRows) {
+    for (const s of allCandidates) {
       const oid = String(s.order_no || '');
       const live = liveStatusByOrder.get(oid);
       if (!live) continue;
 
+      const chLabel = live.channel === 'shopee' ? 'Shopee' : 'TikTok';
       const staffScanned = isStaffScanned(s.scanned_by);
       const scanMs = s.shipped_at ? new Date(s.shipped_at).getTime() : 0;
       const hoursSinceScan = scanMs > 0 ? (nowMs - scanMs) / 3600000 : 0;
 
-      if (live.status === 'CANCELLED' || live.status === 'CANCEL_COMPLETED') {
+      if (
+        live.status === 'CANCELLED' ||
+        live.status === 'CANCEL_COMPLETED' ||
+        live.status === 'IN_CANCEL'
+      ) {
         lateCancelsFound += 1;
         await Promise.all([
           supabase.from('orders').update({ status: 'cancelled' }).eq('order_no', oid),
@@ -1221,7 +1338,7 @@ export async function POST(req: NextRequest) {
               is_pinned: true,
               issue_tag: staffScanned
                 ? 'Batal Telat (Sudah Scan Gudang — Gagal Scan Kurir)'
-                : 'Dibatalkan Live TikTok',
+                : `Dibatalkan Live ${chLabel}`,
               courier_last_status: `CANCELLED (${live.cancelReason || 'Batal'})`,
               courier_last_checked_at: nowIso,
             })
@@ -1231,16 +1348,19 @@ export async function POST(req: NextRequest) {
         const ins = await ensureRedReturnRecord({
           orderNo: oid,
           trackingNo: s.tracking_no,
-          channel: 'tiktok',
+          channel: live.channel,
           courier: s.courier || detectCourier(stripTrackingSuffix(s.tracking_no)),
           reason: staffScanned
-            ? `Batal Telat Setelah Scan Gudang — Gagal Scan Jasa Kirim (${live.cancelReason || 'Cancel TikTok'})`
-            : `Pesanan Dibatalkan Setelah Resi Terbit (${live.cancelReason || 'Cancel TikTok'})`,
+            ? `Batal Telat Setelah Scan Gudang — Gagal Scan Jasa Kirim (${live.cancelReason || `Cancel ${chLabel}`})`
+            : `Pesanan Dibatalkan Setelah Resi Terbit (${live.cancelReason || `Cancel ${chLabel}`})`,
           itemSummary: s.item_summary,
         });
         if (ins.inserted) addedToValidationRed += 1;
       } else if (
-        (live.status === 'AWAITING_COLLECTION' || live.status === 'AWAITING_SHIPMENT') &&
+        (live.status === 'AWAITING_COLLECTION' ||
+          live.status === 'AWAITING_SHIPMENT' ||
+          live.status === 'READY_TO_SHIP' ||
+          live.status === 'PROCESSED') &&
         staffScanned &&
         hoursSinceScan >= 4
       ) {
@@ -1254,6 +1374,8 @@ export async function POST(req: NextRequest) {
           .eq('id', s.id);
       } else if (
         live.status === 'IN_TRANSIT' ||
+        live.status === 'SHIPPED' ||
+        live.status === 'TO_CONFIRM_RECEIVE' ||
         live.status === 'DELIVERED' ||
         live.status === 'COMPLETED'
       ) {
@@ -1268,33 +1390,41 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Sekalian sinkronkan Retur/Refund terbaru dari TikTok (14 hari terakhir)
-    const retSync = await syncTikTokReturnsAndFailedPackages(supabase, store, 14);
+    // Sekalian sinkronkan Retur/Refund terbaru dari TikTok & Shopee (14 hari terakhir)
+    const [ttRetSync, shpRetSync] = await Promise.all([
+      ttStore ? syncTikTokReturnsAndFailedPackages(supabase, ttStore, 14) : Promise.resolve(null),
+      shpStore ? syncShopeeReturnsAndFailedPackages(supabase, shpStore, 14) : Promise.resolve(null),
+    ]);
+    const totalChecked = ttOrderIds.length + shpOrderSns.length;
+    const totalAddedRed =
+      addedToValidationRed +
+      (ttRetSync?.returns_inserted || 0) +
+      (ttRetSync?.rts_cancelled_inserted || 0) +
+      (shpRetSync?.returns_inserted || 0) +
+      (shpRetSync?.rts_cancelled_inserted || 0);
 
     await logActivity(auth.user, {
       module: 'resi',
       action: 'recheck_late_cancels_live',
-      summary: `Cek Ulang Batal Telat Live: ${uniqueOrderIds.length} order dicek, ${lateCancelsFound} batal telat, ${courierNotPickedUpCount} belum discan kurir, +${addedToValidationRed + (retSync.returns_inserted || 0) + (retSync.rts_cancelled_inserted || 0)} masuk antrian Merah.`,
+      summary: `Cek Ulang Batal Telat Live (TikTok & Shopee): ${totalChecked} order dicek, ${lateCancelsFound} batal telat, ${courierNotPickedUpCount} belum discan kurir, +${totalAddedRed} masuk antrian Merah.`,
       metadata: {
-        checked: uniqueOrderIds.length,
+        checked_tiktok: ttOrderIds.length,
+        checked_shopee: shpOrderSns.length,
         lateCancelsFound,
         courierNotPickedUpCount,
-        addedToValidationRed,
+        addedToValidationRed: totalAddedRed,
         courierConfirmedInTransit,
       },
     });
 
     return NextResponse.json({
       ok: true,
-      checked_orders: uniqueOrderIds.length,
+      checked_orders: totalChecked,
       late_cancels_found: lateCancelsFound,
       courier_not_picked_up_count: courierNotPickedUpCount,
       courier_confirmed_in_transit: courierConfirmedInTransit,
-      added_to_validation_red:
-        addedToValidationRed +
-        (retSync.returns_inserted || 0) +
-        (retSync.rts_cancelled_inserted || 0),
-      message: `Cek Ulang Selesai! ${uniqueOrderIds.length} resi dicek ke TikTok Live: ${lateCancelsFound} Batal Telat, ${courierNotPickedUpCount} belum discan jasa kirim (>4 jam), ${courierConfirmedInTransit} aman sudah dibawa kurir.`,
+      added_to_validation_red: totalAddedRed,
+      message: `Cek Ulang Selesai! ${totalChecked} resi (TikTok: ${ttOrderIds.length}, Shopee: ${shpOrderSns.length}) dicek LIVE: ${lateCancelsFound} Batal Telat, ${courierNotPickedUpCount} belum discan kurir (>4 jam), ${courierConfirmedInTransit} aman dibawa kurir.`,
     });
   }
 
@@ -1606,39 +1736,56 @@ export async function POST(req: NextRequest) {
   }
 
   // ==========================================================================
-  // ACTION 4: TARIK DAFTAR RETUR, PENGEMBALIAN & BATAL (LIVE TIKTOK + SWEEP DB)
+  // ACTION 4: TARIK DAFTAR RETUR, PENGEMBALIAN & BATAL (LIVE TIKTOK + SHOPEE + SWEEP DB)
   // ==========================================================================
   if (action === 'sync_returns_and_cancels') {
     let tiktokSynced = { returns_inserted: 0, rts_cancelled_inserted: 0, returns_updated: 0 };
-    const store = await getConnectedTikTokStore(supabase);
-    if (store) {
-      const res = await syncTikTokReturnsAndFailedPackages(supabase, store, 30);
-      if (res.ok) {
-        tiktokSynced = {
-          returns_inserted: res.returns_inserted,
-          rts_cancelled_inserted: res.rts_cancelled_inserted,
-          returns_updated: res.returns_updated,
-        };
-      }
+    let shopeeSynced = { returns_inserted: 0, rts_cancelled_inserted: 0, returns_updated: 0 };
+    const [ttStore, shpStore] = await Promise.all([
+      getConnectedTikTokStore(supabase),
+      getConnectedShopeeStore(supabase),
+    ]);
+    const [ttRes, shpRes] = await Promise.all([
+      ttStore ? syncTikTokReturnsAndFailedPackages(supabase, ttStore, 30) : Promise.resolve(null),
+      shpStore ? syncShopeeReturnsAndFailedPackages(supabase, shpStore, 30) : Promise.resolve(null),
+    ]);
+    if (ttRes?.ok) {
+      tiktokSynced = {
+        returns_inserted: ttRes.returns_inserted,
+        rts_cancelled_inserted: ttRes.rts_cancelled_inserted,
+        returns_updated: ttRes.returns_updated,
+      };
+    }
+    if (shpRes?.ok) {
+      shopeeSynced = {
+        returns_inserted: shpRes.returns_inserted,
+        rts_cancelled_inserted: shpRes.rts_cancelled_inserted,
+        returns_updated: shpRes.returns_updated,
+      };
     }
 
     // Sweep SEMUA channel (TikTok, Shopee, Lazada) untuk shipments batal 30 hari terakhir yg belum masuk returns
     const thirtyDaysAgo = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
-    const { data: cancelledShps } = await supabase
-      .from('shipments')
-      .select('order_no, tracking_no, channel, courier, item_summary')
-      .eq('delivery_status', 'cancelled')
-      .gte('created_at', thirtyDaysAgo)
-      .limit(400);
-
-    let extraCancelledAdded = 0;
-    for (const s of (cancelledShps ?? []) as Array<{
+    const { data: cancelledShps } = await fetchAllRows<{
       order_no: string | null;
       tracking_no: string;
       channel: string;
       courier: string | null;
       item_summary: string | null;
-    }>) {
+    }>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select('order_no, tracking_no, channel, courier, item_summary')
+          .eq('delivery_status', 'cancelled')
+          .gte('created_at', thirtyDaysAgo)
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 5000 }
+    );
+
+    let extraCancelledAdded = 0;
+    for (const s of cancelledShps ?? []) {
       if (!s.order_no || !s.tracking_no) continue;
       const ins = await ensureRedReturnRecord({
         orderNo: s.order_no,
@@ -1654,6 +1801,8 @@ export async function POST(req: NextRequest) {
     const totalAdded =
       tiktokSynced.returns_inserted +
       tiktokSynced.rts_cancelled_inserted +
+      shopeeSynced.returns_inserted +
+      shopeeSynced.rts_cancelled_inserted +
       extraCancelledAdded;
 
     return NextResponse.json({
