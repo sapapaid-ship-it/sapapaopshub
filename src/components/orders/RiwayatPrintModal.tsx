@@ -38,10 +38,15 @@ interface PrintHistoryBatch {
     | 'sync_baseline';
   label: string;
   summary: string;
+  channel?: 'tiktok' | 'shopee' | 'lazada' | 'mixed' | null;
   arranged_count: number;
   printed_count: number;
   blocked_count: number;
   total_pages: number;
+  picklist_pages?: number;
+  total_pcs?: number;
+  has_resi_pdf?: boolean;
+  has_picklist_pdf?: boolean;
   handover_method?: string | null;
   doc_type?: string | null;
   reprint_reason?: string | null;
@@ -692,6 +697,23 @@ export default function RiwayatPrintModal({
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
+                          {b.channel && b.channel !== 'mixed' && (
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                                b.channel === 'shopee'
+                                  ? 'bg-orange-500 text-white'
+                                  : b.channel === 'lazada'
+                                    ? 'bg-blue-600 text-white'
+                                    : 'bg-slate-900 text-white'
+                              }`}
+                            >
+                              {b.channel === 'shopee'
+                                ? 'Shopee'
+                                : b.channel === 'tiktok'
+                                  ? 'TikTok'
+                                  : b.channel}
+                            </span>
+                          )}
                           <span
                             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${style.cls}`}
                           >
@@ -720,7 +742,7 @@ export default function RiwayatPrintModal({
                           )}
                           {b.total_pages > 0 && (
                             <span className="px-2 py-0.5 rounded-full bg-[#F4F1EA] text-[#3F3C37] border border-[#E2DDD3]">
-                              {b.total_pages} hal.
+                              {b.total_pages} hal. resi
                             </span>
                           )}
                           {b.blocked_count > 0 && (
@@ -728,7 +750,37 @@ export default function RiwayatPrintModal({
                               {b.blocked_count} diblokir
                             </span>
                           )}
-                          {canOpenPdf && (
+
+                          {/* Tombol Buka PDF Resi Tersimpan (1-Klik langsung dari Arsip Storage!) */}
+                          {b.has_resi_pdf && (
+                            <a
+                              href={`/api/orders/print-history?pdf=resi&entry_id=${encodeURIComponent(b.id)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold transition-colors"
+                              title="Buka file PDF Resi A6 tersimpan dari batch ini"
+                            >
+                              <Printer className="w-3 h-3" />
+                              PDF Resi
+                            </a>
+                          )}
+
+                          {/* Tombol Buka PDF Picklist A4 Terpisah (Tersimpan / Generate Otomatis!) */}
+                          {b.has_picklist_pdf && (
+                            <a
+                              href={`/api/orders/print-history?pdf=picklist&entry_id=${encodeURIComponent(b.id)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#1C1B19] hover:bg-[#32302C] text-[#FAF9F6] text-[11px] font-bold transition-colors"
+                              title="Buka file PDF Picklist Ambil Rak A4 terpisah untuk batch ini"
+                            >
+                              <FileText className="w-3 h-3" />
+                              PDF Picklist
+                            </a>
+                          )}
+
+                          {/* Fallback Cetak / Cetak Ulang dari API Marketplace (untuk batch Atur Saja atau batch lama tanpa arsip Resi PDF) */}
+                          {canOpenPdf && (!b.has_resi_pdf || isArrangeOnly) && (
                             <button
                               type="button"
                               disabled={pdfBusyKey !== null}
@@ -751,13 +803,13 @@ export default function RiwayatPrintModal({
                               }}
                               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors disabled:opacity-50 ${
                                 isArrangeOnly
-                                  ? 'bg-[#1C1B19] hover:bg-[#32302C] text-[#FAF9F6] border-[#1C1B19]'
+                                  ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
                                   : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
                               }`}
                               title={
                                 isArrangeOnly
-                                  ? 'Buka & cetak PDF Label Resi Resmi A6 untuk seluruh paket pada batch ini'
-                                  : 'Buka ulang PDF Label Resi A6 batch ini (dengan konfirmasi anti-double-print)'
+                                  ? 'Cetak PDF Label Resi Resmi A6 + Picklist A4 untuk seluruh paket pada batch ini'
+                                  : 'Tarik & cetak ulang PDF Label Resi A6 dari API (dengan konfirmasi anti-double-print)'
                               }
                             >
                               <Printer className={`w-3 h-3 ${isBusyThis ? 'animate-pulse' : ''}`} />
@@ -765,7 +817,7 @@ export default function RiwayatPrintModal({
                                 ? 'Membuka PDF…'
                                 : isArrangeOnly
                                   ? `Cetak PDF (${printableOrderNos.length})`
-                                  : `Buka PDF (${printableOrderNos.length})`}
+                                  : `Cetak Ulang (${printableOrderNos.length})`}
                             </button>
                           )}
                         </div>

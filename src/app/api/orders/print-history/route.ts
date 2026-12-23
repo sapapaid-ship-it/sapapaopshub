@@ -8,6 +8,11 @@ import {
   type PrintHistoryActionType,
   type PrintHistoryBatchEntry,
 } from '@/lib/order-print-status';
+import { downloadPrintBatchPdf } from '@/lib/print-pdf-storage';
+import {
+  buildStandalonePicklistPdfBytes,
+  type ThermalPicklistRow,
+} from '@/lib/thermal-label-stamp';
 
 export const dynamic = 'force-dynamic';
 
@@ -69,6 +74,18 @@ function mapActivityToBatch(row: {
         .filter(Boolean)
     : [];
 
+  const metaChannelRaw = String(meta.channel || '').toLowerCase();
+  const inferredChannel: 'tiktok' | 'shopee' | 'lazada' | 'mixed' | null =
+    metaChannelRaw === 'shopee' || rawAction === 'shopee_arrange_shipment'
+      ? 'shopee'
+      : metaChannelRaw === 'tiktok'
+        ? 'tiktok'
+        : orderNosFromTarget.some((o) => /^\d{8,}$/.test(o))
+          ? 'tiktok'
+          : orderNosFromTarget.some((o) => /^[A-Z0-9]{10,24}$/i.test(o))
+            ? 'shopee'
+            : null;
+
   return {
     id: `act_${row.id}`,
     created_at: row.created_at,
@@ -77,11 +94,15 @@ function mapActivityToBatch(row: {
     actor_role: String(row.actor_role || 'staff'),
     action,
     label,
+    channel: inferredChannel,
     summary: String(row.summary || label),
     arranged_count: Number(meta.arrangedCount ?? 0),
     printed_count: Number(meta.mergedCount ?? meta.markedPrintedCount ?? meta.count ?? meta.updated ?? 0),
     blocked_count: Number(meta.blockedDuplicatesCount ?? 0),
     total_pages: Number(meta.totalPages ?? 0),
+    picklist_pages: Number(meta.picklistCoverPages ?? 0),
+    resi_pdf_path: null,
+    picklist_pdf_path: null,
     handover_method: meta.handoverMethod ? String(meta.handoverMethod) : null,
     doc_type: meta.doc_type ? String(meta.doc_type) : null,
     reprint_reason: meta.reprintReason ? String(meta.reprintReason) : null,
@@ -90,6 +111,17 @@ function mapActivityToBatch(row: {
       : orderNosFromTarget,
     top_skus: [],
   };
+}
+
+function inferBatchChannel(b: PrintHistoryBatchEntry): 'tiktok' | 'shopee' | 'lazada' | 'mixed' {
+  if (b.channel) return b.channel;
+  const txt = `${b.label} ${b.summary}`.toLowerCase();
+  const hasSh = txt.includes('shopee') || b.order_nos.some((o) => !/^\d{8,}$/.test(o) && /^[A-Z0-9]{10,24}$/i.test(o));
+  const hasTt = txt.includes('tiktok') || b.order_nos.some((o) => /^\d{8,}$/.test(o));
+  if (hasSh && hasTt) return 'mixed';
+  if (hasSh) return 'shopee';
+  if (hasTt) return 'tiktok';
+  return 'tiktok';
 }
 
 function toWibDateStr(iso: string): string {
@@ -108,6 +140,189 @@ export async function GET(req: NextRequest) {
   }
 
   const sp = req.nextUrl.searchParams;
+  const pdfKind = (sp.get('pdf') || '').toLowerCase();
+  const entryId = (sp.get('entry_id') || '').trim();
+
+  // MODE DOWNLOAD / VIEW PDF LANGSUNG DARI RIWAYAT (PDF Resi tersimpan ATAU PDF Picklist A4!)
+  if ((pdfKind === 'resi' || pdfKind === 'picklist') && entryId) {
+    const storedBatches = await getPrintHistoryEntries(supabase);
+    let target: PrintHistoryBatchEntry | undefined = storedBatches.find((b) => b.id === entryId);
+
+    if (!target && entryId.startsWith('act_')) {
+      const actId = entryId.slice(4);
+      const { data: actRow } = await supabase
+        .from('activity_logs')
+        .select('id, created_at, actor_name, actor_username, actor_role, action, target_id, summary, metadata')
+        .eq('id', actId)
+        .maybeSingle();
+      if (actRow) {
+        target = mapActivityToBatch(actRow as Parameters<typeof mapActivityToBatch>[0]);
+      }
+    }
+
+    if (!target) {
+      return NextResponse.json(
+        { ok: false, error: 'Riwayat batch cetak tidak ditemukan.' },
+        { status: 404 }
+      );
+    }
+
+    const ch = inferBatchChannel(target);
+    const chLabel = ch === 'shopee' ? 'SHOPEE' : ch === 'tiktok' ? 'TIKTOK SHOP' : ch.toUpperCase();
+    const dateStamp = toWibDateStr(target.created_at) || getTodayDateWIB();
+
+    if (pdfKind === 'resi') {
+      if (!target.resi_pdf_path) {
+        return NextResponse.json(
+          {
+            ok: false,
+            needs_live_reprint: true,
+            error: 'Arsip PDF Resi belum tersimpan untuk batch lama ini. Gunakan tombol Cetak Ulang untuk menarik ulang dari API marketplace.',
+          },
+          { status: 404 }
+        );
+      }
+      const bytes = await downloadPrintBatchPdf(supabase, target.resi_pdf_path);
+      if (!bytes) {
+        return NextResponse.json(
+          { ok: false, error: 'File PDF Resi tidak ditemukan di penyimpanan.' },
+          { status: 404 }
+        );
+      }
+      const filename = `SAPAPA-Resi-${ch.toUpperCase()}-${target.printed_count || target.order_nos.length}Pkt-${dateStamp}.pdf`;
+      return new NextResponse(Buffer.from(bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `inline; filename="${filename}"`,
+          'Cache-Control': 'private, max-age=300',
+        },
+      });
+    }
+
+    // pdfKind === 'picklist' -> cek storage dulu, kalau batch lama generate on-the-fly dari top_skus / order_items!
+    if (target.picklist_pdf_path) {
+      const storedBytes = await downloadPrintBatchPdf(supabase, target.picklist_pdf_path);
+      if (storedBytes) {
+        const filename = `SAPAPA-Picklist-${ch.toUpperCase()}-${target.printed_count || target.order_nos.length}Pkt-${dateStamp}.pdf`;
+        return new NextResponse(Buffer.from(storedBytes), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `inline; filename="${filename}"`,
+            'Cache-Control': 'private, max-age=300',
+          },
+        });
+      }
+    }
+
+    // Generate Picklist PDF A4 on-the-fly untuk batch lama yang belum punya arsip storage!
+    let rows: ThermalPicklistRow[] = [];
+    if (target.order_nos.length > 0) {
+      const { data: ordRows } = await supabase
+        .from('orders')
+        .select('order_no, order_items(variant_id, sku, product_name, qty)')
+        .in('order_no', target.order_nos.slice(0, 200));
+
+      const variantIds = new Set<string>();
+      for (const o of (ordRows ?? []) as Array<{ order_items?: Array<{ variant_id?: string | null }> }>) {
+        for (const it of o.order_items ?? []) {
+          if (it.variant_id) variantIds.add(String(it.variant_id));
+        }
+      }
+      const varMetaMap = new Map<string, { color: string; size: string; rack: string }>();
+      if (variantIds.size > 0) {
+        const { data: vRows } = await supabase
+          .from('product_variants')
+          .select('id, color, size, rack_location')
+          .in('id', Array.from(variantIds));
+        for (const v of (vRows ?? []) as Array<{ id: string; color?: string; size?: string; rack_location?: string }>) {
+          varMetaMap.set(v.id, {
+            color: String(v.color || ''),
+            size: String(v.size || ''),
+            rack: String(v.rack_location || '-'),
+          });
+        }
+      }
+
+      const agg = new Map<string, ThermalPicklistRow>();
+      for (const o of (ordRows ?? []) as Array<{
+        order_no: string;
+        order_items?: Array<{ variant_id?: string | null; sku?: string; product_name?: string; qty?: number }>;
+      }>) {
+        const seen = new Set<string>();
+        for (const it of o.order_items ?? []) {
+          const vm = it.variant_id ? varMetaMap.get(String(it.variant_id)) : undefined;
+          const sku = String(it.sku || 'UNKNOWN').trim().toUpperCase();
+          const color = vm?.color || '';
+          const size = vm?.size || '';
+          const rack = vm?.rack || '-';
+          const k = `${rack}|${sku}|${color}|${size}`;
+          const prev = agg.get(k);
+          const qty = Math.max(1, Number(it.qty || 1));
+          if (prev) {
+            prev.total_qty += qty;
+            if (!seen.has(k)) {
+              prev.package_count += 1;
+              seen.add(k);
+            }
+          } else {
+            agg.set(k, {
+              sku,
+              product_name: String(it.product_name || sku),
+              color,
+              size,
+              rack_location: rack,
+              total_qty: qty,
+              package_count: 1,
+            });
+            seen.add(k);
+          }
+        }
+      }
+      rows = Array.from(agg.values());
+    }
+
+    if (rows.length === 0 && target.top_skus && target.top_skus.length > 0) {
+      rows = target.top_skus.map((s) => ({
+        sku: s.sku,
+        product_name: s.product_name || s.sku,
+        color: s.color || '',
+        size: s.size || '',
+        rack_location: s.rack_location || '-',
+        total_qty: s.qty,
+        package_count: s.packages,
+      }));
+    }
+
+    if (rows.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Tidak ada rincian SKU pada riwayat batch ini untuk dibuatkan Picklist PDF.' },
+        { status: 404 }
+      );
+    }
+
+    const built = await buildStandalonePicklistPdfBytes({
+      picklistSummary: rows,
+      mergedCount: target.printed_count || target.arranged_count || target.order_nos.length,
+      channelLabel: chLabel,
+      allowReprint: target.action === 'reprint_override',
+      sortBySku: true,
+      actorName: target.actor_name,
+      batchLabel: target.label,
+      createdAtIso: target.created_at,
+    });
+    const filename = `SAPAPA-Picklist-${ch.toUpperCase()}-${target.printed_count || target.order_nos.length}Pkt-${dateStamp}.pdf`;
+    return new NextResponse(Buffer.from(built.bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="${filename}"`,
+        'Cache-Control': 'private, max-age=300',
+      },
+    });
+  }
+
   const q = (sp.get('q') || '').trim().toLowerCase();
   const filter = (sp.get('filter') || 'all').toLowerCase() as
     | 'all'
@@ -315,7 +530,22 @@ export async function GET(req: NextRequest) {
         reprint_orders_count: reprintOrdersCount,
         auto_sync_sc_count: autoSyncScCount,
       },
-      batches: filteredBatches.slice(0, 100),
+      batches: filteredBatches.slice(0, 100).map((b) => {
+        const ch = inferBatchChannel(b);
+        return {
+          ...b,
+          channel: ch,
+          has_resi_pdf: Boolean(b.resi_pdf_path),
+          has_picklist_pdf: Boolean(
+            b.picklist_pdf_path ||
+              (b.action !== 'mark_unprinted' &&
+                b.action !== 'sync_baseline' &&
+                (b.order_nos.length > 0 || (b.top_skus?.length ?? 0) > 0))
+          ),
+          resi_pdf_path: undefined,
+          picklist_pdf_path: undefined,
+        };
+      }),
       printed_orders: enrichedOrders,
     },
     { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }

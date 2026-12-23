@@ -577,3 +577,306 @@ export async function insertPicklistCoverPages(params: {
   }
   return added;
 }
+
+/**
+ * Generator PDF Picklist Ambil Rak TERPISAH ukuran A4 Portrait (rapi dicetak di printer A4
+ * maupun dibaca langsung di HP/tablet tim picker gudang — tidak membuang stiker thermal A6!).
+ */
+export async function buildStandalonePicklistPdfBytes(params: {
+  picklistSummary: ThermalPicklistRow[];
+  mergedCount: number;
+  channelLabel: string;
+  allowReprint?: boolean;
+  sortBySku?: boolean;
+  actorName?: string;
+  batchLabel?: string;
+  createdAtIso?: string;
+}): Promise<{ bytes: Uint8Array; pageCount: number; totalPcs: number }> {
+  const {
+    picklistSummary,
+    mergedCount,
+    channelLabel,
+    allowReprint = false,
+    sortBySku = true,
+    actorName = 'Tim Gudang',
+    batchLabel,
+    createdAtIso,
+  } = params;
+
+  const doc = await PDFDocument.create();
+  const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
+  const fontReg = await doc.embedFont(StandardFonts.Helvetica);
+
+  const pageW = 595.28; // A4 Portrait
+  const pageH = 841.89;
+  const marginX = 32;
+  const contentW = pageW - marginX * 2;
+  const rowsPerPage = 24;
+
+  const sorted = [...picklistSummary].sort((a, b) =>
+    `${a.rack_location || 'ZZZ'}|${a.sku}`.localeCompare(`${b.rack_location || 'ZZZ'}|${b.sku}`, 'id', {
+      numeric: true,
+    })
+  );
+  const totalPcs = sorted.reduce((s, r) => s + Math.max(0, Number(r.total_qty || 0)), 0);
+  const totalUniqueSku = sorted.length;
+
+  const baseMs = createdAtIso && Number.isFinite(Date.parse(createdAtIso))
+    ? Date.parse(createdAtIso)
+    : Date.now();
+  const wibDateStr = new Date(baseMs + 7 * 3600 * 1000)
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 16);
+
+  const isShopee = channelLabel.toUpperCase().includes('SHOPEE');
+  const headerBg = isShopee ? rgb(0.76, 0.27, 0.08) : rgb(0.08, 0.09, 0.12);
+
+  const chunks: ThermalPicklistRow[][] = [];
+  if (sorted.length === 0) {
+    chunks.push([]);
+  } else {
+    for (let i = 0; i < sorted.length; i += rowsPerPage) {
+      chunks.push(sorted.slice(i, i + rowsPerPage));
+    }
+  }
+
+  for (let pIdx = 0; pIdx < chunks.length; pIdx++) {
+    const pg = doc.addPage([pageW, pageH]);
+
+    // Header bar
+    const headerH = 74;
+    pg.drawRectangle({
+      x: 0,
+      y: pageH - headerH,
+      width: pageW,
+      height: headerH,
+      color: headerBg,
+    });
+
+    const titleText = safePdfAscii(
+      allowReprint
+        ? `PICKLIST AMBIL RAK [CETAK ULANG] - ${channelLabel.toUpperCase()}`
+        : `PICKLIST AMBIL RAK - ${channelLabel.toUpperCase()}`
+    );
+    pg.drawText(titleText, {
+      x: marginX,
+      y: pageH - 30,
+      size: 16,
+      font: fontBold,
+      color: rgb(1, 1, 1),
+    });
+
+    const metaLine = safePdfAscii(
+      `${wibDateStr} WIB  |  Operator: ${actorName}${batchLabel ? `  |  ${batchLabel}` : ''}  |  Hal. ${pIdx + 1}/${chunks.length}`
+    );
+    pg.drawText(metaLine, {
+      x: marginX,
+      y: pageH - 50,
+      size: 9.2,
+      font: fontReg,
+      color: rgb(0.92, 0.94, 0.97),
+    });
+
+    // Ringkasan KPI bar
+    const kpiY = pageH - headerH - 40;
+    pg.drawRectangle({
+      x: marginX,
+      y: kpiY,
+      width: contentW,
+      height: 28,
+      color: rgb(0.96, 0.96, 0.95),
+      borderColor: rgb(0.84, 0.82, 0.78),
+      borderWidth: 0.8,
+    });
+    const kpiText = safePdfAscii(
+      `MARKETPLACE: ${channelLabel.toUpperCase()}    |    TOTAL PAKET: ${mergedCount} PKT    |    TOTAL AMBIL: ${totalPcs} PCS    |    TOTAL VARIAN: ${totalUniqueSku} SKU${sortBySku ? '    |    URUT RAK/SKU' : ''}`
+    );
+    pg.drawText(kpiText, {
+      x: marginX + 10,
+      y: kpiY + 10,
+      size: 8.8,
+      font: fontBold,
+      color: rgb(0.11, 0.11, 0.11),
+    });
+
+    // Table Header
+    let y = kpiY - 22;
+    pg.drawRectangle({
+      x: marginX,
+      y: y - 5,
+      width: contentW,
+      height: 20,
+      color: rgb(0.14, 0.15, 0.18),
+    });
+
+    const colCheckX = marginX + 8;
+    const colNoX = marginX + 34;
+    const colSkuX = marginX + 60;
+    const colRackX = marginX + 365;
+    const colPkgX = marginX + 432;
+    const colQtyX = marginX + 482;
+
+    pg.drawText('CEK', { x: colCheckX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
+    pg.drawText('NO', { x: colNoX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
+    pg.drawText('SKU / NAMA BARANG / WARNA & UKURAN', {
+      x: colSkuX,
+      y: y + 1,
+      size: 8.2,
+      font: fontBold,
+      color: rgb(1, 1, 1),
+    });
+    pg.drawText('RAK', { x: colRackX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
+    pg.drawText('PAKET', { x: colPkgX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
+    pg.drawText('QTY PCS', { x: colQtyX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
+
+    y -= 26;
+    const rowH = 26;
+
+    const rows = chunks[pIdx];
+    for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+      const row = rows[rIdx];
+      const globalNo = pIdx * rowsPerPage + rIdx + 1;
+
+      if (rIdx % 2 === 1) {
+        pg.drawRectangle({
+          x: marginX,
+          y: y - 6,
+          width: contentW,
+          height: rowH,
+          color: rgb(0.975, 0.975, 0.97),
+        });
+      }
+
+      // Checkbox
+      pg.drawRectangle({
+        x: colCheckX + 2,
+        y: y + 1,
+        width: 11,
+        height: 11,
+        borderColor: rgb(0.25, 0.27, 0.32),
+        borderWidth: 1,
+        color: rgb(1, 1, 1),
+      });
+
+      pg.drawText(String(globalNo), {
+        x: colNoX,
+        y: y + 4,
+        size: 9,
+        font: fontReg,
+        color: rgb(0.32, 0.34, 0.38),
+      });
+
+      const skuText = safePdfAscii(row.sku || '-').slice(0, 44);
+      const subParts = [row.product_name, row.color, row.size]
+        .map((x) => safePdfAscii(x))
+        .filter((x) => x && x !== '-');
+      const subText = subParts.join(' / ').slice(0, 56);
+
+      pg.drawText(skuText, {
+        x: colSkuX,
+        y: y + 7,
+        size: 10,
+        font: fontBold,
+        color: rgb(0.06, 0.07, 0.1),
+      });
+      if (subText) {
+        pg.drawText(subText, {
+          x: colSkuX,
+          y: y - 3,
+          size: 7.8,
+          font: fontReg,
+          color: rgb(0.38, 0.4, 0.46),
+        });
+      }
+
+      pg.drawText(safePdfAscii(row.rack_location || '-').slice(0, 10), {
+        x: colRackX,
+        y: y + 4,
+        size: 9,
+        font: fontReg,
+        color: rgb(0.2, 0.22, 0.26),
+      });
+
+      pg.drawText(`${row.package_count} pkt`, {
+        x: colPkgX,
+        y: y + 4,
+        size: 9,
+        font: fontReg,
+        color: rgb(0.2, 0.22, 0.26),
+      });
+
+      pg.drawText(`${row.total_qty} pcs`, {
+        x: colQtyX,
+        y: y + 3,
+        size: 11,
+        font: fontBold,
+        color: rgb(0.06, 0.07, 0.1),
+      });
+
+      pg.drawLine({
+        start: { x: marginX, y: y - 6 },
+        end: { x: pageW - marginX, y: y - 6 },
+        thickness: 0.45,
+        color: rgb(0.86, 0.86, 0.88),
+      });
+
+      y -= rowH;
+    }
+
+    // Total bar di halaman terakhir
+    if (pIdx === chunks.length - 1) {
+      const totY = Math.max(48, y - 6);
+      pg.drawRectangle({
+        x: marginX,
+        y: totY,
+        width: contentW,
+        height: 24,
+        color: rgb(0.93, 0.95, 0.98),
+        borderColor: rgb(0.65, 0.72, 0.82),
+        borderWidth: 0.8,
+      });
+      pg.drawText(
+        safePdfAscii(`TOTAL AMBIL RAK (${channelLabel.toUpperCase()})`),
+        {
+          x: colSkuX,
+          y: totY + 8,
+          size: 9.5,
+          font: fontBold,
+          color: rgb(0.08, 0.12, 0.22),
+        }
+      );
+      pg.drawText(`${mergedCount} pkt`, {
+        x: colPkgX,
+        y: totY + 8,
+        size: 9.5,
+        font: fontBold,
+        color: rgb(0.08, 0.12, 0.22),
+      });
+      pg.drawText(`${totalPcs} pcs`, {
+        x: colQtyX,
+        y: totY + 7,
+        size: 11.5,
+        font: fontBold,
+        color: rgb(0.08, 0.12, 0.22),
+      });
+    }
+
+    // Footer
+    pg.drawText(
+      safePdfAscii(
+        'SAPAPA OPS HUB · File Picklist terpisah dari File Resi A6. Urutan resi mengikuti urutan SKU di atas.'
+      ),
+      {
+        x: marginX,
+        y: 22,
+        size: 7.5,
+        font: fontReg,
+        color: rgb(0.45, 0.48, 0.54),
+      }
+    );
+  }
+
+  const bytes = await doc.save();
+  return { bytes, pageCount: chunks.length, totalPcs };
+}

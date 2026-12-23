@@ -1,9 +1,15 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
+import {
+  buildStandalonePicklistPdfBytes,
+  type ThermalPicklistRow,
+} from '@/lib/thermal-label-stamp';
+import { uploadPrintBatchPdf } from '@/lib/print-pdf-storage';
 import {
   fetchTikTokOrderDetail,
   fetchTikTokPackageHandoverSlots,
@@ -1021,7 +1027,8 @@ export async function POST(req: NextRequest) {
           actor_username: user.username,
           actor_role: user.role,
           action: 'arrange_shipment',
-          label: 'Atur Pengiriman Saja',
+          label: 'Atur Pengiriman TikTok',
+          channel: 'tiktok',
           summary: `Atur Pengiriman TikTok (${handoverMethod}): ${arrangedCount}/${packages.length} paket dijadwalkan & dapat resi (belum diprint).`,
           arranged_count: arrangedCount,
           printed_count: 0,
@@ -1547,159 +1554,33 @@ export async function POST(req: NextRequest) {
         }
       }
     }
-    const picklistSummary = Array.from(picklistMap.values());
+    const picklistSummary: ThermalPicklistRow[] = Array.from(picklistMap.values());
+    const totalPcsBatch = picklistSummary.reduce((s, r) => s + r.total_qty, 0);
 
+    // Buat file PDF Picklist A4 TERPISAH (tidak lagi ditempel di dalam PDF Resi thermal A6!)
+    let picklistPdfBase64: string | null = null;
+    let picklistBytes: Uint8Array | null = null;
     if (mergedCount > 0 && includePicklistCover && picklistSummary.length > 0) {
       try {
-        const fontBold = await mergedPdf.embedFont(StandardFonts.HelveticaBold);
-        const fontReg = await mergedPdf.embedFont(StandardFonts.Helvetica);
-        const pageW = docSize === 'A5' ? 419.53 : 283.46;
-        const pageH = docSize === 'A5' ? 595.28 : 425.2;
-        const rowsPerPage = docSize === 'A5' ? 24 : 15;
-        const totalPcs = picklistSummary.reduce((s, r) => s + r.total_qty, 0);
-        const wibNow = new Date(Date.now() + 7 * 3600 * 1000)
-          .toISOString()
-          .replace('T', ' ')
-          .slice(0, 16);
-
-        const coverChunks: Array<typeof picklistSummary> = [];
-        for (let i = 0; i < picklistSummary.length; i += rowsPerPage) {
-          coverChunks.push(picklistSummary.slice(i, i + rowsPerPage));
-        }
-
-        for (let cIdx = 0; cIdx < coverChunks.length; cIdx++) {
-          const pg = mergedPdf.insertPage(cIdx, [pageW, pageH]);
-          picklistCoverPages += 1;
-          totalPages += 1;
-
-          pg.drawRectangle({
-            x: 0,
-            y: pageH - 42,
-            width: pageW,
-            height: 42,
-            color: rgb(0.06, 0.09, 0.16),
-          });
-          pg.drawText(
-            allowReprint ? 'PICKLIST CETAK ULANG - SAPAPA' : 'PICKLIST AMBIL RAK - SAPAPA',
-            {
-              x: 12,
-              y: pageH - 19,
-              size: 10.5,
-              font: fontBold,
-              color: rgb(1, 1, 1),
-            }
-          );
-          pg.drawText(
-            safePdfAscii(
-              `${wibNow} WIB | ${mergedCount} Pkt | ${totalPcs} Pcs${sortBySku ? ' | URUT SKU' : ''} (${cIdx + 1}/${coverChunks.length})`
-            ),
-            {
-              x: 12,
-              y: pageH - 33,
-              size: 7.2,
-              font: fontReg,
-              color: rgb(0.82, 0.86, 0.94),
-            }
-          );
-
-          let y = pageH - 56;
-          pg.drawText('BARANG / SKU / WARNA', {
-            x: 12,
-            y,
-            size: 7.5,
-            font: fontBold,
-            color: rgb(0.25, 0.3, 0.4),
-          });
-          pg.drawText('RAK', {
-            x: pageW - 92,
-            y,
-            size: 7.5,
-            font: fontBold,
-            color: rgb(0.25, 0.3, 0.4),
-          });
-          pg.drawText('QTY', {
-            x: pageW - 46,
-            y,
-            size: 7.5,
-            font: fontBold,
-            color: rgb(0.25, 0.3, 0.4),
-          });
-          y -= 5;
-          pg.drawLine({
-            start: { x: 10, y },
-            end: { x: pageW - 10, y },
-            thickness: 0.8,
-            color: rgb(0.75, 0.78, 0.84),
-          });
-          y -= 13;
-
-          for (const row of coverChunks[cIdx]) {
-            const titleLine = safePdfAscii(row.sku).slice(0, 28);
-            const subParts = [row.product_name, row.color, row.size]
-              .map((x) => safePdfAscii(x))
-              .filter(Boolean)
-              .join(' / ');
-            const subLine = subParts.slice(0, 34);
-            const rackTxt = safePdfAscii(row.rack_location || '-').slice(0, 9);
-
-            pg.drawText(`[ ] ${titleLine}`, {
-              x: 12,
-              y,
-              size: 8,
-              font: fontBold,
-              color: rgb(0.06, 0.09, 0.16),
-            });
-            pg.drawText(rackTxt, {
-              x: pageW - 92,
-              y,
-              size: 7.5,
-              font: fontReg,
-              color: rgb(0.2, 0.25, 0.35),
-            });
-            pg.drawText(`${row.total_qty} pcs`, {
-              x: pageW - 48,
-              y,
-              size: 8.5,
-              font: fontBold,
-              color: rgb(0.06, 0.09, 0.16),
-            });
-
-            y -= 9;
-            pg.drawText(safePdfAscii(`${subLine} (${row.package_count} pkt)`).slice(0, 42), {
-              x: 24,
-              y,
-              size: 6.5,
-              font: fontReg,
-              color: rgb(0.4, 0.45, 0.55),
-            });
-            y -= 4;
-            pg.drawLine({
-              start: { x: 10, y },
-              end: { x: pageW - 10, y },
-              thickness: 0.35,
-              color: rgb(0.88, 0.9, 0.94),
-            });
-            y -= 10;
-          }
-
-          pg.drawText(
-            safePdfAscii('Urutan label resi di halaman berikutnya 100% mengikuti urutan SKU di atas.'),
-            {
-              x: 12,
-              y: 12,
-              size: 6.5,
-              font: fontReg,
-              color: rgb(0.35, 0.4, 0.5),
-            }
-          );
-        }
+        const plBuilt = await buildStandalonePicklistPdfBytes({
+          picklistSummary,
+          mergedCount,
+          channelLabel: 'TIKTOK SHOP',
+          allowReprint,
+          sortBySku,
+          actorName,
+        });
+        picklistBytes = plBuilt.bytes;
+        picklistCoverPages = plBuilt.pageCount;
+        picklistPdfBase64 = Buffer.from(plBuilt.bytes).toString('base64');
       } catch {
-        // Tetap lanjutkan PDF label utama bila cover gagal dirender
+        // Tetap lanjutkan PDF label utama bila picklist gagal dirender
       }
     }
 
     const skippedCount = results.filter((r) => !r.label_ok).length;
     let pdfBase64: string | null = null;
+    let resiBytes: Uint8Array | null = null;
     let markedPrintedCount = 0;
     const printedOrderNoSet = new Set<string>();
 
@@ -1716,8 +1597,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (mergedCount > 0) {
-      const mergedBytes = await mergedPdf.save();
-      pdfBase64 = Buffer.from(mergedBytes).toString('base64');
+      resiBytes = await mergedPdf.save();
+      pdfBase64 = Buffer.from(resiBytes).toString('base64');
 
       if (body.mark_printed !== false) {
         const printedOrderNos: string[] = [];
@@ -1796,11 +1677,37 @@ export async function POST(req: NextRequest) {
       },
     });
 
+    let historyEntryId: string | null = null;
+    let resiPdfPath: string | null = null;
+    let picklistPdfPath: string | null = null;
     if (mergedCount > 0 || arrangedCount > 0) {
+      historyEntryId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const [upResi, upPick] = await Promise.all([
+        resiBytes
+          ? uploadPrintBatchPdf(supabase, {
+              entryId: historyEntryId,
+              channel: 'tiktok',
+              kind: 'resi',
+              bytes: resiBytes,
+            })
+          : Promise.resolve(null),
+        picklistBytes
+          ? uploadPrintBatchPdf(supabase, {
+              entryId: historyEntryId,
+              channel: 'tiktok',
+              kind: 'picklist',
+              bytes: picklistBytes,
+            })
+          : Promise.resolve(null),
+      ]);
+      resiPdfPath = upResi;
+      picklistPdfPath = upPick;
+
       const processedOrderNos = results
         .filter((r) => r.label_ok || r.arranged)
         .flatMap((r) => r.order_nos);
       await appendPrintHistoryEntry(supabase, {
+        id: historyEntryId,
         actor_name: actorName,
         actor_username: user.username,
         actor_role: user.role,
@@ -1810,23 +1717,32 @@ export async function POST(req: NextRequest) {
             ? 'arrange_and_print'
             : 'print_labels',
         label: allowReprint
-          ? 'Cetak Ulang Terkontrol'
+          ? 'Cetak Ulang TikTok'
           : action === 'arrange_and_print'
-            ? 'Atur & Print Massal'
-            : 'Print Label Resi',
+            ? 'Atur & Print TikTok'
+            : 'Print Resi TikTok',
+        channel: 'tiktok',
         summary: historySummary,
         arranged_count: arrangedCount,
         printed_count: mergedCount,
         blocked_count: blockedDuplicates.length,
         total_pages: totalPages,
+        picklist_pages: picklistCoverPages,
+        total_pcs: totalPcsBatch,
+        resi_pdf_path: resiPdfPath,
+        picklist_pdf_path: picklistPdfPath,
         handover_method: arrangedCount > 0 ? handoverMethod : null,
         doc_type: docType,
         reprint_reason: allowReprint ? reprintReason : null,
         order_nos: processedOrderNos,
-        top_skus: picklistSummary.slice(0, 10).map((s) => ({
+        top_skus: picklistSummary.slice(0, 100).map((s) => ({
           sku: s.sku,
           qty: s.total_qty,
           packages: s.package_count,
+          color: s.color,
+          size: s.size,
+          rack_location: s.rack_location,
+          product_name: s.product_name,
         })),
       });
     }
@@ -1888,13 +1804,17 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       ok: mergedCount > 0,
+      channel: 'tiktok',
+      history_entry_id: historyEntryId,
       action,
       allow_reprint: allowReprint,
       document_type: docType,
       document_size: docSize,
       sort_by_sku: sortBySku,
       picklist_cover_pages: picklistCoverPages,
+      picklist_pages: picklistCoverPages,
       picklist_summary: picklistSummary,
+      total_pcs: totalPcsBatch,
       requested_count: orderNos.length,
       arranged_count: arrangedCount,
       merged_count: mergedCount,
@@ -1907,11 +1827,14 @@ export async function POST(req: NextRequest) {
       remaining_unprinted_count: remainingUnprintedCount,
       scope_missing: scopeMissingForShip,
       pdf_base64: pdfBase64,
+      picklist_pdf_base64: picklistPdfBase64,
+      has_stored_resi_pdf: Boolean(resiPdfPath),
+      has_stored_picklist_pdf: Boolean(picklistPdfPath),
       doc_urls: pdfDocUrls,
       results,
       message:
         mergedCount > 0
-          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} ${labelTypeText} TikTok (${docSize}${sortBySku ? ' · Urut SKU/Warna' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Rak` : ''}, total ${totalPages} hal.)${failSuffix}${dupSuffix}${remSuffix}.`
+          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil membuat 2 PDF TikTok terpisah: PDF Resi (${mergedCount} paket · ${totalPages} hal. ${docSize}${sortBySku ? ' · Urut SKU/Warna' : ''})${picklistCoverPages > 0 ? ` + PDF Picklist A4 (${picklistCoverPages} hal. · ${totalPcsBatch} pcs)` : ''}${failSuffix}${dupSuffix}${remSuffix}.`
           : failedOrders[0]?.reason ||
             results[0]?.error ||
             blockedDuplicates[0]?.reason ||

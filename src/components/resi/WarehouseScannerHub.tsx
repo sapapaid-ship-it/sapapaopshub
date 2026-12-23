@@ -439,13 +439,48 @@ export default function WarehouseScannerHub({
         active !== targetRef.current &&
         (active.tagName === 'INPUT' ||
           active.tagName === 'TEXTAREA' ||
-          active.tagName === 'SELECT');
+          active.tagName === 'SELECT' ||
+          active.isContentEditable);
+      // Jika fokus sebelumnya tertinggal di tombol / luar input (mis. habis klik Refresh/Tarik Paket),
+      // segera tarik fokus balik ke input barcode DAN tangkap karakter pertama agar tidak ada 1 huruf pun yang hilang!
       if (!editingOther && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        targetRef.current?.focus();
+        if (active !== targetRef.current) {
+          e.preventDefault();
+          targetRef.current?.focus();
+          if (activeSection === 'outbound') {
+            setOutboundCode((prev) => prev + e.key);
+          } else if (activeSection === 'validasi') {
+            setValCode((prev) => prev + e.key);
+          }
+        }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    const onPointerUp = (e: MouseEvent) => {
+      if (showPasteModal) return;
+      const clicked = e.target as HTMLElement | null;
+      if (clicked?.closest('input, textarea, select, [contenteditable="true"], a')) return;
+      // Setelah operator klik tombol (Refresh / Suara / dll.), otomatis kembalikan kursor ke kolom scan
+      // agar tembakan scanner berikutnya tidak pernah menekan tombol lain / kehilangan huruf pertama.
+      window.setTimeout(() => {
+        const cur = document.activeElement as HTMLElement | null;
+        const editingOther =
+          cur &&
+          cur !== targetRef.current &&
+          (cur.tagName === 'INPUT' ||
+            cur.tagName === 'TEXTAREA' ||
+            cur.tagName === 'SELECT' ||
+            cur.isContentEditable);
+        if (!editingOther) {
+          targetRef.current?.focus();
+        }
+      }, 30);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('mouseup', onPointerUp, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('mouseup', onPointerUp, true);
+    };
   }, [activeSection, focusLock, canWrite, showPasteModal]);
 
   async function handleCopy(text: string) {
@@ -588,7 +623,7 @@ export default function WarehouseScannerHub({
 
   function handleSubmitOutbound(e: React.FormEvent) {
     e.preventDefault();
-    const clean = outboundCode.trim().toUpperCase();
+    const clean = (outboundInputRef.current?.value || outboundCode).trim().toUpperCase();
     if (!clean) return;
     setOutboundCode('');
     enqueueOutboundScan(clean, false);
@@ -743,15 +778,21 @@ export default function WarehouseScannerHub({
     }
   }, [valCondition, valAutoRestock, valNote, operatorName, soundEnabled, loadWorkflow, onMutated]);
 
-  function handleSubmitValidation(e: React.FormEvent) {
-    e.preventDefault();
-    const clean = valCode.trim().toUpperCase();
+  function enqueueValidationScan(raw: string) {
+    const clean = raw.trim().toUpperCase();
     if (!clean) return;
-    setValCode('');
     valQueueRef.current.push(clean);
     setValQueueLen(valQueueRef.current.length);
     valInputRef.current?.focus();
     processValidationQueue();
+  }
+
+  function handleSubmitValidation(e: React.FormEvent) {
+    e.preventDefault();
+    const clean = (valInputRef.current?.value || valCode).trim().toUpperCase();
+    if (!clean) return;
+    setValCode('');
+    enqueueValidationScan(clean);
   }
 
   async function handleSyncReturnsAndCancels() {
@@ -1168,6 +1209,22 @@ export default function WarehouseScannerHub({
                       ref={outboundInputRef}
                       value={outboundCode}
                       onChange={(e) => setOutboundCode(e.target.value)}
+                      onKeyDown={(e) => {
+                        // Dukung semua scanner USB/Bluetooth: Enter, NumpadEnter, maupun Tab suffix!
+                        // Baca langsung dari e.currentTarget.value agar scanner super-cepat (1-2ms/char) tidak kehilangan karakter terakhir.
+                        const rawVal = (e.currentTarget.value || outboundCode).trim().toUpperCase();
+                        if (
+                          e.key === 'Enter' ||
+                          e.key === 'NumpadEnter' ||
+                          (e.key === 'Tab' && rawVal.length >= 5)
+                        ) {
+                          e.preventDefault();
+                          if (rawVal) {
+                            setOutboundCode('');
+                            enqueueOutboundScan(rawVal, false);
+                          }
+                        }
+                      }}
                       disabled={!canWrite}
                       autoComplete="off"
                       placeholder="LANGSUNG TEMBAK BARCODE RESI PAKET (SHOPEE / TIKTOK / SEMUA KURIR)..."
@@ -2022,6 +2079,21 @@ export default function WarehouseScannerHub({
                     ref={valInputRef}
                     value={valCode}
                     onChange={(e) => setValCode(e.target.value)}
+                    onKeyDown={(e) => {
+                      // Dukung semua scanner USB/Bluetooth: Enter, NumpadEnter, maupun Tab suffix!
+                      const rawVal = (e.currentTarget.value || valCode).trim().toUpperCase();
+                      if (
+                        e.key === 'Enter' ||
+                        e.key === 'NumpadEnter' ||
+                        (e.key === 'Tab' && rawVal.length >= 5)
+                      ) {
+                        e.preventDefault();
+                        if (rawVal) {
+                          setValCode('');
+                          enqueueValidationScan(rawVal);
+                        }
+                      }
+                    }}
                     disabled={!canWrite}
                     autoComplete="off"
                     placeholder="TEMBAK BARCODE RESI RETUR / RESI AWAL / NO. PESANAN PAKET YANG DATANG..."

@@ -37,6 +37,7 @@ import {
   ArrowUpDown,
   PrinterCheck,
   History,
+  FileSpreadsheet,
 } from 'lucide-react';
 const RiwayatPrintModal = dynamic(
   () => import('@/components/orders/RiwayatPrintModal'),
@@ -453,6 +454,16 @@ export default function DaftarPesananSellerCenter({
     mergedCount: number;
     pdfUrl?: string | null;
     pdfFilename?: string | null;
+    channelPdfs?: Array<{
+      channel: 'tiktok' | 'shopee';
+      label: string;
+      count: number;
+      totalPcs: number;
+      resiUrl: string;
+      resiFilename: string;
+      picklistUrl: string | null;
+      picklistFilename: string | null;
+    }>;
     popupBlocked?: boolean;
   } | null>(null);
   const [reprintModal, setReprintModal] = useState<{
@@ -983,7 +994,28 @@ export default function DaftarPesananSellerCenter({
         mergedFailed.push(item);
       };
 
-      const pdfByteChunks: Uint8Array[] = [];
+      type PicklistItemRow = {
+        sku: string;
+        product_name: string;
+        color: string;
+        size: string;
+        rack_location: string;
+        total_qty: number;
+        package_count: number;
+      };
+      const perChannelAcc: Record<
+        'tiktok' | 'shopee',
+        {
+          resiChunks: Uint8Array[];
+          picklistChunks: Uint8Array[];
+          picklistRows: PicklistItemRow[];
+          count: number;
+          totalPcs: number;
+        }
+      > = {
+        tiktok: { resiChunks: [], picklistChunks: [], picklistRows: [], count: 0, totalPcs: 0 },
+        shopee: { resiChunks: [], picklistChunks: [], picklistRows: [], count: 0, totalPcs: 0 },
+      };
       let totalArranged = 0;
       let totalMerged = 0;
       let totalMarked = 0;
@@ -1091,7 +1123,20 @@ export default function DaftarPesananSellerCenter({
 
         if (json.ok && typeof json.pdf_base64 === 'string' && json.pdf_base64.length > 0) {
           anyOk = true;
-          pdfByteChunks.push(base64ToUint8(json.pdf_base64));
+          const acc = perChannelAcc[params.ch];
+          acc.resiChunks.push(base64ToUint8(json.pdf_base64));
+          acc.count += chunkMerged;
+          if (typeof json.picklist_pdf_base64 === 'string' && json.picklist_pdf_base64.length > 0) {
+            acc.picklistChunks.push(base64ToUint8(json.picklist_pdf_base64));
+          }
+          if (Array.isArray(json.picklist_summary)) {
+            for (const row of json.picklist_summary as PicklistItemRow[]) {
+              acc.picklistRows.push(row);
+              acc.totalPcs += Number(row.total_qty || 0);
+            }
+          } else if (typeof json.total_pcs === 'number') {
+            acc.totalPcs += Number(json.total_pcs || 0);
+          }
           totalArranged += chunkArranged;
           totalMerged += chunkMerged;
           totalMarked += chunkMarked;
@@ -1237,41 +1282,118 @@ export default function DaftarPesananSellerCenter({
         }
       }
 
-      // Gabungkan seluruh gelombang PDF menjadi 1 FILE PDF UTUH langsung di browser!
-      let finalPdfUrl: string | null = null;
-      let finalPdfFilename: string | null = null;
+      // Bangun 2 FILE PDF TERPISAH (PDF Resi + PDF Picklist A4) PER MARKETPLACE (TikTok sendiri, Shopee sendiri)!
+      const stamp = new Date(Date.now() + 7 * 3600 * 1000)
+        .toISOString()
+        .slice(0, 16)
+        .replace(/[:T]/g, '-');
+      const channelPdfs: Array<{
+        channel: 'tiktok' | 'shopee';
+        label: string;
+        count: number;
+        totalPcs: number;
+        resiUrl: string;
+        resiFilename: string;
+        picklistUrl: string | null;
+        picklistFilename: string | null;
+      }> = [];
+
+      const mergeByteChunks = async (chunks: Uint8Array[]): Promise<Uint8Array> => {
+        if (chunks.length === 1) return chunks[0];
+        const { PDFDocument } = await import('pdf-lib');
+        const combined = await PDFDocument.create();
+        for (const chunkBytes of chunks) {
+          const src = await PDFDocument.load(chunkBytes);
+          const copied = await combined.copyPages(src, src.getPageIndices());
+          for (const pg of copied) combined.addPage(pg);
+        }
+        return combined.save();
+      };
+
+      for (const chKey of ['tiktok', 'shopee'] as const) {
+        const acc = perChannelAcc[chKey];
+        if (acc.resiChunks.length === 0) continue;
+        const chLabel = chKey === 'shopee' ? 'Shopee' : 'TikTok Shop';
+        const chSlug = chKey === 'shopee' ? 'Shopee' : 'TikTok';
+
+        const mergedResiBytes = await mergeByteChunks(acc.resiChunks);
+        const safeResiBuf = new Uint8Array(mergedResiBytes.byteLength);
+        safeResiBuf.set(mergedResiBytes);
+        const resiUrl = URL.createObjectURL(new Blob([safeResiBuf], { type: 'application/pdf' }));
+        const resiFilename = `SAPAPA-Resi-${chSlug}-${acc.count}Paket-${stamp}.pdf`;
+
+        let picklistUrl: string | null = null;
+        let picklistFilename: string | null = null;
+        if (acc.picklistChunks.length === 1 && acc.resiChunks.length === 1) {
+          const plBytes = acc.picklistChunks[0];
+          const safePlBuf = new Uint8Array(plBytes.byteLength);
+          safePlBuf.set(plBytes);
+          picklistUrl = URL.createObjectURL(new Blob([safePlBuf], { type: 'application/pdf' }));
+          picklistFilename = `SAPAPA-Picklist-${chSlug}-${acc.count}Paket-${stamp}.pdf`;
+        } else if (acc.picklistRows.length > 0 && includePicklistCover) {
+          // Multi-wave (>35 paket): gabungkan seluruh baris picklist jadi 1 file PDF Picklist A4 utuh per marketplace!
+          const aggMap = new Map<string, PicklistItemRow>();
+          for (const r of acc.picklistRows) {
+            const k = `${r.rack_location || '-'}|${r.sku}|${r.color || ''}|${r.size || ''}`;
+            const prev = aggMap.get(k);
+            if (prev) {
+              prev.total_qty += Number(r.total_qty || 0);
+              prev.package_count += Number(r.package_count || 0);
+            } else {
+              aggMap.set(k, { ...r });
+            }
+          }
+          const { buildStandalonePicklistPdfBytes } = await import('@/lib/thermal-label-stamp');
+          const built = await buildStandalonePicklistPdfBytes({
+            picklistSummary: Array.from(aggMap.values()),
+            mergedCount: acc.count,
+            channelLabel: chLabel.toUpperCase(),
+            allowReprint,
+            sortBySku: sortResiBySku,
+          });
+          const safePlBuf = new Uint8Array(built.bytes.byteLength);
+          safePlBuf.set(built.bytes);
+          picklistUrl = URL.createObjectURL(new Blob([safePlBuf], { type: 'application/pdf' }));
+          picklistFilename = `SAPAPA-Picklist-${chSlug}-${acc.count}Paket-${stamp}.pdf`;
+        } else if (acc.picklistChunks.length > 0) {
+          const plBytes = await mergeByteChunks(acc.picklistChunks);
+          const safePlBuf = new Uint8Array(plBytes.byteLength);
+          safePlBuf.set(plBytes);
+          picklistUrl = URL.createObjectURL(new Blob([safePlBuf], { type: 'application/pdf' }));
+          picklistFilename = `SAPAPA-Picklist-${chSlug}-${acc.count}Paket-${stamp}.pdf`;
+        }
+
+        channelPdfs.push({
+          channel: chKey,
+          label: chLabel,
+          count: acc.count,
+          totalPcs: acc.totalPcs,
+          resiUrl,
+          resiFilename,
+          picklistUrl,
+          picklistFilename,
+        });
+      }
+
+      const finalPdfUrl = channelPdfs[0]?.resiUrl ?? null;
+      const finalPdfFilename = channelPdfs[0]?.resiFilename ?? null;
       let popupBlocked = false;
 
-      if (pdfByteChunks.length > 0) {
-        let finalBytes: Uint8Array;
-        if (pdfByteChunks.length === 1) {
-          finalBytes = pdfByteChunks[0];
-        } else {
-          const { PDFDocument } = await import('pdf-lib');
-          const combined = await PDFDocument.create();
-          for (const chunkBytes of pdfByteChunks) {
-            const src = await PDFDocument.load(chunkBytes);
-            const copied = await combined.copyPages(src, src.getPageIndices());
-            for (const pg of copied) combined.addPage(pg);
-          }
-          finalBytes = await combined.save();
-        }
-        const safeBuf = new Uint8Array(finalBytes.byteLength);
-        safeBuf.set(finalBytes);
-        const blob = new Blob([safeBuf], { type: 'application/pdf' });
-        finalPdfUrl = URL.createObjectURL(blob);
-        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-        finalPdfFilename = `SAPAPA-Resi-${totalMerged}Paket-${stamp}.pdf`;
-        const win = window.open(finalPdfUrl, '_blank', 'noopener,noreferrer');
-        if (!win) popupBlocked = true;
+      // Auto-buka tab Resi PDF pertama (dan tombol seluruh PDF Resi + Picklist per marketplace selalu tampil di panel atas!)
+      if (channelPdfs.length === 1) {
+        const winResi = window.open(channelPdfs[0].resiUrl, '_blank', 'noopener,noreferrer');
+        if (!winResi) popupBlocked = true;
+      } else if (channelPdfs.length > 1) {
+        const winFirst = window.open(channelPdfs[0].resiUrl, '_blank', 'noopener,noreferrer');
+        if (!winFirst) popupBlocked = true;
       }
 
       const shouldShowReport =
+        channelPdfs.length > 0 ||
         mergedFailed.length > 0 ||
         mergedBlocked.length > 0 ||
         popupBlocked ||
-        (remCountSum !== null && remCountSum > 0) ||
-        pdfByteChunks.length > 1;
+        (remCountSum !== null && remCountSum > 0);
 
       if (anyOk) {
         setSelectedOrderNos(new Set());
@@ -1287,6 +1409,7 @@ export default function DaftarPesananSellerCenter({
             mergedCount: totalMerged,
             pdfUrl: finalPdfUrl,
             pdfFilename: finalPdfFilename,
+            channelPdfs,
             popupBlocked,
           });
         }
@@ -1301,14 +1424,14 @@ export default function DaftarPesananSellerCenter({
           playNotifySound('warning');
           setToast({
             type: 'warning',
-            text: `${totalMerged} Label Resi A6 selesai digabung dalam 1 PDF, namun browser memblokir tab baru otomatis — klik tombol "Buka PDF Resi (${totalMerged} Paket)" di bawah!`,
+            text: `${totalMerged} Resi + Picklist siap diunduh per marketplace, namun browser memblokir tab otomatis — klik tombol Buka PDF Resi & Picklist di panel bawah!`,
           });
         } else {
           playNotifySound('success');
           setToast({
             type: 'success',
             text: wantsPrint
-              ? `Berhasil menggabungkan ${totalMerged} Label Resi Resmi A6 dalam 1 PDF${totalArranged > 0 ? ` (${totalArranged} baru diatur pengiriman)` : ''}${totalMarked ? ` · ${totalMarked} terkunci Sudah Diprint` : ''}${mergedBlocked.length > 0 ? ` · ${mergedBlocked.length} dilewati anti-double-print` : ''}.`
+              ? `Siap cetak! Dibuat PDF Resi & PDF Picklist terpisah untuk ${channelPdfs.map((c) => `${c.label} (${c.count} pkt)`).join(' + ')}${totalArranged > 0 ? ` · ${totalArranged} baru diatur pengiriman` : ''}${totalMarked ? ` · ${totalMarked} terkunci Sudah Diprint` : ''}. Klik tombol Buka PDF Picklist / Resi di panel bawah.`
               : `Atur Pengiriman selesai: ${totalArranged} paket berhasil dijadwalkan & nomor resi diperbarui.`,
           });
         }
@@ -2642,7 +2765,7 @@ export default function DaftarPesananSellerCenter({
                 )}
                 <label
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-[#F4F1EA] text-[11px] font-semibold text-[#2D2A26] cursor-pointer select-none"
-                  title="Otomatis pisahkan & urutkan halaman resi per Barang/Warna/SKU + tambahkan halaman Picklist Ambil Rak di depan"
+                  title="Otomatis urutkan halaman resi per Barang/Warna/SKU + buat file PDF Picklist A4 terpisah per marketplace"
                 >
                   <input
                     type="checkbox"
@@ -2653,7 +2776,7 @@ export default function DaftarPesananSellerCenter({
                     }}
                     className="w-3.5 h-3.5 rounded border-[#BDB7AC] text-[#1C1B19]"
                   />
-                  <span>Urut per SKU/Warna + Picklist Rak</span>
+                  <span>Urut SKU/Warna + PDF Picklist Terpisah</span>
                 </label>
                 <label
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-[#F4F1EA] text-[11px] font-semibold text-[#2D2A26] cursor-pointer select-none"
@@ -3007,27 +3130,29 @@ export default function DaftarPesananSellerCenter({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {printGuardReport.pdfUrl && printGuardReport.mergedCount > 0 && (
-                  <>
-                    <a
-                      href={printGuardReport.pdfUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Buka PDF ({printGuardReport.mergedCount} Resi)
-                    </a>
-                    <a
-                      href={printGuardReport.pdfUrl}
-                      download={printGuardReport.pdfFilename || 'SAPAPA-Resi.pdf'}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#1C1B19] text-[11px] font-semibold"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download PDF
-                    </a>
-                  </>
-                )}
+                {(!printGuardReport.channelPdfs || printGuardReport.channelPdfs.length === 0) &&
+                  printGuardReport.pdfUrl &&
+                  printGuardReport.mergedCount > 0 && (
+                    <>
+                      <a
+                        href={printGuardReport.pdfUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Buka PDF ({printGuardReport.mergedCount} Resi)
+                      </a>
+                      <a
+                        href={printGuardReport.pdfUrl}
+                        download={printGuardReport.pdfFilename || 'SAPAPA-Resi.pdf'}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[#DDD7CB] bg-white hover:bg-[#F4F1EA] text-[#1C1B19] text-[11px] font-semibold"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download PDF
+                      </a>
+                    </>
+                  )}
                 {printGuardReport.remainingUnprinted !== null &&
                   printGuardReport.remainingUnprinted > 0 && (
                     <button
@@ -3054,6 +3179,74 @@ export default function DaftarPesananSellerCenter({
                 </button>
               </div>
             </div>
+
+            {/* 2 File PDF Terpisah per Marketplace: PDF Resi A6 + PDF Picklist A4 */}
+            {printGuardReport.channelPdfs && printGuardReport.channelPdfs.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {printGuardReport.channelPdfs.map((cp) => (
+                  <div
+                    key={cp.channel}
+                    className="rounded-xl border border-[#DDD7CB] bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                          cp.channel === 'shopee'
+                            ? 'bg-orange-500 text-white'
+                            : 'bg-slate-900 text-white'
+                        }`}
+                      >
+                        {cp.label}
+                      </span>
+                      <div className="text-[11.5px] font-bold text-[#1C1B19] tabular-nums">
+                        {cp.count} paket
+                        {cp.totalPcs > 0 ? ` · ${cp.totalPcs} pcs` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <a
+                        href={cp.resiUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        PDF Resi ({cp.count})
+                      </a>
+                      <a
+                        href={cp.resiUrl}
+                        download={cp.resiFilename}
+                        title={`Download ${cp.resiFilename}`}
+                        className="inline-flex items-center p-1.5 rounded-lg border border-[#DDD7CB] bg-[#FAF9F6] hover:bg-[#EFECE4] text-[#1C1B19]"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </a>
+                      {cp.picklistUrl && (
+                        <>
+                          <a
+                            href={cp.picklistUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1C1B19] hover:bg-[#32302C] text-[#FAF9F6] text-[11px] font-bold"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5" />
+                            PDF Picklist
+                          </a>
+                          <a
+                            href={cp.picklistUrl}
+                            download={cp.picklistFilename || `SAPAPA-Picklist-${cp.channel}.pdf`}
+                            title={`Download ${cp.picklistFilename || 'Picklist PDF'}`}
+                            className="inline-flex items-center p-1.5 rounded-lg border border-[#DDD7CB] bg-[#FAF9F6] hover:bg-[#EFECE4] text-[#1C1B19]"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {printGuardReport.failed.length > 0 && (
               <div className="rounded-xl border border-rose-300 bg-white overflow-hidden">

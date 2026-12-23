@@ -649,15 +649,20 @@ export interface PrintHistoryBatchEntry {
   action: PrintHistoryActionType;
   label: string;
   summary: string;
+  channel?: 'tiktok' | 'shopee' | 'lazada' | 'mixed' | null;
   arranged_count: number;
   printed_count: number;
   blocked_count: number;
   total_pages: number;
+  picklist_pages?: number;
+  total_pcs?: number;
+  resi_pdf_path?: string | null;
+  picklist_pdf_path?: string | null;
   handover_method?: string | null;
   doc_type?: string | null;
   reprint_reason?: string | null;
   order_nos: string[];
-  top_skus?: Array<{ sku: string; qty: number; packages: number }>;
+  top_skus?: Array<{ sku: string; qty: number; packages: number; color?: string; size?: string; rack_location?: string; product_name?: string }>;
 }
 
 function parseHistoryStore(raw: string | null | undefined): PrintHistoryBatchEntry[] {
@@ -695,11 +700,12 @@ export async function appendPrintHistoryEntry(
     id?: string;
     created_at?: string;
   }
-): Promise<void> {
+): Promise<string | null> {
   try {
     const nowIso = input.created_at || new Date().toISOString();
+    const entryId = input.id || `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const entry: PrintHistoryBatchEntry = {
-      id: input.id || `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      id: entryId,
       created_at: nowIso,
       actor_name: String(input.actor_name || 'Tim Gudang').slice(0, 60),
       actor_username: String(input.actor_username || 'system').slice(0, 40),
@@ -707,20 +713,29 @@ export async function appendPrintHistoryEntry(
       action: input.action,
       label: String(input.label || 'Print Resi').slice(0, 60),
       summary: String(input.summary || '').slice(0, 260),
+      channel: input.channel || null,
       arranged_count: Math.max(0, Number(input.arranged_count || 0)),
       printed_count: Math.max(0, Number(input.printed_count || 0)),
       blocked_count: Math.max(0, Number(input.blocked_count || 0)),
       total_pages: Math.max(0, Number(input.total_pages || 0)),
+      picklist_pages: Math.max(0, Number(input.picklist_pages || 0)),
+      total_pcs: Math.max(0, Number(input.total_pcs || 0)),
+      resi_pdf_path: input.resi_pdf_path ? String(input.resi_pdf_path).slice(0, 180) : null,
+      picklist_pdf_path: input.picklist_pdf_path ? String(input.picklist_pdf_path).slice(0, 180) : null,
       handover_method: input.handover_method ? String(input.handover_method).slice(0, 20) : null,
       doc_type: input.doc_type ? String(input.doc_type).slice(0, 40) : null,
       reprint_reason: input.reprint_reason ? String(input.reprint_reason).trim().slice(0, 140) : null,
       order_nos: Array.from(
         new Set((input.order_nos || []).map((x) => String(x || '').trim()).filter(Boolean))
-      ).slice(0, 60),
-      top_skus: (input.top_skus || []).slice(0, 10).map((s) => ({
+      ).slice(0, 200),
+      top_skus: (input.top_skus || []).slice(0, 100).map((s) => ({
         sku: String(s.sku || '').slice(0, 48),
         qty: Math.max(0, Number(s.qty || 0)),
         packages: Math.max(0, Number(s.packages || 0)),
+        ...(s.color ? { color: String(s.color).slice(0, 30) } : {}),
+        ...(s.size ? { size: String(s.size).slice(0, 20) } : {}),
+        ...(s.rack_location ? { rack_location: String(s.rack_location).slice(0, 20) } : {}),
+        ...(s.product_name ? { product_name: String(s.product_name).slice(0, 60) } : {}),
       })),
     };
 
@@ -735,7 +750,9 @@ export async function appendPrintHistoryEntry(
       },
       { onConflict: 'key' }
     );
+    return entryId;
   } catch {
     // Non-fatal: jangan pernah gagalkan proses cetak/atur pengiriman utama
+    return null;
   }
 }

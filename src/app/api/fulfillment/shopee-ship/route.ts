@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
@@ -29,13 +30,14 @@ import {
 } from '@/lib/order-print-status';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
+  buildStandalonePicklistPdfBytes,
   DEFAULT_UNBOXING_TEXT,
   DEFAULT_UNBOXING_TITLE,
-  insertPicklistCoverPages,
   stampThermalLabelPage,
   type ThermalPackageItemMeta,
   type ThermalPicklistRow,
 } from '@/lib/thermal-label-stamp';
+import { uploadPrintBatchPdf } from '@/lib/print-pdf-storage';
 
 export const maxDuration = 60;
 
@@ -842,6 +844,7 @@ export async function POST(req: NextRequest) {
           actor_role: user.role,
           action: 'arrange_shipment',
           label: 'Atur Pengiriman Shopee',
+          channel: 'shopee',
           summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket dijadwalkan & dapat resi (belum diprint).`,
           arranged_count: arrangedCount,
           printed_count: 0,
@@ -1119,27 +1122,38 @@ export async function POST(req: NextRequest) {
       }
     }
     const picklistSummary = Array.from(picklistMap.values());
+    const totalPcsBatch = picklistSummary.reduce((s, r) => s + r.total_qty, 0);
     let picklistCoverPages = 0;
+    let picklistBytes: Uint8Array | null = null;
+    let picklistPdfBase64: string | null = null;
+
+    // Buat file PDF Picklist A4 TERPISAH dari file Resi Thermal A6 Shopee!
     if (mergedCount > 0 && includePicklistCover && picklistSummary.length > 0) {
-      picklistCoverPages = await insertPicklistCoverPages({
-        mergedPdf,
-        picklistSummary,
-        mergedCount,
-        channelLabel: 'SHOPEE',
-        allowReprint,
-        sortBySku,
-        docSize: 'A6',
-      });
-      totalPages += picklistCoverPages;
+      try {
+        const plBuilt = await buildStandalonePicklistPdfBytes({
+          picklistSummary,
+          mergedCount,
+          channelLabel: 'SHOPEE',
+          allowReprint,
+          sortBySku,
+          actorName,
+        });
+        picklistBytes = plBuilt.bytes;
+        picklistCoverPages = plBuilt.pageCount;
+        picklistPdfBase64 = Buffer.from(plBuilt.bytes).toString('base64');
+      } catch {
+        // Tetap lanjutkan PDF label utama bila picklist gagal dirender
+      }
     }
 
     let pdfBase64: string | null = null;
+    let resiBytes: Uint8Array | null = null;
     let markedPrintedCount = 0;
     const printedOrderNos = mergedJobs.map((j) => j.orderSn);
 
     if (mergedCount > 0) {
-      const mergedBytes = await mergedPdf.save();
-      pdfBase64 = Buffer.from(mergedBytes).toString('base64');
+      resiBytes = await mergedPdf.save();
+      pdfBase64 = Buffer.from(resiBytes).toString('base64');
 
       if (body.mark_printed !== false && printedOrderNos.length > 0) {
         const pkgIdByOrder: Record<string, string> = {};
@@ -1248,8 +1262,34 @@ export async function POST(req: NextRequest) {
       },
     });
 
+    let historyEntryId: string | null = null;
+    let resiPdfPath: string | null = null;
+    let picklistPdfPath: string | null = null;
     if (mergedCount > 0 || arrangedCount > 0) {
+      historyEntryId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const [upResi, upPick] = await Promise.all([
+        resiBytes
+          ? uploadPrintBatchPdf(supabase, {
+              entryId: historyEntryId,
+              channel: 'shopee',
+              kind: 'resi',
+              bytes: resiBytes,
+            })
+          : Promise.resolve(null),
+        picklistBytes
+          ? uploadPrintBatchPdf(supabase, {
+              entryId: historyEntryId,
+              channel: 'shopee',
+              kind: 'picklist',
+              bytes: picklistBytes,
+            })
+          : Promise.resolve(null),
+      ]);
+      resiPdfPath = upResi;
+      picklistPdfPath = upPick;
+
       await appendPrintHistoryEntry(supabase, {
+        id: historyEntryId,
         actor_name: actorName,
         actor_username: user.username,
         actor_role: user.role,
@@ -1263,19 +1303,28 @@ export async function POST(req: NextRequest) {
           : action === 'arrange_and_print'
             ? 'Atur & Print Shopee'
             : 'Print Resi Shopee',
+        channel: 'shopee',
         summary: historySummary,
         arranged_count: arrangedCount,
         printed_count: mergedCount,
         blocked_count: blockedDuplicates.length,
         total_pages: totalPages,
+        picklist_pages: picklistCoverPages,
+        total_pcs: totalPcsBatch,
+        resi_pdf_path: resiPdfPath,
+        picklist_pdf_path: picklistPdfPath,
         handover_method: arrangedCount > 0 ? handoverMethod : null,
         doc_type: docType,
         reprint_reason: allowReprint ? reprintReason : null,
         order_nos: printedOrderNos.length > 0 ? printedOrderNos : arrangedSns,
-        top_skus: picklistSummary.slice(0, 10).map((s) => ({
+        top_skus: picklistSummary.slice(0, 100).map((s) => ({
           sku: s.sku,
           qty: s.total_qty,
           packages: s.package_count,
+          color: s.color,
+          size: s.size,
+          rack_location: s.rack_location,
+          product_name: s.product_name,
         })),
       });
     }
@@ -1294,6 +1343,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       ok: mergedCount > 0,
       channel: 'shopee',
+      history_entry_id: historyEntryId,
       action,
       allow_reprint: allowReprint,
       requested_count: rawOrderNos.length,
@@ -1302,15 +1352,21 @@ export async function POST(req: NextRequest) {
       marked_printed_count: markedPrintedCount,
       total_pages: totalPages,
       picklist_cover_pages: picklistCoverPages,
+      picklist_pages: picklistCoverPages,
+      picklist_summary: picklistSummary,
+      total_pcs: totalPcsBatch,
       failed_count: failedOrders.length,
       failed_orders: failedOrders,
       blocked_duplicates: blockedDuplicates,
       remaining_unprinted_count: remainingUnprintedCount,
       pdf_base64: pdfBase64,
+      picklist_pdf_base64: picklistPdfBase64,
+      has_stored_resi_pdf: Boolean(resiPdfPath),
+      has_stored_picklist_pdf: Boolean(picklistPdfPath),
       results,
       message:
         mergedCount > 0
-          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} Label Resi Shopee (A6${sortBySku ? ' · Urut SKU/Warna' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Rak` : ''}, total ${totalPages} hal.)${failSuffix}${dupSuffix}${remSuffix}.`
+          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil membuat 2 PDF Shopee terpisah: PDF Resi (${mergedCount} paket · ${totalPages} hal. A6${sortBySku ? ' · Urut SKU/Warna' : ''})${picklistCoverPages > 0 ? ` + PDF Picklist A4 (${picklistCoverPages} hal. · ${totalPcsBatch} pcs)` : ''}${failSuffix}${dupSuffix}${remSuffix}.`
           : failedOrders[0]?.reason ||
             results[0]?.error ||
             blockedDuplicates[0]?.reason ||
