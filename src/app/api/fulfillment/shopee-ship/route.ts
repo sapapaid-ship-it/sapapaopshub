@@ -239,11 +239,15 @@ export async function POST(req: NextRequest) {
     if (rawOrderNos.length === 0) {
       return NextResponse.json({
         ok: true,
+        channel: 'shopee',
         action,
+        no_unprinted_orders: true,
         arranged_count: 0,
         merged_count: 0,
         marked_printed_count: 0,
         total_pages: 0,
+        failed_count: 0,
+        failed_orders: [],
         blocked_duplicates: [],
         remaining_unprinted_count: 0,
         message:
@@ -503,11 +507,14 @@ export async function POST(req: NextRequest) {
     interface ShopeePkgJob {
       orderSn: string;
       packageNumber: string;
+      isSplitOrder: boolean;
       liveStatus: string;
       trackingNo: string;
       items: ThermalPackageItemMeta[];
       sortKey: string;
       prevPrintCount: number;
+      docType: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL';
+      docFailReason?: string;
     }
 
     const rawJobs: ShopeePkgJob[] = [];
@@ -539,6 +546,7 @@ export async function POST(req: NextRequest) {
         ? (ord.package_list as Array<Record<string, unknown>>)
         : [];
       const packageNumber = String(pkgs[0]?.package_number || '').trim();
+      const isSplitOrder = Boolean(ord.split_up) || pkgs.length > 1;
       const rawItems = Array.isArray(ord.item_list)
         ? (ord.item_list as Array<Record<string, unknown>>)
         : [];
@@ -575,11 +583,13 @@ export async function POST(req: NextRequest) {
       rawJobs.push({
         orderSn: sn,
         packageNumber,
+        isSplitOrder,
         liveStatus: st,
         trackingNo: String(dbShipByNo.get(sn)?.tracking_no || '').trim(),
         items,
         sortKey,
         prevPrintCount: printStatusMap.get(sn)?.print_count || 0,
+        docType,
       });
     }
 
@@ -636,6 +646,7 @@ export async function POST(req: NextRequest) {
               store,
               orderSn: job.orderSn,
               packageNumber: job.packageNumber || null,
+              isSplitOrder: job.isSplitOrder,
             });
             let effMethod: 'PICKUP' | 'DROP_OFF' = handoverMethod;
             if (spRes.ok) {
@@ -644,11 +655,23 @@ export async function POST(req: NextRequest) {
               } else if (handoverMethod === 'DROP_OFF' && !spRes.can_dropoff && spRes.can_pickup) {
                 effMethod = 'PICKUP';
               }
+            } else {
+              results.push({
+                order_nos: [job.orderSn],
+                package_id: job.packageNumber || job.orderSn,
+                live_status: job.liveStatus,
+                tracking_no: job.trackingNo || null,
+                arranged: false,
+                label_ok: false,
+                error: `Parameter kirim Shopee gagal: ${spRes.error || 'tidak tersedia'}`,
+              });
+              return;
             }
             const shipRes = await shipShopeeOrder({
               store,
               orderSn: job.orderSn,
               packageNumber: job.packageNumber || null,
+              isSplitOrder: job.isSplitOrder,
               handoverMethod: effMethod,
               pickupAddressId: spRes.pickup_address_id,
               pickupTimeId: spRes.pickup_time_id,
@@ -674,25 +697,33 @@ export async function POST(req: NextRequest) {
       }
 
       if (arrangedSns.length > 0) {
-        // Beri jeda 1.2 dtk agar Shopee selesai menerbitkan nomor resi AWB
-        await sleep(1200);
+        // Beri jeda 1.4 dtk agar Shopee selesai menerbitkan nomor resi AWB (dan retry 1x untuk yang belum keluar)
+        await sleep(1400);
         const trkMap = new Map<string, string>();
-        for (let i = 0; i < arrangedSns.length; i += 6) {
-          const chunk = arrangedSns.slice(i, i + 6);
-          await Promise.all(
-            chunk.map(async (sn) => {
-              const job = rawJobs.find((j) => j.orderSn === sn);
-              const tRes = await fetchShopeeTrackingNumber({
-                store,
-                orderSn: sn,
-                packageNumber: job?.packageNumber || null,
-              });
-              if (tRes.ok && tRes.tracking_number) {
-                trkMap.set(sn, tRes.tracking_number);
-                if (job) job.trackingNo = tRes.tracking_number;
-              }
-            })
-          );
+        const fetchTrkForList = async (sns: string[]) => {
+          for (let i = 0; i < sns.length; i += 6) {
+            const chunk = sns.slice(i, i + 6);
+            await Promise.all(
+              chunk.map(async (sn) => {
+                const job = rawJobs.find((j) => j.orderSn === sn);
+                const tRes = await fetchShopeeTrackingNumber({
+                  store,
+                  orderSn: sn,
+                  packageNumber: job?.packageNumber || null,
+                });
+                if (tRes.ok && tRes.tracking_number) {
+                  trkMap.set(sn, tRes.tracking_number);
+                  if (job) job.trackingNo = tRes.tracking_number;
+                }
+              })
+            );
+          }
+        };
+        await fetchTrkForList(arrangedSns);
+        const stillMissingTrk = arrangedSns.filter((sn) => !trkMap.has(sn));
+        if (stillMissingTrk.length > 0) {
+          await sleep(1500);
+          await fetchTrkForList(stillMissingTrk);
         }
         const refreshed: Array<Record<string, unknown>> = [];
         for (let i = 0; i < arrangedSns.length; i += 50) {
@@ -742,28 +773,6 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      await logActivity(user, {
-        module: 'fulfillment',
-        action: 'shopee_arrange_shipment',
-        summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket berhasil diproses.`,
-        metadata: { arrangedCount, total: rawJobs.length, handoverMethod },
-      });
-      await appendPrintHistoryEntry(supabase, {
-        actor_name: actorName,
-        actor_username: user.username,
-        actor_role: user.role,
-        action: 'arrange_shipment',
-        label: 'Atur Pengiriman Shopee',
-        summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket dijadwalkan & dapat resi (belum diprint).`,
-        arranged_count: arrangedCount,
-        printed_count: 0,
-        blocked_count: blockedDuplicates.length,
-        total_pages: 0,
-        handover_method: handoverMethod,
-        order_nos: arrangedSns.length > 0 ? arrangedSns : rawJobs.map((j) => j.orderSn),
-        top_skus: Array.from(skuMap.values()).sort((a, b) => b.qty - a.qty),
-      });
-
       const failedOrders: Array<{
         order_no: string;
         channel: 'shopee';
@@ -796,6 +805,36 @@ export async function POST(req: NextRequest) {
             reason: 'Pesanan tidak ditemukan atau tidak tersedia di Shopee API.',
           });
         }
+      }
+
+      await logActivity(user, {
+        module: 'fulfillment',
+        action: 'shopee_arrange_shipment',
+        summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket berhasil diproses${failedOrders.length > 0 ? `, ${failedOrders.length} gagal` : ''}.`,
+        metadata: {
+          arrangedCount,
+          total: rawJobs.length,
+          handoverMethod,
+          failedCount: failedOrders.length,
+          sampleError: failedOrders[0]?.reason,
+        },
+      });
+      if (arrangedCount > 0) {
+        await appendPrintHistoryEntry(supabase, {
+          actor_name: actorName,
+          actor_username: user.username,
+          actor_role: user.role,
+          action: 'arrange_shipment',
+          label: 'Atur Pengiriman Shopee',
+          summary: `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount}/${rawJobs.length} paket dijadwalkan & dapat resi (belum diprint).`,
+          arranged_count: arrangedCount,
+          printed_count: 0,
+          blocked_count: blockedDuplicates.length,
+          total_pages: 0,
+          handover_method: handoverMethod,
+          order_nos: arrangedSns,
+          top_skus: Array.from(skuMap.values()).sort((a, b) => b.qty - a.qty),
+        });
       }
 
       return NextResponse.json({
@@ -844,26 +883,88 @@ export async function POST(req: NextRequest) {
         package_number: j.packageNumber || undefined,
         tracking_number: j.trackingNo || undefined,
       }));
-      await createShopeeShippingDocument({
+      const createRes = await createShopeeShippingDocument({
         store,
         orderList: orderPayload,
         documentType: docType,
       });
 
-      // Poll kesiapan dokumen Shopee (maks 4 kali x 1 dtk)
-      for (let attempt = 0; attempt < 4; attempt++) {
-        await sleep(attempt === 0 ? 900 : 1100);
-        const checkRes = await getShopeeShippingDocumentResult({
-          store,
-          orderList: orderPayload,
-          documentType: docType,
-        });
-        if (!checkRes.ok) continue;
-        const allReady =
-          checkRes.results.length > 0 &&
-          checkRes.results.every((r) => r.status === 'READY' || r.status === 'FAILED');
-        if (allReady) break;
+      // Fallback otomatis ke NORMAL_AIR_WAYBILL bila kurir tertentu tidak mendukung THERMAL_AIR_WAYBILL
+      const fallbackNormalJobs: ShopeePkgJob[] = [];
+      if (createRes.ok && createRes.results.length > 0) {
+        for (const cr of createRes.results) {
+          if (cr.fail_error || cr.fail_message) {
+            const job = printableJobs.find((j) => j.orderSn === cr.order_sn);
+            if (job) {
+              const errMsg = String(cr.fail_message || cr.fail_error || '');
+              if (docType === 'THERMAL_AIR_WAYBILL' && !errMsg.toLowerCase().includes('already')) {
+                job.docType = 'NORMAL_AIR_WAYBILL';
+                fallbackNormalJobs.push(job);
+              } else {
+                job.docFailReason = errMsg;
+              }
+            }
+          }
+        }
       }
+      if (fallbackNormalJobs.length > 0) {
+        const fbRes = await createShopeeShippingDocument({
+          store,
+          orderList: fallbackNormalJobs.map((j) => ({
+            order_sn: j.orderSn,
+            package_number: j.packageNumber || undefined,
+            tracking_number: j.trackingNo || undefined,
+          })),
+          documentType: 'NORMAL_AIR_WAYBILL',
+        });
+        for (const fr of fbRes.results) {
+          if (fr.fail_error || fr.fail_message) {
+            const job = fallbackNormalJobs.find((j) => j.orderSn === fr.order_sn);
+            if (job) job.docFailReason = String(fr.fail_message || fr.fail_error || '');
+          }
+        }
+      }
+
+      // Poll kesiapan dokumen Shopee (maks 6 kali, pisahkan berdasarkan docType)
+      const pollDocGroup = async (
+        jobs: ShopeePkgJob[],
+        targetDocType: 'THERMAL_AIR_WAYBILL' | 'NORMAL_AIR_WAYBILL'
+      ) => {
+        if (jobs.length === 0) return;
+        const payload = jobs.map((j) => ({
+          order_sn: j.orderSn,
+          package_number: j.packageNumber || undefined,
+        }));
+        for (let attempt = 0; attempt < 6; attempt++) {
+          await sleep(attempt === 0 ? 800 : 1000);
+          const checkRes = await getShopeeShippingDocumentResult({
+            store,
+            orderList: payload,
+            documentType: targetDocType,
+          });
+          if (!checkRes.ok) continue;
+          for (const cr of checkRes.results) {
+            if (cr.status === 'FAILED' && (cr.fail_message || cr.fail_error)) {
+              const job = jobs.find((j) => j.orderSn === cr.order_sn);
+              if (job) job.docFailReason = String(cr.fail_message || cr.fail_error);
+            }
+          }
+          const allDone =
+            checkRes.results.length > 0 &&
+            checkRes.results.every((r) => r.status === 'READY' || r.status === 'FAILED');
+          if (allDone) break;
+        }
+      };
+      await Promise.all([
+        pollDocGroup(
+          printableJobs.filter((j) => j.docType === 'THERMAL_AIR_WAYBILL'),
+          'THERMAL_AIR_WAYBILL'
+        ),
+        pollDocGroup(
+          printableJobs.filter((j) => j.docType === 'NORMAL_AIR_WAYBILL'),
+          'NORMAL_AIR_WAYBILL'
+        ),
+      ]);
     }
 
     const mergedPdf = await PDFDocument.create();
@@ -881,15 +982,30 @@ export async function POST(req: NextRequest) {
           if (job.liveStatus === 'READY_TO_SHIP' || job.liveStatus === 'RETRY_SHIP') {
             return { job, ok: false, error: 'Pesanan Shopee belum diatur pengiriman (masih READY_TO_SHIP).' };
           }
-          const dl = await downloadShopeeShippingDocument({
+          let dl = await downloadShopeeShippingDocument({
             store,
             orderList: [
               { order_sn: job.orderSn, package_number: job.packageNumber || undefined },
             ],
-            documentType: docType,
+            documentType: job.docType,
           });
+          if (!dl.ok) {
+            // Retry 1x setelah jeda singkat bila dokumen Shopee baru selesai digenerate
+            await sleep(1200);
+            dl = await downloadShopeeShippingDocument({
+              store,
+              orderList: [
+                { order_sn: job.orderSn, package_number: job.packageNumber || undefined },
+              ],
+              documentType: job.docType,
+            });
+          }
           if (!dl.ok || !dl.pdfBytes) {
-            return { job, ok: false, error: dl.error || 'Gagal mengunduh PDF resi Shopee.' };
+            return {
+              job,
+              ok: false,
+              error: dl.error || job.docFailReason || 'Gagal mengunduh PDF resi Shopee.',
+            };
           }
           return { job, ok: true, buf: dl.pdfBytes };
         })
@@ -1026,63 +1142,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const historySummary = allowReprint
-      ? `CETAK ULANG TERKONTROL Shopee (A6): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
-      : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Shopee' : 'Cetak Label Resi Shopee'} (A6): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${blockedDuplicates.length} diblokir anti-double-print.`;
-
-    await logActivity(user, {
-      module: 'fulfillment',
-      action: allowReprint
-        ? 'tiktok_reprint_label_override'
-        : action === 'arrange_and_print'
-          ? 'tiktok_arrange_and_print_labels'
-          : 'tiktok_print_official_labels',
-      summary: historySummary,
-      metadata: {
-        channel: 'shopee',
-        action,
-        mergedCount,
-        totalPages,
-        arrangedCount,
-        blockedDuplicatesCount: blockedDuplicates.length,
-        allowReprint,
-        reprintReason: allowReprint ? reprintReason : undefined,
-        markedPrintedCount,
-      },
-    });
-
-    if (mergedCount > 0 || arrangedCount > 0) {
-      await appendPrintHistoryEntry(supabase, {
-        actor_name: actorName,
-        actor_username: user.username,
-        actor_role: user.role,
-        action: allowReprint
-          ? 'reprint_override'
-          : action === 'arrange_and_print'
-            ? 'arrange_and_print'
-            : 'print_labels',
-        label: allowReprint
-          ? 'Cetak Ulang Shopee'
-          : action === 'arrange_and_print'
-            ? 'Atur & Print Shopee'
-            : 'Print Resi Shopee',
-        summary: historySummary,
-        arranged_count: arrangedCount,
-        printed_count: mergedCount,
-        blocked_count: blockedDuplicates.length,
-        total_pages: totalPages,
-        handover_method: arrangedCount > 0 ? handoverMethod : null,
-        doc_type: docType,
-        reprint_reason: allowReprint ? reprintReason : null,
-        order_nos: printedOrderNos.length > 0 ? printedOrderNos : arrangedSns,
-        top_skus: picklistSummary.slice(0, 10).map((s) => ({
-          sku: s.sku,
-          qty: s.total_qty,
-          packages: s.package_count,
-        })),
-      });
-    }
-
     const failedOrders: Array<{
       order_no: string;
       channel: 'shopee';
@@ -1122,6 +1181,65 @@ export async function POST(req: NextRequest) {
           reason: 'Pesanan tidak ditemukan di Shopee API atau belum siap cetak.',
         });
       }
+    }
+
+    const historySummary = allowReprint
+      ? `CETAK ULANG TERKONTROL Shopee (A6): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
+      : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Shopee' : 'Cetak Label Resi Shopee'} (A6): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${failedOrders.length > 0 ? `${failedOrders.length} gagal, ` : ''}${blockedDuplicates.length} diblokir anti-double-print.`;
+
+    await logActivity(user, {
+      module: 'fulfillment',
+      action: allowReprint
+        ? 'tiktok_reprint_label_override'
+        : action === 'arrange_and_print'
+          ? 'tiktok_arrange_and_print_labels'
+          : 'tiktok_print_official_labels',
+      summary: historySummary,
+      metadata: {
+        channel: 'shopee',
+        action,
+        mergedCount,
+        totalPages,
+        arrangedCount,
+        failedCount: failedOrders.length,
+        sampleError: failedOrders[0]?.reason,
+        blockedDuplicatesCount: blockedDuplicates.length,
+        allowReprint,
+        reprintReason: allowReprint ? reprintReason : undefined,
+        markedPrintedCount,
+      },
+    });
+
+    if (mergedCount > 0 || arrangedCount > 0) {
+      await appendPrintHistoryEntry(supabase, {
+        actor_name: actorName,
+        actor_username: user.username,
+        actor_role: user.role,
+        action: allowReprint
+          ? 'reprint_override'
+          : action === 'arrange_and_print'
+            ? 'arrange_and_print'
+            : 'print_labels',
+        label: allowReprint
+          ? 'Cetak Ulang Shopee'
+          : action === 'arrange_and_print'
+            ? 'Atur & Print Shopee'
+            : 'Print Resi Shopee',
+        summary: historySummary,
+        arranged_count: arrangedCount,
+        printed_count: mergedCount,
+        blocked_count: blockedDuplicates.length,
+        total_pages: totalPages,
+        handover_method: arrangedCount > 0 ? handoverMethod : null,
+        doc_type: docType,
+        reprint_reason: allowReprint ? reprintReason : null,
+        order_nos: printedOrderNos.length > 0 ? printedOrderNos : arrangedSns,
+        top_skus: picklistSummary.slice(0, 10).map((s) => ({
+          sku: s.sku,
+          qty: s.total_qty,
+          packages: s.package_count,
+        })),
+      });
     }
 
     const arrangePrefix = arrangedCount > 0 ? `${arrangedCount} paket Shopee diatur pengiriman & ` : '';

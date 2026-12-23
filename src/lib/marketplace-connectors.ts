@@ -473,6 +473,7 @@ const SHOPEE_ORDER_DETAIL_OPTIONAL_FIELDS = [
   'recipient_address',
   'item_list',
   'package_list',
+  'split_up',
   'shipping_carrier',
   'payment_method',
   'total_amount',
@@ -955,6 +956,7 @@ export async function fetchShopeeShippingParameter(params: {
   store: MarketplaceStoreRecord;
   orderSn: string;
   packageNumber?: string | null;
+  isSplitOrder?: boolean;
 }): Promise<{
   ok: boolean;
   can_pickup: boolean;
@@ -964,7 +966,7 @@ export async function fetchShopeeShippingParameter(params: {
   dropoff_branch_id?: number;
   error?: string;
 }> {
-  const { store, orderSn, packageNumber } = params;
+  const { store, orderSn, packageNumber, isSplitOrder } = params;
   if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
     return { ok: false, can_pickup: false, can_dropoff: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
   }
@@ -987,7 +989,9 @@ export async function fetchShopeeShippingParameter(params: {
     sign,
     order_sn: orderSn.trim(),
   });
-  if (packageNumber && packageNumber.trim()) qs.set('package_number', packageNumber.trim());
+  if (isSplitOrder && packageNumber && packageNumber.trim()) {
+    qs.set('package_number', packageNumber.trim());
+  }
   const res = await fetch(`${host}${apiPath}?${qs.toString()}`, { method: 'GET' });
   const payload = (await res.json().catch(() => ({}))) as {
     error?: string;
@@ -1015,79 +1019,133 @@ export async function fetchShopeeShippingParameter(params: {
     };
   }
   const infoNeeded = payload.response.info_needed ?? {};
+  const pickupFields = Array.isArray(infoNeeded.pickup) ? infoNeeded.pickup : null;
+  const needsPickupTime = Boolean(pickupFields && pickupFields.includes('pickup_time_id'));
   const addrList = payload.response.pickup?.address_list ?? [];
+  const hasSlot = (a: { time_slot_list?: Array<{ pickup_time_id?: string }> }) =>
+    Array.isArray(a.time_slot_list) && a.time_slot_list.some((s) => Boolean(s?.pickup_time_id));
   const preferredAddr =
+    (needsPickupTime
+      ? addrList.find((a) => Array.isArray(a.address_flag) && a.address_flag.includes('pickup_address') && hasSlot(a)) ||
+        addrList.find((a) => Array.isArray(a.address_flag) && a.address_flag.includes('default_address') && hasSlot(a)) ||
+        addrList.find((a) => hasSlot(a))
+      : null) ||
     addrList.find((a) => Array.isArray(a.address_flag) && a.address_flag.includes('pickup_address')) ||
+    addrList.find((a) => Array.isArray(a.address_flag) && a.address_flag.includes('default_address')) ||
     addrList[0];
   const slots = preferredAddr?.time_slot_list ?? [];
   const preferredSlot =
     slots.find((s) => Array.isArray(s.flags) && s.flags.includes('recommended')) || slots[0];
-  const canPickup = Array.isArray(infoNeeded.pickup) && Boolean(preferredAddr?.address_id);
+  const canPickup =
+    Boolean(pickupFields) &&
+    Boolean(preferredAddr?.address_id) &&
+    (!needsPickupTime || Boolean(preferredSlot?.pickup_time_id));
   const canDropoff = Array.isArray(infoNeeded.dropoff);
   return {
     ok: true,
     can_pickup: canPickup,
     can_dropoff: canDropoff,
     pickup_address_id: preferredAddr?.address_id,
-    pickup_time_id: preferredSlot?.pickup_time_id,
+    pickup_time_id: needsPickupTime ? preferredSlot?.pickup_time_id : undefined,
     dropoff_branch_id: payload.response.dropoff?.branch_list?.[0]?.branch_id,
   };
 }
 
 /**
  * POST /api/v2/logistics/ship_order — Atur Pengiriman (Request Pickup / Drop-Off) untuk 1 order Shopee.
+ * Catatan penting Shopee API v2: `package_number` HANYA boleh dikirim jika pesanan adalah split order (`split_up === true`),
+ * jika dikirim pada unsplit order Shopee akan menolak dengan `logistics.ship_order_not_need_pacakge_number`.
  */
 export async function shipShopeeOrder(params: {
   store: MarketplaceStoreRecord;
   orderSn: string;
   packageNumber?: string | null;
+  isSplitOrder?: boolean;
   handoverMethod: 'PICKUP' | 'DROP_OFF';
   pickupAddressId?: number;
   pickupTimeId?: string;
   dropoffBranchId?: number;
 }): Promise<{ ok: boolean; error?: string }> {
-  const { store, orderSn, packageNumber, handoverMethod } = params;
+  const { store, orderSn, packageNumber, isSplitOrder, handoverMethod } = params;
   if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
     return { ok: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
   }
   const host = getShopeeApiHost(store.mode);
   const apiPath = '/api/v2/logistics/ship_order';
-  const timestamp = Math.floor(Date.now() / 1000);
-  const sign = signShopeeRequest({
-    partnerId: store.partner_id,
-    partnerKey: store.app_secret,
-    apiPath,
-    timestamp,
-    accessToken: store.access_token,
-    shopId: store.shop_id,
-  });
-  const bodyObj: Record<string, unknown> = { order_sn: orderSn.trim() };
-  if (packageNumber && packageNumber.trim()) bodyObj.package_number = packageNumber.trim();
-  if (handoverMethod === 'PICKUP' && params.pickupAddressId) {
-    bodyObj.pickup = {
-      address_id: params.pickupAddressId,
-      ...(params.pickupTimeId ? { pickup_time_id: params.pickupTimeId } : {}),
-    };
-  } else {
-    bodyObj.dropoff = params.dropoffBranchId ? { branch_id: params.dropoffBranchId } : {};
+
+  const invokeShip = async (includePackageNumber: boolean): Promise<{ ok: boolean; error?: string; errorCode?: string }> => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const sign = signShopeeRequest({
+      partnerId: store.partner_id!,
+      partnerKey: store.app_secret!,
+      apiPath,
+      timestamp,
+      accessToken: store.access_token!,
+      shopId: store.shop_id!,
+    });
+    const bodyObj: Record<string, unknown> = { order_sn: orderSn.trim() };
+    if (includePackageNumber && packageNumber && packageNumber.trim()) {
+      bodyObj.package_number = packageNumber.trim();
+    }
+    if (handoverMethod === 'PICKUP' && params.pickupAddressId) {
+      bodyObj.pickup = {
+        address_id: params.pickupAddressId,
+        ...(params.pickupTimeId ? { pickup_time_id: params.pickupTimeId } : {}),
+      };
+    } else {
+      bodyObj.dropoff = params.dropoffBranchId ? { branch_id: params.dropoffBranchId } : {};
+    }
+    const qs = new URLSearchParams({
+      partner_id: store.partner_id!,
+      timestamp: String(timestamp),
+      access_token: store.access_token!,
+      shop_id: store.shop_id!,
+      sign,
+    });
+    const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    });
+    const payload = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    if (!res.ok || payload.error) {
+      return {
+        ok: false,
+        errorCode: String(payload.error || ''),
+        error: String(payload.message || payload.error || `HTTP ${res.status}`),
+      };
+    }
+    return { ok: true };
+  };
+
+  // Default: hanya kirim package_number bila benar-benar split order
+  const firstWithPkg = Boolean(isSplitOrder && packageNumber && packageNumber.trim());
+  const firstRes = await invokeShip(firstWithPkg);
+  if (firstRes.ok) return { ok: true };
+
+  const errLower = `${firstRes.errorCode || ''} ${firstRes.error || ''}`.toLowerCase();
+  // Auto-retry safety net: jika Shopee bilang jangan kirim package_number pada unsplit order
+  if (
+    firstWithPkg &&
+    (errLower.includes('pacakge_number') ||
+      errLower.includes('package_number') ||
+      errLower.includes('unsplit'))
+  ) {
+    const retryNoPkg = await invokeShip(false);
+    return retryNoPkg.ok ? { ok: true } : { ok: false, error: retryNoPkg.error };
   }
-  const qs = new URLSearchParams({
-    partner_id: store.partner_id,
-    timestamp: String(timestamp),
-    access_token: store.access_token,
-    shop_id: store.shop_id,
-    sign,
-  });
-  const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bodyObj),
-  });
-  const payload = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
-  if (!res.ok || payload.error) {
-    return { ok: false, error: String(payload.message || payload.error || `HTTP ${res.status}`) };
+  // Auto-retry safety net: jika pesanan ternyata split order dan Shopee meminta package_number
+  if (
+    !firstWithPkg &&
+    packageNumber &&
+    packageNumber.trim() &&
+    (errLower.includes('package_number') || errLower.includes('split'))
+  ) {
+    const retryWithPkg = await invokeShip(true);
+    return retryWithPkg.ok ? { ok: true } : { ok: false, error: retryWithPkg.error };
   }
-  return { ok: true };
+
+  return { ok: false, error: firstRes.error };
 }
 
 /**

@@ -1068,7 +1068,9 @@ export default function DaftarPesananSellerCenter({
             });
             lastRemForChannel = res.chunkRem;
             const progress = wantsPrint ? res.chunkMerged : res.chunkArranged;
-            budgetLeft -= Math.max(progress, take);
+            if (progress > 0) {
+              budgetLeft -= progress;
+            }
             if (res.noUnprinted || progress === 0 || (res.chunkRem !== null && res.chunkRem <= 0)) {
               break;
             }
