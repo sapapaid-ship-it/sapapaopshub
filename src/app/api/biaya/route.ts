@@ -75,9 +75,9 @@ export async function GET() {
     });
   }
 
-  const { adsRes, feeRes, ordersMonthRes, settledTtRes, settledShpRes, dailyExtraCfg } =
-    await getOrComputeCached(`biaya:${monthPrefix}`, 30_000, async () => {
-      const [aRes, fRes, oRes, stRes, shRes, cfg] = await Promise.all([
+  const { adsRes, feeRes, ordersMonthRes, dailyExtraCfg } =
+    await getOrComputeCached(`biaya:${monthPrefix}`, 120_000, async () => {
+      const [aRes, fRes, oRes, cfg] = await Promise.all([
         fetchAllRows<Record<string, unknown>>(
           (from, to) =>
             supabase
@@ -88,7 +88,7 @@ export async function GET() {
               .order('created_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 10000 }
+          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
         ),
         supabase
           .from('marketplace_fee_settings')
@@ -104,32 +104,14 @@ export async function GET() {
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 50000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, concurrency: 3 }
         ),
-        supabase
-          .from('orders')
-          .select('notes')
-          .eq('channel', 'tiktok')
-          .neq('status', 'cancelled')
-          .ilike('notes', '%"s":"a"%')
-          .order('order_date', { ascending: false })
-          .limit(600),
-        supabase
-          .from('orders')
-          .select('notes')
-          .eq('channel', 'shopee')
-          .neq('status', 'cancelled')
-          .ilike('notes', '%"s":"a"%')
-          .order('order_date', { ascending: false })
-          .limit(600),
         getDailyExtraAdsConfig(supabase),
       ]);
       return {
         adsRes: aRes,
         feeRes: fRes,
         ordersMonthRes: oRes,
-        settledTtRes: stRes,
-        settledShpRes: shRes,
         dailyExtraCfg: cfg,
       };
     });
@@ -349,14 +331,18 @@ export async function GET() {
     };
   };
 
-  const actualTiktokTelemetry = computeTelemetry(
-    (settledTtRes.data ?? []) as Array<{ notes?: string | null }>,
-    'tiktok'
-  );
-  const actualShopeeTelemetry = computeTelemetry(
-    (settledShpRes.data ?? []) as Array<{ notes?: string | null }>,
-    'shopee'
-  );
+  // Hitung telemetri aktual langsung dari `decodedOrders` di memori (menghapus 2 full-table ILIKE scan berat!)
+  const settledTiktokRows = decodedOrders
+    .filter((d) => d.channel === 'tiktok' && d.fb.source === 'actual_settlement')
+    .slice(0, 600)
+    .map((d) => ({ notes: d.order.notes }));
+  const settledShopeeRows = decodedOrders
+    .filter((d) => d.channel === 'shopee' && d.fb.source === 'actual_settlement')
+    .slice(0, 600)
+    .map((d) => ({ notes: d.order.notes }));
+
+  const actualTiktokTelemetry = computeTelemetry(settledTiktokRows, 'tiktok');
+  const actualShopeeTelemetry = computeTelemetry(settledShopeeRows, 'shopee');
 
   return NextResponse.json({
     ok: true,

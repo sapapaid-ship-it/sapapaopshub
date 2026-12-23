@@ -62,7 +62,7 @@ export async function GET(req: NextRequest) {
 
   const { invRes, bsRes, allMonthsRes, konvDebtRes, mpRecRes } = await getOrComputeCached(
     'keuangan:base',
-    30_000,
+    120_000,
     async () => {
       const [iRes, bRes, mRes, kRes, recRes] = await Promise.all([
         supabase.from('v_inventory_valuation').select('*').maybeSingle(),
@@ -140,7 +140,7 @@ export async function GET(req: NextRequest) {
   // (konsisten 100% Rp 0 selisih antara Laba Rugi Bulanan, Rentang Tanggal, Net Margin, & Dashboard!)
   const calcRes = await getOrComputeCached(
     `keuangan:pnl:${effectiveStart}:${effectiveEnd}`,
-    30_000,
+    120_000,
     async () => {
       const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
         fetchAllRows<{

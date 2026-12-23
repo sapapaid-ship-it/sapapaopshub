@@ -27,15 +27,25 @@ function fromBase64Url(str: string): Uint8Array {
   return bytes;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+let cachedHmacSecret = '';
+let cachedHmacKeyPromise: Promise<CryptoKey> | null = null;
+
 async function getHmacKey(): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  return crypto.subtle.importKey(
+  const secret = getAuthSecret();
+  if (cachedHmacKeyPromise && cachedHmacSecret === secret) {
+    return cachedHmacKeyPromise;
+  }
+  cachedHmacSecret = secret;
+  cachedHmacKeyPromise = crypto.subtle.importKey(
     'raw',
-    enc.encode(getAuthSecret()),
+    TEXT_ENCODER.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify']
   );
+  return cachedHmacKeyPromise;
 }
 
 export async function signSessionToken(user: Omit<SessionUser, 'exp'>): Promise<string> {
@@ -43,10 +53,9 @@ export async function signSessionToken(user: Omit<SessionUser, 'exp'>): Promise<
     ...user,
     exp: Date.now() + 7 * 24 * 60 * 60 * 1000, // 7 hari
   };
-  const enc = new TextEncoder();
-  const payloadB64 = toBase64Url(enc.encode(JSON.stringify(payload)));
+  const payloadB64 = toBase64Url(TEXT_ENCODER.encode(JSON.stringify(payload)));
   const key = await getHmacKey();
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payloadB64));
+  const sig = await crypto.subtle.sign('HMAC', key, TEXT_ENCODER.encode(payloadB64));
   const sigB64 = toBase64Url(new Uint8Array(sig));
   return `${payloadB64}.${sigB64}`;
 }
@@ -59,19 +68,17 @@ export async function verifySessionToken(
   if (!payloadB64 || !sigB64) return null;
 
   try {
-    const enc = new TextEncoder();
     const key = await getHmacKey();
     const sigBytes = fromBase64Url(sigB64);
     const valid = await crypto.subtle.verify(
       'HMAC',
       key,
       sigBytes.buffer as ArrayBuffer,
-      enc.encode(payloadB64)
+      TEXT_ENCODER.encode(payloadB64)
     );
     if (!valid) return null;
 
-    const dec = new TextDecoder();
-    const payload = JSON.parse(dec.decode(fromBase64Url(payloadB64))) as SessionUser;
+    const payload = JSON.parse(TEXT_DECODER.decode(fromBase64Url(payloadB64))) as SessionUser;
     if (!payload.exp || payload.exp < Date.now()) return null;
     if (!payload.role || !payload.username) return null;
     return payload;

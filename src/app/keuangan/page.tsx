@@ -14,6 +14,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 const NetMarginStoresPanel = dynamic(
   () => import('@/components/sheets/NetMarginStoresPanel'),
   { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Net Margin…</div> }
@@ -67,13 +68,38 @@ export default function KeuanganPage() {
   const [amount, setAmount] = useState('');
   const [notes, setNotes] = useState('');
 
-  async function loadKeuangan(useRange = false) {
+  async function loadKeuangan(useRange = false, forceFresh = false) {
     const params = new URLSearchParams();
+    let cacheKey: string;
     if (useRange && startDate && endDate) {
       params.set('start', startDate);
       params.set('end', endDate);
+      cacheKey = `keuangan:range:${startDate}:${endDate}`;
     } else {
       params.set('month', month);
+      cacheKey = `keuangan:month:${month}`;
+    }
+
+    const applyJson = (json: Record<string, unknown>) => {
+      setIsDemo(Boolean(json.is_demo));
+      setIncome((json.income_statement as IncomeStatementData) ?? null);
+      setPrevIncome((json.prev_income_statement as IncomeStatementData | null) ?? null);
+      if (json.inventory_valuation) {
+        setInventory(json.inventory_valuation as InventoryValuation);
+      }
+      if (json.auto_balance) {
+        setAutoBalance(json.auto_balance as typeof autoBalance);
+      }
+      setItems((json.balance_sheet_items as BalanceSheetItem[]) ?? []);
+      setAccumulatedProfit(Number(json.accumulated_net_profit || 0));
+    };
+
+    if (!forceFresh) {
+      const cached = getClientCache<Record<string, unknown>>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        applyJson(cached);
+        if (getClientCacheAgeMs(cacheKey) < 45_000) return;
+      }
     }
 
     try {
@@ -82,15 +108,8 @@ export default function KeuanganPage() {
       });
       const json = await res.json();
       if (json.ok) {
-        setIsDemo(Boolean(json.is_demo));
-        setIncome(json.income_statement);
-        setPrevIncome(json.prev_income_statement ?? null);
-        setInventory(json.inventory_valuation);
-        if (json.auto_balance) {
-          setAutoBalance(json.auto_balance);
-        }
-        setItems(json.balance_sheet_items ?? []);
-        setAccumulatedProfit(Number(json.accumulated_net_profit || 0));
+        setClientCache(cacheKey, json);
+        applyJson(json);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Akses ditolak.' });
       }

@@ -283,11 +283,16 @@ export async function GET(req: NextRequest) {
 
   const respCacheKey = `seller-center:resp:${isOwner ? 1 : 0}:${activePeriod}:${stage}:${channel}:${courierFilter}:${paymentFilter}:${printStatusFilter}:${subStatusFilter}:${contentFilter}:${sortMode}:${dateFrom}:${dateTo}:${q}:${page}:${limit}`;
   const responseBody = await getOrComputeCached(respCacheKey, 30_000, async () => {
-    // Cache DATASET TEROLAH (sudah join shipment/return, parse fee, risk & ads) selama 90 detik
-    // sehingga pindah tab, klik filter status print/kurir, atau pindah halaman = < 5ms CPU tanpa JSON.parse ulang!
+    // Cache DATASET TEROLAH (orders + shipments + returns + fee/ads) selama 120 detik terpisah dari printMap!
+    // Sehingga aksi "Tandai Sudah Print / Reset Print / Cetak Resi" HANYA me-refresh printMap (~180ms)
+    // tanpa perlu men-download ulang 4.700+ baris pesanan dari Supabase!
     const datasetCacheKey = `seller-center:ds:${isOwner ? 1 : 0}:${channel}:${dateFrom}:${dateTo}`;
+    const orderSelectCols = isOwner
+      ? 'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
+      : 'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, created_at';
 
-    const dataset = await getOrComputeCached(datasetCacheKey, 90_000, async () => {
+    const [dataset, printMeta] = await Promise.all([
+      getOrComputeCached(datasetCacheKey, 120_000, async () => {
       const useDateWindow = Boolean(dateFrom);
       const shipFromIso = dateFrom ? `${shiftWibYmd(dateFrom, -2)}T00:00:00+07:00` : '';
       const adsFromDate = dateFrom ? shiftWibYmd(dateFrom, -14) : '';
@@ -300,16 +305,12 @@ export async function GET(req: NextRequest) {
         { data: feeData },
         { data: adsData },
         { data: profData },
-        printMap,
-        autoSyncSc,
       ] = await Promise.all([
         fetchAllRows<OrderDbRow>(
           (from, to) => {
             let qOrd = supabase
               .from('orders')
-              .select(
-                'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
-              )
+              .select(orderSelectCols)
               .order('id', { ascending: true })
               .range(from, to);
             if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
@@ -317,7 +318,7 @@ export async function GET(req: NextRequest) {
             if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
             return qOrd;
           },
-          { pageSize: 1000, maxRows: 50000, concurrency: 2 }
+          { pageSize: 1000, maxRows: 50000, concurrency: 3 }
         ),
         fetchAllRows<ShipmentDbRow>(
           (from, to) => {
@@ -333,7 +334,7 @@ export async function GET(req: NextRequest) {
             if (shipFromIso) qShp = qShp.gte('shipped_at', shipFromIso);
             return qShp;
           },
-          { pageSize: 1000, maxRows: 50000, concurrency: 2 }
+          { pageSize: 1000, maxRows: 50000, concurrency: 3 }
         ),
         // Jamin 100% seluruh pesanan `pending_scan` (Perlu Dikirim) selalu masuk meski order_date > 7 hari
         useDateWindow
@@ -406,8 +407,6 @@ export async function GET(req: NextRequest) {
               .range(from, to),
           { pageSize: 1000, maxRows: 5000, concurrency: 1 }
         ),
-        getOrderPrintStatusMap(supabase),
-        getAutoSyncSellerCenterPrintSetting(supabase),
       ]);
 
       // Gabungkan shipments + pendingShipData dan tarik parent order jika ada pending_scan yang lebih tua dari dateFrom
@@ -686,7 +685,7 @@ export async function GET(req: NextRequest) {
           feeBreakdown = ZERO_FEE_BREAKDOWN;
         }
 
-        const upperClean = cleanNote.toUpperCase();
+        const upperClean = `${cleanNote} ${ship?.order_note || ''}`.toUpperCase();
         const isCod = upperClean.includes('COD') && !upperClean.includes('NON-COD');
         const courier = ship?.courier || 'Belum Ada Resi';
         if (ship?.courier) couriersSet.add(ship.courier);
@@ -747,27 +746,6 @@ export async function GET(req: NextRequest) {
               }, 0) || 1
             : 1;
         const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
-        const storedPrint = printMap.get(o.order_no.trim());
-        const inferredShippedPrinted =
-          !storedPrint &&
-          (computedStage === 'dikirim' || computedStage === 'selesai' || computedStage === 'retur');
-        const printInfo: OrderPrintInfo = storedPrint
-          ? storedPrint
-          : inferredShippedPrinted
-            ? {
-                is_printed: true,
-                printed_at: ship?.shipped_at || o.created_at || null,
-                printed_by: 'Sudah Terkirim',
-                print_count: 1,
-                doc_type: 'label',
-              }
-            : {
-                is_printed: false,
-                printed_at: null,
-                printed_by: null,
-                print_count: 0,
-                doc_type: null,
-              };
         const hasRealTracking = Boolean(
           ship?.tracking_no &&
             !ship.tracking_no.startsWith('ORD-') &&
@@ -810,7 +788,6 @@ export async function GET(req: NextRequest) {
           buyerRisk,
           approxPcs,
           isMultiItem,
-          printInfo,
           subStatus,
           skuSortKey,
           searchHay,
@@ -900,7 +877,6 @@ export async function GET(req: NextRequest) {
         buildProcessedRow,
         existingOrderNoSet,
         adsRows: adsData,
-        autoSyncScPrint: autoSyncSc,
         couriers: Array.from(couriersSet).sort(),
         stores: Array.from(storesSet).sort(),
         returnValidationSummary: {
@@ -913,7 +889,37 @@ export async function GET(req: NextRequest) {
         },
         pendingPhysicalReturns,
       };
-    });
+    }),
+      getOrComputeCached('seller-center:print-meta', 15_000, async () => {
+        const [pm, autoSc] = await Promise.all([
+          getOrderPrintStatusMap(supabase),
+          getAutoSyncSellerCenterPrintSetting(supabase),
+        ]);
+        return { printMap: pm, autoSyncSc: autoSc };
+      }),
+    ]);
+
+    const { printMap, autoSyncSc: autoSyncScPrint } = printMeta;
+    const resolvePrintInfo = (row: (typeof dataset.allProcessedRows)[number]): OrderPrintInfo => {
+      const storedPrint = printMap.get(row.order.order_no.trim());
+      if (storedPrint) return storedPrint;
+      if (row.stage === 'dikirim' || row.stage === 'selesai' || row.stage === 'retur') {
+        return {
+          is_printed: true,
+          printed_at: row.ship?.shipped_at || row.order.created_at || null,
+          printed_by: 'Sudah Terkirim',
+          print_count: 1,
+          doc_type: 'label',
+        };
+      }
+      return {
+        is_printed: false,
+        printed_at: null,
+        printed_by: null,
+        print_count: 0,
+        doc_type: null,
+      };
+    };
 
     // Jika user mengetik pencarian (`q >= 3 karakter`) pada mode rentang singkat (`today`/`7d`/`30d`),
     // lakukan pencarian SQL langsung menembus seluruh histori agar nomor pesanan/resi lama tetap langsung ketemu!
@@ -1001,7 +1007,6 @@ export async function GET(req: NextRequest) {
     });
 
     const adsRows = dataset.adsRows;
-    const autoSyncScPrint = dataset.autoSyncScPrint;
 
   // ---- Ringkasan Rinci Pesanan Berlangsung & Omzet di Perjalanan ----
   const perluSummary = {
@@ -1102,7 +1107,7 @@ export async function GET(req: NextRequest) {
     multi: 0,
   };
   for (const r of stageBase) {
-    if (r.printInfo.is_printed) printCounts.printed += 1;
+    if (resolvePrintInfo(r).is_printed) printCounts.printed += 1;
     else printCounts.unprinted += 1;
 
     if (r.subStatus) {
@@ -1116,8 +1121,9 @@ export async function GET(req: NextRequest) {
   }
 
   const stageFiltered = stageBase.filter((r) => {
-    if (printStatusFilter === 'printed' && !r.printInfo.is_printed) return false;
-    if (printStatusFilter === 'unprinted' && r.printInfo.is_printed) return false;
+    const isPrintedNow = resolvePrintInfo(r).is_printed;
+    if (printStatusFilter === 'printed' && !isPrintedNow) return false;
+    if (printStatusFilter === 'unprinted' && isPrintedNow) return false;
     if (subStatusFilter === 'awaiting_shipment' && r.subStatus !== 'awaiting_shipment') {
       return false;
     }
@@ -1279,7 +1285,7 @@ export async function GET(req: NextRequest) {
       stage: r.stage,
       sub_status: r.subStatus,
       is_cod: r.isCod,
-      print_info: r.printInfo,
+      print_info: resolvePrintInfo(r),
       gross_amount: gross,
       admin_fee: isOwner ? r.effectiveFees : 0,
       admin_fee_pct: isOwner && !isDead ? r.feeBreakdown.total_fees_pct : 0,
@@ -1437,7 +1443,8 @@ export async function PATCH(req: NextRequest) {
       summary: `${nextEnabled ? 'Mengaktifkan' : 'Menonaktifkan'} Auto-Sinkron Status Print dari Seller Center`,
       metadata: { enabled: nextEnabled },
     });
-    invalidateServerCache('seller-center:');
+    invalidateServerCache('seller-center:resp:');
+    invalidateServerCache('seller-center:print-meta');
     return NextResponse.json({
       ok: true,
       action: 'toggle_auto_sync_sc_print',
@@ -1523,7 +1530,8 @@ export async function PATCH(req: NextRequest) {
       doc_type: 'manual',
       order_nos: readyOrderNos,
     });
-    invalidateServerCache('seller-center:');
+    invalidateServerCache('seller-center:resp:');
+    invalidateServerCache('seller-center:print-meta');
 
     return NextResponse.json({
       ok: true,
@@ -1583,7 +1591,8 @@ export async function PATCH(req: NextRequest) {
         doc_type: docTypeUsed,
         order_nos: targetNos,
       });
-      invalidateServerCache('seller-center:');
+      invalidateServerCache('seller-center:resp:');
+      invalidateServerCache('seller-center:print-meta');
       return NextResponse.json({
         ok: true,
         action: 'mark_printed',
@@ -1614,7 +1623,8 @@ export async function PATCH(req: NextRequest) {
       total_pages: 0,
       order_nos: targetNos,
     });
-    invalidateServerCache('seller-center:');
+    invalidateServerCache('seller-center:resp:');
+    invalidateServerCache('seller-center:print-meta');
     return NextResponse.json({
       ok: true,
       action: 'mark_unprinted',

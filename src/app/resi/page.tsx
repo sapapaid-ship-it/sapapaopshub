@@ -2048,12 +2048,20 @@ export default function ResiPage() {
           operatorName={scannedBy}
           canWrite={canWriteResi}
           onSummaryChange={(s) =>
-            setHubSummary({
-              outbound_today: s.outbound_today,
-              late_cancel_count: s.late_cancel_count,
-              red_validation_count: s.red_validation_count,
-              green_today_count: s.green_today_count,
-            })
+            setHubSummary((prev) =>
+              prev &&
+              prev.outbound_today === s.outbound_today &&
+              prev.late_cancel_count === s.late_cancel_count &&
+              prev.red_validation_count === s.red_validation_count &&
+              prev.green_today_count === s.green_today_count
+                ? prev
+                : {
+                    outbound_today: s.outbound_today,
+                    late_cancel_count: s.late_cancel_count,
+                    red_validation_count: s.red_validation_count,
+                    green_today_count: s.green_today_count,
+                  }
+            )
           }
           onMutated={() => {
             if (legacyLoadedRef.current) loadResi(false);

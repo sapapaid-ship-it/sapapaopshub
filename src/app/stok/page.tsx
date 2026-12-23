@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
 import {
   Plus,
@@ -234,41 +234,43 @@ export default function StokPage() {
     );
   }
 
-  const filtered = variants
-    .filter((v) => {
-      const q = search.toLowerCase();
-      return (
-        !q ||
-        v.sku.toLowerCase().includes(q) ||
-        v.product_name.toLowerCase().includes(q) ||
-        v.color.toLowerCase().includes(q)
-      );
-    })
-    .slice()
-    .sort((a, b) => {
-      const dir = sortDir === 'asc' ? 1 : -1;
-      switch (sortBy) {
-        case 'sku':
-          return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
-        case 'product_name':
-          return (
-            a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
-              dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
-          );
-        case 'color':
-          return a.color.localeCompare(b.color, 'id', { numeric: true }) * dir;
-        case 'hpp':
-          return (a.hpp - b.hpp) * dir;
-        case 'harga_fix':
-          return (a.harga_fix - b.harga_fix) * dir;
-        case 'harga_reseller':
-          return (a.harga_reseller - b.harga_reseller) * dir;
-        case 'stock_qty':
-          return (a.stock_qty - b.stock_qty) * dir;
-        default:
-          return 0;
-      }
-    });
+  const filtered = useMemo(() => {
+    const q = search.toLowerCase();
+    return variants
+      .filter((v) => {
+        return (
+          !q ||
+          v.sku.toLowerCase().includes(q) ||
+          v.product_name.toLowerCase().includes(q) ||
+          v.color.toLowerCase().includes(q)
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        const dir = sortDir === 'asc' ? 1 : -1;
+        switch (sortBy) {
+          case 'sku':
+            return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
+          case 'product_name':
+            return (
+              a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
+                dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
+            );
+          case 'color':
+            return a.color.localeCompare(b.color, 'id', { numeric: true }) * dir;
+          case 'hpp':
+            return (a.hpp - b.hpp) * dir;
+          case 'harga_fix':
+            return (a.harga_fix - b.harga_fix) * dir;
+          case 'harga_reseller':
+            return (a.harga_reseller - b.harga_reseller) * dir;
+          case 'stock_qty':
+            return (a.stock_qty - b.stock_qty) * dir;
+          default:
+            return 0;
+        }
+      });
+  }, [variants, search, sortBy, sortDir]);
 
   const isOwner = canSeeHppFlag ?? role === 'owner';
   const canEditStock =

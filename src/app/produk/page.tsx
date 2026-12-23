@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { getClientCache, setClientCache } from '@/lib/client-cache';
 import { parseIdNumber } from '@/lib/number-parser';
@@ -336,70 +336,76 @@ export default function ProdukMarginPage() {
     );
   }
 
-  const productNames = Array.from(
-    new Set(variants.map((v) => v.product_name).filter(Boolean))
-  ).sort((a, b) => a.localeCompare(b, 'id'));
+  const productNames = useMemo(
+    () =>
+      Array.from(new Set(variants.map((v) => v.product_name).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b, 'id')
+      ),
+    [variants]
+  );
 
-  const filtered = variants
-    .filter((v) => {
-      if (filterProduct !== 'all' && v.product_name !== filterProduct) {
-        return false;
-      }
-      const q = search.toLowerCase();
-      return (
-        !q ||
-        v.sku.toLowerCase().includes(q) ||
-        v.product_name.toLowerCase().includes(q) ||
-        v.color.toLowerCase().includes(q) ||
-        v.category.toLowerCase().includes(q)
-      );
-    })
-    .slice()
-    .sort((a, b) => {
-      const dir = sortDir === 'asc' ? 1 : -1;
-      const packA = a.packing_cost ?? 0;
-      const packB = b.packing_cost ?? 0;
-      const shA = a.harga_jual_shopee ?? a.harga_fix;
-      const shB = b.harga_jual_shopee ?? b.harga_fix;
-      const ttA = a.harga_jual_tiktok ?? a.harga_fix;
-      const ttB = b.harga_jual_tiktok ?? b.harga_fix;
-      const lzA = a.harga_jual_lazada ?? a.harga_fix;
-      const lzB = b.harga_jual_lazada ?? b.harga_fix;
+  const filtered = useMemo(() => {
+    const q = search.toLowerCase();
+    return variants
+      .filter((v) => {
+        if (filterProduct !== 'all' && v.product_name !== filterProduct) {
+          return false;
+        }
+        return (
+          !q ||
+          v.sku.toLowerCase().includes(q) ||
+          v.product_name.toLowerCase().includes(q) ||
+          v.color.toLowerCase().includes(q) ||
+          v.category.toLowerCase().includes(q)
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        const dir = sortDir === 'asc' ? 1 : -1;
+        const packA = a.packing_cost ?? 0;
+        const packB = b.packing_cost ?? 0;
+        const shA = a.harga_jual_shopee ?? a.harga_fix;
+        const shB = b.harga_jual_shopee ?? b.harga_fix;
+        const ttA = a.harga_jual_tiktok ?? a.harga_fix;
+        const ttB = b.harga_jual_tiktok ?? b.harga_fix;
+        const lzA = a.harga_jual_lazada ?? a.harga_fix;
+        const lzB = b.harga_jual_lazada ?? b.harga_fix;
 
-      switch (sortBy) {
-        case 'sku':
-          return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
-        case 'product_name':
-          return (
-            a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
-              dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
-          );
-        case 'stock_qty':
-          return (a.stock_qty - b.stock_qty) * dir;
-        case 'hpp_total':
-          return (a.hpp + packA - (b.hpp + packB)) * dir;
-        case 'shopee_price':
-          return (shA - shB) * dir;
-        case 'shopee_margin': {
-          const mA = calculateChannelMargin(shA, a.hpp, packA, feeSettings.shopee).marginPct;
-          const mB = calculateChannelMargin(shB, b.hpp, packB, feeSettings.shopee).marginPct;
-          return (mA - mB) * dir;
+        switch (sortBy) {
+          case 'sku':
+            return a.sku.localeCompare(b.sku, 'id', { numeric: true }) * dir;
+          case 'product_name':
+            return (
+              a.product_name.localeCompare(b.product_name, 'id', { numeric: true }) *
+                dir || a.sku.localeCompare(b.sku, 'id', { numeric: true })
+            );
+          case 'stock_qty':
+            return (a.stock_qty - b.stock_qty) * dir;
+          case 'hpp_total':
+            return (a.hpp + packA - (b.hpp + packB)) * dir;
+          case 'shopee_price':
+            return (shA - shB) * dir;
+          case 'shopee_margin': {
+            const mA = calculateChannelMargin(shA, a.hpp, packA, feeSettings.shopee).marginPct;
+            const mB = calculateChannelMargin(shB, b.hpp, packB, feeSettings.shopee).marginPct;
+            return (mA - mB) * dir;
+          }
+          case 'tiktok_price':
+            return (ttA - ttB) * dir;
+          case 'tiktok_margin': {
+            const mA = calculateChannelMargin(ttA, a.hpp, packA, feeSettings.tiktok).marginPct;
+            const mB = calculateChannelMargin(ttB, b.hpp, packB, feeSettings.tiktok).marginPct;
+            return (mA - mB) * dir;
+          }
+          case 'lazada_price':
+            return (lzA - lzB) * dir;
+          case 'reseller_price':
+            return (a.harga_reseller - b.harga_reseller) * dir;
+          default:
+            return 0;
         }
-        case 'tiktok_price':
-          return (ttA - ttB) * dir;
-        case 'tiktok_margin': {
-          const mA = calculateChannelMargin(ttA, a.hpp, packA, feeSettings.tiktok).marginPct;
-          const mB = calculateChannelMargin(ttB, b.hpp, packB, feeSettings.tiktok).marginPct;
-          return (mA - mB) * dir;
-        }
-        case 'lazada_price':
-          return (lzA - lzB) * dir;
-        case 'reseller_price':
-          return (a.harga_reseller - b.harga_reseller) * dir;
-        default:
-          return 0;
-      }
-    });
+      });
+  }, [variants, filterProduct, search, sortBy, sortDir, feeSettings]);
 
   function toggleSelect(id: string) {
     setSelectedIds((prev) => {

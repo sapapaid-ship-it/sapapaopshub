@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -35,7 +35,12 @@ import {
   OWNER_ONLY_PERMISSION_SET,
   PermissionKey,
 } from '@/lib/permissions-catalog';
-import { clearSessionCache, fetchSessionMe } from '@/lib/client-cache';
+import {
+  clearSessionCache,
+  fetchSessionMe,
+  getClientCache,
+  prefetchRouteData,
+} from '@/lib/client-cache';
 
 const AssistantChatbox = dynamic(() => import('./AssistantChatbox'), { ssr: false });
 const GlobalSearchModal = dynamic(() => import('./GlobalSearchModal'), { ssr: false });
@@ -226,6 +231,57 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [todayLabel, setTodayLabel] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [assistantMounted, setAssistantMounted] = useState(false);
+  const [searchMounted, setSearchMounted] = useState(false);
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  const scheduleHoverPrefetch = (href: string) => {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+    }
+    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+      hoverPrefetchTimerRef.current = null;
+      prefetchRouteData(href);
+    }, 140);
+  };
+
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimerRef.current !== null) {
+      window.clearTimeout(hoverPrefetchTimerRef.current);
+      hoverPrefetchTimerRef.current = null;
+    }
+  };
+
+  const openGlobalSearch = () => {
+    if (!searchMounted) {
+      setSearchMounted(true);
+      window.setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('sapapa:open-search'));
+      }, 40);
+    } else {
+      window.dispatchEvent(new CustomEvent('sapapa:open-search'));
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openGlobalSearch();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchMounted]);
+
+  // Hydrate sesi dari sessionStorage instan pada mount pertama (0ms tanpa flicker menu)
+  useEffect(() => {
+    const cachedUser = getClientCache<SessionUser>('auth:me', 300_000);
+    if (cachedUser) {
+      setUser(cachedUser);
+      setSessionLoaded(true);
+    }
+  }, []);
 
   const openAssistant = () => {
     if (!assistantMounted) {
@@ -258,13 +314,13 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     let active = true;
     fetchSessionMe().then((u) => {
       if (!active) return;
-      if (u) setUser(u);
+      if (u) setUser((prev) => (prev && prev.id === u.id && prev.role === u.role ? prev : u));
       setSessionLoaded(true);
     });
     return () => {
       active = false;
     };
-  }, [pathname, isPublicStandalonePage]);
+  }, [isPublicStandalonePage]);
 
   useEffect(() => {
     if (isPublicStandalonePage) return;
@@ -368,8 +424,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                     <Link
                       key={item.href}
                       href={item.href}
+                      prefetch={true}
+                      onMouseEnter={() => scheduleHoverPrefetch(item.href)}
+                      onMouseLeave={cancelHoverPrefetch}
+                      onFocus={() => prefetchRouteData(item.href)}
                       aria-current={active ? 'page' : undefined}
-                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400 ${
+                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400 ${
                         active
                           ? 'bg-gradient-to-r from-white/[0.14] via-white/[0.09] to-white/[0.04] text-white font-semibold border border-white/[0.10] shadow-xs'
                           : 'text-stone-400 font-medium hover:bg-white/[0.05] hover:text-stone-100 border border-transparent'
@@ -463,7 +523,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           </button>
           <button
             type="button"
-            onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
+            onClick={openGlobalSearch}
             aria-label="Buka pencarian cepat"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-100 hover:bg-white/20 transition-colors duration-150"
           >
@@ -484,9 +544,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Content Area + Frosted Warm Alabaster Topbar */}
+      {/* Content Area + Warm Alabaster Topbar (tanpa backdrop-blur berat agar scroll 60fps konstan) */}
       <div className="flex-1 md:pl-64 flex flex-col min-w-0 print:pl-0">
-        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-[#FAF9F6]/85 backdrop-blur-md border-b border-[#E5E1D8]/90 px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
+        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-[#FAF9F6]/97 border-b border-[#E5E1D8]/90 px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
           <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
             <span className="font-semibold text-slate-900 shrink-0" translate="no">
               Seller Center
@@ -504,7 +564,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('sapapa:open-search'))}
+              onClick={openGlobalSearch}
               className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white/80 hover:bg-white border border-[#E5E1D8] text-xs text-slate-500 hover:text-slate-800 transition-colors duration-150"
               title="Pencarian cepat lintas menu (Ctrl+K)"
             >
@@ -578,7 +638,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       {/* Bottom Nav Mobile — Flex proporsional agar tidak menyisakan ruang kosong untuk role dengan <4 menu */}
       <nav
         aria-label="Navigasi bawah mobile"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 flex items-stretch pb-safe print:hidden"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/98 border-t border-slate-200 flex items-stretch pb-safe print:hidden"
       >
         {mobilePrimaryNav.map((item) => {
           const Icon = item.icon;
@@ -675,8 +735,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      {/* Modal Global Search (lazy loaded, dipicu dari Topbar / Ctrl+K) */}
-      <GlobalSearchModal hideTrigger />
+      {/* Modal Global Search (hanya di-mount & download chunk saat tombol Cari / Ctrl+K dipakai) */}
+      {searchMounted && <GlobalSearchModal hideTrigger />}
       {/* Asisten AI Chatbox (lazy mounted & bebas floating pill agar tidak menutupi tombol aksi!) */}
       {assistantMounted && (
         <AssistantChatbox

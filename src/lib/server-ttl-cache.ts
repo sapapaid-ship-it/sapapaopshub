@@ -1,5 +1,5 @@
 /**
- * Lightweight server-side in-memory TTL cache with singleflight (in-flight deduplication).
+ * Lightweight server-side in-memory LRU TTL cache with singleflight (in-flight deduplication).
  * Mempercepat perpindahan tab, filter, dan navigasi antar halaman hingga 10x–100x
  * tanpa membebani Supabase dengan query 10.000+ baris berulang-ulang.
  */
@@ -10,7 +10,7 @@ interface CacheEntry<T> {
 
 const store = new Map<string, CacheEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
-const MAX_CACHE_ENTRIES = 60;
+const MAX_CACHE_ENTRIES = 200;
 
 function pruneExpired() {
   const now = Date.now();
@@ -32,6 +32,9 @@ export async function getOrComputeCached<T>(
   const now = Date.now();
   const hit = store.get(key) as CacheEntry<T> | undefined;
   if (hit && hit.expiresAt > now) {
+    // True LRU touch: pindahkan entri aktif ke posisi terbaru agar dataset berat tidak tergusur filter halaman
+    store.delete(key);
+    store.set(key, hit);
     return hit.value;
   }
 
@@ -43,6 +46,7 @@ export async function getOrComputeCached<T>(
   const promise = compute()
     .then((val) => {
       pruneExpired();
+      store.delete(key);
       store.set(key, { value: val, expiresAt: Date.now() + ttlMs });
       return val;
     })

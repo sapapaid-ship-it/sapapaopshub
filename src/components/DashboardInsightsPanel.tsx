@@ -15,7 +15,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
-import { getClientCache, setClientCache } from '@/lib/client-cache';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 interface TrendPoint {
   date: string;
@@ -136,21 +136,28 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
       days: String(trendDays),
     }).toString();
     const cacheKey = `dashboard_insights:${qs}`;
-    const cached = getClientCache<InsightsResponse>(cacheKey, 90_000);
-    if (cached) setData(cached);
+    const cached = getClientCache<InsightsResponse>(cacheKey, 180_000);
+    if (cached) {
+      setData(cached);
+      if (getClientCacheAgeMs(cacheKey) < 60_000) return;
+    }
 
-    fetch(`/api/dashboard/insights?${qs}`, { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((json) => {
-        if (active && json?.ok) {
-          setData(json);
-          setClientCache(cacheKey, json);
-        }
-      })
-      .catch(() => {});
+    // Beri ruang 350ms agar KPI utama Beranda (/api/dashboard) tampil duluan tanpa berebut CPU DB
+    const timer = setTimeout(() => {
+      fetch(`/api/dashboard/insights?${qs}`, { cache: 'no-store' })
+        .then((r) => r.json())
+        .then((json) => {
+          if (active && json?.ok) {
+            setData(json);
+            setClientCache(cacheKey, json);
+          }
+        })
+        .catch(() => {});
+    }, cached ? 500 : 350);
 
     return () => {
       active = false;
+      clearTimeout(timer);
     };
   }, [startDate, endDate, store, trendDays]);
 

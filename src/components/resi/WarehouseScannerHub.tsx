@@ -32,6 +32,7 @@ import { COURIER_LIST } from '@/lib/courier-detector';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { Channel } from '@/lib/types';
 import TablePagination from '@/components/TablePagination';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 export type HubSection = 'outbound' | 'batal_telat' | 'validasi';
 
@@ -324,22 +325,34 @@ export default function WarehouseScannerHub({
   const [valPage, setValPage] = useState(1);
   const [valPageSize, setValPageSize] = useState(30);
 
-  const loadWorkflow = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const res = await fetch('/api/resi/workflow', { cache: 'no-store' });
-        const json = (await res.json()) as WorkflowResponse;
-        if (json.ok) {
-          setData(json);
-          onSummaryChange?.(json.summary);
-        }
-      } finally {
-        if (!silent) setLoading(false);
+  const onSummaryChangeRef = useRef(onSummaryChange);
+  onSummaryChangeRef.current = onSummaryChange;
+
+  const loadWorkflow = useCallback(async (silent = false) => {
+    const cacheKey = 'resi:workflow:full';
+    if (!silent) {
+      const cached = getClientCache<WorkflowResponse>(cacheKey, 90_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        setLoading(false);
+        onSummaryChangeRef.current?.(cached.summary);
+        if (getClientCacheAgeMs(cacheKey) < 20_000) return;
+      } else {
+        setLoading(true);
       }
-    },
-    [onSummaryChange]
-  );
+    }
+    try {
+      const res = await fetch('/api/resi/workflow', { cache: 'no-store' });
+      const json = (await res.json()) as WorkflowResponse;
+      if (json.ok) {
+        setClientCache(cacheKey, json);
+        setData(json);
+        onSummaryChangeRef.current?.(json.summary);
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     loadWorkflow(false);

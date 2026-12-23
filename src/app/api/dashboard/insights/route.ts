@@ -114,7 +114,7 @@ export async function GET(req: NextRequest) {
     trendHostRes,
   } = await getOrComputeCached(
     `dashboard-insights:${isOwner ? '1' : '0'}:${canSeeKonveksi ? '1' : '0'}:${canSeeRekonsiliasi ? '1' : '0'}:${trendStart}:${endDate}:${storeFilter}`,
-    30_000,
+    180_000,
     async () => {
       const trendOrdersPromise = isOwner
         ? fetchAllRows<Record<string, unknown>>(

@@ -129,6 +129,82 @@ export async function GET(req: NextRequest) {
   const monthStartDate = `${monthPrefix}-01`;
   const monthEndDate = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
 
+  // Pisahkan agregasi BULANAN (18.000+ order) ke cache 5 menit tersendiri agar pindah filter Hari Ini / Kemarin / 7 Hari
+  // tidak pernah menarik ulang 18.000+ baris order bulan ini!
+  const monthSummaryAgg = canSeeFinance
+    ? await getOrComputeCached(
+        `dashboard:month-agg:${monthPrefix}:${storeFilter}`,
+        300_000,
+        async () => {
+          const [mOrd, mAds, mHost] = await Promise.all([
+            fetchAllRows<Record<string, unknown>>(
+              (from, to) => {
+                let q = supabase
+                  .from('orders')
+                  .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
+                  .neq('status', 'cancelled')
+                  .gte('order_date', monthStartDate)
+                  .lte('order_date', monthEndDate)
+                  .order('id', { ascending: true })
+                  .range(from, to);
+                if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+                return q;
+              },
+              { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+            ),
+            fetchAllRows<{ spend_amount?: number; store_name?: string }>(
+              (from, to) => {
+                let q = supabase
+                  .from('ad_spends')
+                  .select('id, spend_amount, store_name')
+                  .gte('ad_date', monthStartDate)
+                  .lte('ad_date', monthEndDate)
+                  .order('id', { ascending: true })
+                  .range(from, to);
+                if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+                return q;
+              },
+              { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+            ),
+            !hasStoreFilter
+              ? supabase
+                  .from('hosts_affiliates')
+                  .select('base_fee, commission_amount')
+                  .gte('session_date', monthStartDate)
+                  .lte('session_date', monthEndDate)
+              : Promise.resolve({ data: [], error: null }),
+          ]);
+
+          let omzet = 0;
+          let adminFee = 0;
+          let affiliateFee = 0;
+          let hpp = 0;
+          for (const ord of (mOrd.data ?? []) as Array<Record<string, unknown>>) {
+            const ch = String(ord.channel || 'shopee').toLowerCase();
+            const gross = Number(ord.gross_amount || 0);
+            const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
+            const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
+            const aff = Number(fb?.affiliate_commission || 0);
+            omzet += gross;
+            adminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
+            affiliateFee += aff;
+            hpp += Number(ord.total_hpp || 0);
+          }
+          const ads = ((mAds.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+            (s, a) => s + Number(a.spend_amount || 0),
+            0
+          );
+          const host = hasStoreFilter
+            ? 0
+            : ((mHost.data ?? []) as Array<{ base_fee?: number; commission_amount?: number }>).reduce(
+                (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
+                0
+              );
+          return { omzet, adminFee, affiliateFee, hpp, ads, host };
+        }
+      )
+    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, ads: 0, host: 0 };
+
   const {
     ordersPeriodRes,
     lowStockRes,
@@ -138,22 +214,20 @@ export async function GET(req: NextRequest) {
     shipRangeRes,
     adsPeriodRes,
     hostsPeriodRes,
-    monthOrdersRes,
-    monthAdsRes,
-    monthHostsRes,
     baseStores,
     targetSettingsRes,
   } = await getOrComputeCached(
     `dashboard:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
-    30_000,
+    60_000,
     async () => {
-      // Query orders & shipments dengan paginasi paralel penuh agar >1.000 transaksi tetap kencang
       const ordersPeriodPromise = fetchAllRows<Record<string, unknown>>(
         (from, to) => {
           let q = supabase
             .from('orders')
             .select(
-              'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
+              canSeeFinance
+                ? 'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
+                : 'id, channel, store_name, status, gross_amount, order_items(qty)'
             )
             .neq('status', 'cancelled')
             .gte('order_date', startDate)
@@ -163,7 +237,7 @@ export async function GET(req: NextRequest) {
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
         },
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, concurrency: 3 }
       );
 
       const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
@@ -179,56 +253,25 @@ export async function GET(req: NextRequest) {
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
         },
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, concurrency: 3 }
       );
 
-      const adsPeriodQuery = fetchAllRows<{ spend_amount?: number; store_name?: string }>(
-        (from, to) => {
-          let q = supabase
-            .from('ad_spends')
-            .select('id, spend_amount, store_name')
-            .gte('ad_date', startDate)
-            .lte('ad_date', endDate)
-            .order('id', { ascending: true })
-            .range(from, to);
-          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-          return q;
-        },
-        { pageSize: 1000, maxRows: 10000 }
-      );
-
-      const monthOrdersPromise = canSeeFinance
-        ? fetchAllRows<Record<string, unknown>>(
+      const adsPeriodQuery = canSeeFinance
+        ? fetchAllRows<{ spend_amount?: number; store_name?: string }>(
             (from, to) => {
               let q = supabase
-                .from('orders')
-                .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
-                .neq('status', 'cancelled')
-                .gte('order_date', monthStartDate)
-                .lte('order_date', monthEndDate)
+                .from('ad_spends')
+                .select('id, spend_amount, store_name')
+                .gte('ad_date', startDate)
+                .lte('ad_date', endDate)
                 .order('id', { ascending: true })
                 .range(from, to);
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;
             },
-            { pageSize: 1000, maxRows: 50000, initialParallel: true }
+            { pageSize: 1000, maxRows: 10000, concurrency: 2 }
           )
-        : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
-
-      const monthAdsQuery = fetchAllRows<{ spend_amount?: number; store_name?: string }>(
-        (from, to) => {
-          let q = supabase
-            .from('ad_spends')
-            .select('id, spend_amount, store_name')
-            .gte('ad_date', monthStartDate)
-            .lte('ad_date', monthEndDate)
-            .order('id', { ascending: true })
-            .range(from, to);
-          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
-          return q;
-        },
-        { pageSize: 1000, maxRows: 10000 }
-      );
+        : Promise.resolve({ data: [] as Array<{ spend_amount?: number; store_name?: string }>, error: null });
 
       const [
         oPer,
@@ -239,9 +282,6 @@ export async function GET(req: NextRequest) {
         shpR,
         adsP,
         hPer,
-        mOrd,
-        mAds,
-        mHost,
         bSt,
         tSet,
       ] = await Promise.all([
@@ -251,30 +291,25 @@ export async function GET(req: NextRequest) {
           .from('returns')
           .select('id', { count: 'exact', head: true })
           .eq('status', 'pending'),
-        supabase
-          .from('cashflow')
-          .select('*')
-          .gte('flow_date', startDate)
-          .lte('flow_date', endDate)
-          .order('flow_date', { ascending: false })
-          .order('created_at', { ascending: false })
-          .limit(5),
+        canSeeFinance
+          ? supabase
+              .from('cashflow')
+              .select('*')
+              .gte('flow_date', startDate)
+              .lte('flow_date', endDate)
+              .order('flow_date', { ascending: false })
+              .order('created_at', { ascending: false })
+              .limit(5)
+          : Promise.resolve({ data: [], error: null }),
         supabase.from('v_resi_summary').select('*').maybeSingle(),
         shipRangePromise,
         adsPeriodQuery,
-        supabase
-          .from('hosts_affiliates')
-          .select('base_fee, commission_amount')
-          .gte('session_date', startDate)
-          .lte('session_date', endDate),
-        monthOrdersPromise,
-        canSeeFinance ? monthAdsQuery : Promise.resolve({ data: [], error: null }),
-        canSeeFinance && !hasStoreFilter
+        canSeeFinance
           ? supabase
               .from('hosts_affiliates')
               .select('base_fee, commission_amount')
-              .gte('session_date', monthStartDate)
-              .lte('session_date', monthEndDate)
+              .gte('session_date', startDate)
+              .lte('session_date', endDate)
           : Promise.resolve({ data: [], error: null }),
         getCachedStores(supabase),
         canSeeFinance
@@ -293,9 +328,6 @@ export async function GET(req: NextRequest) {
         shipRangeRes: shpR,
         adsPeriodRes: adsP,
         hostsPeriodRes: hPer,
-        monthOrdersRes: mOrd,
-        monthAdsRes: mAds,
-        monthHostsRes: mHost,
         baseStores: bSt,
         targetSettingsRes: tSet,
       };
@@ -404,29 +436,12 @@ export async function GET(req: NextRequest) {
         : 0,
   };
 
-  let monthOmzet = 0;
-  let monthAdminFee = 0;
-  let monthAffiliateFee = 0;
-  let monthHpp = 0;
-  for (const ord of (monthOrdersRes.data ?? []) as Array<Record<string, unknown>>) {
-    const ch = String(ord.channel || 'shopee').toLowerCase();
-    const gross = Number(ord.gross_amount || 0);
-    const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
-    const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
-    const aff = Number(fb?.affiliate_commission || 0);
-    monthOmzet += gross;
-    monthAdminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
-    monthAffiliateFee += aff;
-    monthHpp += Number(ord.total_hpp || 0);
-  }
-  const monthAdsTotal = ((monthAdsRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
-    (s, a) => s + Number(a.spend_amount || 0),
-    0
-  );
-  const monthHostTotal = ((monthHostsRes.data ?? []) as Array<{ base_fee?: number; commission_amount?: number }>).reduce(
-    (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
-    0
-  );
+  const monthOmzet = monthSummaryAgg.omzet;
+  const monthAdminFee = monthSummaryAgg.adminFee;
+  const monthAffiliateFee = monthSummaryAgg.affiliateFee;
+  const monthHpp = monthSummaryAgg.hpp;
+  const monthAdsTotal = monthSummaryAgg.ads;
+  const monthHostTotal = monthSummaryAgg.host;
 
   const profitMonth: DailyProfitSummary = {
     report_date: monthPrefix,

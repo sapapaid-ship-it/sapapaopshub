@@ -1143,7 +1143,12 @@ export async function POST(req: NextRequest) {
           packageIdByOrderNo: pkgIdByOrder,
         });
         markedPrintedCount = markRes.updated;
-        invalidateServerCache('seller-center:');
+        if (arrangedCount > 0) {
+          invalidateServerCache('seller-center:');
+        } else {
+          invalidateServerCache('seller-center:resp:');
+          invalidateServerCache('seller-center:print-meta');
+        }
       }
     }
 

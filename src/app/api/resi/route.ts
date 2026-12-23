@@ -114,9 +114,9 @@ export async function GET(req: NextRequest) {
   const daysWindow = Math.min(365, Math.max(7, Number(sp.get('days') || 30)));
   const sinceIso = new Date(Date.now() - daysWindow * 86400 * 1000).toISOString();
 
-  const { shipRes, retRes, sumRes } = await getOrComputeCached(
-    `resi:${fetchAllHistory ? 'all' : daysWindow}`,
-    20_000,
+  const cachedPayload = await getOrComputeCached(
+    `resi:enriched:${fetchAllHistory ? 'all' : daysWindow}`,
+    45_000,
     async () => {
       const [sRes, rRes, smRes] = await Promise.all([
         fetchAllRows<Record<string, unknown>>(
@@ -131,114 +131,129 @@ export async function GET(req: NextRequest) {
               .order('id', { ascending: false })
               .range(from, to);
             if (!fetchAllHistory) {
-              q = q.gte('created_at', sinceIso);
+              q = q.gte('shipped_at', sinceIso);
             }
             return q;
           },
-          { pageSize: 1000, maxRows: fetchAllHistory ? 50000 : 20000, initialParallel: true }
+          { pageSize: 1000, maxRows: fetchAllHistory ? 50000 : 12000, concurrency: 3 }
         ),
         fetchAllRows<Record<string, unknown>>(
           (from, to) =>
             supabase
               .from('returns')
-              .select('*')
+              .select(
+                'id, return_no, order_no, channel, variant_id, sku, qty, reason, status, refund_amount, original_tracking_no, return_tracking_no, courier, arrival_status, arrived_at, received_by, validated_by, validated_at, unboxing_note, return_kind, marketplace_status, item_summary, buyer_username, office_scanned, office_scanned_at, source_format, created_at'
+              )
               .order('created_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 15000, initialParallel: true }
+          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
         ),
         supabase.from('v_resi_summary').select('*').maybeSingle(),
       ]);
-      return { shipRes: sRes, retRes: rRes, sumRes: smRes };
+
+      if (sRes.error) {
+        return { error: sRes.error.message, enrichedShipments: [] as Array<Record<string, unknown>>, rawReturns: [] as Array<Record<string, unknown>>, summary: null };
+      }
+
+      const rawShipments = (sRes.data ?? []) as Array<Record<string, unknown>>;
+      const orderNos = Array.from(
+        new Set(
+          rawShipments
+            .map((s) => String(s.order_no || '').trim())
+            .filter(Boolean)
+        )
+      );
+
+      const orderInfoMap = new Map<
+        string,
+        {
+          customer_name: string | null;
+          notes: string | null;
+          items: Array<{ sku: string; product_name: string; qty: number }>;
+        }
+      >();
+
+      const orderChunks: string[][] = [];
+      for (let i = 0; i < orderNos.length; i += 200) {
+        orderChunks.push(orderNos.slice(i, i + 200));
+      }
+      // Batasi konkurensi chunk enrich maksimal 3 agar tidak membombardir Postgres
+      for (let i = 0; i < orderChunks.length; i += 3) {
+        const wave = orderChunks.slice(i, i + 3);
+        const waveRes = await Promise.all(
+          wave.map((chunk) =>
+            supabase
+              .from('orders')
+              .select('order_no, customer_name, order_items(sku, product_name, qty)')
+              .in('order_no', chunk)
+          )
+        );
+        for (const res of waveRes) {
+          for (const o of (res.data ?? []) as Array<Record<string, unknown>>) {
+            const key = String(o.order_no || '').trim();
+            const rawItems = Array.isArray(o.order_items)
+              ? (o.order_items as Array<Record<string, unknown>>).map((it) => ({
+                  sku: String(it.sku || '-'),
+                  product_name: String(it.product_name || '-'),
+                  qty: Number(it.qty || 1),
+                }))
+              : [];
+            orderInfoMap.set(key, {
+              customer_name: o.customer_name ? String(o.customer_name) : null,
+              notes: o.notes ? String(o.notes) : null,
+              items: rawItems,
+            });
+          }
+        }
+      }
+
+      const enrichedShipments = rawShipments.map((s) => {
+        const ordKey = String(s.order_no || '').trim();
+        const ord = ordKey ? orderInfoMap.get(ordKey) : undefined;
+        const joinedItems = ord?.items ?? [];
+        const fallbackSummary =
+          joinedItems.length > 0
+            ? joinedItems
+                .map((it) => `${it.product_name} [${it.sku}] (x${it.qty})`)
+                .join('; ')
+            : null;
+        const ordNoteClean =
+          ord?.notes && !ord.notes.startsWith('Imported from ') ? ord.notes : null;
+
+        return {
+          ...s,
+          customer_name: ord?.customer_name ?? null,
+          items: joinedItems,
+          item_summary: (s.item_summary as string | null) || fallbackSummary,
+          order_note:
+            (s.order_note as string | null) ||
+            ordNoteClean ||
+            (s.notes as string | null) ||
+            null,
+        };
+      });
+
+      return {
+        error: null as string | null,
+        enrichedShipments,
+        rawReturns: (rRes.data ?? []) as Array<Record<string, unknown>>,
+        summary: smRes.data ?? null,
+      };
     }
   );
 
-  if (shipRes.error) {
+  if (cachedPayload.error) {
     return NextResponse.json(
-      { ok: false, error: shipRes.error.message },
+      { ok: false, error: cachedPayload.error },
       { status: 500 }
     );
   }
 
-  const rawShipments = (shipRes.data ?? []) as Array<Record<string, unknown>>;
-
-  // Enrich shipments dengan data orders + order_items berdasarkan order_no
-  const orderNos = Array.from(
-    new Set(
-      rawShipments
-        .map((s) => String(s.order_no || '').trim())
-        .filter(Boolean)
-    )
-  );
-
-  const orderInfoMap = new Map<
-    string,
-    {
-      customer_name: string | null;
-      notes: string | null;
-      items: Array<{ sku: string; product_name: string; qty: number }>;
-    }
-  >();
-
-  const orderChunks: string[][] = [];
-  for (let i = 0; i < orderNos.length; i += 200) {
-    orderChunks.push(orderNos.slice(i, i + 200));
-  }
-  const orderChunkResults = await Promise.all(
-    orderChunks.map((chunk) =>
-      supabase
-        .from('orders')
-        .select('order_no, customer_name, order_items(sku, product_name, qty)')
-        .in('order_no', chunk)
-    )
-  );
-  for (const res of orderChunkResults) {
-    for (const o of (res.data ?? []) as Array<Record<string, unknown>>) {
-      const key = String(o.order_no || '').trim();
-      const rawItems = Array.isArray(o.order_items)
-        ? (o.order_items as Array<Record<string, unknown>>).map((it) => ({
-            sku: String(it.sku || '-'),
-            product_name: String(it.product_name || '-'),
-            qty: Number(it.qty || 1),
-          }))
-        : [];
-      orderInfoMap.set(key, {
-        customer_name: o.customer_name ? String(o.customer_name) : null,
-        notes: o.notes ? String(o.notes) : null,
-        items: rawItems,
-      });
-    }
-  }
-
-  const enrichedShipments = rawShipments.map((s) => {
-    const ordKey = String(s.order_no || '').trim();
-    const ord = ordKey ? orderInfoMap.get(ordKey) : undefined;
-    const joinedItems = ord?.items ?? [];
-    const fallbackSummary =
-      joinedItems.length > 0
-        ? joinedItems
-            .map((it) => `${it.product_name} [${it.sku}] (x${it.qty})`)
-            .join('; ')
-        : null;
-    const ordNoteClean =
-      ord?.notes && !ord.notes.startsWith('Imported from ') ? ord.notes : null;
-
-    return {
-      ...s,
-      customer_name: ord?.customer_name ?? null,
-      items: joinedItems,
-      item_summary: (s.item_summary as string | null) || fallbackSummary,
-      order_note:
-        (s.order_note as string | null) ||
-        ordNoteClean ||
-        (s.notes as string | null) ||
-        null,
-    };
-  });
-
+  const enrichedShipments = cachedPayload.enrichedShipments;
   const safeReturns = isOwner
-    ? (retRes.data ?? [])
-    : (retRes.data ?? []).map((r: Record<string, unknown>) => ({ ...r, refund_amount: 0 }));
+    ? cachedPayload.rawReturns
+    : cachedPayload.rawReturns.map((r: Record<string, unknown>) => ({ ...r, refund_amount: 0 }));
 
   return NextResponse.json(
     {
@@ -246,7 +261,7 @@ export async function GET(req: NextRequest) {
       is_demo: false,
       shipments: enrichedShipments,
       returns: safeReturns,
-      summary: sumRes.data ?? {
+      summary: cachedPayload.summary ?? {
         total_resi_hari_ini: 0,
         resi_per_kurir: {},
         retur_belum_datang: 0,

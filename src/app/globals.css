@@ -101,15 +101,44 @@ html {
 
 body {
   background-color: var(--background);
-  background-image:
-    radial-gradient(ellipse 80% 55% at 15% 0%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 62%),
-    radial-gradient(ellipse 70% 50% at 88% 10%, rgba(235, 229, 217, 0.45) 0%, rgba(235, 229, 217, 0) 60%),
-    linear-gradient(180deg, #FAF9F6 0%, #F4F1EA 52%, #F6F4EE 100%);
-  background-attachment: fixed;
   color: var(--foreground);
   font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   text-rendering: optimizeLegibility;
+}
+
+/* Layer gradasi dipisah ke pseudo-element fixed (GPU-composited) menggantikan background-attachment: fixed
+   sehingga scroll tabel & daftar panjang berjalan mulus 60fps tanpa full-viewport CPU repaint */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(ellipse 80% 55% at 15% 0%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 62%),
+    radial-gradient(ellipse 70% 50% at 88% 10%, rgba(235, 229, 217, 0.45) 0%, rgba(235, 229, 217, 0) 60%),
+    linear-gradient(180deg, #FAF9F6 0%, #F4F1EA 52%, #F6F4EE 100%);
+  transform: translateZ(0);
+}
+
+/* Optimasi render baris tabel / kartu off-screen agar ratusan elemen tetap instan 60fps */
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 78px;
+}
+
+@keyframes sapapa-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.sapapa-top-loader {
+  animation: sapapa-indeterminate 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 h1,

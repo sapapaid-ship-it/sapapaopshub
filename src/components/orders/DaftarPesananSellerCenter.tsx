@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   Search,
   RefreshCw,
@@ -37,8 +38,18 @@ import {
   PrinterCheck,
   History,
 } from 'lucide-react';
-import RiwayatPrintModal from '@/components/orders/RiwayatPrintModal';
-import { formatRupiah, formatTanggalID } from '@/lib/format';
+const RiwayatPrintModal = dynamic(
+  () => import('@/components/orders/RiwayatPrintModal'),
+  { ssr: false }
+);
+import { formatJamID, formatRupiah, formatTanggalID } from '@/lib/format';
+import {
+  getClientCache,
+  getClientCacheAgeMs,
+  invalidateClientCache,
+  prefetchClientJson,
+  setClientCache,
+} from '@/lib/client-cache';
 import { getCourierTrackingUrl } from '@/lib/courier-detector';
 import { escapeHtml } from '@/lib/number-parser';
 import type { OrderFeeBreakdown } from '@/lib/marketplace-fees';
@@ -315,12 +326,11 @@ const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string; hint: string }> = [
   { key: 'all', label: 'Semua', hint: 'Seluruh arsip riwayat pesanan' },
 ];
 
-// Client-side SWR memory cache (90 detik) agar kembali ke /pesanan atau pindah tab tampil INSTAN 0ms
-const sellerCenterClientCache = new Map<string, { data: SellerCenterResponse; ts: number }>();
-const CLIENT_CACHE_TTL_MS = 90_000;
+const CLIENT_CACHE_TTL_MS = 120_000;
+const CLIENT_FRESH_SKIP_MS = 30_000;
 
 function clearSellerCenterClientCache() {
-  sellerCenterClientCache.clear();
+  invalidateClientCache('seller-center:');
 }
 
 export default function DaftarPesananSellerCenter({
@@ -451,75 +461,37 @@ export default function DaftarPesananSellerCenter({
   } | null>(null);
   const printInFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const tabPrefetchTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setDebouncedSearch(search);
-      setPage(1);
-    }, 280);
-    return () => clearTimeout(t);
-  }, [search]);
-
-  const loadOrders = useCallback(
-    async (opts?: { forceFresh?: boolean }) => {
-      abortRef.current?.abort();
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
-
-      const qs = new URLSearchParams({
-        period,
-        stage,
-        channel,
-        courier,
-        payment,
-        print_status: printStatus,
-        sub_status: subStatus,
-        content: contentFilter,
-        sort: sortMode,
-        q: debouncedSearch,
-        page: String(page),
-        limit: String(pageSize),
-      });
-      const cacheKey = qs.toString();
-
-      if (opts?.forceFresh) {
-        clearSellerCenterClientCache();
-      } else {
-        const cached = sellerCenterClientCache.get(cacheKey);
-        if (cached) {
-          setData(cached.data);
-          // Jika masih segar (< 30 detik), langsung tampil instan tanpa re-fetch ke server
-          if (Date.now() - cached.ts < 30_000) {
-            setLoading(false);
-            return;
-          }
-          if (Date.now() - cached.ts > CLIENT_CACHE_TTL_MS) {
-            sellerCenterClientCache.delete(cacheKey);
-          }
-        }
-      }
-
-      setLoading(true);
-      try {
-        const res = await fetch(`/api/orders/seller-center?${cacheKey}`, {
-          cache: 'no-store',
-          signal: ctrl.signal,
-        });
-        const json = (await res.json()) as SellerCenterResponse;
-        if (json.ok) {
-          if (sellerCenterClientCache.size > 40) {
-            const oldestKey = sellerCenterClientCache.keys().next().value;
-            if (oldestKey) sellerCenterClientCache.delete(oldestKey);
-          }
-          sellerCenterClientCache.set(cacheKey, { data: json, ts: Date.now() });
-          setData(json);
-        }
-      } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
-      } finally {
-        if (abortRef.current === ctrl) setLoading(false);
-      }
-    },
+  const buildQueryString = useCallback(
+    (overrides?: Partial<{
+      period: PeriodKey;
+      stage: StageKey;
+      channel: string;
+      courier: string;
+      payment: string;
+      print_status: 'all' | 'unprinted' | 'printed';
+      sub_status: 'all' | 'awaiting_shipment' | 'awaiting_collection';
+      content: 'all' | 'single' | 'multi';
+      sort: 'newest' | 'oldest' | 'sku' | 'amount_desc';
+      q: string;
+      page: number;
+      limit: number;
+    }>) =>
+      new URLSearchParams({
+        period: overrides?.period ?? period,
+        stage: overrides?.stage ?? stage,
+        channel: overrides?.channel ?? channel,
+        courier: overrides?.courier ?? courier,
+        payment: overrides?.payment ?? payment,
+        print_status: overrides?.print_status ?? printStatus,
+        sub_status: overrides?.sub_status ?? subStatus,
+        content: overrides?.content ?? contentFilter,
+        sort: overrides?.sort ?? sortMode,
+        q: overrides?.q ?? debouncedSearch,
+        page: String(overrides?.page ?? page),
+        limit: String(overrides?.limit ?? pageSize),
+      }).toString(),
     [
       period,
       stage,
@@ -534,6 +506,82 @@ export default function DaftarPesananSellerCenter({
       page,
       pageSize,
     ]
+  );
+
+  const scheduleViewPrefetch = useCallback(
+    (overrides: Parameters<typeof buildQueryString>[0]) => {
+      if (tabPrefetchTimerRef.current !== null) {
+        window.clearTimeout(tabPrefetchTimerRef.current);
+      }
+      tabPrefetchTimerRef.current = window.setTimeout(() => {
+        tabPrefetchTimerRef.current = null;
+        const nextQs = buildQueryString(overrides);
+        prefetchClientJson(
+          `seller-center:${nextQs}`,
+          `/api/orders/seller-center?${nextQs}`,
+          CLIENT_FRESH_SKIP_MS
+        );
+      }, 110);
+    },
+    [buildQueryString]
+  );
+
+  const cancelViewPrefetch = useCallback(() => {
+    if (tabPrefetchTimerRef.current !== null) {
+      window.clearTimeout(tabPrefetchTimerRef.current);
+      tabPrefetchTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search);
+      setPage(1);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const loadOrders = useCallback(
+    async (opts?: { forceFresh?: boolean }) => {
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+
+      const qs = buildQueryString();
+      const cacheKey = `seller-center:${qs}`;
+
+      if (opts?.forceFresh) {
+        clearSellerCenterClientCache();
+      } else {
+        const cached = getClientCache<SellerCenterResponse>(cacheKey, CLIENT_CACHE_TTL_MS);
+        if (cached) {
+          setData(cached);
+          // Jika masih segar (< 30 detik), langsung tampil instan tanpa re-fetch ke server
+          if (getClientCacheAgeMs(cacheKey) < CLIENT_FRESH_SKIP_MS) {
+            setLoading(false);
+            return;
+          }
+        }
+      }
+
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/orders/seller-center?${qs}`, {
+          cache: 'no-store',
+          signal: ctrl.signal,
+        });
+        const json = (await res.json()) as SellerCenterResponse;
+        if (json.ok) {
+          setClientCache(cacheKey, json);
+          setData(json);
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      } finally {
+        if (abortRef.current === ctrl) setLoading(false);
+      }
+    },
+    [buildQueryString]
   );
 
   useEffect(() => {
@@ -599,6 +647,52 @@ export default function DaftarPesananSellerCenter({
     }
     setMarkingPrintBusy(true);
     if (!silent) setToast(null);
+
+    // OPTIMISTIC UI (0ms): langsung ubah badge print di layar agar terasa seketika tanpa menunggu jaringan!
+    const targetSet = new Set(orderNos);
+    const nowIso = new Date().toISOString();
+    const prevSnapshot = data;
+    setData((prev) => {
+      if (!prev) return prev;
+      let deltaPrinted = 0;
+      const nextOrders = prev.orders.map((ord) => {
+        if (!targetSet.has(ord.order_no)) return ord;
+        const wasPrinted = Boolean(ord.print_info?.is_printed);
+        if (action === 'mark_printed' && !wasPrinted) deltaPrinted += 1;
+        else if (action === 'mark_unprinted' && wasPrinted) deltaPrinted -= 1;
+        return {
+          ...ord,
+          print_info:
+            action === 'mark_printed'
+              ? {
+                  is_printed: true,
+                  printed_at: nowIso,
+                  printed_by: 'Anda',
+                  print_count: (ord.print_info?.print_count ?? 0) + 1,
+                  doc_type: docType,
+                }
+              : {
+                  is_printed: false,
+                  printed_at: null,
+                  printed_by: null,
+                  print_count: 0,
+                  doc_type: null,
+                },
+        };
+      });
+      return {
+        ...prev,
+        orders: nextOrders,
+        print_counts: prev.print_counts
+          ? {
+              ...prev.print_counts,
+              printed: Math.max(0, prev.print_counts.printed + deltaPrinted),
+              unprinted: Math.max(0, prev.print_counts.unprinted - deltaPrinted),
+            }
+          : prev.print_counts,
+      };
+    });
+
     try {
       const res = await fetch('/api/orders/seller-center', {
         method: 'PATCH',
@@ -618,9 +712,14 @@ export default function DaftarPesananSellerCenter({
           });
         }
         await reloadFresh();
-      } else if (!silent) {
-        setToast({ type: 'error', text: json.error || 'Gagal memperbarui status print.' });
+      } else {
+        if (prevSnapshot) setData(prevSnapshot);
+        if (!silent) {
+          setToast({ type: 'error', text: json.error || 'Gagal memperbarui status print.' });
+        }
       }
+    } catch {
+      if (prevSnapshot) setData(prevSnapshot);
     } finally {
       setMarkingPrintBusy(false);
     }
@@ -1524,12 +1623,16 @@ export default function DaftarPesananSellerCenter({
     total_orders: 0,
   };
   const canSeeProfit = Boolean(data?.can_see_profit);
-  const selectedOrdersOnPage = (data?.orders ?? []).filter((o) =>
-    selectedOrderNos.has(o.order_no)
+  const selectedOrdersOnPage = useMemo(
+    () => (data?.orders ?? []).filter((o) => selectedOrderNos.has(o.order_no)),
+    [data?.orders, selectedOrderNos]
   );
-  const allOnPageSelected =
-    (data?.orders?.length ?? 0) > 0 &&
-    (data?.orders ?? []).every((o) => selectedOrderNos.has(o.order_no));
+  const allOnPageSelected = useMemo(
+    () =>
+      (data?.orders?.length ?? 0) > 0 &&
+      (data?.orders ?? []).every((o) => selectedOrderNos.has(o.order_no)),
+    [data?.orders, selectedOrderNos]
+  );
 
   return (
     <div className="space-y-5">
@@ -2057,7 +2160,13 @@ export default function DaftarPesananSellerCenter({
       )}
 
       {/* Tab Status Horizontal ala Seller Center + Pemilih Periode Cepat */}
-      <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+      <div className="relative bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
+        {/* Garis progres 2px ultra-halus saat background refresh (tanpa meredupkan/mengosongkan tabel) */}
+        {loading && data && (
+          <div className="absolute top-0 inset-x-0 h-[2.5px] bg-[#EFECE4] overflow-hidden z-10 pointer-events-none">
+            <div className="h-full w-1/3 bg-[#1C1B19] sapapa-top-loader" />
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-2 pt-2">
           <div className="flex overflow-x-auto gap-1">
             {STAGE_TABS.map((t) => {
@@ -2068,6 +2177,10 @@ export default function DaftarPesananSellerCenter({
                 <button
                   key={t.key}
                   type="button"
+                  onMouseEnter={() =>
+                    !active && scheduleViewPrefetch({ stage: t.key, page: 1 })
+                  }
+                  onMouseLeave={cancelViewPrefetch}
                   onClick={() => {
                     setStage(t.key);
                     setPage(1);
@@ -2099,6 +2212,10 @@ export default function DaftarPesananSellerCenter({
                     key={p.key}
                     type="button"
                     title={p.hint}
+                    onMouseEnter={() =>
+                      !isAct && scheduleViewPrefetch({ period: p.key, page: 1 })
+                    }
+                    onMouseLeave={cancelViewPrefetch}
                     onClick={() => {
                       setPeriod(p.key);
                       setPage(1);
@@ -2141,6 +2258,10 @@ export default function DaftarPesananSellerCenter({
                   <button
                     key={opt.key}
                     type="button"
+                    onMouseEnter={() =>
+                      !active && scheduleViewPrefetch({ print_status: opt.key, page: 1 })
+                    }
+                    onMouseLeave={cancelViewPrefetch}
                     onClick={() => {
                       setPrintStatus(opt.key);
                       setPage(1);
@@ -3085,7 +3206,7 @@ export default function DaftarPesananSellerCenter({
               </p>
             </div>
           ) : viewMode === 'table' ? (
-            <div className={`overflow-x-auto transition-opacity duration-150 ${loading ? 'opacity-65' : 'opacity-100'}`}>
+            <div className="overflow-x-auto">
               <div className="px-4 py-2 bg-[#FAF9F6] border-b border-[#EFECE4] flex items-center justify-between text-[11px] text-[#6B675E]">
                 <span>
                   Menampilkan <strong className="text-[#1C1B19]">{data.total.toLocaleString('id-ID')}</strong> pesanan ditemukan
@@ -3147,18 +3268,8 @@ export default function DaftarPesananSellerCenter({
                     const fb = ord.fee_breakdown;
                     const isPrinted = Boolean(ord.print_info?.is_printed);
                     const isExpanded = expandAllDetails || expandedDetailIds.has(ord.id);
-                    const printedTimeShort = ord.print_info?.printed_at
-                      ? new Date(ord.print_info.printed_at).toLocaleTimeString('id-ID', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
-                      : '';
-                    const createdTimeShort = ord.created_at
-                      ? new Date(ord.created_at).toLocaleTimeString('id-ID', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
-                      : '';
+                    const printedTimeShort = formatJamID(ord.print_info?.printed_at);
+                    const createdTimeShort = formatJamID(ord.created_at);
                     const stageLabelText =
                       ord.stage === 'perlu_dikirim'
                         ? ord.sub_status === 'awaiting_collection'
@@ -3169,7 +3280,7 @@ export default function DaftarPesananSellerCenter({
                     return [
                       <tr
                         key={ord.id}
-                        className={`align-top transition-colors ${
+                        className={`cv-row align-top transition-colors ${
                           isSelected ? 'bg-[#F6F3EC]' : 'hover:bg-[#FAF9F6]'
                         }`}
                       >
@@ -4459,20 +4570,22 @@ export default function DaftarPesananSellerCenter({
         </div>
       )}
 
-      <RiwayatPrintModal
-        open={showPrintHistoryModal}
-        onClose={() => setShowPrintHistoryModal(false)}
-        onRefreshOrders={() => {
-          void loadOrders();
-        }}
-        onSelectOrderNo={(orderNo) => {
-          setStage('semua');
-          setPrintStatus('all');
-          setSubStatus('all');
-          setSearch(orderNo);
-          setPage(1);
-        }}
-      />
+      {showPrintHistoryModal && (
+        <RiwayatPrintModal
+          open={showPrintHistoryModal}
+          onClose={() => setShowPrintHistoryModal(false)}
+          onRefreshOrders={() => {
+            void reloadFresh();
+          }}
+          onSelectOrderNo={(orderNo) => {
+            setStage('semua');
+            setPrintStatus('all');
+            setSubStatus('all');
+            setSearch(orderNo);
+            setPage(1);
+          }}
+        />
+      )}
     </div>
   );
 }

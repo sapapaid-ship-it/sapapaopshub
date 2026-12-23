@@ -16,6 +16,7 @@ import {
   Percent,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 import {
   AdPlatform,
   AdSpendRow,
@@ -132,24 +133,46 @@ export default function BiayaPage() {
   const [filterDate, setFilterDate] = useState('');
   const [filterPlatform, setFilterPlatform] = useState('all');
 
-  async function loadBiaya() {
+  async function loadBiaya(forceFresh = false) {
+    const applyBiayaJson = (json: Record<string, unknown>) => {
+      setIsDemo(Boolean(json.is_demo));
+      setAdSpends((json.ad_spends as AdSpendRow[]) ?? []);
+      setFeeSettings((json.fee_settings as MarketplaceFeeSetting[]) ?? []);
+      if (json.month_summary) {
+        setMonthSummary((prev) => ({ ...prev, ...(json.month_summary as typeof prev) }));
+      }
+      setActualTelemetry((json.actual_tiktok_telemetry as typeof actualTelemetry) ?? null);
+      setActualShopeeTelemetry(
+        (json.actual_shopee_telemetry as typeof actualShopeeTelemetry) ?? null
+      );
+      setOrderMarginPreview(
+        (json.order_margin_preview as typeof orderMarginPreview) ?? []
+      );
+      const cfg = json.daily_extra_ads_config as
+        | { tiktok_daily_extra_ads?: number; tiktok_ads_mode?: 'total_target' | 'extra_only' }
+        | undefined;
+      if (cfg?.tiktok_daily_extra_ads !== undefined) {
+        setDailyExtraTiktok(String(cfg.tiktok_daily_extra_ads));
+      }
+      if (cfg?.tiktok_ads_mode) {
+        setTiktokAdsMode(cfg.tiktok_ads_mode);
+      }
+    };
+
+    if (!forceFresh) {
+      const cached = getClientCache<Record<string, unknown>>('biaya:main', 180_000);
+      if (cached && cached.ok) {
+        applyBiayaJson(cached);
+        if (getClientCacheAgeMs('biaya:main') < 45_000) return;
+      }
+    }
+
     try {
       const res = await fetch('/api/biaya', { cache: 'no-store' });
       const json = await res.json();
       if (json.ok) {
-        setIsDemo(Boolean(json.is_demo));
-        setAdSpends(json.ad_spends ?? []);
-        setFeeSettings(json.fee_settings ?? []);
-        if (json.month_summary) setMonthSummary((prev) => ({ ...prev, ...json.month_summary }));
-        setActualTelemetry(json.actual_tiktok_telemetry ?? null);
-        setActualShopeeTelemetry(json.actual_shopee_telemetry ?? null);
-        setOrderMarginPreview(json.order_margin_preview ?? []);
-        if (json.daily_extra_ads_config?.tiktok_daily_extra_ads !== undefined) {
-          setDailyExtraTiktok(String(json.daily_extra_ads_config.tiktok_daily_extra_ads));
-        }
-        if (json.daily_extra_ads_config?.tiktok_ads_mode) {
-          setTiktokAdsMode(json.daily_extra_ads_config.tiktok_ads_mode);
-        }
+        setClientCache('biaya:main', json);
+        applyBiayaJson(json);
       }
     } catch (err) {
       console.error(err);
@@ -175,8 +198,14 @@ export default function BiayaPage() {
 
   useEffect(() => {
     loadBiaya();
-    loadApiSettings();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (tab === 'api') {
+      loadApiSettings();
+    }
+  }, [tab]);
 
   async function handleSaveApiKeys(e: React.FormEvent) {
     e.preventDefault();

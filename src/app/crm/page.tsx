@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 interface CustomerItem {
   customer_key: string;
@@ -156,38 +157,58 @@ export default function CrmPage() {
     return () => clearTimeout(t);
   }, [custSearch]);
 
-  const loadCustomers = useCallback(async () => {
-    setLoading(true);
-    try {
+  const loadCustomers = useCallback(
+    async (forceFresh = false) => {
       const qs = new URLSearchParams({
         filter: custFilter,
         q: debouncedSearch,
         page: String(custPage),
         limit: String(custPageSize > 0 ? custPageSize : 200),
-      });
-      const custRes = await fetch(`/api/crm/customers?${qs.toString()}`, { cache: 'no-store' }).then((r) =>
-        r.json()
-      );
-      if (custRes.migration_required) setMigrationRequired(true);
-      if (custRes.ok) {
-        setCustomers(custRes.customers ?? []);
-        setTotalFilteredCustomers(Number(custRes.total_filtered ?? (custRes.customers ?? []).length));
-        setCanSeeFinance(Boolean(custRes.can_see_finance));
-        setSummary(
-          custRes.summary ?? {
-            total_customers: 0,
-            repeat_buyers: 0,
-            vip_count: 0,
-            blacklist_count: 0,
-            high_return_risk: 0,
-            medium_return_risk: 0,
-          }
-        );
+      }).toString();
+      const cacheKey = `crm:customers:${qs}`;
+
+      const applyCust = (custRes: Record<string, unknown>) => {
+        if (custRes.migration_required) setMigrationRequired(true);
+        if (custRes.ok) {
+          const list = (custRes.customers as CustomerItem[]) ?? [];
+          setCustomers(list);
+          setTotalFilteredCustomers(Number(custRes.total_filtered ?? list.length));
+          setCanSeeFinance(Boolean(custRes.can_see_finance));
+          setSummary(
+            (custRes.summary as typeof summary) ?? {
+              total_customers: 0,
+              repeat_buyers: 0,
+              vip_count: 0,
+              blacklist_count: 0,
+              high_return_risk: 0,
+              medium_return_risk: 0,
+            }
+          );
+        }
+      };
+
+      if (!forceFresh) {
+        const cached = getClientCache<Record<string, unknown>>(cacheKey, 120_000);
+        if (cached && cached.ok) {
+          applyCust(cached);
+          setLoading(false);
+          if (getClientCacheAgeMs(cacheKey) < 30_000) return;
+        }
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [custFilter, debouncedSearch, custPage, custPageSize]);
+
+      setLoading(true);
+      try {
+        const custRes = await fetch(`/api/crm/customers?${qs}`, { cache: 'no-store' }).then((r) =>
+          r.json()
+        );
+        if (custRes?.ok) setClientCache(cacheKey, custRes);
+        applyCust(custRes);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [custFilter, debouncedSearch, custPage, custPageSize]
+  );
 
   const loadCs = useCallback(async () => {
     try {

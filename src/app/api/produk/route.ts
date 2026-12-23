@@ -65,9 +65,10 @@ export async function GET() {
         (from, to) =>
           supabase
             .from('sku_mappings')
-            .select('channel, components')
+            .select('id, channel, components')
+            .order('id', { ascending: true })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000 }
+        { pageSize: 1000, maxRows: 10000, concurrency: 2 }
       ),
     ]);
 

@@ -9,6 +9,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 import {
   CashflowRow,
   HostAffiliateRow,
@@ -53,22 +54,35 @@ export default function OperasionalPage() {
   const [cfEmployee, setCfEmployee] = useState('');
   const [cfDesc, setCfDesc] = useState('');
 
-  async function loadOps() {
+  async function loadOps(forceFresh = false) {
+    const applyOps = (json: Record<string, unknown>) => {
+      setIsDemo(Boolean(json.is_demo));
+      setRole((json.role as UserRole) ?? 'admin_cs');
+      setCanManageAll(
+        json.can_manage_all !== undefined
+          ? Boolean(json.can_manage_all)
+          : json.role === 'owner'
+      );
+      setVariants((json.variants as OfflineVariantOption[]) ?? []);
+      setHosts((json.hosts as HostAffiliateRow[]) ?? []);
+      setCashflow((json.cashflow as CashflowRow[]) ?? []);
+      setResellerOrders((json.reseller_orders as OfflineOrderRecord[]) ?? []);
+    };
+
+    if (!forceFresh) {
+      const cached = getClientCache<Record<string, unknown>>('operasional:main', 180_000);
+      if (cached && cached.ok) {
+        applyOps(cached);
+        if (getClientCacheAgeMs('operasional:main') < 45_000) return;
+      }
+    }
+
     try {
       const res = await fetch('/api/operations', { cache: 'no-store' });
       const json = await res.json();
       if (json.ok) {
-        setIsDemo(Boolean(json.is_demo));
-        setRole(json.role ?? 'admin_cs');
-        setCanManageAll(
-          json.can_manage_all !== undefined
-            ? Boolean(json.can_manage_all)
-            : json.role === 'owner'
-        );
-        setVariants(json.variants ?? []);
-        setHosts(json.hosts ?? []);
-        setCashflow(json.cashflow ?? []);
-        setResellerOrders(json.reseller_orders ?? []);
+        setClientCache('operasional:main', json);
+        applyOps(json);
       }
     } catch (err) {
       console.error(err);
@@ -94,7 +108,7 @@ export default function OperasionalPage() {
     if (json.ok) {
       setFeedback({ type: 'success', text: json.message });
       onDone?.(json);
-      loadOps();
+      loadOps(true);
     } else {
       setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan data.' });
     }
