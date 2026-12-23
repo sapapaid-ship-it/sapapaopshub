@@ -20,6 +20,7 @@ import {
   Edit3,
   Power,
   Zap,
+  Camera,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 import {
@@ -39,6 +40,10 @@ const TikTokMarketingAdsCard = dynamic(
 const AutoStockSyncPanel = dynamic(
   () => import('@/components/integrasi/AutoStockSyncPanel'),
   { ssr: false, loading: () => <div className="py-10 text-center text-xs text-[#6B675E]">Memuat Control Center Auto-Sync Stok…</div> }
+);
+const VisualPhotoMatcherModal = dynamic(
+  () => import('@/components/integrasi/VisualPhotoMatcherModal'),
+  { ssr: false }
 );
 
 interface StoreItem {
@@ -86,6 +91,7 @@ interface MappingComponent {
   product_name?: string;
   qty: number;
   current_stock?: number;
+  image_url?: string | null;
 }
 
 interface SkuMappingItem {
@@ -97,6 +103,8 @@ interface SkuMappingItem {
   marketplace_item_id: string | null;
   marketplace_model_id: string | null;
   marketplace_product_name: string | null;
+  marketplace_image_url?: string | null;
+  marketplace_full_image_url?: string | null;
   mapping_type: 'single' | 'bundle';
   components: MappingComponent[];
   safety_stock_override: number | null;
@@ -187,6 +195,7 @@ export default function IntegrasiPage() {
     components: [{ variant_id: '', sku: '', product_name: '', qty: 1 }] as MappingComponent[],
   });
   const [savingMap, setSavingMap] = useState(false);
+  const [showPhotoMatcher, setShowPhotoMatcher] = useState(false);
   const [mapSearch, setMapSearch] = useState('');
   const [mapChannelFilter, setMapChannelFilter] = useState('all');
   const [mapPage, setMapPage] = useState(1);
@@ -1302,6 +1311,15 @@ export default function IntegrasiPage() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                onClick={() => setShowPhotoMatcher(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 shadow-xs"
+                title="Cocokkan produk Shopee & TikTok yang belum terpetakan berdasarkan kemiripan foto + ukuran"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                Cocokkan via Foto (Shopee ↔ TikTok)
+              </button>
+              <button
+                type="button"
                 disabled={syncing}
                 onClick={() => handleAutoMap('shopee')}
                 className="px-3 py-2 rounded-xl border border-[#E6E3DC] bg-white text-xs font-semibold text-[#141413] hover:bg-[#F4F2ED]"
@@ -1599,22 +1617,34 @@ export default function IntegrasiPage() {
                     pagedMappings.map((m) => (
                       <tr key={m.id} className="hover:bg-[#FAF9F7]">
                         <td className="py-3 px-4">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                                CHANNEL_BADGE[m.channel] || 'bg-neutral-100'
-                              }`}
-                            >
-                              {CHANNEL_LABEL[m.channel]}
-                            </span>
-                            <span className="font-mono font-bold text-[#141413]">
-                              {m.marketplace_sku}
-                            </span>
+                          <div className="flex items-center gap-2.5">
+                            {m.marketplace_image_url && (
+                              <img
+                                src={m.marketplace_image_url}
+                                alt={m.marketplace_sku}
+                                loading="lazy"
+                                className="w-10 h-10 rounded-xl object-cover border border-[#E6E3DC] bg-slate-100 shrink-0"
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                    CHANNEL_BADGE[m.channel] || 'bg-neutral-100'
+                                  }`}
+                                >
+                                  {CHANNEL_LABEL[m.channel]}
+                                </span>
+                                <span className="font-mono font-bold text-[#141413]">
+                                  {m.marketplace_sku}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#6B675E] mt-0.5 truncate">
+                                {m.store_name}
+                                {m.marketplace_item_id ? ` · ID ${m.marketplace_item_id}` : ''}
+                              </p>
+                            </div>
                           </div>
-                          <p className="text-[11px] text-[#6B675E] mt-0.5">
-                            {m.store_name}
-                            {m.marketplace_item_id ? ` · ID ${m.marketplace_item_id}` : ''}
-                          </p>
                         </td>
                         <td className="py-3 px-3">
                           <span
@@ -1629,13 +1659,23 @@ export default function IntegrasiPage() {
                           </span>
                         </td>
                         <td className="py-3 px-3">
-                          <div className="space-y-0.5">
+                          <div className="space-y-1">
                             {m.components.map((c, ci) => (
-                              <div key={ci} className="text-[11px]">
-                                <span className="font-mono font-semibold text-[#141413]">
-                                  {c.qty}× {c.sku}
-                                </span>{' '}
-                                <span className="text-[#6B675E]">(stok {c.current_stock ?? 0})</span>
+                              <div key={ci} className="flex items-center gap-2 text-[11px]">
+                                {c.image_url && (
+                                  <img
+                                    src={c.image_url}
+                                    alt={c.sku}
+                                    loading="lazy"
+                                    className="w-8 h-8 rounded-lg object-cover border border-emerald-200 bg-slate-100 shrink-0"
+                                  />
+                                )}
+                                <div>
+                                  <span className="font-mono font-semibold text-[#141413]">
+                                    {c.qty}× {c.sku}
+                                  </span>{' '}
+                                  <span className="text-[#6B675E]">(stok {c.current_stock ?? 0})</span>
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -1854,6 +1894,13 @@ export default function IntegrasiPage() {
             </table>
           </div>
         </div>
+      )}
+
+      {showPhotoMatcher && (
+        <VisualPhotoMatcherModal
+          onClose={() => setShowPhotoMatcher(false)}
+          onApplied={() => loadAll()}
+        />
       )}
     </div>
   );

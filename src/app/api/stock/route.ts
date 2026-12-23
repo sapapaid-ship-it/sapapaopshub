@@ -6,6 +6,7 @@ import { requirePermission } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { logActivity } from '@/lib/activity-logger';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { loadProductImagesMap } from '@/lib/product-image-store';
 
 export async function GET() {
   const auth = await requirePermission('stok');
@@ -37,7 +38,7 @@ export async function GET() {
     `stock:list:${canSeeHpp ? 1 : 0}:${canEditStock ? 1 : 0}`,
     30_000,
     async () => {
-      const [variantsInitialRes, movRes] = await Promise.all([
+      const [variantsInitialRes, movRes, imgMap] = await Promise.all([
         fetchAllRows<Record<string, unknown>>(
           (from, to) =>
             supabase
@@ -92,6 +93,7 @@ export async function GET() {
               .order('created_at', { ascending: false })
               .limit(40)
           : Promise.resolve({ data: [], error: null }),
+        loadProductImagesMap(supabase),
       ]);
 
       let variantsRes = variantsInitialRes;
@@ -133,6 +135,9 @@ export async function GET() {
 
       const variants = variantsRes.data.map((v: Record<string, unknown>) => {
         const prod = v.products as { name: string; category: string } | null;
+        const vid = String(v.id);
+        const pid = String(v.product_id);
+        const media = imgMap.by_variant_id[vid] || imgMap.by_product_id[pid] || null;
         return {
           id: v.id,
           product_id: v.product_id,
@@ -147,6 +152,9 @@ export async function GET() {
           rack_location: v.rack_location ? String(v.rack_location) : null,
           product_name: prod?.name ?? '-',
           category: prod?.category ?? 'Fashion',
+          image_url: media?.url || null,
+          full_image_url: media?.full_url || media?.url || null,
+          image_source: media?.source || null,
         };
       });
 

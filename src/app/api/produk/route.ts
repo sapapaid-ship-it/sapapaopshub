@@ -5,6 +5,7 @@ import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cach
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
+import { loadProductImagesMap } from '@/lib/product-image-store';
 
 export const maxDuration = 60;
 
@@ -46,7 +47,7 @@ export async function GET() {
         )
       `;
 
-    const [variantsRes, feeRes, mapsRes] = await Promise.all([
+    const [variantsRes, feeRes, mapsRes, imgMap] = await Promise.all([
       fetchAllRows<Record<string, unknown>>(
         (from, to) =>
           supabase
@@ -70,6 +71,7 @@ export async function GET() {
             .range(from, to),
         { pageSize: 1000, maxRows: 10000, concurrency: 2 }
       ),
+      loadProductImagesMap(supabase),
     ]);
 
     if (variantsRes.error) {
@@ -92,8 +94,10 @@ export async function GET() {
     const variants = (variantsRes.data ?? []).map((v: Record<string, unknown>) => {
       const prod = v.products as { name: string; category: string } | null;
       const vid = String(v.id);
+      const pid = String(v.product_id);
       const ttCount = tiktokLinksByVar.get(vid) || 0;
       const shCount = shopeeLinksByVar.get(vid) || 0;
+      const media = imgMap.by_variant_id[vid] || imgMap.by_product_id[pid] || null;
       return {
         id: v.id,
         product_id: v.product_id,
@@ -113,6 +117,9 @@ export async function GET() {
         category: prod?.category ?? 'Fashion',
         tiktok_links: ttCount,
         shopee_links: shCount,
+        image_url: media?.url || null,
+        full_image_url: media?.full_url || media?.url || null,
+        image_source: media?.source || null,
       };
     });
 
@@ -121,6 +128,7 @@ export async function GET() {
       is_demo: false,
       variants,
       fee_settings: feeRes.data?.length ? feeRes.data : DEMO_FEE_SETTINGS,
+      photo_stats: imgMap.stats,
     };
   });
 

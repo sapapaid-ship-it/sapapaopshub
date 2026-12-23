@@ -85,6 +85,9 @@ export interface ProductVariantWithProduct {
   category: string;
   tiktok_links?: number;
   shopee_links?: number;
+  image_url?: string | null;
+  full_image_url?: string | null;
+  image_source?: 'tiktok' | 'shopee' | 'manual' | null;
 }
 
 export interface MarketplaceFeeSetting {

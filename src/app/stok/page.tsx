@@ -894,7 +894,17 @@ export default function StokPage() {
                       </div>
                     </td>
                     <td className="px-4 py-3 font-medium text-slate-900">
-                      {v.product_name}
+                      <div className="flex items-center gap-2.5">
+                        {v.image_url && (
+                          <img
+                            src={v.image_url}
+                            alt={v.product_name}
+                            loading="lazy"
+                            className="w-9 h-9 rounded-lg object-cover border border-slate-200 bg-slate-100 shrink-0"
+                          />
+                        )}
+                        <span>{v.product_name}</span>
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-slate-600">
                       {v.color} / {v.size}

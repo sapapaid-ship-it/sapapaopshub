@@ -18,6 +18,7 @@ import {
   MasterVariantForResolver,
   resolveMarketplaceLineItem,
 } from '@/lib/omnichannel-sku-resolver';
+import { loadProductImagesMap } from '@/lib/product-image-store';
 
 const VALID_CHANNELS: OmnichannelChannel[] = ['shopee', 'tiktok', 'lazada', 'tokopedia'];
 
@@ -36,10 +37,11 @@ export async function GET() {
   }
 
   const result = await getOrComputeCached('integrasi:sku-mappings', 45_000, async () => {
-    // Ambil varian master, toko, dan sku_mappings secara PARALEL PENUH (zero truncation & 3x lebih cepat!)
-    const [variantRes, storeRes, mapRes] = await Promise.all([
+    // Ambil varian master, toko, sku_mappings, dan indeks foto produk secara PARALEL PENUH!
+    const [variantRes, storeRes, mapRes, imgMap] = await Promise.all([
       fetchAllRows<{
         id: string;
+        product_id: string;
         sku: string;
         color: string;
         size: string;
@@ -51,7 +53,7 @@ export async function GET() {
         (from, to) =>
           supabase
             .from('product_variants')
-            .select('id, sku, color, size, stock_qty, min_stock_alert, products(name)')
+            .select('id, product_id, sku, color, size, stock_qty, min_stock_alert, products(name)')
             .order('sku', { ascending: true })
             .range(from, to),
         { pageSize: 1000, maxRows: 5000, initialParallel: true }
@@ -69,23 +71,36 @@ export async function GET() {
             .range(from, to),
         { pageSize: 1000, maxRows: 10000, initialParallel: true }
       ),
+      loadProductImagesMap(supabase),
     ]);
 
     const variantRows = variantRes.data ?? [];
     const variantStockMap = new Map<string, number>();
     const variantInfoMap = new Map<
       string,
-      { id: string; sku: string; product_name: string; color: string; size: string; stock_qty: number }
+      {
+        id: string;
+        product_id: string;
+        sku: string;
+        product_name: string;
+        color: string;
+        size: string;
+        stock_qty: number;
+        image_url: string | null;
+      }
     >();
     const variants = variantRows.map((v) => {
       const prod = Array.isArray(v.products) ? v.products[0] : v.products;
+      const media = imgMap.by_variant_id[v.id] || imgMap.by_product_id[v.product_id] || null;
       const item = {
         id: v.id,
+        product_id: v.product_id,
         sku: v.sku,
         product_name: prod?.name || v.sku,
         color: v.color || '-',
         size: v.size || '-',
         stock_qty: Number(v.stock_qty || 0),
+        image_url: media?.url || null,
       };
       variantStockMap.set(v.id, item.stock_qty);
       variantInfoMap.set(v.id, item);
@@ -136,8 +151,14 @@ export async function GET() {
           product_name: v?.product_name || c.product_name || c.sku,
           qty: Math.max(1, Number(c.qty || 1)),
           current_stock: v?.stock_qty ?? 0,
+          image_url: v?.image_url || null,
         };
       });
+      const chLower = String(m.channel || '').toLowerCase();
+      const mpMedia =
+        (m.marketplace_model_id && imgMap.by_mp_model[`${chLower}:${m.marketplace_model_id}`]) ||
+        (m.marketplace_item_id && imgMap.by_mp_item[`${chLower}:${m.marketplace_item_id}`]) ||
+        null;
       const rawAvailable = computeBundleAvailableStock(comps, variantStockMap);
       const store = m.store_id ? storeMap.get(m.store_id) : undefined;
       const effectiveSafety =
@@ -155,6 +176,8 @@ export async function GET() {
       return {
         ...m,
         store_name: store?.store_name || 'Semua Toko di Channel Ini',
+        marketplace_image_url: mpMedia?.url || null,
+        marketplace_full_image_url: mpMedia?.full_url || mpMedia?.url || null,
         components: hydratedComponents,
         raw_available_stock: rawAvailable,
         computed_push_stock: computedPushStock,
