@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getTodayDateWIB } from './format';
 import { fetchAllRows } from './supabase-paginate';
+import { applyAdsPpn } from './ads-tax';
 
 export type DailyAdsMode = 'total_target' | 'extra_only';
 
@@ -300,12 +301,14 @@ export function allocateOrderAdsCost(params: {
   const effectiveGmvMax = channel === 'tiktok' ? actualGmvMaxAds : 0;
 
   if (effectiveGmvMax > 0) {
-    // GMV Max sudah terpotong di net_settlement; hanya alokasikan tambahan biaya Ads luar settlement!
+    // GMV Max dasar (100%) sudah terpotong di net_settlement; tambahkan PPN 11% GMV Max + biaya Ads luar settlement (sudah incl. PPN 11%)!
+    const gmvMaxWithPpn = applyAdsPpn(effectiveGmvMax);
+    const gmvMaxPpnOnly = Math.max(0, gmvMaxWithPpn - effectiveGmvMax);
     const extraAds = Math.round(grossAmount * clampedExtraRate);
-    const totalOrderAds = effectiveGmvMax + extraAds;
+    const totalOrderAds = gmvMaxWithPpn + extraAds;
     return {
       ads_cost: totalOrderAds,
-      extra_ads_deduct_from_net: extraAds,
+      extra_ads_deduct_from_net: extraAds + gmvMaxPpnOnly,
       ads_source: extraAds > 0 ? 'actual_plus_allocated' : 'actual',
       ads_pct: Number(((totalOrderAds / grossAmount) * 100).toFixed(1)),
     };

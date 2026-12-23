@@ -6,6 +6,7 @@ import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+import { applyAdsPpn } from '@/lib/ads-tax';
 
 export const maxDuration = 60;
 
@@ -204,6 +205,7 @@ export async function GET(req: NextRequest) {
     biaya_ops_packing: number;
     laba_kotor: number;
     biaya_iklan: number;
+    biaya_iklan_sebelum_ppn: number;
     acos_pct: number;
     roas: number;
     laba_bersih: number;
@@ -229,6 +231,7 @@ export async function GET(req: NextRequest) {
       biaya_ops_packing: 0,
       laba_kotor: 0,
       biaya_iklan: 0,
+      biaya_iklan_sebelum_ppn: 0,
       acos_pct: 0,
       roas: 0,
       laba_bersih: 0,
@@ -257,6 +260,7 @@ export async function GET(req: NextRequest) {
         biaya_ops_packing: 0,
         laba_kotor: 0,
         biaya_iklan: 0,
+        biaya_iklan_sebelum_ppn: 0,
         acos_pct: 0,
         roas: 0,
         laba_bersih: 0,
@@ -322,7 +326,9 @@ export async function GET(req: NextRequest) {
             ? 'shopee'
             : 'other';
       const row = ensureRow(ch, a.store_name);
-      row.biaya_iklan += Number(a.spend_amount || 0);
+      const rawSpend = Number(a.spend_amount || 0);
+      row.biaya_iklan_sebelum_ppn += rawSpend;
+      row.biaya_iklan += applyAdsPpn(rawSpend);
     }
 
   const stores = Array.from(map.values()).map((r) => {
@@ -366,6 +372,7 @@ export async function GET(req: NextRequest) {
   const opsPackingTotal = stores.reduce((s, r) => s + r.biaya_ops_packing, 0);
   const pcsTotal = stores.reduce((s, r) => s + r.pcs_sold, 0);
   const biayaIklan = stores.reduce((s, r) => s + r.biaya_iklan, 0);
+  const biayaIklanSebelumPpn = stores.reduce((s, r) => s + r.biaya_iklan_sebelum_ppn, 0);
   const labaBersihMarketplace = stores.reduce((s, r) => s + r.laba_bersih, 0);
   const paketBatal = stores.reduce((s, r) => s + r.cancelled_count, 0);
   const nilaiPaketBatal = stores.reduce((s, r) => s + r.cancelled_value, 0);
@@ -385,6 +392,7 @@ export async function GET(req: NextRequest) {
         biaya_ops_packing: opsPackingTotal,
         pcs_sold: pcsTotal,
         biaya_iklan: biayaIklan,
+        biaya_iklan_sebelum_ppn: biayaIklanSebelumPpn,
         laba_bersih_marketplace: labaBersihMarketplace,
         net_margin_pct: omzetKotor > 0 ? Number(((labaBersihMarketplace / omzetKotor) * 100).toFixed(1)) : 0,
         paket_batal: paketBatal,

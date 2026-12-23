@@ -5,6 +5,8 @@ import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
+import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+import { applyAdsPpn } from '@/lib/ads-tax';
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
@@ -113,6 +115,7 @@ export async function GET(req: NextRequest) {
     trendOrdersRes,
     trendAdsRes,
     trendHostRes,
+    trendFeeRes,
   } = await getOrComputeCached(
     `dashboard-insights:${isOwner ? '1' : '0'}:${canSeeKonveksi ? '1' : '0'}:${canSeeRekonsiliasi ? '1' : '0'}:${trendStart}:${endDate}:${storeFilter}`,
     180_000,
@@ -122,7 +125,7 @@ export async function GET(req: NextRequest) {
             (from, to) => {
               let q = supabase
                 .from('orders')
-                .select('id, channel, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
+                .select('id, channel, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes, order_items(qty)')
                 .not('status', 'in', '("cancelled","returned")')
                 .gte('order_date', trendStart)
                 .lte('order_date', endDate)
@@ -168,7 +171,7 @@ export async function GET(req: NextRequest) {
         { pageSize: 1000, maxRows: 3000 }
       );
 
-      const [uRet, negSet, konvDue, lowStk, unregOi, tOrd, tAds, tHost] = await Promise.all([
+      const [uRet, negSet, konvDue, lowStk, unregOi, tOrd, tAds, tHost, tFee] = await Promise.all([
         fetchAllRows<Record<string, unknown>>(
           (from, to) =>
             supabase
@@ -213,6 +216,9 @@ export async function GET(req: NextRequest) {
               .lte('session_date', endDate)
               .limit(1000)
           : Promise.resolve({ data: [], error: null }),
+        isOwner
+          ? supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost')
+          : Promise.resolve({ data: [], error: null }),
       ]);
       return {
         unscannedReturnsRes: uRet,
@@ -223,6 +229,7 @@ export async function GET(req: NextRequest) {
         trendOrdersRes: tOrd,
         trendAdsRes: tAds,
         trendHostRes: tHost,
+        trendFeeRes: tFee,
       };
     }
   );
@@ -321,6 +328,7 @@ export async function GET(req: NextRequest) {
       omzet: number;
       admin_fee: number;
       hpp: number;
+      ops_packing: number;
       ads: number;
       host: number;
       profit_bersih: number;
@@ -336,12 +344,18 @@ export async function GET(req: NextRequest) {
       omzet: 0,
       admin_fee: 0,
       hpp: 0,
+      ops_packing: 0,
       ads: 0,
       host: 0,
       profit_bersih: 0,
     });
     cursor = shiftDateYmd(cursor, 1);
     guard += 1;
+  }
+
+  const opsPackByCh = new Map<string, number>();
+  for (const f of ((trendFeeRes?.data ?? []) as Array<{ channel?: string; ops_packing_cost?: number | null }>)) {
+    if (f.channel) opsPackByCh.set(String(f.channel).toLowerCase(), Math.max(0, Number(f.ops_packing_cost ?? 0)));
   }
 
   for (const o of (trendOrdersRes.data ?? []) as Array<Record<string, unknown>>) {
@@ -359,12 +373,16 @@ export async function GET(req: NextRequest) {
         : 0;
     slot.admin_fee += Math.max(0, Number(o.admin_fee || 0) - gmvMax);
     slot.hpp += Number(o.total_hpp || 0);
+    const oItems = Array.isArray(o.order_items) ? (o.order_items as Array<{ qty?: number }>) : [];
+    const orderPcs = Math.max(1, oItems.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0));
+    const opsRate = opsPackByCh.has(ch) ? opsPackByCh.get(ch)! : DEFAULT_OPS_PACKING_PER_PCS;
+    slot.ops_packing += orderPcs * opsRate;
   }
   for (const a of (trendAdsRes.data ?? []) as Array<Record<string, unknown>>) {
     const d = String(a.ad_date || '').slice(0, 10);
     const slot = dailyMap.get(d);
     if (!slot) continue;
-    slot.ads += Number(a.spend_amount || 0);
+    slot.ads += applyAdsPpn(Number(a.spend_amount || 0));
   }
   for (const h of (trendHostRes.data ?? []) as Array<Record<string, unknown>>) {
     const d = String(h.session_date || '').slice(0, 10);
@@ -378,16 +396,18 @@ export async function GET(req: NextRequest) {
     omzet: Math.round(s.omzet),
     admin_fee: Math.round(s.admin_fee),
     hpp: Math.round(s.hpp),
+    ops_packing: Math.round(s.ops_packing),
     ads: Math.round(s.ads),
-    profit_bersih: Math.round(s.omzet - s.admin_fee - s.hpp - s.ads - s.host),
+    profit_bersih: Math.round(s.omzet - s.admin_fee - s.hpp - s.ops_packing - s.ads - s.host),
   }));
 
   const sumOmzet = series.reduce((s, r) => s + r.omzet, 0);
   const sumAds = series.reduce((s, r) => s + r.ads, 0);
   const sumAdmin = series.reduce((s, r) => s + r.admin_fee, 0);
   const sumHpp = series.reduce((s, r) => s + r.hpp, 0);
+  const sumOpsPacking = series.reduce((s, r) => s + r.ops_packing, 0);
   const sumHost = Array.from(dailyMap.values()).reduce((s, r) => s + r.host, 0);
-  const profitBeforeAds = sumOmzet - sumAdmin - sumHpp - sumHost;
+  const profitBeforeAds = sumOmzet - sumAdmin - sumHpp - sumOpsPacking - sumHost;
   const marginBeforeAds = sumOmzet > 0 ? profitBeforeAds / sumOmzet : 0;
   const actualRoas = sumAds > 0 ? sumOmzet / sumAds : 0;
   const breakEvenRoas = marginBeforeAds > 0 ? 1 / marginBeforeAds : 0;

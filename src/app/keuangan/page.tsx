@@ -247,7 +247,7 @@ export default function KeuanganPage() {
           `(-) Biaya Ops & Packing (${(income.total_pcs_sold ?? 0).toLocaleString('id-ID')} pcs)`,
           -(income.biaya_ops_packing ?? 0),
         ],
-        ['(-) Biaya Ads / Iklan', -income.biaya_ads],
+        ['(-) Biaya Ads / Iklan (incl. PPN 11%)', -income.biaya_ads],
         ['(-) Komisi Host & Affiliate', -income.komisi_host],
         ['(-) Biaya Operasional Lainnya', -income.biaya_operasional],
         ['LABA BERSIH (NET PROFIT)', income.laba_bersih],
@@ -561,7 +561,16 @@ export default function KeuanganPage() {
                   </div>
                 )}
                 <div className="flex justify-between pl-4 text-rose-600">
-                  <span>(-) Biaya Ads / Iklan</span>
+                  <span>
+                    (-) Biaya Ads / Iklan{' '}
+                    <span className="text-xs text-slate-400">
+                      (incl. PPN 11%
+                      {(income.biaya_ads_sebelum_ppn ?? 0) > 0
+                        ? `: Dasar ${formatRupiah(income.biaya_ads_sebelum_ppn ?? 0)} + PPN ${formatRupiah(income.biaya_ads_ppn ?? 0)}`
+                        : ''}
+                      )
+                    </span>
+                  </span>
                   <span>-{formatRupiah(income.biaya_ads)}</span>
                 </div>
                 <div className="flex justify-between pl-4 text-rose-600">

@@ -549,10 +549,15 @@ export default function DashboardPage() {
                   )}
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Biaya Ads</span>
+                  <span className="text-slate-500 block">Biaya Ads (+PPN 11%)</span>
                   <span className="font-semibold text-fuchsia-700 text-sm">
                     -{formatRupiah(p?.total_ads ?? 0)}
                   </span>
+                  {(p?.ads_ppn_amount ?? 0) > 0 && (
+                    <span className="text-[10px] text-slate-400 block">
+                      Dasar {formatRupiah(p?.total_ads_before_ppn ?? 0)} + PPN {formatRupiah(p?.ads_ppn_amount ?? 0)}
+                    </span>
+                  )}
                   {(p?.biaya_host ?? 0) > 0 && (
                     <span className="text-[10px] text-slate-400 block">
                       + Host Live -{formatRupiah(p?.biaya_host ?? 0)}

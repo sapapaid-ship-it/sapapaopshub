@@ -605,7 +605,7 @@ export default function BiayaPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
             <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
               <span className="text-[11px] font-bold uppercase text-slate-500">
-                Total Biaya Ads Bulan Ini
+                Total Biaya Ads Bulan Ini (+PPN 11%)
               </span>
               <p className="mt-1 text-xl font-black text-rose-600">
                 {formatRupiah(monthSummary.total_ads)}
@@ -881,11 +881,14 @@ export default function BiayaPage() {
                     <th className="px-4 py-3">Platform</th>
                     <th className="px-4 py-3">Campaign</th>
                     <th className="px-4 py-3">Catatan</th>
-                    <th className="px-4 py-3 text-right">Biaya Iklan</th>
+                    <th className="px-4 py-3 text-right">Biaya Iklan (incl. PPN 11%)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredAds.map((a) => (
+                  {filteredAds.map((a) => {
+                    const withPpn = a.spend_amount_with_ppn ?? Math.round(a.spend_amount * 1.11);
+                    const ppnVal = a.ppn_amount ?? Math.max(0, withPpn - a.spend_amount);
+                    return (
                     <tr key={a.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3 text-xs text-slate-600">
                         {a.ad_date}
@@ -897,11 +900,17 @@ export default function BiayaPage() {
                         {a.campaign_name || '-'}
                       </td>
                       <td className="px-4 py-3 text-slate-600">{a.notes || '-'}</td>
-                      <td className="px-4 py-3 text-right font-bold text-rose-600">
-                        {formatRupiah(a.spend_amount)}
+                      <td className="px-4 py-3 text-right">
+                        <div className="font-bold text-rose-600">
+                          {formatRupiah(withPpn)}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          Dasar {formatRupiah(a.spend_amount)} + PPN {formatRupiah(ppnVal)}
+                        </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

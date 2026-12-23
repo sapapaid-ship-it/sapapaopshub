@@ -170,7 +170,7 @@ export default function NetMarginStoresPanel() {
                 label: 'Ops & Packing',
                 val: formatRupiah(data.summary.biaya_ops_packing ?? 0),
               },
-              { label: 'Biaya Iklan', val: formatRupiah(data.summary.biaya_iklan) },
+              { label: 'Biaya Iklan (+PPN)', val: formatRupiah(data.summary.biaya_iklan) },
               { label: 'Laba Bersih MP', val: formatRupiah(data.summary.laba_bersih_marketplace) },
               { label: 'Net Margin %', val: `${data.summary.net_margin_pct}%` },
               { label: 'Paket Batal', val: `${data.summary.paket_batal} pkt` },
@@ -199,7 +199,7 @@ export default function NetMarginStoresPanel() {
                     <th className="py-2.5 px-2 text-right">Retur</th>
                     <th className="py-2.5 px-2 text-right">HPP</th>
                     <th className="py-2.5 px-2 text-right">Ops &amp; Pack</th>
-                    <th className="py-2.5 px-2 text-right">Iklan (ACOS / ROAS)</th>
+                    <th className="py-2.5 px-2 text-right">Iklan +PPN 11% (ACOS / ROAS)</th>
                     <th className="py-2.5 px-2 text-right">Laba Bersih</th>
                     <th className="py-2.5 px-3 text-right">Net Margin</th>
                   </tr>

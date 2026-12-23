@@ -20,6 +20,7 @@ import {
   normalizeBuyerPhone,
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
+import { applyAdsPpn } from '@/lib/ads-tax';
 import {
   appendPrintHistoryEntry,
   getAutoSyncSellerCenterPrintSetting,
@@ -630,7 +631,7 @@ export async function GET(req: NextRequest) {
               : plat.includes('lazada')
                 ? 'lazada'
                 : 'other';
-          const amt = Number(a.spend_amount || 0);
+          const amt = applyAdsPpn(Number(a.spend_amount || 0));
           const isGmvSettlement = String(a.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
           adsTotalByChannelAll.set(ch, (adsTotalByChannelAll.get(ch) || 0) + amt);
           if (!isGmvSettlement) {
@@ -1266,13 +1267,15 @@ export async function GET(req: NextRequest) {
     if (channel === 'shopee' && !plat.includes('shopee')) continue;
     if (channel === 'lazada' && !plat.includes('lazada')) continue;
     if (channel === 'reseller') continue;
-    const amt = Number(a.spend_amount || 0);
+    const amt = applyAdsPpn(Number(a.spend_amount || 0));
     if (plat.includes('tiktok')) tiktokAdsFromTable += amt;
     else nonTiktokAdsFromTable += amt;
   }
 
   // Hitung per-channel agar GMV Max TikTok TIDAK menelan biaya Shopee/Meta Ads!
-  const tiktokAdsEffective = Math.max(tiktokAdsFromTable, totalOrderGmvMaxAds);
+  // GMV Max dasar (100%) sudah terpotong di totalNetSettlement; tambahkan PPN 11% + Ads luar settlement.
+  const totalOrderGmvMaxWithPpn = applyAdsPpn(totalOrderGmvMaxAds);
+  const tiktokAdsEffective = Math.max(tiktokAdsFromTable, totalOrderGmvMaxWithPpn);
   const totalAdsFullView = tiktokAdsEffective + nonTiktokAdsFromTable;
   const extraAdsNotInOrderFees =
     Math.max(0, tiktokAdsEffective - totalOrderGmvMaxAds) + nonTiktokAdsFromTable;

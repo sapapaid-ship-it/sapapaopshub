@@ -16,6 +16,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { Channel, DailyProfitSummary, DailyReportRow, LowStockAlertRow } from '@/lib/types';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+import { applyAdsPpn } from '@/lib/ads-tax';
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
@@ -226,8 +227,12 @@ export async function GET(req: NextRequest) {
             totalPcs += orderPcs;
             opsPacking += orderPcs * getOpsPackingPerPcs(ch);
           }
-          const ads = ((mAds.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+          const adsBeforePpn = ((mAds.data ?? []) as Array<{ spend_amount?: number }>).reduce(
             (s, a) => s + Number(a.spend_amount || 0),
+            0
+          );
+          const ads = ((mAds.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+            (s, a) => s + applyAdsPpn(Number(a.spend_amount || 0)),
             0
           );
           const host = hasStoreFilter
@@ -236,10 +241,10 @@ export async function GET(req: NextRequest) {
                 (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
                 0
               );
-          return { omzet, adminFee, affiliateFee, hpp, opsPacking, totalPcs, ads, host };
+          return { omzet, adminFee, affiliateFee, hpp, opsPacking, totalPcs, ads, adsBeforePpn, host };
         }
       )
-    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, opsPacking: 0, totalPcs: 0, ads: 0, host: 0 };
+    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, opsPacking: 0, totalPcs: 0, ads: 0, adsBeforePpn: 0, host: 0 };
 
   const {
     ordersPeriodRes,
@@ -451,8 +456,12 @@ export async function GET(req: NextRequest) {
 
   const aggregatedChannels = Array.from(channelMap.values());
 
-  const totalAdsPeriod = ((adsPeriodRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+  const totalAdsPeriodBeforePpn = ((adsPeriodRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
     (s, a) => s + Number(a.spend_amount || 0),
+    0
+  );
+  const totalAdsPeriod = ((adsPeriodRes.data ?? []) as Array<{ spend_amount?: number }>).reduce(
+    (s, a) => s + applyAdsPpn(Number(a.spend_amount || 0)),
     0
   );
   const totalHostPeriod = hasStoreFilter
@@ -471,6 +480,8 @@ export async function GET(req: NextRequest) {
     biaya_ops_packing: periodOpsPacking,
     total_pcs: periodTotalPcs,
     total_ads: totalAdsPeriod,
+    total_ads_before_ppn: totalAdsPeriodBeforePpn,
+    ads_ppn_amount: Math.max(0, totalAdsPeriod - totalAdsPeriodBeforePpn),
     biaya_host: totalHostPeriod,
     profit_bersih_real:
       periodOmzetKotor -
@@ -493,6 +504,7 @@ export async function GET(req: NextRequest) {
   const monthOpsPacking = monthSummaryAgg.opsPacking;
   const monthTotalPcs = monthSummaryAgg.totalPcs;
   const monthAdsTotal = monthSummaryAgg.ads;
+  const monthAdsBeforePpn = monthSummaryAgg.adsBeforePpn;
   const monthHostTotal = monthSummaryAgg.host;
 
   const profitMonth: DailyProfitSummary = {
@@ -504,6 +516,8 @@ export async function GET(req: NextRequest) {
     biaya_ops_packing: monthOpsPacking,
     total_pcs: monthTotalPcs,
     total_ads: monthAdsTotal,
+    total_ads_before_ppn: monthAdsBeforePpn,
+    ads_ppn_amount: Math.max(0, monthAdsTotal - monthAdsBeforePpn),
     biaya_host: monthHostTotal,
     profit_bersih_real:
       monthOmzet -

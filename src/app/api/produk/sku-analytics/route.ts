@@ -11,6 +11,7 @@ import {
 } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
+import { applyAdsPpn } from '@/lib/ads-tax';
 
 export const maxDuration = 60;
 
@@ -260,7 +261,7 @@ export async function GET(req: NextRequest) {
         : plat.includes('lazada')
           ? 'lazada'
           : 'other';
-    const amt = Number(a.spend_amount || 0);
+    const amt = applyAdsPpn(Number(a.spend_amount || 0));
     const isGmv = String(a.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
     adsTotalByChannel.set(ch, (adsTotalByChannel.get(ch) || 0) + amt);
     if (!isGmv) adsExtraByChannel.set(ch, (adsExtraByChannel.get(ch) || 0) + amt);

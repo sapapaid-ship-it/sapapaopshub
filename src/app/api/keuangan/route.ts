@@ -13,6 +13,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { BalanceSheetGroup, IncomeStatementData } from '@/lib/types';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
+import { applyAdsPpn } from '@/lib/ads-tax';
 
 function getPrevMonthStr(ym: string): string {
   const [y, m] = ym.split('-').map(Number);
@@ -283,8 +284,12 @@ export async function GET(req: NextRequest) {
       if (r.order_no && !activeOrderNoSet.has(String(r.order_no).trim())) return s;
       return s + Math.max(0, Number(r.refund_amount || 0) - Number(r.compensation_amount || 0));
     }, 0);
-    const biayaAds = (adsRes.data ?? []).reduce(
+    const biayaAdsSebelumPpn = (adsRes.data ?? []).reduce(
       (s: number, a: { spend_amount: number }) => s + Number(a.spend_amount || 0),
+      0
+    );
+    const biayaAds = (adsRes.data ?? []).reduce(
+      (s: number, a: { spend_amount: number }) => s + applyAdsPpn(Number(a.spend_amount || 0)),
       0
     );
     const hostTableTotal = (hostRes.data ?? []).reduce(
@@ -326,6 +331,8 @@ export async function GET(req: NextRequest) {
         biaya_ops_packing: biayaOpsPacking,
         total_pcs_sold: totalPcsSold,
         biaya_ads: biayaAds,
+        biaya_ads_sebelum_ppn: biayaAdsSebelumPpn,
+        biaya_ads_ppn: Math.max(0, biayaAds - biayaAdsSebelumPpn),
         komisi_host: komisiHost,
         biaya_operasional: biayaOperasional,
         laba_bersih: labaBersih,

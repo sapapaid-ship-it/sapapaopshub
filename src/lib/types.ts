@@ -113,6 +113,8 @@ export interface AdSpendRow {
   product_name?: string | null;
   campaign_name: string | null;
   spend_amount: number;
+  spend_amount_with_ppn?: number;
+  ppn_amount?: number;
   notes: string | null;
   created_at: string;
 }
@@ -126,6 +128,8 @@ export interface DailyProfitSummary {
   biaya_ops_packing?: number;
   total_pcs?: number;
   total_ads: number;
+  total_ads_before_ppn?: number;
+  ads_ppn_amount?: number;
   biaya_host: number;
   profit_bersih_real: number;
   roas: number;
@@ -292,6 +296,8 @@ export interface IncomeStatementData {
   biaya_ops_packing?: number;
   total_pcs_sold?: number;
   biaya_ads: number;
+  biaya_ads_sebelum_ppn?: number;
+  biaya_ads_ppn?: number;
   komisi_host: number;
   biaya_operasional: number;
   laba_bersih: number;

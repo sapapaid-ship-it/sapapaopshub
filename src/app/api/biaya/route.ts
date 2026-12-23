@@ -23,6 +23,7 @@ import {
   saveDailyExtraAdsConfig,
   syncDailyExtraAdsSpend,
 } from '@/lib/daily-extra-ads';
+import { applyAdsPpn, calcAdsPpnTax } from '@/lib/ads-tax';
 
 interface OrderForBiaya {
   id: string;
@@ -120,17 +121,21 @@ export async function GET() {
 
   const adSpends = (adsRes.data ?? []).map((a: Record<string, unknown>) => {
     const prod = a.products as { name?: string } | null;
+    const rawSpend = Number(a.spend_amount || 0);
     return {
       ...a,
-      spend_amount: Number(a.spend_amount),
+      spend_amount: rawSpend,
+      spend_amount_with_ppn: applyAdsPpn(rawSpend),
+      ppn_amount: calcAdsPpnTax(rawSpend),
       product_name: prod?.name ?? null,
     };
   });
 
-  // Hitung ringkasan Ads & Omzet per channel & tanggal bulan ini (pisahkan GMV Max vs Extra Top-Up)
+  // Hitung ringkasan Ads & Omzet per channel & tanggal bulan ini (pisahkan GMV Max vs Extra Top-Up, incl. PPN 11%)
   const monthOrders = ordersMonthRes.data ?? [];
   const monthAdsRows = adSpends.filter((a) => String((a as Record<string, unknown>).ad_date || '').startsWith(monthPrefix));
-  const totalAdsTableMonth = monthAdsRows.reduce((s, a) => s + Number(a.spend_amount || 0), 0);
+  const totalAdsBeforePpnMonth = monthAdsRows.reduce((s, a) => s + Number(a.spend_amount || 0), 0);
+  const totalAdsTableMonth = monthAdsRows.reduce((s, a) => s + applyAdsPpn(Number(a.spend_amount || 0)), 0);
 
   const adsTotalByChanDate = new Map<string, number>();
   const adsExtraByChanDate = new Map<string, number>();
@@ -144,7 +149,7 @@ export async function GET() {
     const dt = String(rec.ad_date || '');
     const plat = String(rec.platform || '').toLowerCase();
     const ch = plat.includes('tiktok') ? 'tiktok' : plat.includes('shopee') ? 'shopee' : plat.includes('lazada') ? 'lazada' : 'other';
-    const amt = Number(a.spend_amount || 0);
+    const amt = applyAdsPpn(Number(a.spend_amount || 0));
     const isGmvSettlement = String(rec.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
     adsTotalByChannel.set(ch, (adsTotalByChannel.get(ch) || 0) + amt);
     adsTotalByChannelRaw.set(ch, (adsTotalByChannelRaw.get(ch) || 0) + amt);
@@ -224,10 +229,10 @@ export async function GET() {
     }
   }
 
-  // Hitung per-channel agar GMV Max TikTok TIDAK pernah menelan biaya Shopee/Meta Ads!
+  // Hitung per-channel agar GMV Max TikTok TIDAK pernah menelan biaya Shopee/Meta Ads! (incl. PPN 11%)
   const tiktokAdsTableMonth = adsTotalByChannelRaw.get('tiktok') || 0;
   const nonTiktokAdsTableMonth = Math.max(0, totalAdsTableMonth - tiktokAdsTableMonth);
-  const tiktokAdsEffective = Math.max(tiktokAdsTableMonth, totalGmvMaxInOrders);
+  const tiktokAdsEffective = Math.max(tiktokAdsTableMonth, applyAdsPpn(totalGmvMaxInOrders));
   const totalAdsEffective = tiktokAdsEffective + nonTiktokAdsTableMonth;
   const extraAdsNotInOrderFees =
     Math.max(0, tiktokAdsEffective - totalGmvMaxInOrders) + nonTiktokAdsTableMonth;
@@ -352,6 +357,8 @@ export async function GET() {
         fee_settings: feeSettingsList,
         month_summary: {
           total_ads: totalAdsEffective,
+          total_ads_before_ppn: totalAdsBeforePpnMonth,
+          ads_ppn_amount: Math.max(0, totalAdsEffective - totalAdsBeforePpnMonth),
           omzet_kotor: omzetMonth,
           total_marketplace_fees: totalFeesMonth,
           total_affiliate_fees: totalAffiliateMonth,
