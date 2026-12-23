@@ -977,8 +977,8 @@ async function resolveMissingTrackingNumbers(
     }
   }
 
-  const toFetch = candidates.filter((c) => !alreadyHasTrack.has(c.orderSn)).slice(0, 150);
-  const CONCURRENCY = 8;
+  const toFetch = candidates.filter((c) => !alreadyHasTrack.has(c.orderSn)).slice(0, 350);
+  const CONCURRENCY = 12;
   for (let i = 0; i < toFetch.length; i += CONCURRENCY) {
     const batch = toFetch.slice(i, i + CONCURRENCY);
     const settled = await Promise.all(

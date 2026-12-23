@@ -340,6 +340,8 @@ export default function ResiPage() {
   // Filter Resi Terkirim (10 kriteria lengkap + rentang cepat agar ringan di HP)
   const [resiWindow, setResiWindow] = useState<'7' | '14' | '30' | 'all'>('7');
   const [loadingResiWindow, setLoadingResiWindow] = useState(false);
+  const [serverSearchShipments, setServerSearchShipments] = useState<ShipmentRow[]>([]);
+  const [searchingServerResi, setSearchingServerResi] = useState(false);
   const [filterDate, setFilterDate] = useState('');
   const [filterStore, setFilterStore] = useState<string>('all');
   const [filterChannel, setFilterChannel] = useState<string>('all');
@@ -1785,7 +1787,45 @@ export default function ResiPage() {
       onlyUnmatchedOrder
   );
 
-  const filteredShipments = shipments.filter((s) => {
+  // Jika mencari nomor resi/pesanan yang lebih lama dari rentang 7 hari, otomatis cari langsung ke SQL seluruh histori!
+  useEffect(() => {
+    const qTrim = searchShipment.trim();
+    if (qTrim.length < 5) {
+      setServerSearchShipments([]);
+      setSearchingServerResi(false);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      setSearchingServerResi(true);
+      try {
+        const res = await fetch(`/api/resi?q=${encodeURIComponent(qTrim)}`, { cache: 'no-store' });
+        const json = await res.json();
+        if (!cancelled && json.ok && Array.isArray(json.shipments)) {
+          setServerSearchShipments(json.shipments);
+        }
+      } catch {
+        // abaikan jika jaringan terganggu
+      } finally {
+        if (!cancelled) setSearchingServerResi(false);
+      }
+    }, 280);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [searchShipment]);
+
+  const combinedShipmentsForFilter =
+    serverSearchShipments.length > 0
+      ? (() => {
+          const seen = new Set(shipments.map((s) => s.id));
+          const extra = serverSearchShipments.filter((s) => !seen.has(s.id));
+          return extra.length > 0 ? [...extra, ...shipments] : shipments;
+        })()
+      : shipments;
+
+  const filteredShipments = combinedShipmentsForFilter.filter((s) => {
     if (onlyPinned && !s.is_pinned) return false;
     if (
       onlyUnmatchedOrder &&
@@ -2599,6 +2639,11 @@ export default function ResiPage() {
                     placeholder="Cari No. Pesanan, Pembeli, Resi, Barang, SKU, Warna..."
                     className="pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-sm w-full"
                   />
+                  {searchingServerResi && (
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-indigo-600">
+                      Cari semua…
+                    </span>
+                  )}
                 </div>
                 <select
                   value={resiWindow}

@@ -599,6 +599,23 @@ export default function DaftarPesananSellerCenter({
     loadOrders();
   }, [loadOrders]);
 
+  // Jika user mencari nomor resi / pesanan di tab tertentu (mis. Perlu Dikirim / Belum Print)
+  // dan hasilnya 0 pada tab itu padahal ada di tab lain (Dikirim/Selesai/Dibatalkan), otomatis alihkan ke tab "Semua"!
+  useEffect(() => {
+    const qTrim = debouncedSearch.trim();
+    if (qTrim.length < 3 || !data || loading) return;
+    if (
+      data.orders.length === 0 &&
+      (data.counts?.semua ?? 0) > 0 &&
+      (stage !== 'semua' || printStatus !== 'all' || subStatus !== 'all')
+    ) {
+      setStage('semua');
+      setPrintStatus('all');
+      setSubStatus('all');
+      setPage(1);
+    }
+  }, [debouncedSearch, data, loading, stage, printStatus, subStatus]);
+
   // Helper reload paksa segar setelah aksi tulis (Sync, Print, Ubah Status)
   const reloadFresh = useCallback(() => loadOrders({ forceFresh: true }), [loadOrders]);
 

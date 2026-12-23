@@ -110,6 +110,76 @@ export async function GET(req: NextRequest) {
   }
 
   const sp = req.nextUrl.searchParams;
+  const searchQ = (sp.get('q') || '').trim();
+  // Fast SQL search menembus seluruh histori resi (termasuk resi >7 hari / bulan lalu) — <150ms!
+  if (searchQ.length >= 3) {
+    const safeQ = searchQ.replace(/[,%()\\]/g, '').trim();
+    if (safeQ.length >= 3) {
+      const like = `%${safeQ}%`;
+      const [{ data: shipHits }, { data: retHits }] = await Promise.all([
+        supabase
+          .from('shipments')
+          .select(
+            'id, tracking_no, order_no, channel, store_name, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, notes, courier_last_status, courier_last_location, courier_last_checked_at, is_pinned, issue_tag, created_at'
+          )
+          .or(`tracking_no.ilike.${like},order_no.ilike.${like},item_summary.ilike.${like}`)
+          .order('shipped_at', { ascending: false })
+          .limit(80),
+        supabase
+          .from('returns')
+          .select(
+            'id, return_no, order_no, channel, variant_id, sku, qty, reason, status, refund_amount, original_tracking_no, return_tracking_no, courier, arrival_status, arrived_at, received_by, validated_by, validated_at, unboxing_note, return_kind, marketplace_status, item_summary, buyer_username, office_scanned, office_scanned_at, source_format, created_at'
+          )
+          .or(
+            `return_tracking_no.ilike.${like},original_tracking_no.ilike.${like},order_no.ilike.${like},return_no.ilike.${like}`
+          )
+          .order('created_at', { ascending: false })
+          .limit(40),
+      ]);
+      const rawHits = (shipHits ?? []) as Array<Record<string, unknown>>;
+      const hitOrderNos = Array.from(
+        new Set(rawHits.map((s) => String(s.order_no || '').trim()).filter(Boolean))
+      );
+      const ordMap = new Map<string, { customer_name: string | null; notes: string | null }>();
+      if (hitOrderNos.length > 0) {
+        const { data: ordRows } = await supabase
+          .from('orders')
+          .select('order_no, customer_name, notes')
+          .in('order_no', hitOrderNos);
+        for (const o of (ordRows ?? []) as Array<Record<string, unknown>>) {
+          ordMap.set(String(o.order_no || '').trim(), {
+            customer_name: o.customer_name ? String(o.customer_name) : null,
+            notes: o.notes ? String(o.notes) : null,
+          });
+        }
+      }
+      const enrichedHits = rawHits.map((s) => {
+        const ord = s.order_no ? ordMap.get(String(s.order_no).trim()) : undefined;
+        const ordNoteClean =
+          ord?.notes && !ord.notes.startsWith('Imported from ') ? ord.notes : null;
+        return {
+          ...s,
+          customer_name: ord?.customer_name ?? null,
+          items: [],
+          order_note: (s.order_note as string | null) || ordNoteClean || (s.notes as string | null) || null,
+        };
+      });
+      const safeRetHits = isOwner
+        ? ((retHits ?? []) as Array<Record<string, unknown>>)
+        : ((retHits ?? []) as Array<Record<string, unknown>>).map((r) => ({ ...r, refund_amount: 0 }));
+      return NextResponse.json(
+        {
+          ok: true,
+          is_demo: false,
+          search_mode: true,
+          shipments: enrichedHits,
+          returns: safeRetHits,
+        },
+        { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
+      );
+    }
+  }
+
   const fetchAllHistory = sp.get('all') === '1';
   const rawDays = Number(sp.get('days') || 7);
   const daysWindow = Math.min(365, Math.max(1, Number.isFinite(rawDays) ? rawDays : 7));

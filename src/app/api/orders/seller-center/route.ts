@@ -956,31 +956,42 @@ export async function GET(req: NextRequest) {
     };
 
     // Jika user mengetik pencarian (`q >= 3 karakter`) pada mode rentang singkat (`today`/`7d`/`30d`),
-    // lakukan pencarian SQL langsung menembus seluruh histori agar nomor pesanan/resi lama tetap langsung ketemu!
+    // lakukan pencarian SQL langsung menembus seluruh histori (orders, shipments, DAN returns) agar nomor pesanan/resi lama tetap langsung ketemu!
     let sourceRows = dataset.allProcessedRows;
     if (q.length >= 3 && dateFrom) {
       const safeQ = q.replace(/[,%()]/g, '').trim();
       if (safeQ.length >= 3) {
-        const [{ data: extraOrdHits }, { data: extraShipHits }] = await Promise.all([
-          supabase
-            .from('orders')
-            .select(
-              'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
-            )
-            .or(
-              `order_no.ilike.%${safeQ}%,customer_name.ilike.%${safeQ}%,customer_phone.ilike.%${safeQ}%`
-            )
-            .order('order_date', { ascending: false })
-            .limit(60),
-          supabase
-            .from('shipments')
-            .select(
-              'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
-            )
-            .or(`tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%,item_summary.ilike.%${safeQ}%`)
-            .not('order_no', 'is', null)
-            .limit(60),
-        ]);
+        const [{ data: extraOrdHits }, { data: extraShipHits }, { data: extraRetHits }] =
+          await Promise.all([
+            supabase
+              .from('orders')
+              .select(
+                'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
+              )
+              .or(
+                `order_no.ilike.%${safeQ}%,customer_name.ilike.%${safeQ}%,customer_phone.ilike.%${safeQ}%`
+              )
+              .order('order_date', { ascending: false })
+              .limit(60),
+            supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
+              )
+              .or(
+                `tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%,item_summary.ilike.%${safeQ}%`
+              )
+              .not('order_no', 'is', null)
+              .limit(60),
+            supabase
+              .from('returns')
+              .select('order_no')
+              .or(
+                `return_tracking_no.ilike.%${safeQ}%,original_tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%`
+              )
+              .not('order_no', 'is', null)
+              .limit(40),
+          ]);
 
         const extraOrderByNo = new Map<string, OrderDbRow>();
         const extraShipByNo = new Map<string, ShipmentDbRow>();
@@ -991,7 +1002,11 @@ export async function GET(req: NextRequest) {
           const ono = o.order_no.trim();
           if (!dataset.existingOrderNoSet.has(ono)) extraOrderByNo.set(ono, o);
         }
-        const shipOnlyMissingNos = Array.from(extraShipByNo.keys()).filter(
+        const extraLinkedNos = new Set<string>(extraShipByNo.keys());
+        for (const r of (extraRetHits ?? []) as Array<{ order_no?: string | null }>) {
+          if (r.order_no) extraLinkedNos.add(String(r.order_no).trim());
+        }
+        const shipOnlyMissingNos = Array.from(extraLinkedNos).filter(
           (ono) => !dataset.existingOrderNoSet.has(ono) && !extraOrderByNo.has(ono)
         );
         if (shipOnlyMissingNos.length > 0) {
