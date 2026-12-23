@@ -19,11 +19,15 @@ interface WorkflowBadgeCounts {
   green_today_count: number;
 }
 
+let cachedWorkflowBadges: { data: WorkflowBadgeCounts; expiresAt: number } | null = null;
+
 export default function PesananPage() {
   const router = useRouter();
   const [canWrite, setCanWrite] = useState(true);
   const [isOwner, setIsOwner] = useState(false);
-  const [badges, setBadges] = useState<WorkflowBadgeCounts | null>(null);
+  const [badges, setBadges] = useState<WorkflowBadgeCounts | null>(
+    () => (cachedWorkflowBadges && cachedWorkflowBadges.expiresAt > Date.now() ? cachedWorkflowBadges.data : null)
+  );
 
   useEffect(() => {
     fetchSessionMe().then((u) => {
@@ -37,19 +41,30 @@ export default function PesananPage() {
       }
     });
 
-    fetch('/api/resi/workflow?summary_only=1', { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((j) => {
-        if (j?.ok && j.summary) {
-          setBadges({
-            outbound_today: Number(j.summary.outbound_today ?? 0),
-            late_cancel_count: Number(j.summary.late_cancel_count ?? 0),
-            red_validation_count: Number(j.summary.red_validation_count ?? 0),
-            green_today_count: Number(j.summary.green_today_count ?? 0),
-          });
-        }
-      })
-      .catch(() => {});
+    if (cachedWorkflowBadges && cachedWorkflowBadges.expiresAt > Date.now()) {
+      return;
+    }
+
+    // Beri prioritas penuh pada request utama Daftar Pesanan agar tabel muncul duluan secepat kilat
+    const timer = setTimeout(() => {
+      fetch('/api/resi/workflow?summary_only=1', { cache: 'no-store' })
+        .then((r) => r.json())
+        .then((j) => {
+          if (j?.ok && j.summary) {
+            const next: WorkflowBadgeCounts = {
+              outbound_today: Number(j.summary.outbound_today ?? 0),
+              late_cancel_count: Number(j.summary.late_cancel_count ?? 0),
+              red_validation_count: Number(j.summary.red_validation_count ?? 0),
+              green_today_count: Number(j.summary.green_today_count ?? 0),
+            };
+            cachedWorkflowBadges = { data: next, expiresAt: Date.now() + 30_000 };
+            setBadges(next);
+          }
+        })
+        .catch(() => {});
+    }, 180);
+
+    return () => clearTimeout(timer);
   }, []);
 
   return (

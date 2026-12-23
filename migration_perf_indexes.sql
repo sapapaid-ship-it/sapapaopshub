@@ -6,6 +6,23 @@ CREATE INDEX IF NOT EXISTS idx_orders_date_store_channel
   ON public.orders(order_date DESC, store_name, channel)
   WHERE status <> 'cancelled';
 
+CREATE INDEX IF NOT EXISTS idx_orders_order_date_id
+  ON public.orders(order_date DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_orders_channel_date_id
+  ON public.orders(channel, order_date DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_shipments_shipped_at_id
+  ON public.shipments(shipped_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_shipments_pending_scan
+  ON public.shipments(delivery_status, id DESC)
+  WHERE delivery_status = 'pending_scan';
+
+CREATE INDEX IF NOT EXISTS idx_shipments_order_no
+  ON public.shipments(order_no)
+  WHERE order_no IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS idx_shipments_pinned_shipped_at
   ON public.shipments(is_pinned DESC, shipped_at DESC);
 

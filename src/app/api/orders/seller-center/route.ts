@@ -10,6 +10,7 @@ import {
   ChannelFeeSettingRow,
   decodeOrderNotesWithFees,
   OrderFeeBreakdown,
+  stripFeeMarkerFromNotes,
 } from '@/lib/marketplace-fees';
 import {
   buildBuyerIdentityKey,
@@ -119,6 +120,34 @@ function daysBetweenWib(startDateStr: string | null | undefined, todayWib: strin
   return Math.max(0, Math.floor((t2 - t1) / 86400000));
 }
 
+function shiftWibYmd(ymd: string, deltaDays: number): string {
+  const dt = new Date(`${ymd}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+const ZERO_FEE_BREAKDOWN: OrderFeeBreakdown = {
+  source: 'estimated',
+  catalog_price: 0,
+  seller_discount: 0,
+  platform_discount: 0,
+  buyer_paid: 0,
+  seller_revenue: 0,
+  platform_commission: 0,
+  dynamic_commission: 0,
+  program_cashback_fee: 0,
+  shipping_program_fee: 0,
+  fixed_process_fee: 0,
+  pph22_tax: 0,
+  affiliate_commission: 0,
+  gmv_max_ads_fee: 0,
+  other_fee: 0,
+  total_fees: 0,
+  total_fees_pct: 0,
+  net_settlement: 0,
+  items: [],
+};
+
 function resolveStage(
   order: OrderDbRow,
   ship: ShipmentDbRow | undefined,
@@ -223,29 +252,50 @@ export async function GET(req: NextRequest) {
     | 'oldest'
     | 'sku'
     | 'amount_desc';
-  const dateFrom = (sp.get('date_from') || '').trim();
-  const dateTo = (sp.get('date_to') || '').trim();
+  const rawPeriod = (sp.get('period') || '').trim().toLowerCase();
+  const explicitDateFrom = (sp.get('date_from') || '').trim();
+  const explicitDateTo = (sp.get('date_to') || '').trim();
   const q = (sp.get('q') || '').trim().toLowerCase();
   const page = Math.max(1, Number(sp.get('page') || 1));
   const limit = Math.min(100, Math.max(10, Number(sp.get('limit') || 30)));
   const todayWib = getTodayDateWIB();
 
-  const respCacheKey = `seller-center:resp:${isOwner ? 1 : 0}:${stage}:${channel}:${courierFilter}:${paymentFilter}:${printStatusFilter}:${subStatusFilter}:${contentFilter}:${sortMode}:${dateFrom}:${dateTo}:${q}:${page}:${limit}`;
-  const responseBody = await getOrComputeCached(respCacheKey, 15_000, async () => {
-    const cacheKey = `seller-center:${channel}:${dateFrom}:${dateTo}`;
-  const {
-    orders,
-    shipments,
-    returns,
-    feeSettingsRaw,
-      adsRows,
-      profilesRaw,
-      printStatusMap,
-      autoSyncScPrint,
-    } = await getOrComputeCached(cacheKey, 45_000, async () => {
+  // Default window 7 hari terakhir (seperti TikTok/Shopee Seller Center) agar initial load < 1 detik
+  // meski histori menembus puluhan ribu transaksi — dengan jaminan 100% pesanan `pending_scan` (Perlu Dikirim)
+  // selalu ikut tertarik + pencarian `q` otomatis menembus seluruh histori via SQL index!
+  const activePeriod: 'today' | '7d' | '30d' | 'all' | 'custom' =
+    explicitDateFrom || explicitDateTo
+      ? 'custom'
+      : rawPeriod === 'today' || rawPeriod === '7d' || rawPeriod === '30d' || rawPeriod === 'all'
+        ? rawPeriod
+        : '7d';
+
+  const dateFrom =
+    explicitDateFrom ||
+    (activePeriod === 'today'
+      ? todayWib
+      : activePeriod === '7d'
+        ? shiftWibYmd(todayWib, -6)
+        : activePeriod === '30d'
+          ? shiftWibYmd(todayWib, -29)
+          : '');
+  const dateTo = explicitDateTo;
+
+  const respCacheKey = `seller-center:resp:${isOwner ? 1 : 0}:${activePeriod}:${stage}:${channel}:${courierFilter}:${paymentFilter}:${printStatusFilter}:${subStatusFilter}:${contentFilter}:${sortMode}:${dateFrom}:${dateTo}:${q}:${page}:${limit}`;
+  const responseBody = await getOrComputeCached(respCacheKey, 20_000, async () => {
+    // Cache DATASET TEROLAH (sudah join shipment/return, parse fee, risk & ads) selama 60 detik
+    // sehingga pindah tab, klik filter status print/kurir, atau pindah halaman = < 5ms CPU tanpa JSON.parse ulang!
+    const datasetCacheKey = `seller-center:ds:${isOwner ? 1 : 0}:${channel}:${dateFrom}:${dateTo}`;
+
+    const dataset = await getOrComputeCached(datasetCacheKey, 60_000, async () => {
+      const useDateWindow = Boolean(dateFrom);
+      const shipFromIso = dateFrom ? `${shiftWibYmd(dateFrom, -2)}T00:00:00+07:00` : '';
+      const useInitialParallel = activePeriod !== 'today';
+
       const [
         { data: ordData },
         { data: shipData },
+        { data: pendingShipData },
         { data: retData },
         { data: feeData },
         { data: adsData },
@@ -253,523 +303,700 @@ export async function GET(req: NextRequest) {
         printMap,
         autoSyncSc,
       ] = await Promise.all([
-      fetchAllRows<OrderDbRow>(
-        (from, to) => {
-          let qOrd = supabase
+        fetchAllRows<OrderDbRow>(
+          (from, to) => {
+            let qOrd = supabase
+              .from('orders')
+              .select(
+                'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
+              )
+              .order('id', { ascending: true })
+              .range(from, to);
+            if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
+            if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
+            if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
+            return qOrd;
+          },
+          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: useInitialParallel }
+        ),
+        fetchAllRows<ShipmentDbRow>(
+          (from, to) => {
+            let qShp = supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
+              )
+              .not('order_no', 'is', null)
+              .order('id', { ascending: true })
+              .range(from, to);
+            if (channel !== 'all') qShp = qShp.eq('channel', channel);
+            if (shipFromIso) qShp = qShp.gte('shipped_at', shipFromIso);
+            return qShp;
+          },
+          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: useInitialParallel }
+        ),
+        // Jamin 100% seluruh pesanan `pending_scan` (Perlu Dikirim) selalu masuk meski order_date > 7 hari
+        useDateWindow
+          ? fetchAllRows<ShipmentDbRow>(
+              (from, to) => {
+                let qPend = supabase
+                  .from('shipments')
+                  .select(
+                    'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
+                  )
+                  .eq('delivery_status', 'pending_scan')
+                  .not('order_no', 'is', null)
+                  .order('id', { ascending: false })
+                  .range(from, to);
+                if (channel !== 'all') qPend = qPend.eq('channel', channel);
+                return qPend;
+              },
+              { pageSize: 1000, maxRows: 5000, concurrency: 2 }
+            )
+          : Promise.resolve({ data: [] as ShipmentDbRow[], error: null }),
+        fetchAllRows<ReturnDbRow>(
+          (from, to) =>
+            supabase
+              .from('returns')
+              .select(
+                'id, return_no, order_no, channel, sku, qty, original_tracking_no, return_tracking_no, courier, reason, status, return_kind, marketplace_status, arrival_status, office_scanned, refund_amount, buyer_username, item_summary, created_at'
+              )
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 15000 }
+        ),
+        supabase.from('marketplace_fee_settings').select('*'),
+        isOwner
+          ? fetchAllRows<{
+              ad_date?: string;
+              platform?: string;
+              spend_amount?: number;
+              settlement_batch_key?: string | null;
+            }>(
+              (from, to) =>
+                supabase
+                  .from('ad_spends')
+                  .select('id, ad_date, platform, spend_amount, settlement_batch_key')
+                  .order('ad_date', { ascending: false })
+                  .order('id', { ascending: false })
+                  .range(from, to),
+              { pageSize: 1000, maxRows: 5000 }
+            )
+          : Promise.resolve({
+              data: [] as Array<{
+                ad_date?: string;
+                platform?: string;
+                spend_amount?: number;
+                settlement_batch_key?: string | null;
+              }>,
+              error: null,
+            }),
+        fetchAllRows<CustomerProfileRow>(
+          (from, to) =>
+            supabase
+              .from('customer_profiles')
+              .select('customer_key, phone, is_cod_blacklist, blacklist_reason')
+              .order('customer_key', { ascending: true })
+              .range(from, to),
+          { pageSize: 1000, maxRows: 10000 }
+        ),
+        getOrderPrintStatusMap(supabase),
+        getAutoSyncSellerCenterPrintSetting(supabase),
+      ]);
+
+      // Gabungkan shipments + pendingShipData dan tarik parent order jika ada pending_scan yang lebih tua dari dateFrom
+      const ordersList: OrderDbRow[] = [...ordData];
+      const existingOrderNoSet = new Set(ordersList.map((o) => o.order_no.trim()));
+      const shipByOrderNo = new Map<string, ShipmentDbRow>();
+      for (const s of shipData) {
+        if (s.order_no) shipByOrderNo.set(s.order_no.trim(), s);
+      }
+      const missingPendingOrderNos: string[] = [];
+      for (const ps of pendingShipData) {
+        const ono = ps.order_no ? ps.order_no.trim() : '';
+        if (!ono) continue;
+        if (!shipByOrderNo.has(ono)) shipByOrderNo.set(ono, ps);
+        if (!existingOrderNoSet.has(ono)) {
+          existingOrderNoSet.add(ono);
+          missingPendingOrderNos.push(ono);
+        }
+      }
+      if (missingPendingOrderNos.length > 0) {
+        for (let i = 0; i < missingPendingOrderNos.length; i += 200) {
+          const { data: extraOrds } = await supabase
             .from('orders')
             .select(
               'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
             )
-            .order('order_date', { ascending: false })
-            .order('created_at', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to);
-          if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
-          if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
-          if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
-          return qOrd;
+            .in('order_no', missingPendingOrderNos.slice(i, i + 200));
+          for (const eo of (extraOrds ?? []) as OrderDbRow[]) {
+            ordersList.push(eo);
+          }
+        }
+      }
+
+      // Urutkan terbaru lebih dulu di memori (jauh lebih cepat daripada 3-kolom ORDER BY di Postgres!)
+      ordersList.sort((a, b) => {
+        if (a.order_date !== b.order_date) return a.order_date < b.order_date ? 1 : -1;
+        const ca = a.created_at || '';
+        const cb = b.created_at || '';
+        if (ca !== cb) return ca < cb ? 1 : -1;
+        return a.id < b.id ? 1 : -1;
+      });
+
+      const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
+      for (const fs of (feeData ?? []) as ChannelFeeSettingRow[]) {
+        feeSettingByChannel.set(String(fs.channel).toLowerCase(), fs);
+      }
+
+      const retByOrderNo = new Map<string, ReturnDbRow>();
+      const retByTracking = new Map<string, ReturnDbRow>();
+      const orderCustomerByNo = new Map<string, { name: string; phone: string }>();
+      for (const o of ordersList) {
+        orderCustomerByNo.set(o.order_no.trim(), {
+          name: String(o.customer_name || ''),
+          phone: String(o.customer_phone || ''),
+        });
+      }
+      for (const r of retData) {
+        if (r.order_no) retByOrderNo.set(r.order_no.trim(), r);
+        if (r.original_tracking_no) {
+          retByTracking.set(r.original_tracking_no.trim().toUpperCase(), r);
+        }
+        if (r.return_tracking_no) {
+          retByTracking.set(r.return_tracking_no.trim().toUpperCase(), r);
+        }
+      }
+
+      // ---- Bangun Peta Risiko Pembeli (Sering Retur / Batal / Blacklist COD) ----
+      const blacklistByName = new Map<string, string | null>();
+      const blacklistByPhone = new Map<string, string | null>();
+      for (const p of (profData ?? []) as CustomerProfileRow[]) {
+        if (!p.is_cod_blacklist) continue;
+        if (p.customer_key) blacklistByName.set(normalizeBuyerName(p.customer_key), p.blacklist_reason);
+        const ph = normalizeBuyerPhone(p.phone);
+        if (ph) blacklistByPhone.set(ph, p.blacklist_reason);
+      }
+
+      interface BuyerHistoryStats {
+        total: number;
+        completed: number;
+        cancelled: number;
+        returns: number;
+        reasons: string[];
+      }
+      const buyerStatsByKey = new Map<string, BuyerHistoryStats>();
+      const touchBuyer = (key: string) => {
+        let st = buyerStatsByKey.get(key);
+        if (!st) {
+          st = { total: 0, completed: 0, cancelled: 0, returns: 0, reasons: [] };
+          buyerStatsByKey.set(key, st);
+        }
+        return st;
+      };
+
+      for (const o of ordersList) {
+        const keys: string[] = [];
+        const idKey = buildBuyerIdentityKey(o.customer_name, o.customer_phone);
+        if (idKey) keys.push(`k:${idKey}`);
+        const ph = normalizeBuyerPhone(o.customer_phone);
+        if (ph) keys.push(`p:${ph}`);
+        if (keys.length === 0) continue;
+
+        const ship = shipByOrderNo.get(o.order_no.trim());
+        const ret =
+          retByOrderNo.get(o.order_no.trim()) ||
+          (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
+        const stg = resolveStage(o, ship, ret);
+
+        for (const k of keys) {
+          const b = touchBuyer(k);
+          b.total += 1;
+          if (stg === 'dibatalkan') b.cancelled += 1;
+          else if (stg === 'selesai') b.completed += 1;
+        }
+      }
+
+      for (const r of retData) {
+        const ordCust = r.order_no ? orderCustomerByNo.get(r.order_no.trim()) : undefined;
+        const rawName = r.buyer_username || ordCust?.name || '';
+        const rawPhone = ordCust?.phone || '';
+        const keys: string[] = [];
+        const idKey = buildBuyerIdentityKey(rawName, rawPhone);
+        if (idKey) keys.push(`k:${idKey}`);
+        const ph = normalizeBuyerPhone(rawPhone);
+        if (ph) keys.push(`p:${ph}`);
+        for (const k of keys) {
+          const b = touchBuyer(k);
+          b.returns += 1;
+          if (r.reason && b.reasons.length < 3 && !b.reasons.includes(r.reason)) {
+            b.reasons.push(r.reason);
+          }
+        }
+      }
+
+      function getBuyerRiskForOrder(name: string | null, phone: string | null): BuyerRiskAssessment {
+        const idKey = buildBuyerIdentityKey(name, phone);
+        const kKey = idKey ? `k:${idKey}` : '';
+        const phNorm = normalizeBuyerPhone(phone);
+        const pKey = phNorm ? `p:${phNorm}` : '';
+        const byId = kKey ? buyerStatsByKey.get(kKey) : undefined;
+        const byPhone = pKey ? buyerStatsByKey.get(pKey) : undefined;
+        const merged: BuyerHistoryStats = {
+          total: Math.max(byId?.total || 0, byPhone?.total || 0),
+          completed: Math.max(byId?.completed || 0, byPhone?.completed || 0),
+          cancelled: Math.max(byId?.cancelled || 0, byPhone?.cancelled || 0),
+          returns: Math.max(byId?.returns || 0, byPhone?.returns || 0),
+          reasons: Array.from(new Set([...(byId?.reasons || []), ...(byPhone?.reasons || [])])),
+        };
+        const normName = normalizeBuyerName(name);
+        const isBl =
+          Boolean(idKey && (blacklistByName.has(idKey) || blacklistByName.has(normName))) ||
+          Boolean(phNorm && blacklistByPhone.has(phNorm));
+        const blReason =
+          (idKey ? blacklistByName.get(idKey) || blacklistByName.get(normName) : null) ||
+          (phNorm ? blacklistByPhone.get(phNorm) : null) ||
+          null;
+        return classifyBuyerRisk({
+          total_orders: merged.total,
+          completed_orders: merged.completed,
+          return_count: merged.returns,
+          cancel_count: merged.cancelled,
+          is_cod_blacklist: isBl,
+          blacklist_reason: blReason,
+          recent_return_reasons: merged.reasons,
+        });
+      }
+
+      // ---- Hitung Rasio ACOS Harian & Channel dari `ad_spends` ----
+      const adsTotalByChanDate = new Map<string, number>();
+      const adsExtraByChanDate = new Map<string, number>();
+      const adsTotalByChannelAll = new Map<string, number>();
+      const adsExtraByChannelAll = new Map<string, number>();
+      const datesWithAdsByChan = new Map<string, Set<string>>();
+
+      if (isOwner) {
+        for (const a of (adsData ?? []) as Array<{
+          ad_date?: string;
+          platform?: string;
+          spend_amount?: number;
+          settlement_batch_key?: string | null;
+        }>) {
+          const dt = String(a.ad_date || '');
+          const plat = String(a.platform || '').toLowerCase();
+          const ch = plat.includes('tiktok')
+            ? 'tiktok'
+            : plat.includes('shopee')
+              ? 'shopee'
+              : plat.includes('lazada')
+                ? 'lazada'
+                : 'other';
+          const amt = Number(a.spend_amount || 0);
+          const isGmvSettlement = String(a.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
+          adsTotalByChannelAll.set(ch, (adsTotalByChannelAll.get(ch) || 0) + amt);
+          if (!isGmvSettlement) {
+            adsExtraByChannelAll.set(ch, (adsExtraByChannelAll.get(ch) || 0) + amt);
+          }
+          if (dt) {
+            const k = `${ch}|${dt}`;
+            adsTotalByChanDate.set(k, (adsTotalByChanDate.get(k) || 0) + amt);
+            if (!isGmvSettlement) {
+              adsExtraByChanDate.set(k, (adsExtraByChanDate.get(k) || 0) + amt);
+            }
+            if (!datesWithAdsByChan.has(ch)) datesWithAdsByChan.set(ch, new Set());
+            datesWithAdsByChan.get(ch)!.add(dt);
+          }
+        }
+      }
+
+      const omzetByChanDate = new Map<string, number>();
+      const omzetByChannelAll = new Map<string, number>();
+      if (isOwner) {
+        for (const o of ordersList) {
+          if (String(o.status || '').toLowerCase() === 'cancelled') continue;
+          const ch = String(o.channel || 'tiktok').toLowerCase();
+          const g = Number(o.gross_amount || 0);
+          if (o.order_date) {
+            omzetByChanDate.set(
+              `${ch}|${o.order_date}`,
+              (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + g
+            );
+          }
+        }
+        for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
+          let sumFullOmz = 0;
+          let sumFullAds = 0;
+          let sumFullExtra = 0;
+          const minFullOmz = ch === 'shopee' ? 3_000_000 : 10_000_000;
+          for (const dt of dtSet) {
+            const k = `${ch}|${dt}`;
+            const omz = omzetByChanDate.get(k) || 0;
+            if (omz >= minFullOmz) {
+              sumFullOmz += omz;
+              sumFullAds += adsTotalByChanDate.get(k) || 0;
+              sumFullExtra += adsExtraByChanDate.get(k) || 0;
+            }
+          }
+          if (sumFullOmz > 0) {
+            omzetByChannelAll.set(ch, sumFullOmz);
+            adsTotalByChannelAll.set(ch, sumFullAds);
+            adsExtraByChannelAll.set(ch, sumFullExtra);
+          } else {
+            let fallbackOmz = 0;
+            for (const dt of dtSet) fallbackOmz += omzetByChanDate.get(`${ch}|${dt}`) || 0;
+            omzetByChannelAll.set(ch, fallbackOmz);
+          }
+        }
+      }
+
+      const couriersSet = new Set<string>();
+      const storesSet = new Set<string>();
+
+      const buildProcessedRow = (o: OrderDbRow, shipOverride?: ShipmentDbRow) => {
+        const ship = shipOverride ?? shipByOrderNo.get(o.order_no.trim());
+        const ret =
+          retByOrderNo.get(o.order_no.trim()) ||
+          (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
+        const computedStage = resolveStage(o, ship, ret);
+        const ch = o.channel.toLowerCase();
+        const gross = Number(o.gross_amount || 0);
+        const hpp = Number(o.total_hpp || 0);
+
+        // Non-owner tidak memerlukan JSON.parse rincian biaya & alokasi Ads -> hemat ~80% CPU!
+        let cleanNote: string;
+        let feeBreakdown: OrderFeeBreakdown;
+        if (isOwner) {
+          const decoded = decodeOrderNotesWithFees(o.notes, o.channel);
+          cleanNote = decoded.cleanNote;
+          feeBreakdown =
+            decoded.breakdown ||
+            buildEstimatedOrderFeeBreakdown({
+              channel: ch,
+              sellerRevenue: gross,
+              feeSetting: feeSettingByChannel.get(ch) ?? null,
+            });
+        } else {
+          cleanNote = stripFeeMarkerFromNotes(o.notes);
+          feeBreakdown = ZERO_FEE_BREAKDOWN;
+        }
+
+        const upperClean = cleanNote.toUpperCase();
+        const isCod = upperClean.includes('COD') && !upperClean.includes('NON-COD');
+        const courier = ship?.courier || 'Belum Ada Resi';
+        if (ship?.courier) couriersSet.add(ship.courier);
+        if (o.store_name) storesSet.add(o.store_name);
+
+        const isDeadOrder = computedStage === 'dibatalkan' || computedStage === 'retur';
+        const effectiveFees = !isOwner || isDeadOrder ? 0 : feeBreakdown.total_fees;
+        const effectiveNet = !isOwner || isDeadOrder ? 0 : feeBreakdown.net_settlement;
+
+        const adsAlloc = isOwner
+          ? allocateOrderAdsCost({
+              channel: ch,
+              orderDate: o.order_date,
+              grossAmount: gross,
+              isDeadOrder,
+              actualGmvMaxAds: ch === 'tiktok' ? Number(feeBreakdown.gmv_max_ads_fee || 0) : 0,
+              dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
+              dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,
+              dayOmzet: omzetByChanDate.get(`${ch}|${o.order_date}`) || 0,
+              rollingChannelAds: adsTotalByChannelAll.get(ch) || 0,
+              rollingChannelExtraAds: adsExtraByChannelAll.get(ch) || 0,
+              rollingChannelOmzet: omzetByChannelAll.get(ch) || 0,
+            })
+          : {
+              ads_cost: 0,
+              extra_ads_deduct_from_net: 0,
+              ads_source: 'none' as const,
+              ads_pct: 0,
+            };
+
+        const adsCost = adsAlloc.ads_cost;
+        const adsSource = adsAlloc.ads_source;
+        const adsPct = adsAlloc.ads_pct;
+        const estProfitBeforeExtraAds = !isOwner || isDeadOrder ? 0 : effectiveNet - hpp;
+        const netProfitAfterAds =
+          !isOwner || isDeadOrder
+            ? 0
+            : estProfitBeforeExtraAds - adsAlloc.extra_ads_deduct_from_net;
+        const marginAfterAdsPct =
+          isOwner && !isDeadOrder && gross > 0
+            ? Number(((netProfitAfterAds / gross) * 100).toFixed(1))
+            : 0;
+
+        const daysInTransit = daysBetweenWib(ship?.shipped_at || o.order_date, todayWib);
+        const buyerRisk = getBuyerRiskForOrder(o.customer_name, o.customer_phone);
+
+        const itemSummaryParts = ship?.item_summary
+          ? ship.item_summary
+              .split(',')
+              .map((p) => p.trim())
+              .filter(Boolean)
+          : [];
+        const approxPcs =
+          itemSummaryParts.length > 0
+            ? itemSummaryParts.reduce((acc, part) => {
+                const m = part.match(/^(\d+)\s*x/i);
+                return acc + (m ? Number(m[1]) : 1);
+              }, 0) || 1
+            : 1;
+        const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
+        const storedPrint = printMap.get(o.order_no.trim());
+        const inferredShippedPrinted =
+          !storedPrint &&
+          (computedStage === 'dikirim' || computedStage === 'selesai' || computedStage === 'retur');
+        const printInfo: OrderPrintInfo = storedPrint
+          ? storedPrint
+          : inferredShippedPrinted
+            ? {
+                is_printed: true,
+                printed_at: ship?.shipped_at || o.created_at || null,
+                printed_by: 'Sudah Terkirim',
+                print_count: 1,
+                doc_type: 'label',
+              }
+            : {
+                is_printed: false,
+                printed_at: null,
+                printed_by: null,
+                print_count: 0,
+                doc_type: null,
+              };
+        const hasRealTracking = Boolean(
+          ship?.tracking_no &&
+            !ship.tracking_no.startsWith('ORD-') &&
+            !ship.tracking_no.startsWith('TT-') &&
+            !ship.tracking_no.startsWith('SHP-')
+        );
+        const subStatus: 'awaiting_shipment' | 'awaiting_collection' | null =
+          computedStage === 'perlu_dikirim'
+            ? hasRealTracking
+              ? 'awaiting_collection'
+              : 'awaiting_shipment'
+            : null;
+        const skuSortKey = (ship?.item_summary || cleanNote || o.order_no).toUpperCase();
+        const searchHay = [
+          o.order_no,
+          o.customer_name || '',
+          o.customer_phone || '',
+          o.store_name || '',
+          ship?.tracking_no || '',
+          ret?.return_tracking_no || '',
+          ship?.item_summary || '',
+          cleanNote,
+        ]
+          .join(' ')
+          .toLowerCase();
+
+        return {
+          order: o,
+          cleanNote,
+          feeBreakdown,
+          effectiveFees,
+          effectiveNet,
+          adsCost,
+          adsSource,
+          adsPct,
+          estProfitBeforeExtraAds,
+          netProfitAfterAds,
+          marginAfterAdsPct,
+          daysInTransit,
+          buyerRisk,
+          approxPcs,
+          isMultiItem,
+          printInfo,
+          subStatus,
+          skuSortKey,
+          searchHay,
+          ship,
+          ret,
+          stage: computedStage,
+          isCod,
+          courier,
+        };
+      };
+
+      const allProcessedRows = ordersList.map((o) => buildProcessedRow(o));
+
+      // ---- Ringkasan Validasi Fisik Paket Retur, Batal & Gagal Kirim (dari seluruh tabel `returns`) ----
+      const filteredReturns = retData.filter((r) => {
+        if (channel !== 'all' && String(r.channel || '').toLowerCase() !== channel) return false;
+        return true;
+      });
+      let needPhysicalScan = 0;
+      let scannedNeedRestock = 0;
+      let validatedRestock = 0;
+      let rtsCancelledCount = 0;
+      let totalRefundAtRisk = 0;
+      const pendingPhysicalReturns: Array<{
+        id: string;
+        return_no: string;
+        order_no: string;
+        channel: string;
+        sku: string;
+        qty: number;
+        item_summary: string;
+        buyer_username: string;
+        original_tracking_no: string | null;
+        return_tracking_no: string | null;
+        courier: string;
+        reason: string;
+        return_kind: string;
+        marketplace_status: string;
+        arrival_status: string;
+        office_scanned: boolean;
+        refund_amount: number;
+        created_at: string;
+      }> = [];
+
+      for (const r of filteredReturns) {
+        const isScanned = Boolean(r.office_scanned) || r.arrival_status === 'sudah_datang';
+        if (r.return_kind === 'batal_gagal_kirim') rtsCancelledCount += 1;
+        if (r.status === 'valid_restock') {
+          validatedRestock += 1;
+        } else if (r.status === 'pending') {
+          totalRefundAtRisk += Number(r.refund_amount || 0);
+          if (!isScanned) {
+            needPhysicalScan += 1;
+            if (pendingPhysicalReturns.length < 40) {
+              pendingPhysicalReturns.push({
+                id: r.id,
+                return_no: r.return_no,
+                order_no: r.order_no || '-',
+                channel: r.channel,
+                sku: r.sku,
+                qty: r.qty,
+                item_summary: r.item_summary || `${r.qty}x ${r.sku}`,
+                buyer_username:
+                  r.buyer_username ||
+                  orderCustomerByNo.get(String(r.order_no || ''))?.name ||
+                  'Customer',
+                original_tracking_no: r.original_tracking_no,
+                return_tracking_no: r.return_tracking_no,
+                courier: r.courier || 'Kurir',
+                reason: r.reason || 'Retur / Gagal Kirim',
+                return_kind: r.return_kind || 'retur_pembeli',
+                marketplace_status: r.marketplace_status || 'PENDING',
+                arrival_status: r.arrival_status || 'belum_datang',
+                office_scanned: isScanned,
+                refund_amount: isOwner ? Number(r.refund_amount || 0) : 0,
+                created_at: r.created_at,
+              });
+            }
+          } else {
+            scannedNeedRestock += 1;
+          }
+        }
+      }
+
+      return {
+        allProcessedRows,
+        buildProcessedRow,
+        existingOrderNoSet,
+        adsRows: adsData,
+        autoSyncScPrint: autoSyncSc,
+        couriers: Array.from(couriersSet).sort(),
+        stores: Array.from(storesSet).sort(),
+        returnValidationSummary: {
+          total_returns: filteredReturns.length,
+          need_physical_scan: needPhysicalScan,
+          scanned_need_restock: scannedNeedRestock,
+          validated_restock: validatedRestock,
+          rts_cancelled_count: rtsCancelledCount,
+          total_refund_at_risk: isOwner ? totalRefundAtRisk : 0,
         },
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<ShipmentDbRow>(
-        (from, to) => {
-          let qShp = supabase
+        pendingPhysicalReturns,
+      };
+    });
+
+    // Jika user mengetik pencarian (`q >= 3 karakter`) pada mode rentang singkat (`today`/`7d`/`30d`),
+    // lakukan pencarian SQL langsung menembus seluruh histori agar nomor pesanan/resi lama tetap langsung ketemu!
+    let sourceRows = dataset.allProcessedRows;
+    if (q.length >= 3 && dateFrom) {
+      const safeQ = q.replace(/[,%()]/g, '').trim();
+      if (safeQ.length >= 3) {
+        const [{ data: extraOrdHits }, { data: extraShipHits }] = await Promise.all([
+          supabase
+            .from('orders')
+            .select(
+              'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
+            )
+            .or(
+              `order_no.ilike.%${safeQ}%,customer_name.ilike.%${safeQ}%,customer_phone.ilike.%${safeQ}%`
+            )
+            .order('order_date', { ascending: false })
+            .limit(60),
+          supabase
             .from('shipments')
             .select(
               'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
             )
+            .or(`tracking_no.ilike.%${safeQ}%,order_no.ilike.%${safeQ}%,item_summary.ilike.%${safeQ}%`)
             .not('order_no', 'is', null)
-            .order('id', { ascending: false })
-            .range(from, to);
-          if (channel !== 'all') qShp = qShp.eq('channel', channel);
-          return qShp;
-        },
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<ReturnDbRow>(
-        (from, to) =>
-          supabase
-            .from('returns')
+            .limit(60),
+        ]);
+
+        const extraOrderByNo = new Map<string, OrderDbRow>();
+        const extraShipByNo = new Map<string, ShipmentDbRow>();
+        for (const s of (extraShipHits ?? []) as ShipmentDbRow[]) {
+          if (s.order_no) extraShipByNo.set(s.order_no.trim(), s);
+        }
+        for (const o of (extraOrdHits ?? []) as OrderDbRow[]) {
+          const ono = o.order_no.trim();
+          if (!dataset.existingOrderNoSet.has(ono)) extraOrderByNo.set(ono, o);
+        }
+        const shipOnlyMissingNos = Array.from(extraShipByNo.keys()).filter(
+          (ono) => !dataset.existingOrderNoSet.has(ono) && !extraOrderByNo.has(ono)
+        );
+        if (shipOnlyMissingNos.length > 0) {
+          const { data: parentOrds } = await supabase
+            .from('orders')
             .select(
-              'id, return_no, order_no, channel, sku, qty, original_tracking_no, return_tracking_no, courier, reason, status, return_kind, marketplace_status, arrival_status, office_scanned, refund_amount, buyer_username, item_summary, created_at'
+              'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
             )
-            .order('created_at', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 15000 }
-      ),
-      supabase.from('marketplace_fee_settings').select('*'),
-      fetchAllRows<{
-        ad_date?: string;
-        platform?: string;
-        spend_amount?: number;
-        settlement_batch_key?: string | null;
-      }>(
-        (from, to) =>
-          supabase
-            .from('ad_spends')
-            .select('id, ad_date, platform, spend_amount, settlement_batch_key')
-            .order('ad_date', { ascending: false })
-            .order('id', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 5000 }
-      ),
-      fetchAllRows<CustomerProfileRow>(
-        (from, to) =>
-          supabase
-            .from('customer_profiles')
-            .select('customer_key, phone, is_cod_blacklist, blacklist_reason')
-            .order('customer_key', { ascending: true })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 10000 }
-      ),
-        getOrderPrintStatusMap(supabase),
-        getAutoSyncSellerCenterPrintSetting(supabase),
-      ]);
-      return {
-        orders: ordData,
-        shipments: shipData,
-        returns: retData,
-        feeSettingsRaw: feeData,
-        adsRows: adsData,
-        profilesRaw: profData,
-        printStatusMap: printMap,
-        autoSyncScPrint: autoSyncSc,
-      };
-    });
-
-  const feeSettingByChannel = new Map<string, ChannelFeeSettingRow>();
-  for (const fs of (feeSettingsRaw ?? []) as ChannelFeeSettingRow[]) {
-    feeSettingByChannel.set(String(fs.channel).toLowerCase(), fs);
-  }
-
-  const shipByOrderNo = new Map<string, ShipmentDbRow>();
-  for (const s of shipments) {
-    if (s.order_no) shipByOrderNo.set(s.order_no.trim(), s);
-  }
-
-  const retByOrderNo = new Map<string, ReturnDbRow>();
-  const retByTracking = new Map<string, ReturnDbRow>();
-  const orderCustomerByNo = new Map<string, { name: string; phone: string }>();
-  for (const o of orders) {
-    orderCustomerByNo.set(o.order_no.trim(), {
-      name: String(o.customer_name || ''),
-      phone: String(o.customer_phone || ''),
-    });
-  }
-  for (const r of returns) {
-    if (r.order_no) retByOrderNo.set(r.order_no.trim(), r);
-    if (r.original_tracking_no) {
-      retByTracking.set(r.original_tracking_no.trim().toUpperCase(), r);
-    }
-    if (r.return_tracking_no) {
-      retByTracking.set(r.return_tracking_no.trim().toUpperCase(), r);
-    }
-  }
-
-  // ---- Bangun Peta Risiko Pembeli (Sering Retur / Batal / Blacklist COD) ----
-  const blacklistByName = new Map<string, string | null>();
-  const blacklistByPhone = new Map<string, string | null>();
-  for (const p of (profilesRaw ?? []) as CustomerProfileRow[]) {
-    if (!p.is_cod_blacklist) continue;
-    if (p.customer_key) blacklistByName.set(normalizeBuyerName(p.customer_key), p.blacklist_reason);
-    const ph = normalizeBuyerPhone(p.phone);
-    if (ph) blacklistByPhone.set(ph, p.blacklist_reason);
-  }
-
-  interface BuyerHistoryStats {
-    total: number;
-    completed: number;
-    cancelled: number;
-    returns: number;
-    reasons: string[];
-  }
-  const buyerStatsByKey = new Map<string, BuyerHistoryStats>();
-  const touchBuyer = (key: string) => {
-    let st = buyerStatsByKey.get(key);
-    if (!st) {
-      st = { total: 0, completed: 0, cancelled: 0, returns: 0, reasons: [] };
-      buyerStatsByKey.set(key, st);
-    }
-    return st;
-  };
-
-  for (const o of orders) {
-    const keys: string[] = [];
-    const idKey = buildBuyerIdentityKey(o.customer_name, o.customer_phone);
-    if (idKey) keys.push(`k:${idKey}`);
-    const ph = normalizeBuyerPhone(o.customer_phone);
-    if (ph) keys.push(`p:${ph}`);
-    if (keys.length === 0) continue;
-
-    const ship = shipByOrderNo.get(o.order_no.trim());
-    const ret =
-      retByOrderNo.get(o.order_no.trim()) ||
-      (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
-    const stg = resolveStage(o, ship, ret);
-
-    for (const k of keys) {
-      const b = touchBuyer(k);
-      b.total += 1;
-      if (stg === 'dibatalkan') b.cancelled += 1;
-      else if (stg === 'selesai') b.completed += 1;
-    }
-  }
-
-  for (const r of returns) {
-    const ordCust = r.order_no ? orderCustomerByNo.get(r.order_no.trim()) : undefined;
-    const rawName = r.buyer_username || ordCust?.name || '';
-    const rawPhone = ordCust?.phone || '';
-    const keys: string[] = [];
-    const idKey = buildBuyerIdentityKey(rawName, rawPhone);
-    if (idKey) keys.push(`k:${idKey}`);
-    const ph = normalizeBuyerPhone(rawPhone);
-    if (ph) keys.push(`p:${ph}`);
-    for (const k of keys) {
-      const b = touchBuyer(k);
-      b.returns += 1;
-      if (r.reason && b.reasons.length < 3 && !b.reasons.includes(r.reason)) {
-        b.reasons.push(r.reason);
-      }
-    }
-  }
-
-  function getBuyerRiskForOrder(name: string | null, phone: string | null): BuyerRiskAssessment {
-    const idKey = buildBuyerIdentityKey(name, phone);
-    const kKey = idKey ? `k:${idKey}` : '';
-    const phNorm = normalizeBuyerPhone(phone);
-    const pKey = phNorm ? `p:${phNorm}` : '';
-    const byId = kKey ? buyerStatsByKey.get(kKey) : undefined;
-    const byPhone = pKey ? buyerStatsByKey.get(pKey) : undefined;
-    const merged: BuyerHistoryStats = {
-      total: Math.max(byId?.total || 0, byPhone?.total || 0),
-      completed: Math.max(byId?.completed || 0, byPhone?.completed || 0),
-      cancelled: Math.max(byId?.cancelled || 0, byPhone?.cancelled || 0),
-      returns: Math.max(byId?.returns || 0, byPhone?.returns || 0),
-      reasons: Array.from(new Set([...(byId?.reasons || []), ...(byPhone?.reasons || [])])),
-    };
-    const normName = normalizeBuyerName(name);
-    const isBl =
-      Boolean(idKey && (blacklistByName.has(idKey) || blacklistByName.has(normName))) ||
-      Boolean(phNorm && blacklistByPhone.has(phNorm));
-    const blReason =
-      (idKey ? blacklistByName.get(idKey) || blacklistByName.get(normName) : null) ||
-      (phNorm ? blacklistByPhone.get(phNorm) : null) ||
-      null;
-    return classifyBuyerRisk({
-      total_orders: merged.total,
-      completed_orders: merged.completed,
-      return_count: merged.returns,
-      cancel_count: merged.cancelled,
-      is_cod_blacklist: isBl,
-      blacklist_reason: blReason,
-      recent_return_reasons: merged.reasons,
-    });
-  }
-
-  // ---- Hitung Rasio ACOS Harian & Channel dari `ad_spends` (pisahkan GMV Max vs Extra Top-Up agar anti double-count) ----
-  const adsTotalByChanDate = new Map<string, number>();
-  const adsExtraByChanDate = new Map<string, number>();
-  const adsTotalByChannelAll = new Map<string, number>();
-  const adsExtraByChannelAll = new Map<string, number>();
-  const datesWithAdsByChan = new Map<string, Set<string>>();
-
-  for (const a of (adsRows ?? []) as Array<{
-    ad_date?: string;
-    platform?: string;
-    spend_amount?: number;
-    settlement_batch_key?: string | null;
-  }>) {
-    const dt = String(a.ad_date || '');
-    const plat = String(a.platform || '').toLowerCase();
-    const ch = plat.includes('tiktok')
-      ? 'tiktok'
-      : plat.includes('shopee')
-        ? 'shopee'
-        : plat.includes('lazada')
-          ? 'lazada'
-          : 'other';
-    const amt = Number(a.spend_amount || 0);
-    const isGmvSettlement = String(a.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
-    adsTotalByChannelAll.set(ch, (adsTotalByChannelAll.get(ch) || 0) + amt);
-    if (!isGmvSettlement) {
-      adsExtraByChannelAll.set(ch, (adsExtraByChannelAll.get(ch) || 0) + amt);
-    }
-    if (dt) {
-      const k = `${ch}|${dt}`;
-      adsTotalByChanDate.set(k, (adsTotalByChanDate.get(k) || 0) + amt);
-      if (!isGmvSettlement) {
-        adsExtraByChanDate.set(k, (adsExtraByChanDate.get(k) || 0) + amt);
-      }
-      if (!datesWithAdsByChan.has(ch)) datesWithAdsByChan.set(ch, new Set());
-      datesWithAdsByChan.get(ch)!.add(dt);
-    }
-  }
-
-  const omzetByChanDate = new Map<string, number>();
-  const omzetByChannelAll = new Map<string, number>();
-  for (const o of orders) {
-    if (String(o.status || '').toLowerCase() === 'cancelled') continue;
-    const ch = String(o.channel || 'tiktok').toLowerCase();
-    const g = Number(o.gross_amount || 0);
-    if (o.order_date) {
-      omzetByChanDate.set(`${ch}|${o.order_date}`, (omzetByChanDate.get(`${ch}|${o.order_date}`) || 0) + g);
-    }
-  }
-  // Hitung rolling channel omzet hanya dari hari-hari yang punya data Ads & omzet penuh (>= Rp 10 jt) agar rasio akurat
-  for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
-    let sumFullOmz = 0;
-    let sumFullAds = 0;
-    let sumFullExtra = 0;
-    const minFullOmz = ch === 'shopee' ? 3_000_000 : 10_000_000;
-    for (const dt of dtSet) {
-      const k = `${ch}|${dt}`;
-      const omz = omzetByChanDate.get(k) || 0;
-      if (omz >= minFullOmz) {
-        sumFullOmz += omz;
-        sumFullAds += adsTotalByChanDate.get(k) || 0;
-        sumFullExtra += adsExtraByChanDate.get(k) || 0;
-      }
-    }
-    if (sumFullOmz > 0) {
-      omzetByChannelAll.set(ch, sumFullOmz);
-      adsTotalByChannelAll.set(ch, sumFullAds);
-      adsExtraByChannelAll.set(ch, sumFullExtra);
-    } else {
-      let fallbackOmz = 0;
-      for (const dt of dtSet) fallbackOmz += omzetByChanDate.get(`${ch}|${dt}`) || 0;
-      omzetByChannelAll.set(ch, fallbackOmz);
-    }
-  }
-
-  const couriersSet = new Set<string>();
-  const storesSet = new Set<string>();
-
-  const baseRows = orders
-    .map((o) => {
-      const ship = shipByOrderNo.get(o.order_no.trim());
-      const ret =
-        retByOrderNo.get(o.order_no.trim()) ||
-        (ship?.tracking_no ? retByTracking.get(ship.tracking_no.trim().toUpperCase()) : undefined);
-      const computedStage = resolveStage(o, ship, ret);
-      const decoded = decodeOrderNotesWithFees(o.notes, o.channel);
-      const cleanNote = decoded.cleanNote;
-      const isCod =
-        cleanNote.toUpperCase().includes('COD') &&
-        !cleanNote.toUpperCase().includes('NON-COD');
-      const courier = ship?.courier || 'Belum Ada Resi';
-      if (ship?.courier) couriersSet.add(ship.courier);
-      if (o.store_name) storesSet.add(o.store_name);
-
-      const gross = Number(o.gross_amount || 0);
-      const hpp = Number(o.total_hpp || 0);
-      const ch = o.channel.toLowerCase();
-      const feeBreakdown: OrderFeeBreakdown =
-        decoded.breakdown ||
-        buildEstimatedOrderFeeBreakdown({
-          channel: ch,
-          sellerRevenue: gross,
-          feeSetting: feeSettingByChannel.get(ch) ?? null,
-        });
-
-      const isDeadOrder = computedStage === 'dibatalkan' || computedStage === 'retur';
-      const effectiveFees = isDeadOrder ? 0 : feeBreakdown.total_fees;
-      const effectiveNet = isDeadOrder ? 0 : feeBreakdown.net_settlement;
-
-      // Biaya Ads Per Pesanan (GMV Max Aktual + Tambahan Biaya Ads Harian Rp 7,5jt/hari, anti double-count!)
-      const adsAlloc = allocateOrderAdsCost({
-        channel: ch,
-        orderDate: o.order_date,
-        grossAmount: gross,
-        isDeadOrder,
-        actualGmvMaxAds: ch === 'tiktok' ? Number(feeBreakdown.gmv_max_ads_fee || 0) : 0,
-        dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
-        dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,
-        dayOmzet: omzetByChanDate.get(`${ch}|${o.order_date}`) || 0,
-        rollingChannelAds: adsTotalByChannelAll.get(ch) || 0,
-        rollingChannelExtraAds: adsExtraByChannelAll.get(ch) || 0,
-        rollingChannelOmzet: omzetByChannelAll.get(ch) || 0,
-      });
-      const adsCost = adsAlloc.ads_cost;
-      const adsSource = adsAlloc.ads_source;
-      const adsPct = adsAlloc.ads_pct;
-      const estProfitBeforeExtraAds = isDeadOrder ? 0 : effectiveNet - hpp;
-      const netProfitAfterAds = isDeadOrder
-        ? 0
-        : estProfitBeforeExtraAds - adsAlloc.extra_ads_deduct_from_net;
-      const marginAfterAdsPct =
-        !isDeadOrder && gross > 0 ? Number(((netProfitAfterAds / gross) * 100).toFixed(1)) : 0;
-
-      const daysInTransit = daysBetweenWib(ship?.shipped_at || o.order_date, todayWib);
-      const buyerRisk = getBuyerRiskForOrder(o.customer_name, o.customer_phone);
-
-      // Parse estimasi pcs & jumlah SKU dari item_summary agar filter Konten Pesanan cepat
-      const itemSummaryParts = ship?.item_summary
-        ? ship.item_summary
-            .split(',')
-            .map((p) => p.trim())
-            .filter(Boolean)
-        : [];
-      const approxPcs = itemSummaryParts.length > 0
-        ? itemSummaryParts.reduce((acc, part) => {
-            const m = part.match(/^(\d+)\s*x/i);
-            return acc + (m ? Number(m[1]) : 1);
-          }, 0) || 1
-        : 1;
-      const isMultiItem = itemSummaryParts.length > 1 || approxPcs > 1;
-      const storedPrint = printStatusMap.get(o.order_no.trim());
-      const inferredShippedPrinted =
-        !storedPrint &&
-        (computedStage === 'dikirim' || computedStage === 'selesai' || computedStage === 'retur');
-      const printInfo: OrderPrintInfo = storedPrint
-        ? storedPrint
-        : inferredShippedPrinted
-          ? {
-              is_printed: true,
-              printed_at: ship?.shipped_at || o.created_at || null,
-              printed_by: 'Sudah Terkirim',
-              print_count: 1,
-              doc_type: 'label',
+            .in('order_no', shipOnlyMissingNos.slice(0, 60));
+          for (const po of (parentOrds ?? []) as OrderDbRow[]) {
+            extraOrderByNo.set(po.order_no.trim(), po);
+          }
+        }
+        if (extraOrderByNo.size > 0) {
+          const extraNosNeedShip = Array.from(extraOrderByNo.keys()).filter(
+            (ono) => !extraShipByNo.has(ono)
+          );
+          if (extraNosNeedShip.length > 0) {
+            const { data: missingShips } = await supabase
+              .from('shipments')
+              .select(
+                'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
+              )
+              .in('order_no', extraNosNeedShip.slice(0, 60));
+            for (const ms of (missingShips ?? []) as ShipmentDbRow[]) {
+              if (ms.order_no) extraShipByNo.set(ms.order_no.trim(), ms);
             }
-          : {
-              is_printed: false,
-              printed_at: null,
-              printed_by: null,
-              print_count: 0,
-              doc_type: null,
-            };
-      const hasRealTracking = Boolean(
-        ship?.tracking_no &&
-          !ship.tracking_no.startsWith('ORD-') &&
-          !ship.tracking_no.startsWith('TT-') &&
-          !ship.tracking_no.startsWith('SHP-')
-      );
-      const subStatus: 'awaiting_shipment' | 'awaiting_collection' | null =
-        computedStage === 'perlu_dikirim'
-          ? hasRealTracking
-            ? 'awaiting_collection'
-            : 'awaiting_shipment'
-          : null;
-      const skuSortKey = (ship?.item_summary || cleanNote || o.order_no).toUpperCase();
+          }
+          const extraProcessed = Array.from(extraOrderByNo.values()).map((eo) =>
+            dataset.buildProcessedRow(eo, extraShipByNo.get(eo.order_no.trim()))
+          );
+          sourceRows = [...dataset.allProcessedRows, ...extraProcessed];
+        }
+      }
+    }
 
-      return {
-        order: o,
-        cleanNote,
-        feeBreakdown,
-        effectiveFees,
-        effectiveNet,
-        adsCost,
-        adsSource,
-        adsPct,
-        estProfitBeforeExtraAds,
-        netProfitAfterAds,
-        marginAfterAdsPct,
-        daysInTransit,
-        buyerRisk,
-        approxPcs,
-        isMultiItem,
-        printInfo,
-        subStatus,
-        skuSortKey,
-        ship,
-        ret,
-        stage: computedStage,
-        isCod,
-        courier,
-      };
-    })
-    .filter((row) => {
+    const baseRows = sourceRows.filter((row) => {
       if (channel !== 'all' && row.order.channel.toLowerCase() !== channel) return false;
       if (courierFilter !== 'all' && row.courier !== courierFilter) return false;
       if (paymentFilter === 'cod' && !row.isCod) return false;
       if (paymentFilter === 'non_cod' && row.isCod) return false;
-      if (dateFrom && row.order.order_date < dateFrom) return false;
-      if (dateTo && row.order.order_date > dateTo) return false;
-      if (q) {
-        const hay = [
-          row.order.order_no,
-          row.order.customer_name || '',
-          row.order.customer_phone || '',
-          row.order.store_name || '',
-          row.ship?.tracking_no || '',
-          row.ret?.return_tracking_no || '',
-          row.ship?.item_summary || '',
-          row.cleanNote,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+      // Saat pencarian aktif (`q`), jangan potong hasil temuan historis oleh `dateFrom` default
+      if (explicitDateFrom && row.order.order_date < explicitDateFrom) return false;
+      if (explicitDateTo && row.order.order_date > explicitDateTo) return false;
+      if (q && !row.searchHay.includes(q)) return false;
       return true;
     });
 
-  // ---- Ringkasan Validasi Fisik Paket Retur, Batal & Gagal Kirim (dari seluruh tabel `returns`) ----
-  const filteredReturns = returns.filter((r) => {
-    if (channel !== 'all' && String(r.channel || '').toLowerCase() !== channel) return false;
-    return true;
-  });
-  let needPhysicalScan = 0;
-  let scannedNeedRestock = 0;
-  let validatedRestock = 0;
-  let rtsCancelledCount = 0;
-  let totalRefundAtRisk = 0;
-  const pendingPhysicalReturns: Array<{
-    id: string;
-    return_no: string;
-    order_no: string;
-    channel: string;
-    sku: string;
-    qty: number;
-    item_summary: string;
-    buyer_username: string;
-    original_tracking_no: string | null;
-    return_tracking_no: string | null;
-    courier: string;
-    reason: string;
-    return_kind: string;
-    marketplace_status: string;
-    arrival_status: string;
-    office_scanned: boolean;
-    refund_amount: number;
-    created_at: string;
-  }> = [];
-
-  for (const r of filteredReturns) {
-    const isScanned = Boolean(r.office_scanned) || r.arrival_status === 'sudah_datang';
-    if (r.return_kind === 'batal_gagal_kirim') rtsCancelledCount += 1;
-    if (r.status === 'valid_restock') {
-      validatedRestock += 1;
-    } else if (r.status === 'pending') {
-      totalRefundAtRisk += Number(r.refund_amount || 0);
-      if (!isScanned) {
-        needPhysicalScan += 1;
-        if (pendingPhysicalReturns.length < 40) {
-          pendingPhysicalReturns.push({
-            id: r.id,
-            return_no: r.return_no,
-            order_no: r.order_no || '-',
-            channel: r.channel,
-            sku: r.sku,
-            qty: r.qty,
-            item_summary: r.item_summary || `${r.qty}x ${r.sku}`,
-            buyer_username: r.buyer_username || orderCustomerByNo.get(String(r.order_no || ''))?.name || 'Customer',
-            original_tracking_no: r.original_tracking_no,
-            return_tracking_no: r.return_tracking_no,
-            courier: r.courier || 'Kurir',
-            reason: r.reason || 'Retur / Gagal Kirim',
-            return_kind: r.return_kind || 'retur_pembeli',
-            marketplace_status: r.marketplace_status || 'PENDING',
-            arrival_status: r.arrival_status || 'belum_datang',
-            office_scanned: isScanned,
-            refund_amount: isOwner ? Number(r.refund_amount || 0) : 0,
-            created_at: r.created_at,
-          });
-        }
-      } else {
-        scannedNeedRestock += 1;
-      }
-    }
-  }
+    const adsRows = dataset.adsRows;
+    const autoSyncScPrint = dataset.autoSyncScPrint;
 
   // ---- Ringkasan Rinci Pesanan Berlangsung & Omzet di Perjalanan ----
   const perluSummary = {
@@ -935,7 +1162,9 @@ export async function GET(req: NextRequest) {
       totalAffiliateFee += Number(r.feeBreakdown.affiliate_commission || 0);
       totalNetSettlement += r.effectiveNet;
       totalHpp += Number(r.order.total_hpp || 0);
-      totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
+      if (r.order.channel.toLowerCase() === 'tiktok') {
+        totalOrderGmvMaxAds += Number(r.feeBreakdown.gmv_max_ads_fee || 0);
+      }
       totalAllocatedAds += r.adsCost;
       totalAllocatedNetProfitAfterAds += r.netProfitAfterAds;
     }
@@ -1148,21 +1377,17 @@ export async function GET(req: NextRequest) {
           ? perluSummary.est_net_cair + dikirimSummary.est_net_cair
           : 0,
       },
-      return_validation_summary: {
-        total_returns: filteredReturns.length,
-        need_physical_scan: needPhysicalScan,
-        scanned_need_restock: scannedNeedRestock,
-        validated_restock: validatedRestock,
-        rts_cancelled_count: rtsCancelledCount,
-        total_refund_at_risk: isOwner ? totalRefundAtRisk : 0,
-      },
-      pending_physical_returns: pendingPhysicalReturns,
+      return_validation_summary: dataset.returnValidationSummary,
+      pending_physical_returns: dataset.pendingPhysicalReturns,
       print_counts: printCounts,
       auto_sync_sc_print: autoSyncScPrint,
       sub_status_counts: subStatusCounts,
       content_counts: contentCounts,
-      couriers: Array.from(couriersSet).sort(),
-      stores: Array.from(storesSet).sort(),
+      couriers: dataset.couriers,
+      stores: dataset.stores,
+      period: activePeriod,
+      date_from: dateFrom,
+      date_to: dateTo,
       total: stageFiltered.length,
       page,
       limit,

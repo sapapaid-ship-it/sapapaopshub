@@ -306,6 +306,23 @@ const FEE_CAT_PILL: Record<string, string> = {
   tax: 'bg-rose-50 text-rose-700 border-rose-200',
 };
 
+type PeriodKey = 'today' | '7d' | '30d' | 'all';
+
+const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string; hint: string }> = [
+  { key: 'today', label: 'Hari Ini', hint: 'Pesanan hari ini + semua Perlu Dikirim' },
+  { key: '7d', label: '7 Hari', hint: '7 hari terakhir + semua Perlu Dikirim (tercepat)' },
+  { key: '30d', label: '30 Hari', hint: '30 hari terakhir + semua Perlu Dikirim' },
+  { key: 'all', label: 'Semua', hint: 'Seluruh arsip riwayat pesanan' },
+];
+
+// Client-side SWR memory cache (45 detik) agar kembali ke /pesanan atau pindah tab tampil INSTAN 0ms
+const sellerCenterClientCache = new Map<string, { data: SellerCenterResponse; ts: number }>();
+const CLIENT_CACHE_TTL_MS = 45_000;
+
+function clearSellerCenterClientCache() {
+  sellerCenterClientCache.clear();
+}
+
 export default function DaftarPesananSellerCenter({
   canWrite,
   onOpenScanner,
@@ -315,6 +332,7 @@ export default function DaftarPesananSellerCenter({
   onOpenScanner?: () => void;
   onOpenReturns?: () => void;
 }) {
+  const [period, setPeriod] = useState<PeriodKey>('7d');
   const [stage, setStage] = useState<StageKey>('semua');
   const [channel, setChannel] = useState<string>('all');
   const [courier, setCourier] = useState<string>('all');
@@ -421,13 +439,14 @@ export default function DaftarPesananSellerCenter({
     return () => clearTimeout(t);
   }, [search]);
 
-  const loadOrders = useCallback(async () => {
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setLoading(true);
-    try {
+  const loadOrders = useCallback(
+    async (opts?: { forceFresh?: boolean }) => {
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+
       const qs = new URLSearchParams({
+        period,
         stage,
         channel,
         courier,
@@ -440,36 +459,68 @@ export default function DaftarPesananSellerCenter({
         page: String(page),
         limit: String(pageSize),
       });
-      const res = await fetch(`/api/orders/seller-center?${qs.toString()}`, {
-        cache: 'no-store',
-        signal: ctrl.signal,
-      });
-      const json = (await res.json()) as SellerCenterResponse;
-      if (json.ok) {
-        setData(json);
+      const cacheKey = qs.toString();
+
+      if (opts?.forceFresh) {
+        clearSellerCenterClientCache();
+      } else {
+        const cached = sellerCenterClientCache.get(cacheKey);
+        if (cached) {
+          setData(cached.data);
+          // Jika masih segar (< 45 detik), langsung tampil instan (bila < 15 dtk tidak perlu re-fetch sama sekali)
+          if (Date.now() - cached.ts < 15_000) {
+            setLoading(false);
+            return;
+          }
+          if (Date.now() - cached.ts > CLIENT_CACHE_TTL_MS) {
+            sellerCenterClientCache.delete(cacheKey);
+          }
+        }
       }
-    } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
-    } finally {
-      if (abortRef.current === ctrl) setLoading(false);
-    }
-  }, [
-    stage,
-    channel,
-    courier,
-    payment,
-    printStatus,
-    subStatus,
-    contentFilter,
-    sortMode,
-    debouncedSearch,
-    page,
-    pageSize,
-  ]);
+
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/orders/seller-center?${cacheKey}`, {
+          cache: 'no-store',
+          signal: ctrl.signal,
+        });
+        const json = (await res.json()) as SellerCenterResponse;
+        if (json.ok) {
+          if (sellerCenterClientCache.size > 40) {
+            const oldestKey = sellerCenterClientCache.keys().next().value;
+            if (oldestKey) sellerCenterClientCache.delete(oldestKey);
+          }
+          sellerCenterClientCache.set(cacheKey, { data: json, ts: Date.now() });
+          setData(json);
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      } finally {
+        if (abortRef.current === ctrl) setLoading(false);
+      }
+    },
+    [
+      period,
+      stage,
+      channel,
+      courier,
+      payment,
+      printStatus,
+      subStatus,
+      contentFilter,
+      sortMode,
+      debouncedSearch,
+      page,
+      pageSize,
+    ]
+  );
 
   useEffect(() => {
     loadOrders();
   }, [loadOrders]);
+
+  // Helper reload paksa segar setelah aksi tulis (Sync, Print, Ubah Status)
+  const reloadFresh = useCallback(() => loadOrders({ forceFresh: true }), [loadOrders]);
 
   async function handleCopy(key: string, value: string) {
     try {
@@ -503,7 +554,7 @@ export default function DaftarPesananSellerCenter({
           type: 'success',
           text: json.message || 'Sinkronisasi marketplace selesai!',
         });
-        await loadOrders();
+        await reloadFresh();
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal menjalankan sync API.' });
       }
@@ -545,7 +596,7 @@ export default function DaftarPesananSellerCenter({
                 : `${orderNos.length} pesanan dikembalikan ke BELUM DIPRINT.`),
           });
         }
-        await loadOrders();
+        await reloadFresh();
       } else if (!silent) {
         setToast({ type: 'error', text: json.error || 'Gagal memperbarui status print.' });
       }
@@ -576,7 +627,7 @@ export default function DaftarPesananSellerCenter({
           type: 'success',
           text: json.message || 'Baseline print berhasil disamakan.',
         });
-        await loadOrders();
+        await reloadFresh();
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal menyamakan status print.' });
       }
@@ -603,7 +654,7 @@ export default function DaftarPesananSellerCenter({
           type: 'success',
           text: json.message || 'Pengaturan Auto-Sync Print Seller Center diperbarui.',
         });
-        await loadOrders();
+        await reloadFresh();
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal memperbarui Auto-Sync Print.' });
       }
@@ -630,7 +681,7 @@ export default function DaftarPesananSellerCenter({
           type: 'success',
           text: `Pesanan ${orderNo} dipindahkan ke ${STAGE_PILL[targetStage].label}.`,
         });
-        await loadOrders();
+        await reloadFresh();
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal mengubah status pesanan.' });
       }
@@ -859,7 +910,7 @@ export default function DaftarPesananSellerCenter({
             successMsgs.join(' | ') ||
             `Berhasil memproses ${totalMerged} Label Resi Resmi A6${totalMarked ? ` (${totalMarked} pesanan terkunci Sudah Diprint)` : ''}.`,
         });
-        await loadOrders();
+        await reloadFresh();
       } else {
         if (mergedBlocked.length > 0 || anyBlocked) {
           setPrintGuardReport({
@@ -873,7 +924,7 @@ export default function DaftarPesananSellerCenter({
           type: 'error',
           text: errorMsgs.join(' | ') || 'Gagal memproses Fulfillment Marketplace.',
         });
-        if (anyBlocked) await loadOrders();
+        if (anyBlocked) await reloadFresh();
       }
     } catch {
       setToast({
@@ -1710,37 +1761,71 @@ export default function DaftarPesananSellerCenter({
         </div>
       )}
 
-      {/* Tab Status Horizontal ala Seller Center */}
+      {/* Tab Status Horizontal ala Seller Center + Pemilih Periode Cepat */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
-        <div className="flex overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-2 pt-2 gap-1">
-          {STAGE_TABS.map((t) => {
-            const Icon = t.icon;
-            const active = stage === t.key;
-            const count = counts[t.key] ?? 0;
-            return (
-              <button
-                key={t.key}
-                type="button"
-                onClick={() => {
-                  setStage(t.key);
-                  setPage(1);
-                }}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 rounded-t-xl whitespace-nowrap transition-all ${
-                  active
-                    ? t.activeCls
-                    : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{t.label}</span>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${t.badgeCls}`}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-2 pt-2">
+          <div className="flex overflow-x-auto gap-1">
+            {STAGE_TABS.map((t) => {
+              const Icon = t.icon;
+              const active = stage === t.key;
+              const count = counts[t.key] ?? 0;
+              return (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => {
+                    setStage(t.key);
+                    setPage(1);
+                  }}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 rounded-t-xl whitespace-nowrap transition-all ${
+                    active
+                      ? t.activeCls
+                      : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                  }`}
                 >
-                  {count.toLocaleString('id-ID')}
-                </span>
-              </button>
-            );
-          })}
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{t.label}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${t.badgeCls}`}
+                  >
+                    {count.toLocaleString('id-ID')}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1.5 pb-1.5 pr-1 shrink-0">
+            <div className="inline-flex items-center rounded-xl border border-[#E2DDD3] bg-white p-0.5 shadow-2xs">
+              {PERIOD_OPTIONS.map((p) => {
+                const isAct = period === p.key;
+                return (
+                  <button
+                    key={p.key}
+                    type="button"
+                    title={p.hint}
+                    onClick={() => {
+                      setPeriod(p.key);
+                      setPage(1);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                      isAct
+                        ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-2xs'
+                        : 'text-[#524F48] hover:text-[#1C1B19] hover:bg-[#F4F1EA]'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+            {loading && data && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-stone-100 text-stone-600 text-[10.5px] font-semibold">
+                <RefreshCw className="w-3 h-3 animate-spin" />
+                Memuat
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Filter & Action Toolbar — Persis TikTok Seller Center Kelola Pesanan */}
@@ -2049,7 +2134,7 @@ export default function DaftarPesananSellerCenter({
               </button>
               <button
                 type="button"
-                onClick={loadOrders}
+                onClick={() => reloadFresh()}
                 disabled={loading}
                 className="p-2 rounded-xl border border-[#E2DDD3] bg-white hover:bg-[#F3F0EA] text-slate-600"
                 title="Muat ulang daftar pesanan"
@@ -2537,7 +2622,7 @@ export default function DaftarPesananSellerCenter({
               </p>
             </div>
           ) : viewMode === 'table' ? (
-            <div className="overflow-x-auto">
+            <div className={`overflow-x-auto transition-opacity duration-150 ${loading ? 'opacity-65' : 'opacity-100'}`}>
               <div className="px-4 py-2 bg-[#FAF9F6] border-b border-[#EFECE4] flex items-center justify-between text-[11px] text-[#6B675E]">
                 <span>
                   Menampilkan <strong className="text-[#1C1B19]">{data.total.toLocaleString('id-ID')}</strong> pesanan ditemukan

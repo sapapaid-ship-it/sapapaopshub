@@ -183,10 +183,10 @@ export async function GET(req: NextRequest) {
               .select(
                 'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
               )
-              .gte('created_at', sevenDaysAgoIso)
-              .order('id', { ascending: false })
+              .gte('shipped_at', sevenDaysAgoIso)
+              .order('id', { ascending: true })
               .range(from, to),
-          { pageSize: 1000, maxRows: 50000, initialParallel: true }
+          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: true }
         ),
         fetchAllRows<{
           id: string;
@@ -364,11 +364,11 @@ export async function GET(req: NextRequest) {
             .select(
               'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
             )
-            .gte('created_at', sevenDaysAgoIso)
+            .gte('shipped_at', sevenDaysAgoIso)
             .order('shipped_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
+        { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: true }
       ),
       fetchAllRows<{
         id: string;
