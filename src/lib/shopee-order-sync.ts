@@ -1852,26 +1852,20 @@ export async function syncShopeeProductsToOpsHub(
     );
   }
 
-  // 6. Batch upsert `sku_mappings` Shopee
+  // 6. Batch upsert `sku_mappings` Shopee (hanya tulis baris yang benar-benar baru atau berubah!)
   const toUpdateMaps = mappingUpserts.filter((m) => Boolean(m.existingId));
   const toInsertMaps = mappingUpserts.filter((m) => !m.existingId).map((m) => m.payload);
-  let mappingsUpserted = 0;
 
   for (let i = 0; i < toUpdateMaps.length; i += 25) {
     const batch = toUpdateMaps.slice(i, i + 25);
     await Promise.all(
       batch.map((m) => supabase.from('sku_mappings').update(m.payload).eq('id', m.existingId!))
     );
-    mappingsUpserted += batch.length;
   }
 
   for (let i = 0; i < toInsertMaps.length; i += 100) {
     const slice = toInsertMaps.slice(i, i + 100);
-    const { data: ins } = await supabase
-      .from('sku_mappings')
-      .insert(slice)
-      .select('id');
-    mappingsUpserted += (ins ?? []).length;
+    await supabase.from('sku_mappings').insert(slice);
   }
 
   return {
