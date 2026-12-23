@@ -24,7 +24,7 @@ export default function LoginPage() {
   const [isDemoEnv, setIsDemoEnv] = useState(false);
 
   useEffect(() => {
-    document.title = 'Masuk — SAPAPA OPS HUB';
+    document.title = 'Masuk — SAPAOPSHUB';
     fetch('/api/health')
       .then((r) => r.json())
       .then((j) => {
@@ -73,14 +73,14 @@ export default function LoginPage() {
       <div className="w-full max-w-md bg-white rounded-3xl p-7 sm:p-8 border border-slate-200/90 shadow-xl shadow-slate-900/5 space-y-6">
         <div className="text-center space-y-2.5">
           <img
-            src="/icon.svg"
-            alt="SAPAPA OPS HUB"
-            width={56}
-            height={56}
-            className="w-14 h-14 rounded-2xl mx-auto shadow-md shadow-indigo-600/15 ring-1 ring-slate-200"
+            src="/logo-horizontal.svg"
+            alt="SAPAOPSHUB"
+            width={240}
+            height={64}
+            className="h-12 sm:h-14 w-auto mx-auto"
           />
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900" translate="no">
-            SAPAPA OPS HUB
+          <h1 className="sr-only" translate="no">
+            SAPAOPSHUB
           </h1>
           <p className="text-sm text-slate-500">
             Masuk untuk mengelola operasional omnichannel &amp; gudang SAPAPA.ID

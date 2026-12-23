@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { ArrowLeft, ShieldCheck } from 'lucide-react';
 
 export const metadata: Metadata = {
-  title: 'Privacy Policy — SAPAPA.ID & SAPAPA Ops Hub',
+  title: 'Privacy Policy — SAPAPA.ID & SAPAOPSHUB',
   description:
     'Official Privacy Policy of SAPAPA.ID detailing how internal order, inventory, and advertising analytics data is handled securely.',
 };
@@ -18,7 +18,7 @@ export default function PrivacyPolicyPage() {
             <div>
               <h1 className="text-xl sm:text-2xl font-bold text-[#141413]">Privacy Policy</h1>
               <p className="text-xs text-[#6B675E]">
-                SAPAPA.ID &amp; SAPAPA Ops Hub · Last Updated: December 22, 2026
+                SAPAPA.ID &amp; SAPAOPSHUB · Last Updated: December 23, 2026
               </p>
             </div>
           </div>
@@ -35,7 +35,7 @@ export default function PrivacyPolicyPage() {
           <section className="space-y-1.5">
             <h2 className="text-base font-bold text-[#141413]">1. Scope &amp; Purpose</h2>
             <p>
-              SAPAPA Ops Hub (<strong>https://ops.sapapa.id</strong>) is a private, in-house
+              SAPAOPSHUB (<strong>https://ops.sapapa.id</strong>) is a private, in-house
               operations and analytics application owned and operated solely by{' '}
               <strong>SAPAPA.ID</strong> (Gilfan Fawaz Rasidin, NIB 1412260106516, Soreang,
               Bandung, Indonesia). We do not sell, rent, or redistribute data to third parties.
@@ -48,7 +48,7 @@ export default function PrivacyPolicyPage() {
             </h2>
             <p>
               When authorized by our own business accounts on TikTok Shop, TikTok For Business /
-              Marketing API, and Shopee Open Platform, SAPAPA Ops Hub accesses only store-owned
+              Marketing API, and Shopee Open Platform, SAPAOPSHUB accesses only store-owned
               operational data — including order identifiers, shipment tracking numbers, SKU
               inventory levels, settlement fee breakdowns, and campaign advertising spend/ROAS
               metrics — strictly for internal warehouse fulfillment, stock synchronization, and

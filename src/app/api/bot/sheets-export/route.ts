@@ -174,9 +174,9 @@ export async function GET(req: NextRequest) {
     synced_at: `${nowWib} WIB`,
     sheets: {
       Ringkasan: [
-        ['SAPAPA OPS HUB — DATABASE BACKUP & SYNC', '', ''],
+        ['SAPAOPSHUB — DATABASE BACKUP & SYNC', '', ''],
         ['Sinkronisasi Terakhir', `${nowWib} WIB`, ''],
-        ['Sumber Data', 'https://sapapaopshub.vercel.app', ''],
+        ['Sumber Data', 'https://ops.sapapa.id', ''],
         ['', '', ''],
         ['Metrik', 'Nilai', 'Keterangan'],
         ['Total SKU Aktif', Number(inv.total_skus || 0), 'Otomatis dari Supabase'],

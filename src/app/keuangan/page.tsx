@@ -229,7 +229,7 @@ export default function KeuanganPage() {
 
     if (income) {
       const lrRows = [
-        ['LAPORAN LABA RUGI - SAPAPA OPS HUB'],
+        ['LAPORAN LABA RUGI - SAPAOPSHUB'],
         ['Periode', income.period_label],
         [],
         ['PENDAPATAN KOTOR', ''],
@@ -254,7 +254,7 @@ export default function KeuanganPage() {
     }
 
     const neracaRows = [
-      ['NERACA (BALANCE SHEET) - SAPAPA OPS HUB'],
+      ['NERACA (BALANCE SHEET) - SAPAOPSHUB'],
       [],
       ['ASET', 'NOMINAL'],
       ['Kas & Rekening Bank', kasBank],
@@ -486,7 +486,7 @@ export default function KeuanganPage() {
             <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200 bg-slate-50">
                 <h2 className="text-base font-bold text-slate-900">
-                  LAPORAN LABA RUGI — SAPAPA OPS HUB
+                  LAPORAN LABA RUGI — SAPAOPSHUB
                 </h2>
                 <p className="text-xs text-slate-500">
                   Periode: {income.period_label}

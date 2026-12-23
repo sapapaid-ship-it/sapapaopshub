@@ -865,7 +865,7 @@ export async function buildStandalonePicklistPdfBytes(params: {
     // Footer
     pg.drawText(
       safePdfAscii(
-        'SAPAPA OPS HUB · File Picklist terpisah dari File Resi A6. Urutan resi mengikuti urutan SKU di atas.'
+        'SAPAOPSHUB · File Picklist terpisah dari File Resi A6. Urutan resi mengikuti urutan SKU di atas.'
       ),
       {
         x: marginX,

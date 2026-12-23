@@ -198,7 +198,7 @@ export async function GET(req: NextRequest) {
       : 'Belum ada';
 
   const whatsappText = [
-    `📊 *LAPORAN HARIAN SAPAPA OPS HUB*`,
+    `📊 *LAPORAN HARIAN SAPAOPSHUB*`,
     `Tanggal: ${dateParam}${isDemo ? ' (Mode Demo)' : ''}`,
     ``,
     `*Ringkasan Total & Profit Bersih Real:*`,

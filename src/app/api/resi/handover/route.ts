@@ -116,7 +116,7 @@ async function buildHandoverPdfBase64(meta: StoredHandoverMetadata): Promise<{
   });
   p1.drawText(
     safeAscii(
-      'Kp. Sindang Mulya 003/019, Desa Karamat Mulya, Kec. Soreang, Kab. Bandung 40914 | SAPAPA OPS HUB'
+      'Kp. Sindang Mulya 003/019, Desa Karamat Mulya, Kec. Soreang, Kab. Bandung 40914 | SAPAOPSHUB'
     ),
     {
       x: marginX,
@@ -473,7 +473,7 @@ async function buildHandoverPdfBase64(meta: StoredHandoverMetadata): Promise<{
     });
     pg.drawText(
       safeAscii(
-        `Dokumen Digital Resmi SAPAPA OPS HUB · ${meta.handover_no} · Kurir: ${meta.courier_name} (${meta.courier})`
+        `Dokumen Digital Resmi SAPAOPSHUB · ${meta.handover_no} · Kurir: ${meta.courier_name} (${meta.courier})`
       ),
       { x: marginX, y: 16, size: 7, font: fontReg, color: rgb(0.45, 0.43, 0.4) }
     );

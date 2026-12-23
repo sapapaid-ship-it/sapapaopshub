@@ -1,13 +1,13 @@
 {
-  "name": "SAPAPA OPS HUB — Omnichannel & Seller Ops",
-  "short_name": "SAPAPA Ops Hub",
+  "name": "SAPAOPSHUB — Omnichannel & Seller Ops",
+  "short_name": "SAPAOPSHUB",
   "description": "Pusat operasional omnichannel toko fashion SAPAPA.ID (Shopee, TikTok Shop, Lazada, Reseller).",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
   "background_color": "#FAF9F7",
-  "theme_color": "#121211",
+  "theme_color": "#141413",
   "lang": "id",
   "icons": [
     {

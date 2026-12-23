@@ -18,21 +18,21 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const viewport: Viewport = {
-  themeColor: '#121211',
+  themeColor: '#141413',
   width: 'device-width',
   initialScale: 1,
   maximumScale: 5,
 };
 
 export const metadata: Metadata = {
-  title: 'SAPAPA OPS HUB — Omnichannel & Operasional Toko Fashion',
+  title: 'SAPAOPSHUB — Omnichannel & Operasional Toko Fashion',
   description:
     'Pusat operasional omnichannel SAPAPA.ID (Shopee, TikTok Shop, Lazada, Reseller), gudang WMS, resi, stok & keuangan.',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
-    title: 'SAPAPA Ops Hub',
+    title: 'SAPAOPSHUB',
   },
   icons: {
     icon: [

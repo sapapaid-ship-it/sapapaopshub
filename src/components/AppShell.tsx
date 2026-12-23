@@ -325,7 +325,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (isPublicStandalonePage) return;
     const matched = NAV_ITEMS.find((item) => item.href === pathname);
-    document.title = matched ? `${matched.label} — SAPAPA OPS HUB` : 'SAPAPA OPS HUB';
+    document.title = matched ? `${matched.label} — SAPAOPSHUB` : 'SAPAOPSHUB';
   }, [pathname, isPublicStandalonePage]);
 
   async function handleLogout() {
@@ -393,14 +393,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="px-5 py-4 border-b border-white/[0.07] flex items-center gap-3">
           <img
             src="/icon.svg"
-            alt="SAPAPA OPS HUB"
+            alt="SAPAOPSHUB"
             width={36}
             height={36}
             className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-white/15 shadow-sm"
           />
           <div className="min-w-0">
-            <div className="text-sm font-bold tracking-tight text-white truncate" translate="no">
-              SAPAPA OPS HUB
+            <div className="text-[15px] tracking-tight truncate leading-tight" translate="no">
+              <span className="font-extrabold text-white">SAPA</span>
+              <span className="font-semibold text-emerald-400">OPSHUB</span>
             </div>
             <p className="text-[11px] text-stone-400 truncate">
               Omnichannel Seller Center
@@ -497,14 +498,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/icon.svg"
-            alt="SAPAPA OPS HUB"
+            alt="SAPAOPSHUB"
             width={32}
             height={32}
             className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-white/15"
           />
           <div className="min-w-0">
-            <span className="font-bold text-sm block leading-tight truncate" translate="no">
-              SAPAPA OPS HUB
+            <span className="text-sm block leading-tight tracking-tight truncate" translate="no">
+              <span className="font-extrabold text-white">SAPA</span>
+              <span className="font-semibold text-emerald-400">OPSHUB</span>
             </span>
             <span className="text-[11px] text-stone-400 block leading-tight truncate">
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}

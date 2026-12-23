@@ -374,7 +374,7 @@ export default function RiwayatPrintModal({
       No_Resi: o.tracking_no || '-',
       Item_SKU: o.item_summary,
       Dicetak_Oleh: o.printed_by,
-      Sumber: o.source === 'seller_center' ? 'Seller Center (Auto-Sync)' : 'SAPAPA Ops Hub',
+      Sumber: o.source === 'seller_center' ? 'Seller Center (Auto-Sync)' : 'SAPAOPSHUB',
       Jumlah_Cetak: o.print_count,
       Jenis_Dokumen: o.doc_type,
       Alasan_Cetak_Ulang: o.reprint_reason || '-',

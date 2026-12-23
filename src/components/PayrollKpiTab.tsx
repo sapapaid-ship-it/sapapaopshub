@@ -164,7 +164,7 @@ export default function PayrollKpiTab() {
       td{padding:8px 0;border-bottom:1px solid #e2e8f0} td:last-child{text-align:right;font-weight:600}
       .tot td{border-top:2px solid #0f172a;border-bottom:none;font-size:15px;font-weight:800;padding-top:12px}
       </style></head><body>
-      <h1>SLIP GAJI &amp; KPI — SAPAPA OPS HUB</h1>
+      <h1>SLIP GAJI &amp; KPI — SAPAOPSHUB</h1>
       <div class="sub">Periode: ${escapeHtml(month)} • Nama: <strong>${escapeHtml(e.employee_name)}</strong> (${escapeHtml(e.role)})</div>
       <table>
         <tr><td>Kehadiran (${e.total_attendance_days} hari × ${formatRupiah(dailyRate)})</td><td>${formatRupiah(pay.base)}</td></tr>

@@ -15,6 +15,10 @@ const PUBLIC_PATHS = [
   '/icon-192.png',
   '/icon-512.png',
   '/logo-horizontal.png',
+  '/logo-horizontal-dark.png',
+  '/logo-horizontal.svg',
+  '/logo-primary-light.png',
+  '/logo-primary-dark.png',
 ];
 
 export async function middleware(req: NextRequest) {
@@ -56,6 +60,6 @@ export async function middleware(req: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icon.svg|icon-192.png|icon-512.png|logo-horizontal.png).*)',
+    '/((?!_next/static|_next/image|favicon.ico|manifest.json|icon.svg|icon-192.png|icon-512.png|logo-horizontal.png|logo-horizontal-dark.png|logo-horizontal.svg|logo-primary-light.png|logo-primary-dark.png).*)',
   ],
 };

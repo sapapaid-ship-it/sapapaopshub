@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { ArrowLeft, FileText } from 'lucide-react';
 
 export const metadata: Metadata = {
-  title: 'Terms of Service — SAPAPA.ID & SAPAPA Ops Hub',
+  title: 'Terms of Service — SAPAPA.ID & SAPAOPSHUB',
   description: 'Terms of Service for SAPAPA.ID official website and in-house operations portal.',
 };
 
@@ -17,7 +17,7 @@ export default function TermsPage() {
             <div>
               <h1 className="text-xl sm:text-2xl font-bold text-[#141413]">Terms of Service</h1>
               <p className="text-xs text-[#6B675E]">
-                SAPAPA.ID &amp; SAPAPA Ops Hub · Effective December 22, 2026
+                SAPAPA.ID &amp; SAPAOPSHUB · Effective December 23, 2026
               </p>
             </div>
           </div>

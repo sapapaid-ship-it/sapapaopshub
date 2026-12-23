@@ -163,7 +163,7 @@ export default function PublicCompanyPage() {
                 <strong className="text-white">TikTok Shop</strong> and{' '}
                 <strong className="text-white">Shopee</strong> storefronts as well as authorized
                 reseller partners. This domain also hosts{' '}
-                <strong className="text-white">SAPAPA Ops Hub</strong>, our proprietary in-house
+                <strong className="text-white">SAPAOPSHUB</strong>, our proprietary in-house
                 fulfillment, inventory, and advertising analytics system.
               </p>
 
@@ -333,19 +333,19 @@ export default function PublicCompanyPage() {
           </div>
         </section>
 
-        {/* SAPAPA Ops Hub Platform Overview */}
+        {/* SAPAOPSHUB Platform Overview */}
         <section id="platform" className="max-w-6xl mx-auto px-4 sm:px-6 pb-16">
           <div className="bg-white rounded-3xl border border-[#E5E1D8] p-6 sm:p-9 space-y-6 shadow-2xs">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="max-w-2xl space-y-2">
                 <p className="text-[11px] font-bold uppercase tracking-widest text-[#6B675E]">
-                  Internal Technology · SAPAPA Ops Hub
+                  Internal Technology · SAPAOPSHUB
                 </p>
                 <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#141413]">
                   Proprietary In-House Seller ERP &amp; Advertising Analytics
                 </h2>
                 <p className="text-xs sm:text-sm text-[#524F48] leading-relaxed">
-                  <strong>SAPAPA Ops Hub</strong> (`ops.sapapa.id`) is a private, single-tenant
+                  <strong>SAPAOPSHUB</strong> (`ops.sapapa.id`) is a private, single-tenant
                   operational web application built exclusively for SAPAPA.ID&apos;s internal
                   warehouse, finance, and marketing team. Authenticated staff access operational
                   dashboards via secure role-based login, while marketplace API integrations
