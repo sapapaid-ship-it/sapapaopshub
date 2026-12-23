@@ -40,7 +40,7 @@ export default function VisualPhotoMatcherModal({ onClose, onApplied }: Props) {
   const [syncingPhotos, setSyncingPhotos] = useState(false);
   const [applyingKey, setApplyingKey] = useState<string | null>(null);
   const [channelFilter, setChannelFilter] = useState<'all' | 'shopee' | 'tiktok'>('all');
-  const [minScore, setMinScore] = useState(74);
+  const [minScore, setMinScore] = useState(90);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [zoomImg, setZoomImg] = useState<{ url: string; title: string } | null>(null);
@@ -127,7 +127,10 @@ export default function VisualPhotoMatcherModal({ onClose, onApplied }: Props) {
 
   const suggestions = data?.suggestions ?? [];
   const highConfidenceMatches = useMemo(
-    () => suggestions.filter((s) => s.visual_score >= 88),
+    () =>
+      suggestions.filter(
+        (s) => s.visual_score >= 94 && s.dhash_score >= 92 && s.color_score >= 92
+      ),
     [suggestions]
   );
 
@@ -194,10 +197,10 @@ export default function VisualPhotoMatcherModal({ onClose, onApplied }: Props) {
               onChange={(e) => setMinScore(Number(e.target.value))}
               className="px-2.5 py-1.5 rounded-xl border border-[#DFDAD0] bg-white text-xs font-medium"
             >
-              <option value={88}>Ketat (≥88% Sangat Mirip)</option>
-              <option value={80}>Tinggi (≥80%)</option>
-              <option value={74}>Seimbang (≥74%)</option>
-              <option value={65}>Luas (≥65%)</option>
+              <option value={94}>Ketat Identik (≥94%)</option>
+              <option value={90}>Tinggi (≥90%)</option>
+              <option value={85}>Sedang (≥85%)</option>
+              <option value={78}>Luas (≥78%)</option>
             </select>
             <button
               type="button"
@@ -220,7 +223,7 @@ export default function VisualPhotoMatcherModal({ onClose, onApplied }: Props) {
                 ) : (
                   <Sparkles className="w-3.5 h-3.5" />
                 )}
-                Auto-Cocokkan {highConfidenceMatches.length} Produk (≥88%)
+                Auto-Cocokkan {highConfidenceMatches.length} Produk Identik (≥94%)
               </button>
             )}
           </div>

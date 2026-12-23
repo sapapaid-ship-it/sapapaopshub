@@ -264,6 +264,35 @@ export interface VisualProductMatchSuggestion {
   variant_pairs: VisualVariantPairSuggestion[];
 }
 
+function extractGarmentCategory(
+  title: string
+): 'pants' | 'dress' | 'vest' | 'tshirt' | 'top' | 'accessory' | 'unknown' {
+  const s = title.toLowerCase();
+  if (/\b(celana|pant|pants|kulot|baggy|jogger|rok|skirt|cargo|jeans|chinos)\b/.test(s)) {
+    return 'pants';
+  }
+  if (/\b(dress|gamis|maxy|maxi|midi|syari|abaya|kaftan|tunik)\b/.test(s)) {
+    return 'dress';
+  }
+  if (/\b(vest|rompi)\b/.test(s)) {
+    return 'vest';
+  }
+  if (/\b(earmuff|topi|beanie|tas|bag|sandal|sepatu|kaos kaki)\b/.test(s)) {
+    return 'accessory';
+  }
+  if (/\b(t-shirt|tshirt|kaos|tee)\b/.test(s) && !/\b(sweater|hoodie|jaket|jacket)\b/.test(s)) {
+    return 'tshirt';
+  }
+  if (
+    /\b(sweater|swater|hoodie|crewneck|jaket|jacket|zipper|halfzip|cardigan|cardy|knit|rajut|blouse|kemeja|sherpa|coat|parka|cagoule|oneset|set)\b/.test(
+      s
+    )
+  ) {
+    return 'top';
+  }
+  return 'unknown';
+}
+
 function titleTokenOverlap(a: string, b: string): number {
   const tok = (s: string) =>
     new Set(
@@ -423,11 +452,16 @@ export function findVisualPhotoMatches(params: {
       }
 
       const tOverlap = titleTokenOverlap(mp.title, mProd.product_name);
-      const effectiveRank = sim.total + Math.round(tOverlap * 0.08);
+      const mpCat = extractGarmentCategory(mp.title);
+      const masterCat = extractGarmentCategory(mProd.product_name);
+      const categoryConflict =
+        mpCat !== 'unknown' && masterCat !== 'unknown' && mpCat !== masterCat;
+      const penalizedTotal = categoryConflict ? Math.max(0, sim.total - 24) : sim.total;
+      const effectiveRank = penalizedTotal + Math.round(tOverlap * 0.08);
       const bestRank = bestSim.total + Math.round(bestTitleOverlap * 0.08);
       if (effectiveRank > bestRank) {
         bestMaster = mProd;
-        bestSim = sim;
+        bestSim = { ...sim, total: penalizedTotal };
         bestTitleOverlap = tOverlap;
       }
     }
@@ -435,9 +469,9 @@ export function findVisualPhotoMatches(params: {
     if (!bestMaster || bestSim.total < minScore) continue;
 
     const confidence: VisualProductMatchSuggestion['confidence'] =
-      bestSim.total >= 88
+      bestSim.total >= 94 && bestSim.dhashScore >= 92 && bestSim.colorScore >= 92
         ? 'very_high'
-        : bestSim.total >= 80
+        : bestSim.total >= 86
           ? 'high'
           : 'medium';
 

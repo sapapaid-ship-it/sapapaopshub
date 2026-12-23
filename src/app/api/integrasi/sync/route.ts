@@ -197,20 +197,21 @@ export async function POST(req: NextRequest) {
   const nowIso = new Date().toISOString();
 
   if (action === 'sync_orders') {
-    const summary: Array<{ store: string; status: string; note: string; imported?: number }> = [];
-    for (const store of stores) {
+    // Jalankan Shopee & TikTok SECARA PARALEL agar tidak menyentuh timeout 60 detik Vercel!
+    const summary = await Promise.all(
+      stores.map(async (store): Promise<{ store: string; status: string; note: string; imported?: number }> => {
       const hasLiveCreds =
         store.mode !== 'manual' &&
         store.status === 'connected' &&
         Boolean(store.access_token);
 
       if (hasLiveCreds && store.channel === 'shopee') {
-        const syncRes = await syncShopeeOrdersForStore(supabase, store, 7);
+        const syncRes = await syncShopeeOrdersForStore(supabase, store, 3);
         const [retRes, adsRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
-                syncShopeeReturnsAndFailedPackages(supabase, store, 14),
-                isOwner ? syncShopeeAdsPerformance(supabase, store, 14).catch(() => null) : Promise.resolve(null),
+                syncShopeeReturnsAndFailedPackages(supabase, store, 5),
+                isOwner ? syncShopeeAdsPerformance(supabase, store, 7).catch(() => null) : Promise.resolve(null),
               ])
             : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
@@ -233,36 +234,36 @@ export async function POST(req: NextRequest) {
           ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${escSuffix}${adsSuffix}${retSuffix}`
           : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: publicNote,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+        await Promise.all([
+          supabase
+            .from('marketplace_stores')
+            .update({
+              last_sync_at: nowIso,
+              last_sync_status: status,
+              last_sync_note: publicNote,
+              updated_at: nowIso,
+            })
+            .eq('id', store.id),
+          supabase.from('marketplace_sync_logs').insert({
+            store_id: store.id,
+            store_name: store.store_name,
+            channel: store.channel,
+            sync_type: 'orders',
+            direction: 'inbound',
+            status,
+            items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
+            items_failed: syncRes.ok ? 0 : 1,
+            message: publicNote,
+            payload: syncRes as unknown as Record<string, unknown>,
+          }),
+        ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'orders',
-          direction: 'inbound',
-          status,
-          items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
-          items_failed: syncRes.ok ? 0 : 1,
-          message: publicNote,
-          payload: syncRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({
+        return {
           store: store.store_name,
           status,
           note: isOwner ? note : publicNote,
           imported: syncRes.orders_upserted,
-        });
-        continue;
+        };
       }
 
       if (hasLiveCreds && store.channel === 'tiktok') {
@@ -270,8 +271,8 @@ export async function POST(req: NextRequest) {
         const syncRes = await syncTikTokOrdersForStore(
           supabase,
           store,
-          7,
-          customRange ? Math.min(40, Math.max(1, Number(body.max_pages || 20))) : 10,
+          3,
+          customRange ? Math.min(40, Math.max(1, Number(body.max_pages || 20))) : 6,
           customRange
             ? {
                 createTimeGe: body.create_time_ge,
@@ -283,8 +284,8 @@ export async function POST(req: NextRequest) {
         const [finRes, retRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
-                isOwner ? syncTikTokFinanceSettlements(supabase, store, 3) : Promise.resolve(null),
-                syncTikTokReturnsAndFailedPackages(supabase, store, 14),
+                isOwner ? syncTikTokFinanceSettlements(supabase, store, 2) : Promise.resolve(null),
+                syncTikTokReturnsAndFailedPackages(supabase, store, 5),
               ])
             : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
@@ -303,70 +304,72 @@ export async function POST(req: NextRequest) {
           ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${finSuffix}${retSuffix}`
           : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: publicNote,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+        await Promise.all([
+          supabase
+            .from('marketplace_stores')
+            .update({
+              last_sync_at: nowIso,
+              last_sync_status: status,
+              last_sync_note: publicNote,
+              updated_at: nowIso,
+            })
+            .eq('id', store.id),
+          supabase.from('marketplace_sync_logs').insert({
+            store_id: store.id,
+            store_name: store.store_name,
+            channel: store.channel,
+            sync_type: 'orders',
+            direction: 'inbound',
+            status,
+            items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
+            items_failed: syncRes.ok ? 0 : 1,
+            message: publicNote,
+            payload: syncRes as unknown as Record<string, unknown>,
+          }),
+        ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'orders',
-          direction: 'inbound',
-          status,
-          items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
-          items_failed: syncRes.ok ? 0 : 1,
-          message: publicNote,
-          payload: syncRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({
+        return {
           store: store.store_name,
           status,
           note: isOwner ? note : publicNote,
           imported: syncRes.orders_upserted,
-        });
-        continue;
+        };
       }
 
       const note = hasLiveCreds
         ? `Koneksi API ${store.channel.toUpperCase()} (${store.mode}) aktif — siap menerima webhook & polling order.`
         : `Mode ${store.mode.toUpperCase()} / belum OAuth — gunakan Mass Upload 10 PDF (/upload) hingga kredensial API aktif.`;
 
-      await supabase
-        .from('marketplace_stores')
-        .update({
-          last_sync_at: nowIso,
-          last_sync_status: hasLiveCreds ? 'success' : 'queued',
-          last_sync_note: note,
-          updated_at: nowIso,
-        })
-        .eq('id', store.id);
+      await Promise.all([
+        supabase
+          .from('marketplace_stores')
+          .update({
+            last_sync_at: nowIso,
+            last_sync_status: hasLiveCreds ? 'success' : 'queued',
+            last_sync_note: note,
+            updated_at: nowIso,
+          })
+          .eq('id', store.id),
+        supabase.from('marketplace_sync_logs').insert({
+          store_id: store.id,
+          store_name: store.store_name,
+          channel: store.channel,
+          sync_type: 'orders',
+          direction: 'inbound',
+          status: hasLiveCreds ? 'success' : 'queued',
+          items_processed: 0,
+          items_failed: 0,
+          message: note,
+        }),
+      ]);
 
-      await supabase.from('marketplace_sync_logs').insert({
-        store_id: store.id,
-        store_name: store.store_name,
-        channel: store.channel,
-        sync_type: 'orders',
-        direction: 'inbound',
-        status: hasLiveCreds ? 'success' : 'queued',
-        items_processed: 0,
-        items_failed: 0,
-        message: note,
-      });
-
-      summary.push({
+      return {
         store: store.store_name,
         status: hasLiveCreds ? 'success' : 'queued',
         note,
-      });
-    }
+      };
+    })
+    );
 
     await logActivity(user, {
       module: 'integrasi',
@@ -384,8 +387,9 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === 'pull_stock') {
-    const summary: Array<{ store: string; status: string; note: string }> = [];
-    for (const store of stores) {
+    // Jalankan tarik katalog TikTok & Shopee SECARA PARALEL agar tidak menyentuh timeout 60 detik!
+    const summary = await Promise.all(
+      stores.map(async (store): Promise<{ store: string; status: string; note: string }> => {
       const hasLiveCreds =
         store.mode !== 'manual' &&
         store.status === 'connected' &&
@@ -398,31 +402,31 @@ export async function POST(req: NextRequest) {
           ? `Tarik stok & harga live TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok & ${pullRes.prices_updated} harga jual diperbarui, ${pullRes.products_created} produk & ${pullRes.variants_created} varian baru otomatis diimpor, ${pullRes.mappings_linked} SKU ID ditautkan).`
           : `Tarik stok TikTok gagal: ${pullRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+        await Promise.all([
+          supabase
+            .from('marketplace_stores')
+            .update({
+              last_sync_at: nowIso,
+              last_sync_status: status,
+              last_sync_note: note,
+              updated_at: nowIso,
+            })
+            .eq('id', store.id),
+          supabase.from('marketplace_sync_logs').insert({
+            store_id: store.id,
+            store_name: store.store_name,
+            channel: store.channel,
+            sync_type: 'stock_push',
+            direction: 'inbound',
+            status,
+            items_processed: pullRes.variants_updated,
+            items_failed: pullRes.ok ? 0 : 1,
+            message: note,
+            payload: pullRes as unknown as Record<string, unknown>,
+          }),
+        ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'stock_push',
-          direction: 'inbound',
-          status,
-          items_processed: pullRes.variants_updated,
-          items_failed: pullRes.ok ? 0 : 1,
-          message: note,
-          payload: pullRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({ store: store.store_name, status, note });
-        continue;
+        return { store: store.store_name, status, note };
       }
 
       if (hasLiveCreds && store.channel === 'shopee') {
@@ -432,39 +436,40 @@ export async function POST(req: NextRequest) {
           ? `Sinkron Katalog Shopee (${pullRes.products_fetched} produk / ${pullRes.models_fetched} variasi): ${pullRes.variants_matched} Master SKU tertaut otomatis (${pullRes.mappings_upserted} mapping Shopee, ${pullRes.prices_updated} harga jual Shopee diperbarui tanpa menimpa stok TikTok; ${pullRes.unmatched_models} variasi belum cocok).`
           : `Sinkron katalog Shopee gagal: ${pullRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+        await Promise.all([
+          supabase
+            .from('marketplace_stores')
+            .update({
+              last_sync_at: nowIso,
+              last_sync_status: status,
+              last_sync_note: note,
+              updated_at: nowIso,
+            })
+            .eq('id', store.id),
+          supabase.from('marketplace_sync_logs').insert({
+            store_id: store.id,
+            store_name: store.store_name,
+            channel: store.channel,
+            sync_type: 'stock_push',
+            direction: 'inbound',
+            status,
+            items_processed: pullRes.mappings_upserted,
+            items_failed: pullRes.ok ? 0 : 1,
+            message: note,
+            payload: pullRes as unknown as Record<string, unknown>,
+          }),
+        ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'stock_push',
-          direction: 'inbound',
-          status,
-          items_processed: pullRes.mappings_upserted,
-          items_failed: pullRes.ok ? 0 : 1,
-          message: note,
-          payload: pullRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({ store: store.store_name, status, note });
-        continue;
+        return { store: store.store_name, status, note };
       }
 
-      summary.push({
+      return {
         store: store.store_name,
         status: 'queued',
         note: `Tarik katalog/stok live saat ini aktif untuk TikTok Shop & Shopee OAuth Live.`,
-      });
-    }
+      };
+    })
+    );
 
     await logActivity(user, {
       module: 'integrasi',
