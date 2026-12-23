@@ -23,15 +23,25 @@ function buildWebhookUrlCandidates(req: NextRequest): string[] {
   return Array.from(new Set(urls));
 }
 
+export async function GET() {
+  return NextResponse.json({ ok: true, service: 'shopee-webhook' });
+}
+
+export async function HEAD() {
+  return new NextResponse(null, { status: 200 });
+}
+
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
   const signature = req.headers.get('authorization') || '';
 
   let payload: Record<string, unknown> = {};
-  try {
-    payload = JSON.parse(rawBody || '{}') as Record<string, unknown>;
-  } catch {
-    return NextResponse.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+  if (rawBody.trim()) {
+    try {
+      payload = JSON.parse(rawBody) as Record<string, unknown>;
+    } catch {
+      return NextResponse.json({ ok: false, error: 'Invalid JSON body' }, { status: 400 });
+    }
   }
 
   const supabase = getSupabaseAdmin();
@@ -42,75 +52,84 @@ export async function POST(req: NextRequest) {
   const shopId = payload.shop_id ? String(payload.shop_id).trim() : null;
   const eventCodeNum = payload.code !== undefined ? Number(payload.code) : -1;
   const eventCode = payload.code !== undefined ? String(payload.code) : 'unknown';
+  const isReadOnlyVerifyPing =
+    eventCodeNum === 0 ||
+    (!rawBody.trim() && !shopId) ||
+    (eventCodeNum === -1 && !shopId && Object.keys(payload).length === 0);
   const webhookUrls = buildWebhookUrlCandidates(req);
 
-  // 1. Cocokkan store Shopee berdasarkan `shop_id` atau verifikasi HMAC terhadap semua Shopee partner key tersimpan
-  let matchedStore: MarketplaceStoreRecord | null = null;
+  // 1. Kumpulkan semua kandidat signing key Shopee:
+  //    - `SHOPEE_PUSH_PARTNER_KEY` (kunci khusus Push Mechanism di app_settings / env)
+  //    - `app_secret` toko terkait / seluruh toko Shopee (`Live API Partner Key`)
+  //    - `process.env.SHOPEE_PARTNER_KEY`
+  const [{ data: pushKeyRow }, { data: shopeeStores }] = await Promise.all([
+    supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'SHOPEE_PUSH_PARTNER_KEY')
+      .maybeSingle(),
+    supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'shopee')
+      .limit(10),
+  ]);
+
+  const storesList = (shopeeStores ?? []) as MarketplaceStoreRecord[];
+  let matchedStore: MarketplaceStoreRecord | null = shopId
+    ? storesList.find((s) => String(s.shop_id || '').trim() === shopId) ?? null
+    : null;
+
+  const candidateKeys = Array.from(
+    new Set(
+      [
+        pushKeyRow?.value ? String(pushKeyRow.value).trim() : '',
+        process.env.SHOPEE_PUSH_PARTNER_KEY?.trim() || '',
+        matchedStore?.app_secret?.trim() || '',
+        ...storesList.map((s) => String(s.app_secret || '').trim()),
+        process.env.SHOPEE_PARTNER_KEY?.trim() || '',
+      ].filter(Boolean)
+    )
+  );
+
   let signatureVerified = false;
-
-  if (shopId) {
-    const { data } = await supabase
-      .from('marketplace_stores')
-      .select('*')
-      .eq('channel', 'shopee')
-      .eq('shop_id', shopId)
-      .maybeSingle();
-    matchedStore = (data as MarketplaceStoreRecord | null) ?? null;
-  }
-
-  if (matchedStore?.app_secret) {
-    signatureVerified = verifyShopeeWebhookSignatureCandidates({
-      webhookUrls,
-      rawBody,
-      partnerKey: matchedStore.app_secret,
-      receivedSignature: signature,
-    });
-    if (!signatureVerified) {
-      return NextResponse.json(
-        { ok: false, error: 'Invalid Shopee webhook HMAC signature' },
-        { status: 401 }
-      );
-    }
-  } else {
-    // Fallback untuk Push URL verification ping (code: 0 tanpa shop_id) atau multi-toko Sub-Account
-    const { data: shopeeStores } = await supabase
-      .from('marketplace_stores')
-      .select('*')
-      .eq('channel', 'shopee')
-      .not('app_secret', 'is', null)
-      .limit(10);
-
-    for (const candidate of (shopeeStores ?? []) as MarketplaceStoreRecord[]) {
+  if (signature) {
+    for (const key of candidateKeys) {
       if (
-        candidate.app_secret &&
         verifyShopeeWebhookSignatureCandidates({
           webhookUrls,
           rawBody,
-          partnerKey: candidate.app_secret,
+          partnerKey: key,
           receivedSignature: signature,
         })
       ) {
-        matchedStore = candidate;
         signatureVerified = true;
+        if (!matchedStore) {
+          matchedStore =
+            storesList.find((s) => s.app_secret && s.app_secret.trim() === key) ??
+            storesList.find((s) => s.status === 'connected') ??
+            null;
+        }
         break;
       }
     }
+  }
 
-    if (!signatureVerified && process.env.SHOPEE_PARTNER_KEY && signature) {
-      signatureVerified = verifyShopeeWebhookSignatureCandidates({
-        webhookUrls,
-        rawBody,
-        partnerKey: process.env.SHOPEE_PARTNER_KEY,
-        receivedSignature: signature,
+  // Shopee Push Mechanism "Verify" & "Deployment Service Area Verify" mengirim ping read-only (`code: 0` / kosong).
+  // Izinkan respons 200 OK khusus untuk ping read-only ini (0 mutasi DB), namun WAJIB 401 untuk semua event nyata tanpa HMAC valid!
+  if (!signatureVerified) {
+    if (isReadOnlyVerifyPing) {
+      return NextResponse.json({
+        ok: true,
+        received: true,
+        verify_ping: true,
+        hmac_verified: false,
       });
     }
-
-    if (!signatureVerified) {
-      return NextResponse.json(
-        { ok: false, error: 'Invalid or unconfigured Shopee webhook HMAC signature.' },
-        { status: 401 }
-      );
-    }
+    return NextResponse.json(
+      { ok: false, error: 'Invalid or unconfigured Shopee webhook HMAC signature.' },
+      { status: 401 }
+    );
   }
 
   // 2. Proses event Push Mechanism Shopee secara real-time
@@ -143,17 +162,18 @@ export async function POST(req: NextRequest) {
       matchedStore.status === 'connected' &&
       [3, 4, 15, 29].includes(eventCodeNum)
     ) {
-      // code 3 = Order Status Update, code 4 = Tracking No Push, code 15/29 = Return/Reverse event
+      // code 3 = Order Status Update, code 4 = Tracking No Push,
+      // code 15 = Shipping Document Status Push (label siap cetak, BUKAN batal/retur!),
+      // code 29 = Return Updates Push
       const rawPushStatus = String(dataObj.status || dataObj.order_status || '').toUpperCase();
       const isCancelledPush =
         rawPushStatus === 'CANCELLED' ||
         rawPushStatus === 'IN_CANCEL' ||
         rawPushStatus === 'TO_RETURN' ||
-        eventCodeNum === 15 ||
         eventCodeNum === 29;
       const parts: string[] = [];
 
-      if (orderSn) {
+      if (orderSn && eventCodeNum !== 15) {
         const syncRes = await syncSingleShopeeOrderBySn(
           supabase,
           matchedStore,
@@ -181,10 +201,14 @@ export async function POST(req: NextRequest) {
             `Webhook Shopee code ${eventCode} order ${orderSn} diterima, namun sync detail tertunda: ${syncRes.error || 'API error'}`
           );
         }
+      } else if (eventCodeNum === 15) {
+        parts.push(
+          `Webhook Shopee code 15 (Shipping Document Ready)${orderSn ? ` order ${orderSn}` : ''}.`
+        );
       }
 
-      // Sinkronkan tabel `returns` langsung bila menerima event Retur/Reverse (code 15 / 29) atau status TO_RETURN/CANCELLED
-      if (eventCodeNum === 15 || eventCodeNum === 29 || rawPushStatus === 'TO_RETURN') {
+      // Sinkronkan tabel `returns` langsung bila menerima event Retur (code 29) atau status TO_RETURN
+      if (eventCodeNum === 29 || rawPushStatus === 'TO_RETURN') {
         const retRes = await syncShopeeReturnsAndFailedPackages(supabase, matchedStore, 3);
         if (retRes.ok) {
           parts.push(
