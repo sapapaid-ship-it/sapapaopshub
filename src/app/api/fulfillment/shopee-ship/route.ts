@@ -120,7 +120,7 @@ export async function POST(req: NextRequest) {
   }
 
   const autoSelectBatch = Boolean(body.auto_select_unprinted_batch);
-  const batchLimit = Math.min(40, Math.max(1, Number(body.batch_limit || 40)));
+  const batchLimit = Math.min(50, Math.max(1, Number(body.batch_limit || 40)));
   const subStatusFilter = body.sub_status_filter || 'all';
   const courierFilter = String(body.courier_filter || 'all').trim();
 
@@ -146,7 +146,7 @@ export async function POST(req: NextRequest) {
         .map((x) => String(x || '').trim())
         .filter((x) => /^[A-Z0-9]{10,24}$/i.test(x))
     )
-  ).slice(0, 40);
+  ).slice(0, 50);
 
   let autoSelectedTotalPool = 0;
   let remainingUnprintedCount: number | null = null;
@@ -764,14 +764,55 @@ export async function POST(req: NextRequest) {
         top_skus: Array.from(skuMap.values()).sort((a, b) => b.qty - a.qty),
       });
 
+      const failedOrders: Array<{
+        order_no: string;
+        channel: 'shopee';
+        stage: 'arrange' | 'print';
+        reason: string;
+        tracking_no?: string | null;
+      }> = [];
+      const seenOrders = new Set<string>();
+      for (const r of results) {
+        for (const ono of r.order_nos) {
+          seenOrders.add(ono);
+          if (!r.arranged) {
+            failedOrders.push({
+              order_no: ono,
+              channel: 'shopee',
+              stage: 'arrange',
+              reason: r.error || `Gagal atur pengiriman Shopee (status: ${r.live_status || 'UNKNOWN'}).`,
+              tracking_no: r.tracking_no,
+            });
+          }
+        }
+      }
+      const blockedSet = new Set(blockedDuplicates.map((b) => b.order_no));
+      for (const ono of rawOrderNos) {
+        if (!seenOrders.has(ono) && !blockedSet.has(ono)) {
+          failedOrders.push({
+            order_no: ono,
+            channel: 'shopee',
+            stage: 'arrange',
+            reason: 'Pesanan tidak ditemukan atau tidak tersedia di Shopee API.',
+          });
+        }
+      }
+
       return NextResponse.json({
-        ok: arrangedCount > 0 || rawJobs.some((j) => j.liveStatus === 'PROCESSED'),
+        ok: arrangedCount > 0 || (failedOrders.length === 0 && rawJobs.some((j) => j.liveStatus === 'PROCESSED')),
+        channel: 'shopee',
         action,
+        requested_count: rawOrderNos.length,
         arranged_count: arrangedCount,
+        failed_count: failedOrders.length,
+        failed_orders: failedOrders,
         blocked_duplicates: blockedDuplicates,
         remaining_unprinted_count: remainingUnprintedCount,
         results,
-        message: `Atur Pengiriman Shopee (${handoverMethod}) selesai: ${arrangedCount} paket baru berhasil dijadwalkan & nomor resi diperbarui.`,
+        message:
+          failedOrders.length > 0
+            ? `Atur Pengiriman Shopee (${handoverMethod}): ${arrangedCount} berhasil, ${failedOrders.length} GAGAL diatur pengiriman.`
+            : `Atur Pengiriman Shopee (${handoverMethod}) selesai: ${arrangedCount} paket baru berhasil dijadwalkan & nomor resi diperbarui.`,
       });
     }
 
@@ -1042,7 +1083,49 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const failedOrders: Array<{
+      order_no: string;
+      channel: 'shopee';
+      stage: 'arrange' | 'print';
+      reason: string;
+      tracking_no?: string | null;
+    }> = [];
+    const seenOrders = new Set<string>();
+    for (const r of results) {
+      for (const ono of r.order_nos) {
+        seenOrders.add(ono);
+        if (!r.label_ok) {
+          const isArrangeErr =
+            action === 'arrange_and_print' &&
+            !r.arranged &&
+            (r.live_status === 'READY_TO_SHIP' ||
+              r.live_status === 'RETRY_SHIP' ||
+              String(r.error || '').toLowerCase().includes('atur pengiriman') ||
+              String(r.error || '').toLowerCase().includes('ship_order'));
+          failedOrders.push({
+            order_no: ono,
+            channel: 'shopee',
+            stage: isArrangeErr ? 'arrange' : 'print',
+            reason: r.error || 'Gagal mengunduh / menggabungkan label resi Shopee.',
+            tracking_no: r.tracking_no,
+          });
+        }
+      }
+    }
+    const blockedSet = new Set(blockedDuplicates.map((b) => b.order_no));
+    for (const ono of rawOrderNos) {
+      if (!seenOrders.has(ono) && !blockedSet.has(ono)) {
+        failedOrders.push({
+          order_no: ono,
+          channel: 'shopee',
+          stage: action === 'arrange_and_print' ? 'arrange' : 'print',
+          reason: 'Pesanan tidak ditemukan di Shopee API atau belum siap cetak.',
+        });
+      }
+    }
+
     const arrangePrefix = arrangedCount > 0 ? `${arrangedCount} paket Shopee diatur pengiriman & ` : '';
+    const failSuffix = failedOrders.length > 0 ? ` · ${failedOrders.length} GAGAL` : '';
     const dupSuffix =
       blockedDuplicates.length > 0
         ? ` · ${blockedDuplicates.length} diblokir (anti-double-print/batal)`
@@ -1057,21 +1140,25 @@ export async function POST(req: NextRequest) {
       channel: 'shopee',
       action,
       allow_reprint: allowReprint,
+      requested_count: rawOrderNos.length,
       arranged_count: arrangedCount,
       merged_count: mergedCount,
       marked_printed_count: markedPrintedCount,
       total_pages: totalPages,
       picklist_cover_pages: picklistCoverPages,
+      failed_count: failedOrders.length,
+      failed_orders: failedOrders,
       blocked_duplicates: blockedDuplicates,
       remaining_unprinted_count: remainingUnprintedCount,
       pdf_base64: pdfBase64,
       results,
       message:
         mergedCount > 0
-          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} Label Resi Resmi Shopee A6 (${picklistCoverPages > 0 ? `+ ${picklistCoverPages} hal. Picklist Rak, ` : ''}total ${totalPages} hal.)${dupSuffix}${remSuffix}.`
-          : results[0]?.error ||
+          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} Label Resi Shopee (A6${sortBySku ? ' · Urut SKU/Warna' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Rak` : ''}, total ${totalPages} hal.)${failSuffix}${dupSuffix}${remSuffix}.`
+          : failedOrders[0]?.reason ||
+            results[0]?.error ||
             blockedDuplicates[0]?.reason ||
-            'Belum ada label resmi Shopee yang siap dicetak pada pesanan terpilih.',
+            'Belum ada label resmi Shopee yang siap dicetak.',
     });
   } finally {
     await releasePrintLocks(supabase, lockRes.token, lockedOrderNos);

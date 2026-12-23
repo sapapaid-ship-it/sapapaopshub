@@ -1029,10 +1029,47 @@ export async function POST(req: NextRequest) {
         });
       }
 
+      const failedOrders: Array<{
+        order_no: string;
+        channel: 'tiktok';
+        stage: 'arrange' | 'print';
+        reason: string;
+        tracking_no?: string | null;
+      }> = [];
+      const seenResultOrders = new Set<string>();
+      for (const r of results) {
+        for (const ono of r.order_nos) {
+          seenResultOrders.add(ono);
+          if (!r.arranged) {
+            failedOrders.push({
+              order_no: ono,
+              channel: 'tiktok',
+              stage: 'arrange',
+              reason: r.error || `Gagal atur pengiriman (status: ${r.live_status || 'UNKNOWN'}).`,
+              tracking_no: r.tracking_no,
+            });
+          }
+        }
+      }
+      const blockedSet = new Set(blockedDuplicates.map((b) => b.order_no));
+      for (const ono of orderNos) {
+        if (!seenResultOrders.has(ono) && !blockedSet.has(ono)) {
+          failedOrders.push({
+            order_no: ono,
+            channel: 'tiktok',
+            stage: 'arrange',
+            reason: 'Pesanan tidak ditemukan atau belum memiliki paket aktif di TikTok Shop API.',
+          });
+        }
+      }
+
       return NextResponse.json({
-        ok: arrangedCount > 0 || !scopeMissingForShip,
+        ok: arrangedCount > 0 || (failedOrders.length === 0 && !scopeMissingForShip),
         action,
+        requested_count: orderNos.length,
         arranged_count: arrangedCount,
+        failed_count: failedOrders.length,
+        failed_orders: failedOrders,
         already_ready_count: packages.filter(
           (p) => p.liveStatus === 'AWAITING_COLLECTION' && !arrangedPkgIds.has(p.packageId)
         ).length,
@@ -1042,7 +1079,9 @@ export async function POST(req: NextRequest) {
         results,
         message: scopeMissingForShip
           ? 'Izin API "Ship Package / Fulfillment Management" belum dicentang di TikTok Partner Center.'
-          : `Atur Pengiriman (${handoverMethod}) selesai: ${arrangedCount} paket baru berhasil dijadwalkan & nomor resi diperbarui.`,
+          : failedOrders.length > 0
+            ? `Atur Pengiriman (${handoverMethod}): ${arrangedCount} berhasil, ${failedOrders.length} GAGAL diatur pengiriman.`
+            : `Atur Pengiriman (${handoverMethod}) selesai: ${arrangedCount} paket baru berhasil dijadwalkan & nomor resi diperbarui.`,
       });
     }
 
@@ -1753,10 +1792,52 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const failedOrders: Array<{
+      order_no: string;
+      channel: 'tiktok';
+      stage: 'arrange' | 'print';
+      reason: string;
+      tracking_no?: string | null;
+    }> = [];
+    const seenResultOrders = new Set<string>();
+    for (const r of results) {
+      for (const ono of r.order_nos) {
+        seenResultOrders.add(ono);
+        if (!r.label_ok) {
+          const isArrangeErr =
+            action === 'arrange_and_print' &&
+            !r.arranged &&
+            (r.live_status === 'AWAITING_SHIPMENT' ||
+              String(r.error || '').toLowerCase().includes('atur pengiriman') ||
+              String(r.error || '').toLowerCase().includes('ship package'));
+          failedOrders.push({
+            order_no: ono,
+            channel: 'tiktok',
+            stage: isArrangeErr ? 'arrange' : 'print',
+            reason: r.error || 'Gagal mengunduh / menggabungkan label resi TikTok.',
+            tracking_no: r.tracking_no,
+          });
+        }
+      }
+    }
+    const blockedSet = new Set(blockedDuplicates.map((b) => b.order_no));
+    for (const ono of orderNos) {
+      if (!seenResultOrders.has(ono) && !blockedSet.has(ono)) {
+        failedOrders.push({
+          order_no: ono,
+          channel: 'tiktok',
+          stage: action === 'arrange_and_print' ? 'arrange' : 'print',
+          reason: 'Pesanan tidak ditemukan di TikTok Shop API atau belum siap cetak.',
+        });
+      }
+    }
+
     const labelTypeText =
       docType === 'SHIPPING_LABEL_AND_PACKING_SLIP' ? 'Resi + Packing Slip' : 'Label Resi Resmi';
     const arrangePrefix =
       arrangedCount > 0 ? `${arrangedCount} paket berhasil diatur pengiriman & ` : '';
+    const failSuffix =
+      failedOrders.length > 0 ? ` · ${failedOrders.length} GAGAL` : '';
     const dupSuffix =
       blockedDuplicates.length > 0
         ? ` · ${blockedDuplicates.length} diblokir (anti-double-print/batal)`
@@ -1775,11 +1856,14 @@ export async function POST(req: NextRequest) {
       sort_by_sku: sortBySku,
       picklist_cover_pages: picklistCoverPages,
       picklist_summary: picklistSummary,
+      requested_count: orderNos.length,
       arranged_count: arrangedCount,
       merged_count: mergedCount,
       marked_printed_count: markedPrintedCount,
       total_pages: totalPages,
       skipped_count: skippedCount,
+      failed_count: failedOrders.length,
+      failed_orders: failedOrders,
       blocked_duplicates: blockedDuplicates,
       remaining_unprinted_count: remainingUnprintedCount,
       scope_missing: scopeMissingForShip,
@@ -1788,8 +1872,9 @@ export async function POST(req: NextRequest) {
       results,
       message:
         mergedCount > 0
-          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} ${labelTypeText} TikTok (${docSize}${sortBySku ? ' · Urut SKU/Warna' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Rak` : ''}, total ${totalPages} hal.)${dupSuffix}${remSuffix}.`
-          : results[0]?.error ||
+          ? `${allowReprint ? '[CETAK ULANG TERKONTROL] ' : ''}${arrangePrefix}berhasil menggabungkan ${mergedCount} ${labelTypeText} TikTok (${docSize}${sortBySku ? ' · Urut SKU/Warna' : ''}${picklistCoverPages > 0 ? ` + ${picklistCoverPages} hal. Picklist Rak` : ''}, total ${totalPages} hal.)${failSuffix}${dupSuffix}${remSuffix}.`
+          : failedOrders[0]?.reason ||
+            results[0]?.error ||
             blockedDuplicates[0]?.reason ||
             'Belum ada label resmi yang siap dicetak pada pesanan terpilih.',
     });
