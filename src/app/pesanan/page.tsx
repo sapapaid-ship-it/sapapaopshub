@@ -45,7 +45,7 @@ export default function PesananPage() {
       return;
     }
 
-    // Beri prioritas penuh pada request utama Daftar Pesanan agar tabel muncul duluan secepat kilat
+    // Beri ruang penuh pada request utama Daftar Pesanan terlebih dahulu agar DB tidak berebut CPU
     const timer = setTimeout(() => {
       fetch('/api/resi/workflow?summary_only=1', { cache: 'no-store' })
         .then((r) => r.json())
@@ -57,12 +57,12 @@ export default function PesananPage() {
               red_validation_count: Number(j.summary.red_validation_count ?? 0),
               green_today_count: Number(j.summary.green_today_count ?? 0),
             };
-            cachedWorkflowBadges = { data: next, expiresAt: Date.now() + 30_000 };
+            cachedWorkflowBadges = { data: next, expiresAt: Date.now() + 90_000 };
             setBadges(next);
           }
         })
         .catch(() => {});
-    }, 180);
+    }, 900);
 
     return () => clearTimeout(timer);
   }, []);

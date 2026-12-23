@@ -315,9 +315,9 @@ const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string; hint: string }> = [
   { key: 'all', label: 'Semua', hint: 'Seluruh arsip riwayat pesanan' },
 ];
 
-// Client-side SWR memory cache (45 detik) agar kembali ke /pesanan atau pindah tab tampil INSTAN 0ms
+// Client-side SWR memory cache (90 detik) agar kembali ke /pesanan atau pindah tab tampil INSTAN 0ms
 const sellerCenterClientCache = new Map<string, { data: SellerCenterResponse; ts: number }>();
-const CLIENT_CACHE_TTL_MS = 45_000;
+const CLIENT_CACHE_TTL_MS = 90_000;
 
 function clearSellerCenterClientCache() {
   sellerCenterClientCache.clear();
@@ -488,8 +488,8 @@ export default function DaftarPesananSellerCenter({
         const cached = sellerCenterClientCache.get(cacheKey);
         if (cached) {
           setData(cached.data);
-          // Jika masih segar (< 45 detik), langsung tampil instan (bila < 15 dtk tidak perlu re-fetch sama sekali)
-          if (Date.now() - cached.ts < 15_000) {
+          // Jika masih segar (< 30 detik), langsung tampil instan tanpa re-fetch ke server
+          if (Date.now() - cached.ts < 30_000) {
             setLoading(false);
             return;
           }

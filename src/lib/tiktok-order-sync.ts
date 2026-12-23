@@ -16,6 +16,7 @@ import {
   SkuMappingRecord,
 } from './marketplace-connectors';
 import { fetchAllRows } from './supabase-paginate';
+import { getOrComputeCached } from './server-ttl-cache';
 import { canonicalizeTrackingForCourier, expandSicepatTrackingVariants } from './tracking-utils';
 import {
   buildOmnichannelSkuIndex,
@@ -225,19 +226,30 @@ export async function upsertTikTokOrdersIntoOpsHub(
     };
   }
 
-  // Muat master product_variants (lengkap color + size), sku_mappings & tarif biaya marketplace toko sekali saja
-  const [{ data: variantRows }, { data: mapRows }, { data: feeSettingRow }] = await Promise.all([
-    fetchAllRows<MasterVariantForResolver>((from, to) =>
-      supabase
-        .from('product_variants')
-        .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, products(name)')
-        .range(from, to)
-    ),
-    fetchAllRows<SkuMappingRecord>((from, to) =>
-      supabase.from('sku_mappings').select('*').eq('channel', 'tiktok').range(from, to)
-    ),
-    supabase.from('marketplace_fee_settings').select('*').eq('channel', 'tiktok').maybeSingle(),
-  ]);
+  // Cache katalog varian, SKU mapping & tarif TikTok 60 dtk agar cetak massal / webhook tidak scan ulang DB
+  const { variantRows, mapRows, feeSettingRow } = await getOrComputeCached(
+    'sync:catalog:tiktok',
+    60_000,
+    async () => {
+      const [{ data: vRows }, { data: mRows }, { data: fRow }] = await Promise.all([
+        fetchAllRows<MasterVariantForResolver>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select('id, sku, color, size, hpp, harga_jual_tiktok, harga_fix, products(name)')
+              .range(from, to),
+          { concurrency: 2 }
+        ),
+        fetchAllRows<SkuMappingRecord>(
+          (from, to) =>
+            supabase.from('sku_mappings').select('*').eq('channel', 'tiktok').range(from, to),
+          { concurrency: 2 }
+        ),
+        supabase.from('marketplace_fee_settings').select('*').eq('channel', 'tiktok').maybeSingle(),
+      ]);
+      return { variantRows: vRows, mapRows: mRows, feeSettingRow: fRow };
+    }
+  );
   const tiktokFeeSetting = (feeSettingRow ?? null) as ChannelFeeSettingRow | null;
 
   const skuIndex = buildOmnichannelSkuIndex(

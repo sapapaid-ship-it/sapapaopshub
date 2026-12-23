@@ -162,9 +162,9 @@ export async function GET(req: NextRequest) {
   const sevenDaysAgoIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
   const cacheHeaders = { 'Cache-Control': 'private, no-store', Vary: 'Cookie' };
 
-  // FAST PATH untuk badge header (?summary_only=1) — dengan 20s server TTL cache & parallel pagination!
+  // FAST PATH untuk badge header (?summary_only=1) — cache 60 dtk & konkurensi aman untuk Postgres Nano!
   if (summaryOnly) {
-    const summaryData = await getOrComputeCached(`resi:workflow:summary:${todayWib}`, 20_000, async () => {
+    const summaryData = await getOrComputeCached(`resi:workflow:summary:${todayWib}`, 60_000, async () => {
       const [{ data: shipLite }, { data: retLite }] = await Promise.all([
         fetchAllRows<{
           id: string;
@@ -186,7 +186,7 @@ export async function GET(req: NextRequest) {
               .gte('shipped_at', sevenDaysAgoIso)
               .order('id', { ascending: true })
               .range(from, to),
-          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: true }
+          { pageSize: 1000, maxRows: 20000, concurrency: 2 }
         ),
         fetchAllRows<{
           id: string;
@@ -211,7 +211,7 @@ export async function GET(req: NextRequest) {
               )
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 15000, initialParallel: true }
+          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
         ),
       ]);
 

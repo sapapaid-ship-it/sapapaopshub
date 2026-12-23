@@ -294,89 +294,83 @@ export async function POST(req: NextRequest) {
   let remainingUnprintedCount: number | null = null;
   let autoSelectedTotalPool = 0;
 
-  // Mode Massal Otomatis: pilih hingga N pesanan TikTok "Perlu Dikirim" yang 100% BELUM DIPRINT & tidak terkunci staff lain!
+  // Mode Massal Otomatis: query SUPER RINGAN langsung dari `shipments` pending_scan (~50-400 baris, BUKAN 50.000 baris!)
   if (orderNos.length === 0 && body.auto_select_unprinted_batch) {
-    const cutoff45d = new Date(Date.now() - 45 * 86400 * 1000 + 7 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const [{ data: pendingShips }, { data: ttOrdersDesc }, { data: activeReturns }] = await Promise.all([
-      fetchAllRows<{
-        order_no: string | null;
-        tracking_no: string | null;
-        courier: string | null;
-        delivery_status: string | null;
-      }>(
-        (from, to) =>
-          supabase
-            .from('shipments')
-            .select('order_no, tracking_no, courier, delivery_status')
-            .eq('channel', 'tiktok')
-            .not('order_no', 'is', null)
-            .order('id', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<{
-        order_no: string;
-        status: string | null;
-        order_date: string | null;
-        created_at: string | null;
-      }>(
-        (from, to) =>
-          supabase
-            .from('orders')
-            .select('order_no, status, order_date, created_at')
-            .eq('channel', 'tiktok')
-            .neq('status', 'cancelled')
-            .gte('order_date', cutoff45d)
-            .order('order_date', { ascending: false })
-            .order('created_at', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<{ order_no: string | null }>(
-        (from, to) =>
-          supabase
-            .from('returns')
-            .select('order_no')
-            .not('order_no', 'is', null)
-            .range(from, to),
-        { pageSize: 1000, maxRows: 15000 }
-      ),
-    ]);
-    const ttOrders = [...(ttOrdersDesc ?? [])].reverse();
+    const { data: pendingShips } = await fetchAllRows<{
+      order_no: string | null;
+      tracking_no: string | null;
+      courier: string | null;
+      delivery_status: string | null;
+    }>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select('order_no, tracking_no, courier, delivery_status')
+          .eq('channel', 'tiktok')
+          .eq('delivery_status', 'pending_scan')
+          .not('order_no', 'is', null)
+          .order('id', { ascending: true })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 3000, concurrency: 2 }
+    );
 
     const shipByOrder = new Map<
       string,
       { tracking_no: string; courier: string; delivery_status: string }
     >();
+    const pendingNos: string[] = [];
     for (const s of pendingShips ?? []) {
       const ono = String(s.order_no || '').trim();
-      if (!ono || shipByOrder.has(ono)) continue;
+      if (!ono || !/^\d{8,}$/.test(ono) || shipByOrder.has(ono)) continue;
       shipByOrder.set(ono, {
         tracking_no: String(s.tracking_no || '').trim(),
         courier: String(s.courier || 'Lainnya').trim(),
         delivery_status: String(s.delivery_status || 'pending_scan').toLowerCase(),
       });
+      pendingNos.push(ono);
     }
-    const returnOrderSet = new Set(
-      (activeReturns ?? []).map((r) => String(r.order_no || '').trim()).filter(Boolean)
-    );
+
+    const activeOrderMap = new Map<string, { status: string; order_date: string; created_at: string }>();
+    const returnOrderSet = new Set<string>();
+    for (let i = 0; i < pendingNos.length; i += 200) {
+      const chunk = pendingNos.slice(i, i + 200);
+      const [{ data: ordChunk }, { data: retChunk }] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('order_no, status, order_date, created_at')
+          .in('order_no', chunk)
+          .neq('status', 'cancelled'),
+        supabase.from('returns').select('order_no').in('order_no', chunk),
+      ]);
+      for (const o of ordChunk ?? []) {
+        activeOrderMap.set(String(o.order_no).trim(), {
+          status: String(o.status || ''),
+          order_date: String(o.order_date || ''),
+          created_at: String(o.created_at || ''),
+        });
+      }
+      for (const r of retChunk ?? []) {
+        if (r.order_no) returnOrderSet.add(String(r.order_no).trim());
+      }
+    }
+
+    const ttOrders = Array.from(activeOrderMap.entries())
+      .map(([order_no, meta]) => ({ order_no, ...meta }))
+      .sort((a, b) =>
+        `${a.order_date}|${a.created_at}`.localeCompare(`${b.order_date}|${b.created_at}`)
+      );
 
     const eligibleAuto: string[] = [];
-    for (const o of ttOrders ?? []) {
-      const ono = String(o.order_no || '').trim();
-      if (!/^\d{8,}$/.test(ono)) continue;
-      const ordSt = String(o.status || '').toLowerCase();
+    for (const o of ttOrders) {
+      const ono = o.order_no;
+      const ordSt = o.status.toLowerCase();
       if (ordSt === 'cancelled' || ordSt === 'returned') continue;
       if (returnOrderSet.has(ono)) continue;
 
       const ship = shipByOrder.get(ono);
       const shipSt = ship?.delivery_status || 'pending_scan';
-      // Hanya pesanan yang masih Perlu Dikirim (pending_scan / belum ada shipment)
       if (shipSt !== 'pending_scan') continue;
 
-      // Ketat anti-double-print: skip semua yang sudah diprint atau sedang dikunci staff lain!
       if (printStatusMap.has(ono)) continue;
       if (activeLocksMap.has(ono)) continue;
 

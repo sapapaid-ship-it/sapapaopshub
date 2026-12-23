@@ -10,7 +10,7 @@ import {
   upsertTikTokOrdersIntoOpsHub,
 } from '@/lib/tiktok-order-sync';
 import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
-import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
@@ -31,25 +31,25 @@ export async function POST(req: NextRequest) {
   const shopId = payload.shop_id ? String(payload.shop_id) : null;
   const eventType = payload.type !== undefined ? Number(payload.type) : -1;
 
-  // Cari toko TikTok yang cocok (berdasarkan shop_id, atau fallback 1 toko TikTok connected untuk custom app 1:1)
-  let matchedStore: MarketplaceStoreRecord | null = null;
-  if (shopId) {
-    const { data } = await supabase
-      .from('marketplace_stores')
-      .select('*')
-      .eq('channel', 'tiktok')
-      .eq('shop_id', shopId)
-      .maybeSingle();
-    matchedStore = (data as MarketplaceStoreRecord | null) ?? null;
-  }
+  // Cache daftar toko TikTok 60 detik agar puluhan webhook serentak saat cetak massal tidak membebani DB
+  const ttStoresList = await getOrComputeCached<MarketplaceStoreRecord[]>(
+    'webhook:tiktok:stores',
+    60_000,
+    async () => {
+      const { data } = await supabase
+        .from('marketplace_stores')
+        .select('*')
+        .eq('channel', 'tiktok')
+        .limit(10);
+      return (data ?? []) as MarketplaceStoreRecord[];
+    }
+  );
+
+  let matchedStore: MarketplaceStoreRecord | null = shopId
+    ? ttStoresList.find((s) => String(s.shop_id || '') === shopId) ?? null
+    : null;
   if (!matchedStore) {
-    const { data: ttStores } = await supabase
-      .from('marketplace_stores')
-      .select('*')
-      .eq('channel', 'tiktok')
-      .not('app_secret', 'is', null)
-      .limit(5);
-    for (const candidate of (ttStores ?? []) as MarketplaceStoreRecord[]) {
+    for (const candidate of ttStoresList) {
       if (
         candidate.app_key &&
         candidate.app_secret &&
@@ -105,6 +105,7 @@ export async function POST(req: NextRequest) {
   try {
     const dataObj = (payload.data ?? {}) as Record<string, unknown>;
     const orderId = dataObj.order_id ? String(dataObj.order_id).trim() : '';
+    const orderStatus = String(dataObj.order_status || '').toUpperCase();
 
     if (
       matchedStore &&
@@ -113,6 +114,45 @@ export async function POST(req: NextRequest) {
       orderId &&
       [1, 4, 11].includes(eventType)
     ) {
+      // FAST PATH: Saat Atur Pengiriman / Print Massal TikTok, TikTok mengirim puluhan event type 4
+      // (Package Update) & type 1 (AWAITING_COLLECTION / IN_TRANSIT / DELIVERED / COMPLETED) secara serentak!
+      // Bila pesanan sudah ada di DB, cukup 1 query ringan — JANGAN scan ulang seluruh katalog & JANGAN wipe semua cache!
+      if (
+        eventType === 4 ||
+        (eventType === 1 &&
+          ['AWAITING_COLLECTION', 'IN_TRANSIT', 'DELIVERED', 'COMPLETED'].includes(orderStatus))
+      ) {
+        const { data: existingShip } = await supabase
+          .from('shipments')
+          .select('id, delivery_status')
+          .eq('order_no', orderId)
+          .eq('channel', 'tiktok')
+          .limit(1)
+          .maybeSingle();
+
+        if (existingShip) {
+          if (eventType === 4 || orderStatus === 'AWAITING_COLLECTION') {
+            return NextResponse.json({ ok: true, received: true, fast_path: 'tiktok_arrange_noop' });
+          }
+          const targetDelivery =
+            orderStatus === 'DELIVERED' || orderStatus === 'COMPLETED' ? 'delivered' : 'shipped';
+          if (
+            existingShip.delivery_status !== targetDelivery &&
+            existingShip.delivery_status !== 'delivered' &&
+            existingShip.delivery_status !== 'returned'
+          ) {
+            await supabase
+              .from('shipments')
+              .update({
+                delivery_status: targetDelivery,
+                courier_last_status: `TikTok ${orderStatus}`,
+              })
+              .eq('id', existingShip.id);
+          }
+          return NextResponse.json({ ok: true, received: true, fast_path: `tiktok_${targetDelivery}` });
+        }
+      }
+
       const fresh = await ensureFreshTikTokStore(supabase, matchedStore);
       if (fresh.ok) {
         const detailRes = await fetchTikTokOrderDetail({
@@ -125,7 +165,8 @@ export async function POST(req: NextRequest) {
             fresh.store,
             detailRes.orders
           );
-          invalidateServerCache();
+          invalidateServerCache('seller-center:');
+          invalidateServerCache('resi:');
           itemsProcessed = Math.max(1, upsertRes.orders_upserted + upsertRes.shipments_upserted);
           const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
             sourceStore: fresh.store,

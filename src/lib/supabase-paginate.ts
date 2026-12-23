@@ -24,24 +24,23 @@ export async function fetchAllRows<T = Record<string, unknown>>(
 ): Promise<{ data: T[]; error: { message: string } | null }> {
   const pageSize = options?.pageSize ?? 1000;
   const maxRows = options?.maxRows ?? 25000;
-  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 5));
+  // Batasi konkurensi maksimal 3 agar instance Postgres Supabase tidak pernah kehabisan CPU/koneksi
+  const concurrency = Math.max(1, Math.min(3, options?.concurrency ?? 2));
   const all: T[] = [];
 
-  let nextFrom = 0;
-
-  // Jika bukan `initialParallel`, cek halaman pertama dulu agar tabel kecil hanya 1 query
-  if (!options?.initialParallel) {
-    const first = await buildQuery(0, pageSize - 1);
-    if (first.error) {
-      return { data: all, error: first.error };
-    }
-    const firstRows = (first.data ?? []) as T[];
-    all.push(...firstRows);
-    if (firstRows.length < pageSize) {
-      return { data: all, error: null };
-    }
-    nextFrom = pageSize;
+  // SELALU cek halaman pertama dulu (1 query saja) agar tabel/rentang <= 1.000 baris
+  // tidak memboroskan 5-8 query OFFSET kosong paralel yang mencekik CPU Postgres!
+  const first = await buildQuery(0, pageSize - 1);
+  if (first.error) {
+    return { data: all, error: first.error };
   }
+  const firstRows = (first.data ?? []) as T[];
+  all.push(...firstRows);
+  if (firstRows.length < pageSize || all.length >= maxRows) {
+    return { data: all, error: null };
+  }
+
+  let nextFrom = pageSize;
 
   while (nextFrom < maxRows) {
     const offsets: number[] = [];

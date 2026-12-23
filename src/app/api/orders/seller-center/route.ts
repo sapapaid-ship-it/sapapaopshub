@@ -282,15 +282,15 @@ export async function GET(req: NextRequest) {
   const dateTo = explicitDateTo;
 
   const respCacheKey = `seller-center:resp:${isOwner ? 1 : 0}:${activePeriod}:${stage}:${channel}:${courierFilter}:${paymentFilter}:${printStatusFilter}:${subStatusFilter}:${contentFilter}:${sortMode}:${dateFrom}:${dateTo}:${q}:${page}:${limit}`;
-  const responseBody = await getOrComputeCached(respCacheKey, 20_000, async () => {
-    // Cache DATASET TEROLAH (sudah join shipment/return, parse fee, risk & ads) selama 60 detik
+  const responseBody = await getOrComputeCached(respCacheKey, 30_000, async () => {
+    // Cache DATASET TEROLAH (sudah join shipment/return, parse fee, risk & ads) selama 90 detik
     // sehingga pindah tab, klik filter status print/kurir, atau pindah halaman = < 5ms CPU tanpa JSON.parse ulang!
     const datasetCacheKey = `seller-center:ds:${isOwner ? 1 : 0}:${channel}:${dateFrom}:${dateTo}`;
 
-    const dataset = await getOrComputeCached(datasetCacheKey, 60_000, async () => {
+    const dataset = await getOrComputeCached(datasetCacheKey, 90_000, async () => {
       const useDateWindow = Boolean(dateFrom);
       const shipFromIso = dateFrom ? `${shiftWibYmd(dateFrom, -2)}T00:00:00+07:00` : '';
-      const useInitialParallel = activePeriod !== 'today';
+      const adsFromDate = dateFrom ? shiftWibYmd(dateFrom, -14) : '';
 
       const [
         { data: ordData },
@@ -317,7 +317,7 @@ export async function GET(req: NextRequest) {
             if (dateTo) qOrd = qOrd.lte('order_date', dateTo);
             return qOrd;
           },
-          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: useInitialParallel }
+          { pageSize: 1000, maxRows: 50000, concurrency: 2 }
         ),
         fetchAllRows<ShipmentDbRow>(
           (from, to) => {
@@ -333,7 +333,7 @@ export async function GET(req: NextRequest) {
             if (shipFromIso) qShp = qShp.gte('shipped_at', shipFromIso);
             return qShp;
           },
-          { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: useInitialParallel }
+          { pageSize: 1000, maxRows: 50000, concurrency: 2 }
         ),
         // Jamin 100% seluruh pesanan `pending_scan` (Perlu Dikirim) selalu masuk meski order_date > 7 hari
         useDateWindow
@@ -364,7 +364,7 @@ export async function GET(req: NextRequest) {
               .order('created_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 15000 }
+          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
         ),
         supabase.from('marketplace_fee_settings').select('*'),
         isOwner
@@ -374,14 +374,17 @@ export async function GET(req: NextRequest) {
               spend_amount?: number;
               settlement_batch_key?: string | null;
             }>(
-              (from, to) =>
-                supabase
+              (from, to) => {
+                let qAds = supabase
                   .from('ad_spends')
                   .select('id, ad_date, platform, spend_amount, settlement_batch_key')
                   .order('ad_date', { ascending: false })
                   .order('id', { ascending: false })
-                  .range(from, to),
-              { pageSize: 1000, maxRows: 5000 }
+                  .range(from, to);
+                if (adsFromDate) qAds = qAds.gte('ad_date', adsFromDate);
+                return qAds;
+              },
+              { pageSize: 1000, maxRows: 5000, concurrency: 2 }
             )
           : Promise.resolve({
               data: [] as Array<{
@@ -392,14 +395,16 @@ export async function GET(req: NextRequest) {
               }>,
               error: null,
             }),
+        // Hanya tarik profil yang benar-benar masuk COD blacklist (hemat ~99.9% baris dibanding scan 10.000 profil!)
         fetchAllRows<CustomerProfileRow>(
           (from, to) =>
             supabase
               .from('customer_profiles')
               .select('customer_key, phone, is_cod_blacklist, blacklist_reason')
+              .eq('is_cod_blacklist', true)
               .order('customer_key', { ascending: true })
               .range(from, to),
-          { pageSize: 1000, maxRows: 10000 }
+          { pageSize: 1000, maxRows: 5000, concurrency: 1 }
         ),
         getOrderPrintStatusMap(supabase),
         getAutoSyncSellerCenterPrintSetting(supabase),

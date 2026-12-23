@@ -9,7 +9,9 @@ import {
   syncSingleShopeeOrderBySn,
 } from '@/lib/shopee-order-sync';
 import { applyWebhookOrderStockDeductionAndSync } from '@/lib/stock-auto-sync';
-import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
+import { canonicalizeTrackingForCourier } from '@/lib/tracking-utils';
+import { detectCourier } from '@/lib/courier-detector';
 
 function buildWebhookUrlCandidates(req: NextRequest): string[] {
   const urls: string[] = [req.nextUrl.toString()];
@@ -58,24 +60,30 @@ export async function POST(req: NextRequest) {
     (eventCodeNum === -1 && !shopId && Object.keys(payload).length === 0);
   const webhookUrls = buildWebhookUrlCandidates(req);
 
-  // 1. Kumpulkan semua kandidat signing key Shopee:
-  //    - `SHOPEE_PUSH_PARTNER_KEY` (kunci khusus Push Mechanism di app_settings / env)
-  //    - `app_secret` toko terkait / seluruh toko Shopee (`Live API Partner Key`)
-  //    - `process.env.SHOPEE_PARTNER_KEY`
-  const [{ data: pushKeyRow }, { data: shopeeStores }] = await Promise.all([
-    supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', 'SHOPEE_PUSH_PARTNER_KEY')
-      .maybeSingle(),
-    supabase
-      .from('marketplace_stores')
-      .select('*')
-      .eq('channel', 'shopee')
-      .limit(10),
-  ]);
+  // 1. Cache signing keys & daftar toko Shopee 60 detik agar ratusan push massal tidak menghantam DB!
+  const { pushKeyVal, storesList } = await getOrComputeCached(
+    'webhook:shopee:auth-ctx',
+    60_000,
+    async () => {
+      const [{ data: pushKeyRow }, { data: shopeeStores }] = await Promise.all([
+        supabase
+          .from('app_settings')
+          .select('value')
+          .eq('key', 'SHOPEE_PUSH_PARTNER_KEY')
+          .maybeSingle(),
+        supabase
+          .from('marketplace_stores')
+          .select('*')
+          .eq('channel', 'shopee')
+          .limit(10),
+      ]);
+      return {
+        pushKeyVal: pushKeyRow?.value ? String(pushKeyRow.value).trim() : '',
+        storesList: (shopeeStores ?? []) as MarketplaceStoreRecord[],
+      };
+    }
+  );
 
-  const storesList = (shopeeStores ?? []) as MarketplaceStoreRecord[];
   let matchedStore: MarketplaceStoreRecord | null = shopId
     ? storesList.find((s) => String(s.shop_id || '').trim() === shopId) ?? null
     : null;
@@ -83,7 +91,7 @@ export async function POST(req: NextRequest) {
   const candidateKeys = Array.from(
     new Set(
       [
-        pushKeyRow?.value ? String(pushKeyRow.value).trim() : '',
+        pushKeyVal,
         process.env.SHOPEE_PUSH_PARTNER_KEY?.trim() || '',
         matchedStore?.app_secret?.trim() || '',
         ...storesList.map((s) => String(s.app_secret || '').trim()),
@@ -115,8 +123,6 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // Shopee Push Mechanism "Verify" & "Deployment Service Area Verify" mengirim ping read-only (`code: 0` / kosong).
-  // Izinkan respons 200 OK khusus untuk ping read-only ini (0 mutasi DB), namun WAJIB 401 untuk semua event nyata tanpa HMAC valid!
   if (!signatureVerified) {
     if (isReadOnlyVerifyPing) {
       return NextResponse.json({
@@ -132,9 +138,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 2. Proses event Push Mechanism Shopee secara real-time
+  // FAST NO-OP untuk code 15 (Shipping Document Ready):
+  // Saat cetak massal 75-150 paket, Shopee menembak 75-150 event code 15 secara bersamaan.
+  // Event ini tidak mengubah status pesanan/stok -> balas 200 OK instan (0 query DB & 0 hapus cache)!
+  if (eventCodeNum === 15) {
+    return NextResponse.json({ ok: true, received: true, skipped_noop: 'code_15' });
+  }
+
+  // 2. Proses event Push Mechanism Shopee secara ringan & anti-badai DB
   let syncNote = `Webhook Shopee diterima (event code: ${eventCode})`;
   let itemsProcessed = 1;
+  let shouldWriteSyncLog = true;
 
   try {
     const dataObj = (payload.data ?? {}) as Record<string, unknown>;
@@ -146,7 +160,6 @@ export async function POST(req: NextRequest) {
     if (eventCodeNum === 0) {
       syncNote = 'Shopee Push Mechanism verification ping diterima & tervalidasi HMAC.';
     } else if (eventCodeNum === 2 && matchedStore) {
-      // Shop Deauthorization Push
       await supabase
         .from('marketplace_stores')
         .update({
@@ -155,25 +168,88 @@ export async function POST(req: NextRequest) {
           updated_at: new Date().toISOString(),
         })
         .eq('id', matchedStore.id);
+      invalidateServerCache('webhook:shopee:');
       syncNote = `Shop Deauthorization diterima untuk toko ${matchedStore.store_name}.`;
     } else if (
       matchedStore &&
       matchedStore.auto_sync_orders &&
       matchedStore.status === 'connected' &&
-      [3, 4, 15, 29].includes(eventCodeNum)
+      [3, 4, 29].includes(eventCodeNum)
     ) {
-      // code 3 = Order Status Update, code 4 = Tracking No Push,
-      // code 15 = Shipping Document Status Push (label siap cetak, BUKAN batal/retur!),
-      // code 29 = Return Updates Push
       const rawPushStatus = String(dataObj.status || dataObj.order_status || '').toUpperCase();
       const isCancelledPush =
         rawPushStatus === 'CANCELLED' ||
         rawPushStatus === 'IN_CANCEL' ||
         rawPushStatus === 'TO_RETURN' ||
         eventCodeNum === 29;
+
+      // FAST PATH #1: code 4 (Tracking No Push) — ditembak massal 50-100x saat Atur Pengiriman!
+      // Jika order sudah ada di `shipments`, cukup 1 query UPDATE tracking_no (~15ms, 0 scan katalog, 0 hapus cache)!
+      if (eventCodeNum === 4 && orderSn && pushedTrackingNo) {
+        const cleanTrk = canonicalizeTrackingForCourier(pushedTrackingNo);
+        const { data: existingShip } = await supabase
+          .from('shipments')
+          .select('id, tracking_no')
+          .eq('order_no', orderSn)
+          .eq('channel', 'shopee')
+          .limit(1)
+          .maybeSingle();
+
+        if (existingShip) {
+          if (cleanTrk && existingShip.tracking_no !== cleanTrk) {
+            const detCourier = detectCourier(cleanTrk);
+            const patch: Record<string, unknown> = { tracking_no: cleanTrk };
+            if (detCourier && detCourier !== 'Lainnya') patch.courier = detCourier;
+            await supabase.from('shipments').update(patch).eq('id', existingShip.id);
+          }
+          shouldWriteSyncLog = false;
+          return NextResponse.json({ ok: true, received: true, fast_path: 'code_4_tracking_update' });
+        }
+      }
+
+      // FAST PATH #2: code 3 (Order Status Update) untuk transisi status rutin pada order yang SUDAH ada di DB
+      // (PROCESSED saat Atur Pengiriman massal, SHIPPED saat kurir pickup, COMPLETED saat diterima).
+      if (
+        eventCodeNum === 3 &&
+        orderSn &&
+        ['PROCESSED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED'].includes(rawPushStatus)
+      ) {
+        const { data: existingShip } = await supabase
+          .from('shipments')
+          .select('id, delivery_status, tracking_no')
+          .eq('order_no', orderSn)
+          .eq('channel', 'shopee')
+          .limit(1)
+          .maybeSingle();
+
+        if (existingShip) {
+          if (rawPushStatus === 'PROCESSED') {
+            shouldWriteSyncLog = false;
+            return NextResponse.json({ ok: true, received: true, fast_path: 'code_3_processed_noop' });
+          }
+          const targetDelivery = rawPushStatus === 'COMPLETED' ? 'delivered' : 'shipped';
+          if (
+            existingShip.delivery_status !== targetDelivery &&
+            existingShip.delivery_status !== 'delivered' &&
+            existingShip.delivery_status !== 'returned'
+          ) {
+            await supabase
+              .from('shipments')
+              .update({
+                delivery_status: targetDelivery,
+                courier_last_status: `Shopee ${rawPushStatus}`,
+              })
+              .eq('id', existingShip.id);
+          }
+          shouldWriteSyncLog = false;
+          return NextResponse.json({ ok: true, received: true, fast_path: `code_3_${targetDelivery}` });
+        }
+      }
+
+      // FULL PATH: Pesanan BARU (`READY_TO_SHIP`), PEMBATALAN (`CANCELLED`/`IN_CANCEL`), atau RETUR (`TO_RETURN`/code 29)
       const parts: string[] = [];
 
-      if (orderSn && eventCodeNum !== 15) {
+      if (orderSn) {
         const syncRes = await syncSingleShopeeOrderBySn(
           supabase,
           matchedStore,
@@ -201,13 +277,8 @@ export async function POST(req: NextRequest) {
             `Webhook Shopee code ${eventCode} order ${orderSn} diterima, namun sync detail tertunda: ${syncRes.error || 'API error'}`
           );
         }
-      } else if (eventCodeNum === 15) {
-        parts.push(
-          `Webhook Shopee code 15 (Shipping Document Ready)${orderSn ? ` order ${orderSn}` : ''}.`
-        );
       }
 
-      // Sinkronkan tabel `returns` langsung bila menerima event Retur (code 29) atau status TO_RETURN
       if (eventCodeNum === 29 || rawPushStatus === 'TO_RETURN') {
         const retRes = await syncShopeeReturnsAndFailedPackages(supabase, matchedStore, 3);
         if (retRes.ok) {
@@ -220,25 +291,21 @@ export async function POST(req: NextRequest) {
       if (parts.length > 0) syncNote = parts.join(' | ');
       invalidateServerCache('seller-center:');
       invalidateServerCache('resi:');
-      invalidateServerCache('paket-rekap:');
-      invalidateServerCache('dashboard:');
-      invalidateServerCache('dashboard-insights:');
-      invalidateServerCache('keuangan:');
-      invalidateServerCache('produk:');
-      invalidateServerCache('integrasi:');
     }
 
-    await supabase.from('marketplace_sync_logs').insert({
-      store_id: matchedStore?.id ?? null,
-      store_name: matchedStore?.store_name ?? (shopId ? `Shopee #${shopId}` : 'Shopee'),
-      channel: 'shopee',
-      sync_type: 'webhook',
-      direction: 'inbound',
-      status: 'success',
-      items_processed: itemsProcessed,
-      message: syncNote,
-      payload,
-    });
+    if (shouldWriteSyncLog) {
+      await supabase.from('marketplace_sync_logs').insert({
+        store_id: matchedStore?.id ?? null,
+        store_name: matchedStore?.store_name ?? (shopId ? `Shopee #${shopId}` : 'Shopee'),
+        channel: 'shopee',
+        sync_type: 'webhook',
+        direction: 'inbound',
+        status: 'success',
+        items_processed: itemsProcessed,
+        message: syncNote,
+        payload,
+      });
+    }
   } catch {
     // Pastikan Shopee selalu menerima 200 OK agar tidak mengulang push terus-menerus
   }

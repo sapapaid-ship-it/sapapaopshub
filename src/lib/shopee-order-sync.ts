@@ -18,6 +18,7 @@ import {
   SkuMappingRecord,
 } from './marketplace-connectors';
 import { fetchAllRows } from './supabase-paginate';
+import { getOrComputeCached } from './server-ttl-cache';
 import { canonicalizeTrackingForCourier, expandSicepatTrackingVariants } from './tracking-utils';
 import {
   buildOmnichannelSkuIndex,
@@ -401,22 +402,34 @@ export async function upsertShopeeOrdersIntoOpsHub(
     };
   }
 
-  const [{ data: variantRows }, { data: mapRows }, { data: feeSettingRow }] = await Promise.all([
-    fetchAllRows<VariantLookupRow>((from, to) =>
-      supabase
-        .from('product_variants')
-        .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, products(name)')
-        .range(from, to)
-    ),
-    fetchAllRows<SkuMappingRecord>((from, to) =>
-      supabase.from('sku_mappings').select('*').eq('channel', 'shopee').range(from, to)
-    ),
-    supabase
-      .from('marketplace_fee_settings')
-      .select('channel, admin_fee_pct, extra_program_fee_pct, fixed_fee_per_order, ops_packing_cost')
-      .eq('channel', 'shopee')
-      .maybeSingle(),
-  ]);
+  // Cache katalog varian, SKU mapping & tarif Shopee 60 dtk agar cetak massal / webhook tidak scan ulang DB
+  const { variantRows, mapRows, feeSettingRow } = await getOrComputeCached(
+    'sync:catalog:shopee',
+    60_000,
+    async () => {
+      const [{ data: vRows }, { data: mRows }, { data: fRow }] = await Promise.all([
+        fetchAllRows<VariantLookupRow>(
+          (from, to) =>
+            supabase
+              .from('product_variants')
+              .select('id, sku, color, size, hpp, harga_jual_shopee, harga_fix, products(name)')
+              .range(from, to),
+          { concurrency: 2 }
+        ),
+        fetchAllRows<SkuMappingRecord>(
+          (from, to) =>
+            supabase.from('sku_mappings').select('*').eq('channel', 'shopee').range(from, to),
+          { concurrency: 2 }
+        ),
+        supabase
+          .from('marketplace_fee_settings')
+          .select('channel, admin_fee_pct, extra_program_fee_pct, fixed_fee_per_order, ops_packing_cost')
+          .eq('channel', 'shopee')
+          .maybeSingle(),
+      ]);
+      return { variantRows: vRows, mapRows: mRows, feeSettingRow: fRow };
+    }
+  );
 
   const shopeeFeeSetting = (feeSettingRow as ChannelFeeSettingRow | null) ?? null;
 
@@ -1329,7 +1342,9 @@ export async function syncSingleShopeeOrderBySn(
     detRes.orders,
     prefilled
   );
-  return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, detRes.orders, trackingMap);
+  return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, detRes.orders, trackingMap, {
+    skipEscrowFetch: true,
+  });
 }
 
 // ============================================================================

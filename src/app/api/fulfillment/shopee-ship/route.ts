@@ -152,79 +152,83 @@ export async function POST(req: NextRequest) {
   let remainingUnprintedCount: number | null = null;
 
   if (autoSelectBatch && rawOrderNos.length === 0) {
-    // Ambil pesanan 45 hari terakhir (terbaru lebih dulu agar pertumbuhan historis >10k tidak pernah memotong pesanan baru!),
-    // lalu balikkan ke urutan FIFO saat memilih batch print!
-    const cutoff45d = new Date(Date.now() - 45 * 86400 * 1000 + 7 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const [{ data: shOrdersDesc }, { data: shShips }, { data: shReturns }] = await Promise.all([
-      fetchAllRows<{ order_no: string; status: string; order_date: string; created_at: string }>(
-        (from, to) =>
-          supabase
-            .from('orders')
-            .select('order_no, status, order_date, created_at')
-            .eq('channel', 'shopee')
-            .neq('status', 'cancelled')
-            .gte('order_date', cutoff45d)
-            .order('order_date', { ascending: false })
-            .order('created_at', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<{ order_no: string | null; tracking_no: string | null; delivery_status: string; courier: string | null }>(
-        (from, to) =>
-          supabase
-            .from('shipments')
-            .select('order_no, tracking_no, delivery_status, courier')
-            .eq('channel', 'shopee')
-            .not('order_no', 'is', null)
-            .order('id', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 50000, initialParallel: true }
-      ),
-      fetchAllRows<{ order_no: string | null }>(
-        (from, to) =>
-          supabase
-            .from('returns')
-            .select('order_no')
-            .eq('channel', 'shopee')
-            .not('order_no', 'is', null)
-            .range(from, to),
-        { pageSize: 1000, maxRows: 15000 }
-      ),
-    ]);
-    const shOrders = [...shOrdersDesc].reverse();
+    // Query SUPER RINGAN: langsung mulai dari `shipments` yang `delivery_status = 'pending_scan'` (~50-300 baris, BUKAN 50.000 baris!)
+    const { data: pendingShips } = await fetchAllRows<{
+      order_no: string | null;
+      tracking_no: string | null;
+      delivery_status: string;
+      courier: string | null;
+    }>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select('order_no, tracking_no, delivery_status, courier')
+          .eq('channel', 'shopee')
+          .eq('delivery_status', 'pending_scan')
+          .not('order_no', 'is', null)
+          .order('id', { ascending: true })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 3000, concurrency: 2 }
+    );
 
     const shipByOrder = new Map<
       string,
       { tracking_no: string | null; delivery_status: string; courier: string | null }
     >();
-    for (const s of shShips) {
-      if (s.order_no && !shipByOrder.has(String(s.order_no))) {
-        shipByOrder.set(String(s.order_no), {
-          tracking_no: s.tracking_no ? String(s.tracking_no) : null,
-          delivery_status: String(s.delivery_status),
-          courier: s.courier ? String(s.courier) : null,
+    const pendingNos: string[] = [];
+    for (const s of pendingShips) {
+      const ono = String(s.order_no || '').trim();
+      if (!ono || !/^[A-Z0-9]{10,24}$/i.test(ono) || shipByOrder.has(ono)) continue;
+      shipByOrder.set(ono, {
+        tracking_no: s.tracking_no ? String(s.tracking_no) : null,
+        delivery_status: String(s.delivery_status),
+        courier: s.courier ? String(s.courier) : null,
+      });
+      pendingNos.push(ono);
+    }
+
+    const activeOrderMap = new Map<string, { order_date: string; created_at: string }>();
+    const returnOrderSet = new Set<string>();
+    for (let i = 0; i < pendingNos.length; i += 200) {
+      const chunk = pendingNos.slice(i, i + 200);
+      const [{ data: ordChunk }, { data: retChunk }] = await Promise.all([
+        supabase
+          .from('orders')
+          .select('order_no, status, order_date, created_at')
+          .in('order_no', chunk)
+          .neq('status', 'cancelled'),
+        supabase.from('returns').select('order_no').in('order_no', chunk),
+      ]);
+      for (const o of ordChunk ?? []) {
+        activeOrderMap.set(String(o.order_no).trim(), {
+          order_date: String(o.order_date || ''),
+          created_at: String(o.created_at || ''),
         });
       }
+      for (const r of retChunk ?? []) {
+        if (r.order_no) returnOrderSet.add(String(r.order_no).trim());
+      }
     }
-    const returnOrderSet = new Set(
-      shReturns.map((r) => String(r.order_no || '').trim()).filter(Boolean)
-    );
+
+    // Urutkan FIFO (paling lama masuk dicetak duluan)
+    const shOrders = Array.from(activeOrderMap.entries())
+      .map(([order_no, meta]) => ({ order_no, ...meta }))
+      .sort((a, b) =>
+        `${a.order_date}|${a.created_at}`.localeCompare(`${b.order_date}|${b.created_at}`)
+      );
 
     const eligiblePool: string[] = [];
     for (const o of shOrders) {
-      const ono = String(o.order_no || '').trim();
-      if (!ono || !/^[A-Z0-9]{10,24}$/i.test(ono)) continue;
+      const ono = o.order_no;
       if (returnOrderSet.has(ono)) continue;
       const sh = shipByOrder.get(ono);
-      if (sh && sh.delivery_status !== 'pending_scan') continue;
-      const trk = String(sh?.tracking_no || '').trim();
+      if (!sh || sh.delivery_status !== 'pending_scan') continue;
+      const trk = String(sh.tracking_no || '').trim();
       const hasRealTracking = Boolean(trk && !trk.startsWith('ORD-') && !trk.startsWith('SHP-'));
       if (subStatusFilter === 'awaiting_shipment' && hasRealTracking) continue;
       if (subStatusFilter === 'awaiting_collection' && !hasRealTracking) continue;
       if (action === 'arrange_shipment' && hasRealTracking) continue;
-      if (courierFilter && courierFilter !== 'all' && sh?.courier && sh.courier !== courierFilter) {
+      if (courierFilter && courierFilter !== 'all' && sh.courier && sh.courier !== courierFilter) {
         continue;
       }
       if (wantsPrint && printStatusMap.has(ono)) continue;
@@ -736,6 +740,7 @@ export async function POST(req: NextRequest) {
         if (refreshed.length > 0) {
           await upsertShopeeOrdersIntoOpsHub(supabase, store, refreshed, trkMap, {
             skipAutoMarkSellerCenterPrint: true,
+            skipEscrowFetch: true,
           });
         }
         if (action === 'arrange_shipment') {
