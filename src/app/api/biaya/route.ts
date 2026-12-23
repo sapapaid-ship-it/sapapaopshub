@@ -99,7 +99,7 @@ export async function GET() {
             .from('orders')
             .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
             .gte('order_date', `${monthPrefix}-01`)
-            .neq('status', 'cancelled')
+            .not('status', 'in', '("cancelled","returned")')
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
@@ -135,6 +135,7 @@ export async function GET() {
   const adsTotalByChanDate = new Map<string, number>();
   const adsExtraByChanDate = new Map<string, number>();
   const adsTotalByChannel = new Map<string, number>();
+  const adsTotalByChannelRaw = new Map<string, number>();
   const adsExtraByChannel = new Map<string, number>();
   const datesWithAdsByChan = new Map<string, Set<string>>();
 
@@ -146,6 +147,7 @@ export async function GET() {
     const amt = Number(a.spend_amount || 0);
     const isGmvSettlement = String(rec.settlement_batch_key || '').startsWith('tiktok_gmv_max_');
     adsTotalByChannel.set(ch, (adsTotalByChannel.get(ch) || 0) + amt);
+    adsTotalByChannelRaw.set(ch, (adsTotalByChannelRaw.get(ch) || 0) + amt);
     if (!isGmvSettlement) {
       adsExtraByChannel.set(ch, (adsExtraByChannel.get(ch) || 0) + amt);
     }
@@ -222,8 +224,13 @@ export async function GET() {
     }
   }
 
-  const totalAdsEffective = Math.max(totalAdsTableMonth, totalGmvMaxInOrders);
-  const extraAdsNotInOrderFees = Math.max(0, totalAdsEffective - totalGmvMaxInOrders);
+  // Hitung per-channel agar GMV Max TikTok TIDAK pernah menelan biaya Shopee/Meta Ads!
+  const tiktokAdsTableMonth = adsTotalByChannelRaw.get('tiktok') || 0;
+  const nonTiktokAdsTableMonth = Math.max(0, totalAdsTableMonth - tiktokAdsTableMonth);
+  const tiktokAdsEffective = Math.max(tiktokAdsTableMonth, totalGmvMaxInOrders);
+  const totalAdsEffective = tiktokAdsEffective + nonTiktokAdsTableMonth;
+  const extraAdsNotInOrderFees =
+    Math.max(0, tiktokAdsEffective - totalGmvMaxInOrders) + nonTiktokAdsTableMonth;
   const netProfitAfterAdsMonth = totalNetMonth - totalHppMonth - extraAdsNotInOrderFees;
   const roasMonth =
     totalAdsEffective > 0 ? Number((omzetMonth / totalAdsEffective).toFixed(2)) : 0;

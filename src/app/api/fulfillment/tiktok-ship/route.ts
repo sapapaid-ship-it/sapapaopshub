@@ -227,6 +227,7 @@ export async function POST(req: NextRequest) {
   let body: {
     action?: 'print_labels' | 'arrange_shipment' | 'arrange_and_print';
     order_nos?: string[];
+    exclude_order_nos?: string[];
     auto_select_unprinted_batch?: boolean;
     batch_limit?: number;
     sub_status_filter?: 'all' | 'awaiting_shipment' | 'awaiting_collection';
@@ -360,9 +361,15 @@ export async function POST(req: NextRequest) {
         `${a.order_date}|${a.created_at}`.localeCompare(`${b.order_date}|${b.created_at}`)
       );
 
+    const excludeSet = new Set(
+      (Array.isArray(body.exclude_order_nos) ? body.exclude_order_nos : [])
+        .map((x: unknown) => String(x || '').trim())
+        .filter(Boolean)
+    );
     const eligibleAuto: string[] = [];
     for (const o of ttOrders) {
       const ono = o.order_no;
+      if (excludeSet.has(ono)) continue;
       const ordSt = o.status.toLowerCase();
       if (ordSt === 'cancelled' || ordSt === 'returned') continue;
       if (returnOrderSet.has(ono)) continue;
@@ -371,17 +378,17 @@ export async function POST(req: NextRequest) {
       const shipSt = ship?.delivery_status || 'pending_scan';
       if (shipSt !== 'pending_scan') continue;
 
-      if (printStatusMap.has(ono)) continue;
-      if (activeLocksMap.has(ono)) continue;
-
       const trk = ship?.tracking_no || '';
       const hasRealTracking = Boolean(trk) && !trk.startsWith('ORD-') && !trk.startsWith('TT-');
       if (subStatusFilter === 'awaiting_shipment' && hasRealTracking) continue;
       if (subStatusFilter === 'awaiting_collection' && !hasRealTracking) continue;
+      if (action === 'arrange_shipment' && hasRealTracking) continue;
+      if (wantsPrint && printStatusMap.has(ono)) continue;
+      if (activeLocksMap.has(ono)) continue;
       if (
         courierFilter &&
         courierFilter !== 'all' &&
-        (ship?.courier || 'Lainnya') !== courierFilter
+        (ship?.courier || 'Belum Ada Resi') !== courierFilter
       ) {
         continue;
       }
@@ -714,12 +721,14 @@ export async function POST(req: NextRequest) {
     }
 
     // Lapis 3: Validasi Status LIVE TikTok (tangkap pesanan yang baru dibatalkan pembeli beberapa detik lalu!)
+    const liveOrdersToSyncDb: Array<Record<string, unknown>> = [];
     for (const ord of liveOrders) {
       const oid = String(ord.id || ord.order_id || '').trim();
       const st = String(ord.status || '').toUpperCase();
       const trk = String(ord.tracking_number || '').trim() || null;
 
       if (st === 'CANCELLED' || st === 'CANCEL_PENDING' || st === 'UNPAID') {
+        liveOrdersToSyncDb.push(ord);
         blockedDuplicates.push({
           order_no: oid,
           code: 'LIVE_TIKTOK_CANCELLED',
@@ -733,6 +742,7 @@ export async function POST(req: NextRequest) {
         !allowReprint &&
         (st === 'IN_TRANSIT' || st === 'DELIVERED' || st === 'COMPLETED')
       ) {
+        liveOrdersToSyncDb.push(ord);
         blockedDuplicates.push({
           order_no: oid,
           code: 'LIVE_TIKTOK_ALREADY_SHIPPED',
@@ -1691,6 +1701,19 @@ export async function POST(req: NextRequest) {
     const skippedCount = results.filter((r) => !r.label_ok).length;
     let pdfBase64: string | null = null;
     let markedPrintedCount = 0;
+    const printedOrderNoSet = new Set<string>();
+
+    // Sinkronkan order TikTok yang terdeteksi batal / sudah terkirim live ke DB (paritas penuh dengan Shopee!)
+    if (liveOrdersToSyncDb.length > 0) {
+      try {
+        await upsertTikTokOrdersIntoOpsHub(supabase, store, liveOrdersToSyncDb, {
+          skipAutoMarkSellerCenterPrint: true,
+        });
+        invalidateServerCache('seller-center:');
+      } catch {
+        // Jangan gagalkan respons cetak bila sync cleanup sementara gagal
+      }
+    }
 
     if (mergedCount > 0) {
       const mergedBytes = await mergedPdf.save();
@@ -1703,6 +1726,7 @@ export async function POST(req: NextRequest) {
           if (!r.label_ok) continue;
           for (const ono of r.order_nos) {
             printedOrderNos.push(ono);
+            printedOrderNoSet.add(ono);
             if (r.package_id && r.package_id !== '-') {
               packageIdByOrderNo[ono] = r.package_id;
             }
@@ -1724,6 +1748,22 @@ export async function POST(req: NextRequest) {
             invalidateServerCache('seller-center:print-meta');
           }
         }
+      }
+    }
+
+    // Jika arrange_and_print berhasil mengatur pengiriman tapi gagal unduh PDF sebagian,
+    // catat ke arranged_unprinted agar Auto-Sync SC TIDAK keliru menandainya "Sudah Diprint"!
+    if (action === 'arrange_and_print') {
+      const arrangedButNotPrinted: string[] = [];
+      for (const r of results) {
+        if (r.arranged && !r.label_ok) {
+          for (const ono of r.order_nos) {
+            if (!printedOrderNoSet.has(ono)) arrangedButNotPrinted.push(ono);
+          }
+        }
+      }
+      if (arrangedButNotPrinted.length > 0) {
+        await markOrdersArrangedUnprinted(supabase, arrangedButNotPrinted);
       }
     }
 

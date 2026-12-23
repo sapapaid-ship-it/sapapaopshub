@@ -82,6 +82,7 @@ export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => ({}))) as {
     action?: 'arrange_shipment' | 'print_labels' | 'arrange_and_print';
     order_nos?: string[];
+    exclude_order_nos?: string[];
     auto_select_unprinted_batch?: boolean;
     batch_limit?: number;
     sub_status_filter?: 'all' | 'awaiting_shipment' | 'awaiting_collection';
@@ -217,9 +218,15 @@ export async function POST(req: NextRequest) {
         `${a.order_date}|${a.created_at}`.localeCompare(`${b.order_date}|${b.created_at}`)
       );
 
+    const excludeSet = new Set(
+      (Array.isArray(body.exclude_order_nos) ? body.exclude_order_nos : [])
+        .map((x: unknown) => String(x || '').trim())
+        .filter(Boolean)
+    );
     const eligiblePool: string[] = [];
     for (const o of shOrders) {
       const ono = o.order_no;
+      if (excludeSet.has(ono)) continue;
       if (returnOrderSet.has(ono)) continue;
       const sh = shipByOrder.get(ono);
       if (!sh || sh.delivery_status !== 'pending_scan') continue;
@@ -228,7 +235,11 @@ export async function POST(req: NextRequest) {
       if (subStatusFilter === 'awaiting_shipment' && hasRealTracking) continue;
       if (subStatusFilter === 'awaiting_collection' && !hasRealTracking) continue;
       if (action === 'arrange_shipment' && hasRealTracking) continue;
-      if (courierFilter && courierFilter !== 'all' && sh.courier && sh.courier !== courierFilter) {
+      if (
+        courierFilter &&
+        courierFilter !== 'all' &&
+        (sh.courier || 'Belum Ada Resi') !== courierFilter
+      ) {
         continue;
       }
       if (wantsPrint && printStatusMap.has(ono)) continue;
@@ -1149,6 +1160,23 @@ export async function POST(req: NextRequest) {
           invalidateServerCache('seller-center:resp:');
           invalidateServerCache('seller-center:print-meta');
         }
+      }
+    }
+
+    // Jika arrange_and_print berhasil atur pengiriman tapi gagal unduh PDF sebagian,
+    // catat ke arranged_unprinted agar Auto-Sync SC tidak keliru menandai Sudah Diprint!
+    if (action === 'arrange_and_print') {
+      const printedSet = new Set(printedOrderNos);
+      const arrangedButNotPrinted: string[] = [];
+      for (const r of results) {
+        if (r.arranged && !r.label_ok) {
+          for (const ono of r.order_nos) {
+            if (!printedSet.has(ono)) arrangedButNotPrinted.push(ono);
+          }
+        }
+      }
+      if (arrangedButNotPrinted.length > 0) {
+        await markOrdersArrangedUnprinted(supabase, arrangedButNotPrinted);
       }
     }
 

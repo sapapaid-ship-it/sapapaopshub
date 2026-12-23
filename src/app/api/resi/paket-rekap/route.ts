@@ -103,11 +103,15 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const orderFetchStart = last7Start < monthStart ? last7Start : monthStart;
+  // Perluas window order 14 hari mundur agar paket awal bulan (order tgl 29-31 bulan lalu) tetap punya qty pcs akurat!
+  const baseOrderStart = last7Start < monthStart ? last7Start : monthStart;
+  const orderFetchStart = shiftDate(baseOrderStart, -14);
   const orderFetchEnd = today > monthEnd ? today : monthEnd;
+  // Lintas tahun (1-7 Jan): pastikan shipment & recap mengambil sampai last7Start (akhir Des tahun sebelumnya)!
+  const shipFetchStart = last7Start < yearStart ? last7Start : yearStart;
 
   const { shipRes, ordersMonthRes, historyRes } = await getOrComputeCached(
-    `paket-rekap:${yearStr}:${orderFetchStart}:${orderFetchEnd}`,
+    `paket-rekap:${shipFetchStart}:${yearEnd}:${orderFetchStart}:${orderFetchEnd}`,
     45_000,
     async () => {
       const [sRes, oRes, hRes] = await Promise.all([
@@ -124,8 +128,8 @@ export async function GET(req: NextRequest) {
             supabase
               .from('shipments')
               .select('id, tracking_no, order_no, channel, courier, shipped_at, delivery_status')
-              .gte('shipped_at', `${yearStart}T00:00:00+07:00`)
-              .lte('shipped_at', `${yearEnd}T23:59:59+07:00`)
+              .or(`shipped_at.gte.${shipFetchStart}T00:00:00+07:00,delivery_status.eq.pending_scan`)
+              .lte('shipped_at', `${yearEnd}T23:59:59.999+07:00`)
               .neq('delivery_status', 'cancelled')
               .order('shipped_at', { ascending: false })
               .order('id', { ascending: false })
@@ -146,7 +150,6 @@ export async function GET(req: NextRequest) {
               .select('id, order_no, order_date, channel, status, order_items(qty)')
               .gte('order_date', orderFetchStart)
               .lte('order_date', orderFetchEnd)
-              .neq('status', 'cancelled')
               .order('order_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
@@ -155,14 +158,25 @@ export async function GET(req: NextRequest) {
         supabase
           .from('daily_package_recaps')
           .select('*')
-          .gte('recap_date', yearStart)
+          .gte('recap_date', shipFetchStart)
           .lte('recap_date', yearEnd),
       ]);
       return { shipRes: sRes, ordersMonthRes: oRes, historyRes: hRes };
     }
   );
 
-  const allActiveShipments = shipRes.data ?? [];
+  const cancelledOrderNoSet = new Set<string>();
+  const ordersWide: typeof ordersMonthRes.data = [];
+  for (const o of ordersMonthRes.data ?? []) {
+    if (o.status === 'cancelled') {
+      cancelledOrderNoSet.add(o.order_no.trim());
+    } else {
+      ordersWide.push(o);
+    }
+  }
+  const allActiveShipments = (shipRes.data ?? []).filter(
+    (s) => !(s.order_no && cancelledOrderNoSet.has(s.order_no.trim()))
+  );
   // HANYA hitung paket yang benar-benar sudah dikirim / dipickup / selesai / retur (BUKAN `pending_scan` yang masih menunggu packing/pickup!)
   const shipments = allActiveShipments.filter(
     (s) =>
@@ -173,7 +187,6 @@ export async function GET(req: NextRequest) {
   const pendingScanShipments = allActiveShipments.filter(
     (s) => s.delivery_status === 'pending_scan'
   );
-  const ordersWide = ordersMonthRes.data ?? [];
   const ordersMonth = ordersWide.filter(
     (o) => o.order_date >= monthStart && o.order_date <= monthEnd
   );
@@ -408,6 +421,29 @@ export async function GET(req: NextRequest) {
           cRow.day_pkg += val;
           cRow.day_pcs += val;
         }
+      }
+    }
+  }
+
+  // Jika selectedDate berada di luar bulan kalender aktif, tetap isi angka day_pkg/day_pcs dari liveByDate!
+  const selectedInCalendar = dailyCalendar.some((row) => row.date === selectedDate);
+  if (!selectedInCalendar) {
+    const lvSel = liveByDate.get(selectedDate);
+    if (lvSel) {
+      for (const [ch, stats] of lvSel.channelCounts.entries()) {
+        const mRow = mpStats.get(ch);
+        if (mRow) {
+          mRow.day_pkg += stats.pkg;
+          mRow.day_pcs += stats.pcs;
+        }
+      }
+      for (const col of TOTAL_PAKET_COURIER_COLUMNS) {
+        const pkg = lvSel.counts[col.key] || 0;
+        const pcs = lvSel.courierPcs[col.key] || 0;
+        if (pkg <= 0) continue;
+        const cRow = courierStats.get(col.key)!;
+        cRow.day_pkg += pkg;
+        cRow.day_pcs += pcs;
       }
     }
   }

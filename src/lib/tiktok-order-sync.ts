@@ -1512,8 +1512,18 @@ export async function syncTikTokStockToOpsHub(
     }
   }
 
-  // 4. Batch update `product_variants.stock_qty` & `harga_jual_tiktok` + tautkan `marketplace_item_id` / `marketplace_model_id`
-  const variantUpdates: Array<{ variantId: string; patch: Record<string, unknown>; stockChanged: boolean; priceChanged: boolean }> = [];
+  // 4. Sinkronkan perubahan stok lewat `inventory_movements` (agar trigger Postgres & ledger stok tetap 100% cocok!)
+  //    dan perbarui `harga_jual_tiktok` + tautkan `marketplace_item_id` / `marketplace_model_id`
+  const priceUpdates: Array<{ variantId: string; price: number }> = [];
+  const stockAdjustMovements: Array<{
+    variant_id: string;
+    movement_type: 'adjustment';
+    qty_change: number;
+    reference_type: string;
+    reference_id: string;
+    notes: string;
+    created_by: string;
+  }> = [];
   const mappingUpdates: Array<{
     id: string;
     marketplace_item_id: string;
@@ -1524,15 +1534,22 @@ export async function syncTikTokStockToOpsHub(
 
   for (const entry of resolvedStockByVariantId.values()) {
     totalStockSynced += entry.qty;
-    const prevQty = currentStockById.get(entry.variantId);
+    const prevQty = Number(currentStockById.get(entry.variantId) ?? 0);
     const prevPrice = currentPriceById.get(entry.variantId) || 0;
-    const patch: Record<string, unknown> = {};
-    const stockChanged = prevQty !== entry.qty;
-    const priceChanged = entry.livePrice > 0 && prevPrice !== entry.livePrice;
-    if (stockChanged) patch.stock_qty = entry.qty;
-    if (priceChanged) patch.harga_jual_tiktok = entry.livePrice;
-    if (Object.keys(patch).length > 0) {
-      variantUpdates.push({ variantId: entry.variantId, patch, stockChanged, priceChanged });
+    const diff = entry.qty - prevQty;
+    if (diff !== 0) {
+      stockAdjustMovements.push({
+        variant_id: entry.variantId,
+        movement_type: 'adjustment',
+        qty_change: diff,
+        reference_type: 'tiktok_pull_stock',
+        reference_id: entry.masterSku,
+        notes: `Tarik stok live TikTok Shop (${ready.store.store_name}): ${prevQty} -> ${entry.qty}`,
+        created_by: 'api_tiktok',
+      });
+    }
+    if (entry.livePrice > 0 && prevPrice !== entry.livePrice) {
+      priceUpdates.push({ variantId: entry.variantId, price: entry.livePrice });
     }
     const existingMap =
       mapByModelId.get(entry.tiktokSkuId) || mapByMasterSku.get(entry.masterSku);
@@ -1546,11 +1563,18 @@ export async function syncTikTokStockToOpsHub(
     }
   }
 
-  for (let i = 0; i < variantUpdates.length; i += 25) {
-    const batch = variantUpdates.slice(i, i + 25);
+  for (let i = 0; i < stockAdjustMovements.length; i += 100) {
+    await supabase.from('inventory_movements').insert(stockAdjustMovements.slice(i, i + 100));
+  }
+
+  for (let i = 0; i < priceUpdates.length; i += 25) {
+    const batch = priceUpdates.slice(i, i + 25);
     await Promise.all(
       batch.map((u) =>
-        supabase.from('product_variants').update(u.patch).eq('id', u.variantId)
+        supabase
+          .from('product_variants')
+          .update({ harga_jual_tiktok: u.price })
+          .eq('id', u.variantId)
       )
     );
   }
@@ -1578,8 +1602,8 @@ export async function syncTikTokStockToOpsHub(
     products_fetched: detailedProducts.length,
     skus_fetched: skusFetched,
     variants_matched: resolvedStockByVariantId.size,
-    variants_updated: variantUpdates.filter((u) => u.stockChanged).length,
-    prices_updated: variantUpdates.filter((u) => u.priceChanged).length,
+    variants_updated: stockAdjustMovements.length,
+    prices_updated: priceUpdates.length,
     products_created: productsCreated,
     variants_created: variantsCreated,
     mappings_linked: mappingUpdates.length + variantsCreated,
@@ -2159,7 +2183,16 @@ export async function syncTikTokReturnsAndFailedPackages(
   for (const s of cancelledShipRows) {
     const orderNo = String(s.order_no || '').trim();
     const tracking = String(s.tracking_no || '').trim();
-    if (!orderNo || !tracking) continue;
+    // Lewati resi placeholder (belum pernah dicetak/terbit resi kurir — paritas dengan Shopee!)
+    if (
+      !orderNo ||
+      !tracking ||
+      tracking.startsWith('ORD-') ||
+      tracking.startsWith('TT-') ||
+      tracking.startsWith('SHP-')
+    ) {
+      continue;
+    }
     if (existingByOrderNo.has(orderNo)) continue;
     const returnNo = `TT-RTS-${orderNo}`;
     if (existingByReturnNo.has(returnNo)) continue;

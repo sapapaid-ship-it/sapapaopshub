@@ -24,6 +24,7 @@ import {
   syncShopeeReturnsAndFailedPackages,
 } from '@/lib/shopee-order-sync';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { getOrderPrintStatusMap } from '@/lib/order-print-status';
 
 export const maxDuration = 60;
 
@@ -37,14 +38,60 @@ const SYSTEM_SCANNERS = new Set([
   'tiktok_sync',
   'shopee_sync',
   'import_excel',
+  'pdf-upload (menunggu scan)',
+  'pesanan-upload (menunggu scan)',
 ]);
 
 function isStaffScanned(scannedBy: string | null | undefined): boolean {
   const s = String(scannedBy || '').trim().toLowerCase();
   if (!s) return false;
   if (SYSTEM_SCANNERS.has(s)) return false;
-  if (s.startsWith('api_') || s.startsWith('auto_')) return false;
+  if (s.startsWith('api_') || s.startsWith('auto_') || s.includes('menunggu scan')) return false;
   return true;
+}
+
+function isCourierUnscannedStatus(lastCourierStatus: string | null | undefined): boolean {
+  const lastSt = String(lastCourierStatus || '').toUpperCase();
+  return (
+    lastSt === '' ||
+    lastSt.includes('AWAITING_COLLECTION') ||
+    lastSt.includes('AWAITING_SHIPMENT') ||
+    lastSt.includes('READY_TO_SHIP') ||
+    lastSt.includes('PROCESSED') ||
+    lastSt.includes('BELUM DISCAN KURIR') ||
+    lastSt.includes('MENUNGGU PICKUP')
+  );
+}
+
+function isRealTrackingNo(tn: string | null | undefined): boolean {
+  const clean = stripTrackingSuffix(tn);
+  if (!clean || clean.length < 6) return false;
+  if (
+    clean.startsWith('ORD-') ||
+    clean.startsWith('TT-') ||
+    clean.startsWith('SHP-') ||
+    clean.startsWith('PENDING')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isShopeeOrderSn(code: string): boolean {
+  return /^\d{6}[A-Z0-9]{8}$/.test(code);
+}
+
+function detectChannelFromCode(canonical: string, rawCode: string): string {
+  if (/^(SPXID|ID2\d{9,}|SHPE|SHP-)/i.test(canonical) || isShopeeOrderSn(rawCode)) {
+    return 'shopee';
+  }
+  if (/^(GTL\d|JX\d|JY\d|TT-)/i.test(canonical) || /^\d{15,22}$/.test(rawCode)) {
+    return 'tiktok';
+  }
+  if (/^(LXAD|LZ)/i.test(canonical)) {
+    return 'lazada';
+  }
+  return 'unknown';
 }
 
 function stripTrackingSuffix(raw: string | null | undefined): string {
@@ -165,7 +212,7 @@ export async function GET(req: NextRequest) {
   // FAST PATH untuk badge header (?summary_only=1) — cache 60 dtk & konkurensi aman untuk Postgres Nano!
   if (summaryOnly) {
     const summaryData = await getOrComputeCached(`resi:workflow:summary:${todayWib}`, 60_000, async () => {
-      const [{ data: shipLite }, { data: retLite }] = await Promise.all([
+      const [{ data: shipLite }, { data: retLite }, printStatusMap] = await Promise.all([
         fetchAllRows<{
           id: string;
           tracking_no: string;
@@ -183,7 +230,7 @@ export async function GET(req: NextRequest) {
               .select(
                 'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
               )
-              .gte('shipped_at', sevenDaysAgoIso)
+              .or(`shipped_at.gte.${sevenDaysAgoIso},delivery_status.eq.pending_scan`)
               .order('shipped_at', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
@@ -214,19 +261,26 @@ export async function GET(req: NextRequest) {
               .range(from, to),
           { pageSize: 1000, maxRows: 10000, concurrency: 2 }
         ),
+        getOrderPrintStatusMap(supabase),
       ]);
 
-      const staffOrderNos = Array.from(
+      const checkOrderNos = Array.from(
         new Set(
           shipLite
-            .filter((s) => isStaffScanned(s.scanned_by) && s.order_no)
+            .filter(
+              (s) =>
+                s.order_no &&
+                (isStaffScanned(s.scanned_by) ||
+                  printStatusMap.has(String(s.order_no)) ||
+                  toWibYmd(s.shipped_at || s.created_at) === todayWib)
+            )
             .map((s) => String(s.order_no))
         )
       );
       const cancelledOrdSet = new Set<string>();
       const staffChunks: string[][] = [];
-      for (let i = 0; i < staffOrderNos.length; i += 200) {
-        staffChunks.push(staffOrderNos.slice(i, i + 200));
+      for (let i = 0; i < checkOrderNos.length; i += 200) {
+        staffChunks.push(checkOrderNos.slice(i, i + 200));
       }
       const staffOrdResults = await Promise.all(
         staffChunks.map((chunk) =>
@@ -234,7 +288,7 @@ export async function GET(req: NextRequest) {
             .from('orders')
             .select('order_no, status')
             .in('order_no', chunk)
-            .eq('status', 'cancelled')
+            .in('status', ['cancelled', 'returned'])
         )
       );
       for (const res of staffOrdResults) {
@@ -244,6 +298,7 @@ export async function GET(req: NextRequest) {
       }
 
       const greenOrdSet = new Set<string>();
+      const greenTrkSet = new Set<string>();
       let redCount = 0;
       let redBatal = 0;
       let redRetur = 0;
@@ -258,6 +313,10 @@ export async function GET(req: NextRequest) {
         if (green) {
           greenCount += 1;
           if (r.order_no) greenOrdSet.add(r.order_no);
+          for (const t of [r.original_tracking_no, r.return_tracking_no]) {
+            const clean = stripTrackingSuffix(t);
+            if (clean) greenTrkSet.add(clean);
+          }
           if (toWibYmd(r.office_scanned_at || r.arrived_at) === todayWib) greenToday += 1;
         } else {
           redCount += 1;
@@ -270,20 +329,39 @@ export async function GET(req: NextRequest) {
       }
 
       let outboundToday = 0;
+      let printedPendingCount = 0;
       let lateCancelConfirmed = 0;
       let courierUnscanned = 0;
+      const seenPendingTrack = new Set<string>();
       for (const s of shipLite) {
         const isCancelledOrd = Boolean(s.order_no && cancelledOrdSet.has(s.order_no));
         const shipYmd = toWibYmd(s.shipped_at || s.created_at);
+        const staff = isStaffScanned(s.scanned_by);
+        const cleanTn = stripTrackingSuffix(s.tracking_no);
         if (
           s.delivery_status !== 'pending_scan' &&
           shipYmd === todayWib &&
           s.delivery_status !== 'cancelled' &&
+          s.delivery_status !== 'returned' &&
           !isCancelledOrd
         ) {
           outboundToday += 1;
         }
-        const staff = isStaffScanned(s.scanned_by);
+        if (
+          !staff &&
+          s.delivery_status !== 'cancelled' &&
+          s.delivery_status !== 'returned' &&
+          s.delivery_status !== 'delivered' &&
+          !isCancelledOrd &&
+          s.order_no &&
+          printStatusMap.has(String(s.order_no)) &&
+          isRealTrackingNo(s.tracking_no)
+        ) {
+          if (!seenPendingTrack.has(cleanTn)) {
+            seenPendingTrack.add(cleanTn);
+            printedPendingCount += 1;
+          }
+        }
         const issueLower = String(s.issue_tag || '').toLowerCase();
         const isLateCancel =
           (staff && (s.delivery_status === 'cancelled' || isCancelledOrd)) ||
@@ -291,23 +369,16 @@ export async function GET(req: NextRequest) {
           issueLower.includes('gagal scan kurir') ||
           issueLower.includes('stop! batal');
         if (isLateCancel) {
-          if (!(s.order_no && greenOrdSet.has(s.order_no))) lateCancelConfirmed += 1;
+          const isGreen =
+            Boolean(s.order_no && greenOrdSet.has(s.order_no)) ||
+            Boolean(cleanTn && greenTrkSet.has(cleanTn));
+          if (!isGreen) lateCancelConfirmed += 1;
           continue;
         }
         if (staff && s.delivery_status === 'shipped') {
           const scanMs = s.shipped_at ? new Date(s.shipped_at).getTime() : 0;
           const hrs = scanMs > 0 ? (nowMs - scanMs) / 3600000 : 0;
-          const lastSt = String(s.courier_last_status || '').toUpperCase();
-          if (
-            hrs >= 4 &&
-            (lastSt === '' ||
-              lastSt.includes('AWAITING_COLLECTION') ||
-              lastSt.includes('AWAITING_SHIPMENT') ||
-              lastSt.includes('READY_TO_SHIP') ||
-              lastSt.includes('PROCESSED') ||
-              lastSt.includes('BELUM DISCAN KURIR') ||
-              lastSt.includes('MENUNGGU PICKUP'))
-          ) {
+          if (hrs >= 4 && isCourierUnscannedStatus(s.courier_last_status)) {
             courierUnscanned += 1;
           }
         }
@@ -315,6 +386,7 @@ export async function GET(req: NextRequest) {
 
       return {
         outbound_today: outboundToday,
+        printed_pending_count: printedPendingCount,
         late_cancel_count: lateCancelConfirmed + courierUnscanned,
         late_cancel_confirmed: lateCancelConfirmed,
         courier_unscanned_count: courierUnscanned,
@@ -340,7 +412,7 @@ export async function GET(req: NextRequest) {
   }
 
   const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 45_000, async () => {
-    const [{ data: recentShipments }, { data: allReturns }] = await Promise.all([
+    const [{ data: recentShipments }, { data: allReturns }, printStatusMap] = await Promise.all([
       fetchAllRows<{
         id: string;
         tracking_no: string;
@@ -364,7 +436,7 @@ export async function GET(req: NextRequest) {
             .select(
               'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, item_summary, order_note, courier_last_status, courier_last_checked_at, is_pinned, issue_tag, created_at'
             )
-            .gte('shipped_at', sevenDaysAgoIso)
+            .or(`shipped_at.gte.${sevenDaysAgoIso},delivery_status.eq.pending_scan`)
             .order('shipped_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
@@ -410,6 +482,7 @@ export async function GET(req: NextRequest) {
             .range(from, to),
         { pageSize: 1000, maxRows: 15000, initialParallel: true }
       ),
+      getOrderPrintStatusMap(supabase),
     ]);
 
   // Tarik status & customer_name dari tabel orders secara PARALEL (gelombang 6 chunk -> 8x lebih cepat!)
@@ -418,7 +491,11 @@ export async function GET(req: NextRequest) {
       recentShipments
         .filter((s) => {
           if (!s.order_no) return false;
-          return toWibYmd(s.shipped_at || s.created_at) === todayWib || isStaffScanned(s.scanned_by);
+          return (
+            toWibYmd(s.shipped_at || s.created_at) === todayWib ||
+            isStaffScanned(s.scanned_by) ||
+            printStatusMap.has(String(s.order_no))
+          );
         })
         .map((s) => String(s.order_no || '').trim())
         .filter(Boolean)
@@ -473,8 +550,9 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // 1) Hitung Outbound Hari Ini
+  // 1) Hitung Outbound Hari Ini + Antrian Resi Sudah Diprint Menunggu Scan Validasi Gudang
   const outboundByCourierMap: Record<string, number> = {};
+  const outboundByChannelMap: Record<string, number> = {};
   const outboundTodayRows: Array<{
     id: string;
     tracking_no: string;
@@ -489,22 +567,75 @@ export async function GET(req: NextRequest) {
     is_cancelled_alert: boolean;
   }> = [];
 
+  const printedPendingByChannelMap: Record<string, number> = {};
+  const printedPendingByCourierMap: Record<string, number> = {};
+  const printedPendingSeenTracks = new Set<string>();
+  const printedPendingItems: Array<{
+    id: string;
+    tracking_no: string;
+    order_no: string;
+    channel: string;
+    courier: string;
+    printed_at: string | null;
+    printed_by: string | null;
+    item_summary: string | null;
+    customer_name: string | null;
+    delivery_status: string;
+  }> = [];
+
   for (const s of recentShipments) {
+    const ord = s.order_no ? orderMap.get(s.order_no) : undefined;
+    const cleanTn = stripTrackingSuffix(s.tracking_no);
+    const courier = s.courier || detectCourier(cleanTn);
+    const channel = s.channel || detectChannelFromCode(cleanTn, s.order_no || '');
+    const isCancelOrRet =
+      s.delivery_status === 'cancelled' ||
+      s.delivery_status === 'returned' ||
+      ord?.status === 'cancelled' ||
+      ord?.status === 'returned';
+
+    // Antrian Sudah Diprint (Belum Divalidasi Scanner Gudang)
+    if (
+      !isStaffScanned(s.scanned_by) &&
+      !isCancelOrRet &&
+      s.delivery_status !== 'delivered' &&
+      s.order_no &&
+      printStatusMap.has(s.order_no) &&
+      isRealTrackingNo(s.tracking_no) &&
+      !printedPendingSeenTracks.has(cleanTn)
+    ) {
+      printedPendingSeenTracks.add(cleanTn);
+      const printRec = printStatusMap.get(s.order_no);
+      printedPendingByChannelMap[channel] = (printedPendingByChannelMap[channel] || 0) + 1;
+      printedPendingByCourierMap[courier] = (printedPendingByCourierMap[courier] || 0) + 1;
+      printedPendingItems.push({
+        id: s.id,
+        tracking_no: cleanTn,
+        order_no: s.order_no,
+        channel,
+        courier,
+        printed_at: printRec?.printed_at || null,
+        printed_by: printRec?.printed_by || null,
+        item_summary: s.item_summary,
+        customer_name: ord?.customer_name || null,
+        delivery_status: s.delivery_status,
+      });
+    }
+
     if (s.delivery_status === 'pending_scan') continue;
     const shipYmd = toWibYmd(s.shipped_at || s.created_at);
     if (shipYmd !== todayWib) continue;
-    const ord = s.order_no ? orderMap.get(s.order_no) : undefined;
     const isCancelAlert =
       s.delivery_status === 'cancelled' || ord?.status === 'cancelled';
-    const courier = s.courier || detectCourier(stripTrackingSuffix(s.tracking_no));
-    if (!isCancelAlert) {
+    if (!isCancelAlert && s.delivery_status !== 'returned' && ord?.status !== 'returned') {
       outboundByCourierMap[courier] = (outboundByCourierMap[courier] || 0) + 1;
+      outboundByChannelMap[channel] = (outboundByChannelMap[channel] || 0) + 1;
     }
     outboundTodayRows.push({
       id: s.id,
       tracking_no: s.tracking_no,
       order_no: s.order_no,
-      channel: s.channel,
+      channel,
       courier,
       delivery_status: s.delivery_status,
       shipped_at: s.shipped_at,
@@ -515,10 +646,25 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  printedPendingItems.sort((a, b) => {
+    const am = a.printed_at ? new Date(a.printed_at).getTime() : 0;
+    const bm = b.printed_at ? new Date(b.printed_at).getTime() : 0;
+    return bm - am;
+  });
+
   const outboundByCourier = Object.entries(outboundByCourierMap)
     .map(([courier, count]) => ({ courier, count }))
     .sort((a, b) => b.count - a.count);
+  const outboundByChannel = Object.entries(outboundByChannelMap)
+    .map(([channel, count]) => ({ channel, count }))
+    .sort((a, b) => b.count - a.count);
   const outboundTodayCount = outboundByCourier.reduce((sum, x) => sum + x.count, 0);
+  const printedPendingByChannel = Object.entries(printedPendingByChannelMap)
+    .map(([channel, count]) => ({ channel, count }))
+    .sort((a, b) => b.count - a.count);
+  const printedPendingByCourier = Object.entries(printedPendingByCourierMap)
+    .map(([courier, count]) => ({ courier, count }))
+    .sort((a, b) => b.count - a.count);
 
   // 2) Hitung Cek Ulang Batal Telat & Gagal Scan Jasa Kirim
   const nowMs = Date.now();
@@ -571,11 +717,7 @@ export async function GET(req: NextRequest) {
       staffScanned &&
       s.delivery_status === 'shipped' &&
       hoursSinceScan >= 4 &&
-      (lastCourierSt === '' ||
-        lastCourierSt.includes('AWAITING_COLLECTION') ||
-        lastCourierSt.includes('AWAITING_SHIPMENT') ||
-        lastCourierSt.includes('BELUM DISCAN KURIR') ||
-        lastCourierSt.includes('MENUNGGU PICKUP'));
+      isCourierUnscannedStatus(lastCourierSt);
 
     if (isLateCancel || courierNeverScanned) {
       // Jika sudah diverifikasi hijau di kantor, tidak perlu ganggu radar urgent
@@ -657,6 +799,7 @@ export async function GET(req: NextRequest) {
 
     const summary = {
       outbound_today: outboundTodayCount,
+      printed_pending_count: printedPendingItems.length,
       late_cancel_count: lateCancelCount + courierUnscannedCount,
       late_cancel_confirmed: lateCancelCount,
       courier_unscanned_count: courierUnscannedCount,
@@ -680,7 +823,7 @@ export async function GET(req: NextRequest) {
       const bm = new Date(b.office_scanned_at || b.arrived_at || b.created_at).getTime();
       return bm - am;
     })
-    .slice(0, 250);
+    .slice(0, 1000);
 
     return {
       ok: true,
@@ -689,7 +832,14 @@ export async function GET(req: NextRequest) {
       outbound_today: {
         total: outboundTodayCount,
         by_courier: outboundByCourier,
-        recent_scans: outboundTodayRows.slice(0, 80),
+        by_channel: outboundByChannel,
+        recent_scans: outboundTodayRows.slice(0, 120),
+      },
+      printed_pending: {
+        total: printedPendingItems.length,
+        by_channel: printedPendingByChannel,
+        by_courier: printedPendingByCourier,
+        items: printedPendingItems.slice(0, 250),
       },
       late_cancels: lateCancels.slice(0, 200),
       validation_queue: [...redRows, ...greenRows],
@@ -755,6 +905,7 @@ export async function POST(req: NextRequest) {
     itemSummary?: string | null;
     customerName?: string | null;
     refundAmount?: number;
+    returnKind?: 'batal_gagal_kirim' | 'retur_pembeli';
   }): Promise<{ inserted: boolean; id: string | null }> {
     const cleanTrack = stripTrackingSuffix(opts.trackingNo);
     const { data: existingByOrd } = await supabase!
@@ -817,7 +968,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const retNo = `BATAL-${opts.orderNo}`;
+    const resolvedKind = opts.returnKind === 'retur_pembeli' ? 'retur_pembeli' : 'batal_gagal_kirim';
+    const retNo =
+      resolvedKind === 'retur_pembeli' ? `RET-${opts.orderNo}` : `BATAL-${opts.orderNo}`;
     const safeChannel = ['shopee', 'tiktok', 'lazada', 'reseller'].includes(opts.channel)
       ? opts.channel
       : 'tiktok';
@@ -840,12 +993,15 @@ export async function POST(req: NextRequest) {
         courier: opts.courier || (cleanTrack ? detectCourier(cleanTrack) : 'Kurir'),
         arrival_status: 'belum_datang',
         office_scanned: false,
-        return_kind: 'batal_gagal_kirim',
-        marketplace_status: 'CANCELLED',
+        return_kind: resolvedKind,
+        marketplace_status: resolvedKind === 'retur_pembeli' ? 'RETURN' : 'CANCELLED',
         item_summary: itemSummary || `${qty}x ${sku}`,
         buyer_username: customerName,
         source_format: 'workflow_cancel_guard',
-        notes: 'Masuk otomatis dari Sistem Deteksi Batal / Gagal Kirim — Wajib scan fisik di kantor.',
+        notes:
+          resolvedKind === 'retur_pembeli'
+            ? 'Masuk dari Daftar Retur Pembeli — Wajib scan fisik di kantor.'
+            : 'Masuk otomatis dari Sistem Deteksi Batal / Gagal Kirim — Wajib scan fisik di kantor.',
       })
       .select('id')
       .maybeSingle();
@@ -867,20 +1023,18 @@ export async function POST(req: NextRequest) {
 
     const canonical = canonicalizeTrackingForCourier(stripTrackingSuffix(rawCode));
     const trackingVariants = expandSicepatTrackingVariants(canonical);
-    const overrideCourier =
-      body.courier_override && String(body.courier_override) !== 'auto'
-        ? String(body.courier_override)
-        : '';
-    const defaultChannel = String(body.channel || 'tiktok');
-    const checkLiveTikTok = body.check_live_tiktok !== false;
+    const checkLiveMarketplace = body.check_live_tiktok !== false;
+    const forceUnknown = body.force_unknown === true;
     const dryRun = body.dry_run === true;
 
-    // 1. Cari di shipments (exact, SiCepat variants, combined tracking_no#suffix, atau order_no)
-    const [{ data: shpByTrack }, { data: shpCombined }, { data: shpByOrder }] = await Promise.all([
-      supabase.from('shipments').select('*').in('tracking_no', trackingVariants).limit(5),
-      supabase.from('shipments').select('*').ilike('tracking_no', `${canonical}#%`).limit(5),
-      supabase.from('shipments').select('*').eq('order_no', rawCode).limit(5),
-    ]);
+    // 1. Cari di shipments (exact, SiCepat variants, combined tracking_no#suffix, atau order_no) + printStatusMap
+    const [{ data: shpByTrack }, { data: shpCombined }, { data: shpByOrder }, printStatusMap] =
+      await Promise.all([
+        supabase.from('shipments').select('*').in('tracking_no', trackingVariants).limit(5),
+        supabase.from('shipments').select('*').ilike('tracking_no', `${canonical}#%`).limit(5),
+        supabase.from('shipments').select('*').eq('order_no', rawCode).limit(5),
+        getOrderPrintStatusMap(supabase),
+      ]);
 
     const matchedShipments = [
       ...((shpByTrack ?? []) as Array<Record<string, unknown>>),
@@ -892,7 +1046,7 @@ export async function POST(req: NextRequest) {
     );
     const primaryShp = uniqueShipments[0] ?? null;
 
-    // 2. Cari order terkait
+    // 2. Cari order terkait (mendukung TikTok numeric maupun Shopee 14-char alfanumerik!)
     const linkedOrderNos = Array.from(
       new Set(
         uniqueShipments
@@ -900,7 +1054,7 @@ export async function POST(req: NextRequest) {
           .filter(Boolean)
       )
     );
-    if (linkedOrderNos.length === 0 && /^\d{8,}$/.test(rawCode)) {
+    if (linkedOrderNos.length === 0 && (/^\d{8,}$/.test(rawCode) || isShopeeOrderSn(rawCode))) {
       linkedOrderNos.push(rawCode);
     }
 
@@ -924,7 +1078,7 @@ export async function POST(req: NextRequest) {
     }>;
     const primaryOrd = orders[0] ?? null;
 
-    // 3. Cari di tabel returns apakah resi ini sudah berstatus retur/batal
+    // 3. Cari di tabel returns apakah resi ini sudah berstatus retur/batal/RTS
     const [{ data: retByTrk1 }, { data: retByTrk2 }, { data: retByOrd }] = await Promise.all([
       supabase.from('returns').select('id, return_no, order_no, reason, return_kind, arrival_status').in('original_tracking_no', trackingVariants).limit(1),
       supabase.from('returns').select('id, return_no, order_no, reason, return_kind, arrival_status').in('return_tracking_no', trackingVariants).limit(1),
@@ -941,17 +1095,17 @@ export async function POST(req: NextRequest) {
       arrival_status: string | null;
     } | null;
 
+    // Auto-deteksi Jasa Kirim & Marketplace 100% otomatis tanpa filter manual!
     const detectedCourier =
-      overrideCourier ||
-      (primaryShp?.courier ? String(primaryShp.courier) : detectCourier(canonical));
+      primaryShp?.courier && String(primaryShp.courier).trim() && String(primaryShp.courier) !== 'Lainnya'
+        ? String(primaryShp.courier)
+        : detectCourier(canonical);
+    const patternChannel = detectChannelFromCode(canonical, rawCode);
     const resolvedChannel =
       primaryOrd?.channel ||
       (primaryShp?.channel ? String(primaryShp.channel) : '') ||
-      (/^(SPXID|ID2\d{10,}|SHPE)/.test(canonical)
-        ? 'shopee'
-        : /^GTL\d/.test(canonical)
-          ? 'tiktok'
-          : defaultChannel);
+      (patternChannel !== 'unknown' ? patternChannel : 'tiktok');
+    const isPrintedInSystem = linkedOrderNos.some((ono) => printStatusMap.has(ono));
 
     const itemSummaryFromOrd = primaryOrd?.order_items?.length
       ? primaryOrd.order_items
@@ -971,26 +1125,45 @@ export async function POST(req: NextRequest) {
           .includes('NON-COD')
     );
 
-    // 4. CEK BATAL DARI DB
+    // 4. CEK BATAL / RTS / RETUR DARI DB
     let isCancelled =
-      uniqueShipments.some((s) => String(s.delivery_status) === 'cancelled') ||
-      orders.some((o) => o.status === 'cancelled') ||
-      Boolean(
-        matchedRet &&
-          classifyReturnCategory({
-            return_kind: matchedRet.return_kind,
-            return_no: matchedRet.return_no,
-            reason: matchedRet.reason,
-          }) === 'batal_gagal'
-      );
+      uniqueShipments.some(
+        (s) => String(s.delivery_status) === 'cancelled' || String(s.delivery_status) === 'returned'
+      ) ||
+      orders.some(
+        (o) =>
+          o.status === 'cancelled' ||
+          o.status === 'returned' ||
+          String(o.notes || '').toUpperCase().includes('[TO_RETURN')
+      ) ||
+      Boolean(matchedRet);
     let cancelReason = isCancelled
-      ? matchedRet?.reason || 'Pesanan berstatus DIBATALKAN di sistem'
+      ? matchedRet?.reason || 'Pesanan berstatus BATAL / RTS di sistem'
       : '';
+
+    // 4B. JIKA RESI TIDAK TERDAFTAR SAMA SEKALI DI DB (belum sync / bukan resi valid)
+    if (!isCancelled && uniqueShipments.length === 0 && orders.length === 0 && !forceUnknown) {
+      return NextResponse.json({
+        ok: true,
+        result: 'not_found',
+        alarm: true,
+        speech: 'Resi tidak ditemukan!',
+        tracking_no: canonical,
+        order_no: null,
+        courier: detectedCourier,
+        channel: patternChannel !== 'unknown' ? patternChannel : 'unknown',
+        is_printed: false,
+        item_summary: null,
+        customer_name: null,
+        is_cod: false,
+        message: `RESI TIDAK DITEMUKAN! ${canonical} belum masuk daftar cetak / database pesanan. Pastikan order sudah di-Sync & Diprint, atau klik "Catat Manual" jika paket benar valid.`,
+      });
+    }
 
     // 5. LIVE MARKETPLACE CANCEL GUARD — TikTok & Shopee (cepat, max 2.5 detik agar scanner tetap ngebut!)
     if (
       !isCancelled &&
-      checkLiveTikTok &&
+      checkLiveMarketplace &&
       resolvedChannel === 'tiktok' &&
       linkedOrderNos.some((o) => /^\d{8,}$/.test(o))
     ) {
@@ -1004,15 +1177,20 @@ export async function POST(req: NextRequest) {
           );
           const det = await Promise.race([livePromise, timeoutPromise]);
           if (det && det.ok) {
-            const cancelledLive = det.orders.find((o) => {
+            const cancelledLiveList = det.orders.filter((o) => {
               const st = String(o.status || '').toUpperCase();
               return st === 'CANCELLED' || st === 'CANCEL_COMPLETED';
             });
-            if (cancelledLive) {
+            if (cancelledLiveList.length > 0) {
+              const cancelledLive = cancelledLiveList[0];
               isCancelled = true;
               cancelReason = `Dibatalkan LIVE di TikTok Shop (${String(cancelledLive.cancel_reason || 'Buyer/System Cancel')})`;
               if (!dryRun) {
-                for (const oid of tiktokIds) {
+                // Hanya batalkan order yang BENAR-BENAR batal (aman untuk paket gabungan!)
+                const cancelledOnlyIds = cancelledLiveList
+                  .map((o) => String(o.id || ''))
+                  .filter(Boolean);
+                for (const oid of cancelledOnlyIds) {
                   await supabase
                     .from('orders')
                     .update({ status: 'cancelled' })
@@ -1027,7 +1205,7 @@ export async function POST(req: NextRequest) {
       }
     } else if (
       !isCancelled &&
-      checkLiveTikTok &&
+      checkLiveMarketplace &&
       resolvedChannel === 'shopee' &&
       linkedOrderNos.some((o) => /^[A-Z0-9]{10,24}$/i.test(o))
     ) {
@@ -1044,20 +1222,24 @@ export async function POST(req: NextRequest) {
           );
           const det = await Promise.race([livePromise, timeoutPromise]);
           if (det && det.ok) {
-            const cancelledLive = det.orders.find((o) => {
+            const cancelledLiveList = det.orders.filter((o) => {
               const st = String(o.order_status || '').toUpperCase();
               return st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN';
             });
-            if (cancelledLive) {
+            if (cancelledLiveList.length > 0) {
+              const cancelledLive = cancelledLiveList[0];
               isCancelled = true;
               const liveSt = String(cancelledLive.order_status || '').toUpperCase();
-              cancelReason = `Dibatalkan/Retur LIVE di Shopee (${liveSt}${cancelledLive.cancel_reason ? `: ${String(cancelledLive.cancel_reason)}` : ''})`;
-              if (!dryRun && liveSt !== 'TO_RETURN') {
-                for (const sn of shopeeSns) {
-                  await supabase
-                    .from('orders')
-                    .update({ status: 'cancelled' })
-                    .eq('order_no', sn);
+              cancelReason = `Dibatalkan/RTS LIVE di Shopee (${liveSt}${cancelledLive.cancel_reason ? `: ${String(cancelledLive.cancel_reason)}` : ''})`;
+              if (!dryRun) {
+                for (const cOrd of cancelledLiveList) {
+                  const st = String(cOrd.order_status || '').toUpperCase();
+                  if (st !== 'TO_RETURN' && cOrd.order_sn) {
+                    await supabase
+                      .from('orders')
+                      .update({ status: 'cancelled' })
+                      .eq('order_no', String(cOrd.order_sn));
+                  }
                 }
               }
             }
@@ -1068,7 +1250,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // JIKA BATAL -> STOP! BUNYIKAN ALARM & OTOMATIS MASUKKAN KE ANTRIAN MERAH!
+    // JIKA BATAL / RTS -> STOP! BUNYIKAN SUARA "BATAL!" & OTOMATIS MASUKKAN KE ANTRIAN MERAH!
     if (isCancelled) {
       if (!dryRun) {
         for (const s of uniqueShipments) {
@@ -1077,7 +1259,7 @@ export async function POST(req: NextRequest) {
             .update({
               delivery_status: 'cancelled',
               is_pinned: true,
-              issue_tag: 'STOP! Batal Terdeteksi Saat Scan Outbound',
+              issue_tag: 'STOP! Batal/RTS Terdeteksi Saat Scan Outbound',
             })
             .eq('id', String(s.id));
         }
@@ -1087,7 +1269,7 @@ export async function POST(req: NextRequest) {
           trackingNo: canonical,
           channel: resolvedChannel,
           courier: detectedCourier,
-          reason: `${cancelReason} — Tertangkap saat scan packing! Cek fisik & kembalikan barang ke rak.`,
+          reason: `${cancelReason} — Tertangkap saat scan validasi gudang! Cek fisik & kembalikan barang ke rak.`,
           itemSummary,
           customerName,
           refundAmount: Number(primaryOrd?.gross_amount || 0),
@@ -1098,56 +1280,89 @@ export async function POST(req: NextRequest) {
         ok: true,
         result: 'cancelled',
         alarm: true,
-        speech: 'STOP! Paket dibatalkan! Jangan diserahkan ke kurir!',
+        speech: 'Batal! Paket batal!',
         tracking_no: canonical,
         order_no: linkedOrderNos[0] || null,
         courier: detectedCourier,
         channel: resolvedChannel,
+        is_printed: isPrintedInSystem,
         item_summary: itemSummary,
         customer_name: customerName,
         is_cod: isCod,
-        message: `STOP! PAKET DIBATALKAN (${cancelReason}) — JANGAN SERAHKAN KE KURIR! Paket otomatis masuk antrian Merah Validasi Fisik.`,
+        message: `STOP! PAKET BATAL / RTS (${cancelReason}) — JANGAN SERAHKAN KE KURIR! Paket otomatis masuk antrian Merah Validasi Fisik.`,
       });
     }
 
-    // 6. CEK DOUBLE SCAN GUDANG (hanya jika sudah pernah discan oleh staf gudang, bukan seeding api_tiktok!)
-    const alreadyStaffScanned = uniqueShipments.find(
+    // 6. CEK DOUBLE SCAN & DOUBLE PAKET (resi yg sama ATAU pesanan yg sama sudah pernah discan OK!)
+    let alreadyStaffScanned = uniqueShipments.find(
       (s) =>
         (s.delivery_status === 'shipped' || s.delivery_status === 'delivered') &&
         isStaffScanned(String(s.scanned_by || ''))
     );
+    let doubleReason: 'rescan' | 'double_package_same_order' = 'rescan';
+
+    if (!alreadyStaffScanned && linkedOrderNos.length > 0) {
+      const { data: siblingShips } = await supabase
+        .from('shipments')
+        .select('id, tracking_no, order_no, courier, delivery_status, scanned_by, shipped_at')
+        .in('order_no', linkedOrderNos)
+        .in('delivery_status', ['shipped', 'delivered'])
+        .limit(10);
+      const scannedSibling = ((siblingShips ?? []) as Array<Record<string, unknown>>).find((s) =>
+        isStaffScanned(String(s.scanned_by || ''))
+      );
+      if (scannedSibling) {
+        alreadyStaffScanned = scannedSibling;
+        doubleReason = 'double_package_same_order';
+      }
+    }
+
     if (alreadyStaffScanned) {
+      const prevTime = alreadyStaffScanned.shipped_at
+        ? new Date(String(alreadyStaffScanned.shipped_at)).toLocaleTimeString('id-ID', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            timeZone: 'Asia/Jakarta',
+          })
+        : '-';
       return NextResponse.json({
         ok: true,
         result: 'duplicate',
+        double_reason: doubleReason,
         alarm: true,
-        speech: 'Double scan! Paket ini sudah discan keluar sebelumnya!',
+        speech: 'Double! Double! Double!',
         tracking_no: canonical,
         order_no: linkedOrderNos[0] || null,
         courier: detectedCourier,
         channel: resolvedChannel,
+        is_printed: isPrintedInSystem,
         item_summary: itemSummary,
         customer_name: customerName,
         is_cod: isCod,
         scanned_by: alreadyStaffScanned.scanned_by,
         shipped_at: alreadyStaffScanned.shipped_at,
-        message: `DOUBLE SCAN! Resi ${canonical} sudah pernah di-scan oleh ${String(alreadyStaffScanned.scanned_by || 'Tim Gudang')}.`,
+        message:
+          doubleReason === 'double_package_same_order'
+            ? `DOUBLE PAKET! Pesanan #${linkedOrderNos[0]} SUDAH PERNAH DISCAN OK dengan resi ${String(alreadyStaffScanned.tracking_no || canonical)} oleh ${String(alreadyStaffScanned.scanned_by || 'Tim Gudang')} pukul ${prevTime} WIB! Cek kemungkinan cetak/packing ganda!`
+            : `DOUBLE SCAN! Resi ${canonical} sudah pernah di-scan OK oleh ${String(alreadyStaffScanned.scanned_by || 'Tim Gudang')} pukul ${prevTime} WIB.`,
       });
     }
 
-    // 7. CEK RISIKO PEMBELI (Sering Retur / COD Bermasalah)
+    // 7. CEK RISIKO PEMBELI (Sering Retur / COD Bermasalah — hindari nama bermasker seperti M***)
     let buyerWarning: string | null = null;
-    if (customerName && customerName.length >= 3 && customerName !== '-') {
+    if (customerName && customerName.length >= 3 && customerName !== '-' && !customerName.includes('*')) {
       const { count: priorRetCount } = await supabase
         .from('returns')
         .select('id', { count: 'exact', head: true })
+        .neq('status', 'rejected')
         .ilike('buyer_username', customerName);
       if ((priorRetCount ?? 0) >= 2) {
         buyerWarning = `Pembeli ini punya riwayat ${priorRetCount}x retur/batal — pastikan QC barang & alamat ekstra teliti!`;
       }
     }
 
-    // 8. SIMPAN / UPDATE STATUS TERKIRIM OLEH STAF GUDANG
+    // 8. SIMPAN / UPDATE STATUS TERVALIDASI OK OLEH STAF GUDANG
     if (!dryRun) {
       if (uniqueShipments.length > 0) {
         const ids = uniqueShipments.map((s) => String(s.id));
@@ -1180,21 +1395,22 @@ export async function POST(req: NextRequest) {
       ok: true,
       result: 'ok',
       alarm: false,
-      speech: null,
+      speech: 'Oke',
       tracking_no: canonical,
       order_no: linkedOrderNos[0] || null,
       combined_count: uniqueShipments.length > 1 ? uniqueShipments.length : 1,
       courier: detectedCourier,
       channel: resolvedChannel,
+      is_printed: isPrintedInSystem,
       item_summary: itemSummary,
       customer_name: customerName,
       is_cod: isCod,
       buyer_warning: buyerWarning,
       message: uniqueShipments.length > 1
-        ? `OK! Paket Gabungan (${uniqueShipments.length} order · ${detectedCourier}) siap serah ke kurir.`
+        ? `OKE! Paket Gabungan (${uniqueShipments.length} order · ${resolvedChannel.toUpperCase()} · ${detectedCourier}) tervalidasi siap kirim.`
         : linkedOrderNos[0]
-          ? `OK! ${detectedCourier} • ${itemSummary || `Order ${linkedOrderNos[0]}`} siap diserahkan ke kurir.`
-          : `OK! Resi ${canonical} (${detectedCourier}) tercatat terkirim.`,
+          ? `OKE! ${resolvedChannel.toUpperCase()} · ${detectedCourier} • ${itemSummary || `Order ${linkedOrderNos[0]}`} tervalidasi siap kirim.${!isPrintedInSystem ? ' (Catatan: belum tercatat di log cetak Ops Hub)' : ''}`
+          : `OKE! Resi ${canonical} (${resolvedChannel.toUpperCase()} · ${detectedCourier}) tercatat terkirim.`,
     });
   }
 
@@ -1602,27 +1818,54 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Lengkapi variant_id jika masih kosong dari order_items
+    // 4. Lengkapi daftar item/variant dari order_items (mendukung multi-SKU secara presisi!)
     let resolvedVariantId = matched.variant_id ? String(matched.variant_id) : null;
     let resolvedSku = String(matched.sku || 'UNKNOWN');
     const resolvedQty = Math.max(1, Number(matched.qty || 1));
-    if (!resolvedVariantId && matched.order_no && !String(matched.order_no).startsWith('SCAN-')) {
+    let orderItemsForRestock: Array<{ variant_id: string; sku: string; qty: number }> = [];
+
+    if (matched.order_no && !String(matched.order_no).startsWith('SCAN-')) {
       const { data: ordForVar } = await supabase
         .from('orders')
-        .select('id, order_items(variant_id, sku)')
+        .select('id, order_items(variant_id, sku, qty)')
         .eq('order_no', String(matched.order_no))
         .maybeSingle();
-      const firstIt = Array.isArray(ordForVar?.order_items)
-        ? (ordForVar.order_items[0] as { variant_id?: string | null; sku?: string | null } | undefined)
-        : undefined;
-      if (firstIt?.variant_id) {
-        resolvedVariantId = String(firstIt.variant_id);
-        if (resolvedSku === 'UNKNOWN' && firstIt.sku) resolvedSku = String(firstIt.sku);
+      const rawItems = Array.isArray(ordForVar?.order_items)
+        ? (ordForVar.order_items as Array<{
+            variant_id?: string | null;
+            sku?: string | null;
+            qty?: number | null;
+          }>)
+        : [];
+      if (rawItems.length > 0) {
+        if (!resolvedVariantId && rawItems[0]?.variant_id) {
+          resolvedVariantId = String(rawItems[0].variant_id);
+          if (resolvedSku === 'UNKNOWN' && rawItems[0].sku) resolvedSku = String(rawItems[0].sku);
+        }
+        const totalOrderItemQty = rawItems.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0);
+        // Jika retur penuh pesanan (qty retur == total qty order) dan multi-SKU, restock per masing-masing varian!
+        if (rawItems.length > 1 && totalOrderItemQty === resolvedQty) {
+          orderItemsForRestock = rawItems
+            .filter((it) => Boolean(it.variant_id))
+            .map((it) => ({
+              variant_id: String(it.variant_id),
+              sku: String(it.sku || 'UNKNOWN'),
+              qty: Math.max(1, Number(it.qty || 1)),
+            }));
+        }
       }
     }
+    if (orderItemsForRestock.length === 0 && resolvedVariantId) {
+      orderItemsForRestock = [{ variant_id: resolvedVariantId, sku: resolvedSku, qty: resolvedQty }];
+    }
 
-    // 5. AUTO-APPROVE -> HIJAU! (Atomic guard `.neq('status', 'valid_restock')` saat restock)
-    const targetStatus = condition === 'damaged' ? 'valid_damaged' : 'valid_restock';
+    // 5. AUTO-APPROVE -> HIJAU! (Jika autoRestock=false & kondisi bagus, JANGAN set valid_restock palsu)
+    const targetStatus =
+      condition === 'damaged'
+        ? 'valid_damaged'
+        : autoRestock
+          ? 'valid_restock'
+          : 'pending';
     const updatePayload: Record<string, unknown> = {
       arrival_status: 'sudah_datang',
       arrived_at: nowIso,
@@ -1630,8 +1873,7 @@ export async function POST(req: NextRequest) {
       office_scanned_at: nowIso,
       received_by: operatorName,
       status: targetStatus,
-      validated_by: operatorName,
-      validated_at: nowIso,
+      ...(targetStatus !== 'pending' ? { validated_by: operatorName, validated_at: nowIso } : {}),
       ...(resolvedVariantId ? { variant_id: resolvedVariantId } : {}),
       ...(resolvedSku && resolvedSku !== 'UNKNOWN' ? { sku: resolvedSku } : {}),
       ...(note ? { unboxing_note: note } : {}),
@@ -1652,30 +1894,52 @@ export async function POST(req: NextRequest) {
     const updatedRow = (updatedRows?.[0] ?? matched) as Record<string, unknown>;
     let restockedQty = 0;
 
-    // Auto-restock melalui inventory_movements (trigger Postgres `trg_update_variant_stock` menaikkan stock_qty otomatis!)
+    // Auto-restock melalui inventory_movements dengan proteksi anti-double-restock lintas jalur!
     if (
       targetStatus === 'valid_restock' &&
       autoRestock &&
-      resolvedVariantId &&
+      orderItemsForRestock.length > 0 &&
       updatedRows &&
       updatedRows.length > 0 &&
       matched.status !== 'valid_restock'
     ) {
-      const { error: mvErr } = await supabase.from('inventory_movements').insert({
-        variant_id: resolvedVariantId,
-        movement_type: 'return_restock',
-        qty_change: resolvedQty,
-        reference_type: 'return',
-        reference_id: String(matched.return_no || canonical),
-        notes: `Auto-Approve Hijau Validasi Fisik Kantor (${canonical})`,
-        created_by: operatorName,
-      });
-      if (!mvErr) {
-        restockedQty = resolvedQty;
-        await triggerAutoStockSyncSafe(supabase, {
-          variantIds: [resolvedVariantId],
-          triggerSource: 'return_auto_approve_restock',
-        });
+      const refIdsToCheck = Array.from(
+        new Set(
+          [String(matched.return_no || ''), String(matched.order_no || ''), canonical].filter(
+            (x) => x && !x.startsWith('SCAN-')
+          )
+        )
+      );
+      let alreadyRestockedAcrossPaths = false;
+      if (refIdsToCheck.length > 0) {
+        const { data: existingRestockMvs } = await supabase
+          .from('inventory_movements')
+          .select('id')
+          .in('reference_id', refIdsToCheck)
+          .in('reference_type', ['return', 'cancel_scan', 'webhook_cancel_auto'])
+          .gt('qty_change', 0)
+          .limit(1);
+        alreadyRestockedAcrossPaths = Boolean(existingRestockMvs && existingRestockMvs.length > 0);
+      }
+
+      if (!alreadyRestockedAcrossPaths) {
+        const movementsToInsert = orderItemsForRestock.map((it) => ({
+          variant_id: it.variant_id,
+          movement_type: 'return_restock',
+          qty_change: it.qty,
+          reference_type: 'return',
+          reference_id: String(matched.return_no || canonical),
+          notes: `Auto-Approve Hijau Validasi Fisik Kantor (${canonical}) — ${it.sku}`,
+          created_by: operatorName,
+        }));
+        const { error: mvErr } = await supabase.from('inventory_movements').insert(movementsToInsert);
+        if (!mvErr) {
+          restockedQty = movementsToInsert.reduce((s, m) => s + m.qty_change, 0);
+          await triggerAutoStockSyncSafe(supabase, {
+            variantIds: Array.from(new Set(movementsToInsert.map((m) => m.variant_id))),
+            triggerSource: 'return_auto_approve_restock',
+          });
+        }
       }
     }
 
@@ -1907,6 +2171,7 @@ export async function POST(req: NextRequest) {
         itemSummary: it.item_summary || (it.sku ? `${it.qty || 1}x ${it.sku}` : null),
         customerName: it.buyer_username || null,
         refundAmount: Number(it.refund_amount || 0),
+        returnKind: kind,
       });
       if (res.inserted) insertedRed += 1;
     }

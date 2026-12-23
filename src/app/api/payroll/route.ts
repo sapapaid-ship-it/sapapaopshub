@@ -189,13 +189,27 @@ export async function GET(req: NextRequest) {
     ensureEmp(u.full_name || u.username, u.role, u.username);
   }
 
+  // Deduplikasi kehadiran per tanggal per karyawan (cegah double check-in menggandakan gaji harian!)
+  const seenAttDatesByEmp = new Map<string, Set<string>>();
   for (const a of (attRes.data ?? []) as Array<{
     employee_name: string;
     role: string;
+    attendance_date?: string;
     shift_status: string;
   }>) {
     const row = ensureEmp(a.employee_name, a.role);
     if (!row) continue;
+    const empKey = row.employee_name.toLowerCase();
+    const dtKey = String(a.attendance_date || '');
+    if (dtKey) {
+      let dtSet = seenAttDatesByEmp.get(empKey);
+      if (!dtSet) {
+        dtSet = new Set<string>();
+        seenAttDatesByEmp.set(empKey, dtSet);
+      }
+      if (dtSet.has(dtKey)) continue;
+      dtSet.add(dtKey);
+    }
     if (a.shift_status === 'hadir') {
       row.hadir_days += 1;
       row.total_attendance_days += 1;
@@ -219,11 +233,21 @@ export async function GET(req: NextRequest) {
       'tiktok_sync',
       'shopee_sync',
       'import_excel',
+      'pdf-upload (menunggu scan)',
+      'pesanan-upload (menunggu scan)',
     ]);
     for (const s of (shipRes.data ?? []) as Array<{ scanned_by: string | null }>) {
       const sb = String(s.scanned_by || '').trim();
       const low = sb.toLowerCase();
-      if (!sb || SYSTEM_SCANNERS.has(low) || low.startsWith('api_') || low.startsWith('auto_')) {
+      if (
+        !sb ||
+        SYSTEM_SCANNERS.has(low) ||
+        low.startsWith('api_') ||
+        low.startsWith('auto_') ||
+        low.includes('menunggu scan') ||
+        low.includes('pdf-upload') ||
+        low.includes('pesanan-upload')
+      ) {
         continue;
       }
       const row = ensureEmp(sb, 'admin_gudang');
@@ -293,5 +317,16 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  return NextResponse.json(payload);
+  const visibleEmployees = isOwner
+    ? payload.employees
+    : payload.employees.filter(
+        (e: EmployeePayrollRow) =>
+          (e.username && e.username === auth.user.username) ||
+          e.employee_name.toLowerCase() === String(auth.user.full_name || '').toLowerCase()
+      );
+
+  return NextResponse.json({
+    ...payload,
+    employees: visibleEmployees,
+  });
 }

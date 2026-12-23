@@ -114,6 +114,7 @@ export async function GET(req: NextRequest) {
     // Ambil orders + embedded order_items dalam 1 gelombang paralel (hilangkan roundtrip kedua!)
     const uniqueOrderNos = Array.from(new Set(orderNos));
     const customerNameByOrderNo = new Map<string, string>();
+    const deadOrderNoSet = new Set<string>();
     const orderItemsByOrderNo = new Map<
       string,
       Array<{ variant_id: string | null; sku: string; product_name: string; qty: number }>
@@ -123,18 +124,31 @@ export async function GET(req: NextRequest) {
     for (let i = 0; i < uniqueOrderNos.length; i += 200) {
       ordChunks.push(uniqueOrderNos.slice(i, i + 200));
     }
-    const ordResList = await Promise.all(
-      ordChunks.map((chunk) =>
-        supabase
-          .from('orders')
-          .select('id, order_no, customer_name, order_items(variant_id, sku, product_name, qty)')
-          .in('order_no', chunk)
-      )
-    );
+    const [ordResList, retResList] = await Promise.all([
+      Promise.all(
+        ordChunks.map((chunk) =>
+          supabase
+            .from('orders')
+            .select('id, order_no, status, customer_name, order_items(variant_id, sku, product_name, qty)')
+            .in('order_no', chunk)
+        )
+      ),
+      Promise.all(
+        ordChunks.map((chunk) =>
+          supabase.from('returns').select('order_no').in('order_no', chunk)
+        )
+      ),
+    ]);
+    for (const res of retResList) {
+      for (const r of (res.data ?? []) as Array<{ order_no?: string | null }>) {
+        if (r.order_no) deadOrderNoSet.add(String(r.order_no).trim());
+      }
+    }
     for (const res of ordResList) {
       for (const o of (res.data ?? []) as Array<{
         id: string;
         order_no: string;
+        status?: string | null;
         customer_name?: string | null;
         order_items?: Array<{
           variant_id: string | null;
@@ -143,6 +157,11 @@ export async function GET(req: NextRequest) {
           qty: number;
         }> | null;
       }>) {
+        const st = String(o.status || '').toLowerCase();
+        if (st === 'cancelled' || st === 'returned') {
+          deadOrderNoSet.add(o.order_no);
+          continue;
+        }
         if (o.customer_name) customerNameByOrderNo.set(o.order_no, o.customer_name);
         if (Array.isArray(o.order_items) && o.order_items.length > 0) {
           orderItemsByOrderNo.set(
@@ -211,6 +230,7 @@ export async function GET(req: NextRequest) {
   let totalPcs = 0;
 
   for (const s of shipments) {
+    if (s.order_no && deadOrderNoSet.has(s.order_no)) continue;
     // Cek SLA untuk pesanan pending_scan
     if (s.delivery_status === 'pending_scan') {
       const createdMs = new Date(s.created_at).getTime();

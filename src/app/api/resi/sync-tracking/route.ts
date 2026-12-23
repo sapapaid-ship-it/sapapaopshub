@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 import { detectCourier, mapBinderbyteCourier } from '@/lib/courier-detector';
 import { canonicalizeTrackingForCourier } from '@/lib/tracking-utils';
 
@@ -207,7 +209,13 @@ export async function POST(req: NextRequest) {
                   created_by: actorName,
                 }));
               if (restockPayloads.length > 0) {
-                await supabase.from('inventory_movements').insert(restockPayloads);
+                const { error: mvErr } = await supabase.from('inventory_movements').insert(restockPayloads);
+                if (!mvErr) {
+                  await triggerAutoStockSyncSafe(supabase, {
+                    variantIds: Array.from(new Set(restockPayloads.map((p) => p.variant_id))),
+                    triggerSource: 'sync_tracking_cancel_restock',
+                  });
+                }
               }
             }
           }
@@ -233,6 +241,13 @@ export async function POST(req: NextRequest) {
     } catch {
       // Lanjutkan ke resi berikutnya jika 1 request gagal / timeout
     }
+  }
+
+  if (updatedCount > 0) {
+    invalidateServerCache('resi:');
+    invalidateServerCache('seller-center:');
+    invalidateServerCache('paket-rekap:');
+    invalidateServerCache('stock:');
   }
 
   return NextResponse.json({

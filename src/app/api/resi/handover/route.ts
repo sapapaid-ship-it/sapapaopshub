@@ -549,7 +549,7 @@ export async function GET(req: NextRequest) {
       .select('id, target_id, summary, metadata, created_at')
       .eq('module', 'handover_manifest')
       .order('created_at', { ascending: false })
-      .limit(120);
+      .limit(500);
 
     const matches: Array<{ id: string } & StoredHandoverMetadata> = [];
     for (const row of (logs ?? []) as Array<{
@@ -576,7 +576,7 @@ export async function GET(req: NextRequest) {
 
   // Ambil paket outbound pada tanggal terpilih & riwayat Berita Acara secara paralel
   const startIso = `${dateStr}T00:00:00+07:00`;
-  const endIso = `${dateStr}T23:59:59+07:00`;
+  const endIso = `${dateStr}T23:59:59.999+07:00`;
 
   const [{ data: shipRows, error: shipErr }, { data: historyRows }] = await Promise.all([
     fetchAllRows<HandoverShipmentRow>((from, to) =>
@@ -597,7 +597,7 @@ export async function GET(req: NextRequest) {
       .select('id, target_id, summary, metadata, created_at')
       .eq('module', 'handover_manifest')
       .order('created_at', { ascending: false })
-      .limit(60),
+      .limit(300),
   ]);
 
   if (shipErr) {
@@ -827,6 +827,28 @@ export async function POST(req: NextRequest) {
     if (rawTrackingNos.length === 0) {
       return NextResponse.json(
         { ok: false, error: 'Minimal 1 nomor resi paket wajib dipilih untuk Berita Acara.' },
+        { status: 400 }
+      );
+    }
+
+    // Validasi server-side: tolak paket yang sudah berstatus cancelled/returned agar tidak masuk Berita Acara Kurir!
+    const cancelledTrackCheck: string[] = [];
+    for (let i = 0; i < rawTrackingNos.length; i += 200) {
+      const { data: badShips } = await supabase
+        .from('shipments')
+        .select('tracking_no')
+        .in('tracking_no', rawTrackingNos.slice(i, i + 200))
+        .in('delivery_status', ['cancelled', 'returned']);
+      for (const b of badShips ?? []) {
+        if (b.tracking_no) cancelledTrackCheck.push(String(b.tracking_no));
+      }
+    }
+    if (cancelledTrackCheck.length > 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `Terdapat ${cancelledTrackCheck.length} resi BATAL/RETUR (${cancelledTrackCheck.slice(0, 5).join(', ')}) — keluarkan dulu sebelum membuat Berita Acara!`,
+        },
         { status: 400 }
       );
     }

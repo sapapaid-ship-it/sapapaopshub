@@ -998,6 +998,7 @@ export default function DaftarPesananSellerCenter({
         orderNos: string[];
         isAuto: boolean;
         chunkLimit: number;
+        excludeOrderNos?: string[];
       }) => {
         const res = await fetch(params.endpoint, {
           method: 'POST',
@@ -1005,6 +1006,7 @@ export default function DaftarPesananSellerCenter({
           body: JSON.stringify({
             action,
             order_nos: params.isAuto ? [] : params.orderNos,
+            exclude_order_nos: params.excludeOrderNos ?? [],
             auto_select_unprinted_batch: params.isAuto,
             batch_limit: params.chunkLimit,
             sub_status_filter:
@@ -1146,6 +1148,7 @@ export default function DaftarPesananSellerCenter({
         for (const chCfg of channelsToRun) {
           let lastRemForChannel: number | null = null;
           let safetyLoops = 0;
+          const excludedForChannel = new Set<string>();
           while (budgetLeft > 0 && safetyLoops < 12) {
             safetyLoops += 1;
             waveCounter += 1;
@@ -1158,19 +1161,35 @@ export default function DaftarPesananSellerCenter({
               targetTotal: requestedTotal,
               failedSoFar: mergedFailed.length,
             });
+            const prevFailedCount = mergedFailed.length;
+            const prevBlockedCount = mergedBlocked.length;
             const res = await executeSingleChunk({
               ch: chCfg.ch,
               endpoint: chCfg.endpoint,
               orderNos: [],
               isAuto: true,
               chunkLimit: take,
+              excludeOrderNos: Array.from(excludedForChannel),
             });
+            // Kumpulkan order gagal/diblokir dari wave ini agar wave berikutnya TIDAK memilih ulang order gagal yang sama!
+            for (const f of mergedFailed.slice(prevFailedCount)) {
+              if (f.order_no) excludedForChannel.add(f.order_no);
+            }
+            for (const b of mergedBlocked.slice(prevBlockedCount)) {
+              if (b.order_no) excludedForChannel.add(b.order_no);
+            }
+            const newlyExcluded =
+              mergedFailed.length - prevFailedCount + (mergedBlocked.length - prevBlockedCount);
             lastRemForChannel = res.chunkRem;
             const progress = wantsPrint ? res.chunkMerged : res.chunkArranged;
             if (progress > 0) {
               budgetLeft -= progress;
             }
-            if (res.noUnprinted || progress === 0 || (res.chunkRem !== null && res.chunkRem <= 0)) {
+            if (
+              res.noUnprinted ||
+              (progress === 0 && newlyExcluded === 0) ||
+              (res.chunkRem !== null && res.chunkRem <= 0)
+            ) {
               break;
             }
           }
@@ -1366,7 +1385,13 @@ export default function DaftarPesananSellerCenter({
     }
 
     const w = window.open('', '_blank', 'width=820,height=920');
-    if (!w) return;
+    if (!w) {
+      setToast({
+        type: 'error',
+        text: 'Pop-up cetak diblokir browser! Izinkan pop-up untuk situs ini lalu klik Cetak Slip lagi.',
+      });
+      return;
+    }
 
     const orderedList = sortResiBySku
       ? [...finalOrders].sort((a, b) => {
@@ -1388,8 +1413,12 @@ export default function DaftarPesananSellerCenter({
             <td style="text-align:center">${i + 1}</td>
             <td><strong>${escapeHtml(it.sku)}</strong><br/><span style="color:#64748b;font-size:10px">${escapeHtml(it.product_name || '-')}</span></td>
             <td style="text-align:center;font-weight:800;font-size:14px">${it.qty}</td>
-            <td style="text-align:right">${formatRupiah(it.unit_price)}</td>
-            <td style="text-align:right;font-weight:700">${formatRupiah(it.unit_price * it.qty)}</td>
+            ${
+              canSeeProfit
+                ? `<td style="text-align:right">${formatRupiah(it.unit_price)}</td>
+            <td style="text-align:right;font-weight:700">${formatRupiah(it.unit_price * it.qty)}</td>`
+                : ''
+            }
           </tr>`
           )
           .join('');
@@ -1432,9 +1461,9 @@ export default function DaftarPesananSellerCenter({
 
           <table>
             <thead>
-              <tr><th style="width:28px">#</th><th>SKU &amp; Produk</th><th style="width:48px;text-align:center">Qty</th><th style="width:92px;text-align:right">Harga</th><th style="width:100px;text-align:right">Subtotal</th></tr>
+              <tr><th style="width:28px">#</th><th>SKU &amp; Produk</th><th style="width:48px;text-align:center">Qty</th>${canSeeProfit ? '<th style="width:92px;text-align:right">Harga</th><th style="width:100px;text-align:right">Subtotal</th>' : ''}</tr>
             </thead>
-            <tbody>${itemsRows || `<tr><td colspan="5">Total ${ord.total_qty} pcs</td></tr>`}</tbody>
+            <tbody>${itemsRows || `<tr><td colspan="${canSeeProfit ? 5 : 3}">Total ${ord.total_qty} pcs</td></tr>`}</tbody>
           </table>
 
           <div class="foot-grid">
@@ -1443,10 +1472,10 @@ export default function DaftarPesananSellerCenter({
               ${feeSummaryRows ? `<div style="margin-top:6px">${feeSummaryRows}</div>` : ''}
             </div>
             <div class="totals">
-              <div><span>Harga Pesanan</span><strong>${formatRupiah(ord.gross_amount)}</strong></div>
               ${
                 canSeeProfit
-                  ? `<div><span>Potongan (${ord.admin_fee_pct}%)</span><span>-${formatRupiah(ord.admin_fee)}</span></div>
+                  ? `<div><span>Harga Pesanan</span><strong>${formatRupiah(ord.gross_amount)}</strong></div>
+              <div><span>Potongan (${ord.admin_fee_pct}%)</span><span>-${formatRupiah(ord.admin_fee)}</span></div>
               <div class="net"><span>Est. Dana Cair</span><strong>${formatRupiah(ord.net_amount)}</strong></div>`
                   : `<div class="net"><span>Total Item</span><strong>${ord.total_qty} pcs</strong></div>`
               }
@@ -2183,6 +2212,9 @@ export default function DaftarPesananSellerCenter({
                   onMouseLeave={cancelViewPrefetch}
                   onClick={() => {
                     setStage(t.key);
+                    if (t.key !== 'perlu_dikirim' && t.key !== 'semua') {
+                      setSubStatus('all');
+                    }
                     setPage(1);
                   }}
                   className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 rounded-t-xl whitespace-nowrap transition-all ${
@@ -3246,7 +3278,7 @@ export default function DaftarPesananSellerCenter({
                     <th className="py-3 px-2.5">Status Pesanan &amp; Label</th>
                     <th className="py-3 px-2.5">Metode Pengiriman</th>
                     <th className="py-3 px-2.5 text-right">
-                      {canSeeProfit ? 'Total & Margin' : 'Total Pesanan'}
+                      {canSeeProfit ? 'Total & Margin' : 'Qty & Bayar'}
                     </th>
                     <th className="py-3 pl-2.5 pr-4 text-right">Aksi</th>
                   </tr>
@@ -3481,34 +3513,41 @@ export default function DaftarPesananSellerCenter({
                           )}
                         </td>
 
-                        {/* Kolom 6: Total & Margin (Owner) / Total Pesanan (Operasional) */}
+                        {/* Kolom 6: Total & Margin (Owner) / Qty & Bayar (Operasional — bebas omzet!) */}
                         <td className="py-3.5 px-2.5 text-right whitespace-nowrap tabular-nums">
-                          <div className="font-bold text-[#1C1B19] text-[13px]">
-                            {formatRupiah(ord.gross_amount)}
-                          </div>
                           {canSeeProfit ? (
-                            ord.stage !== 'dibatalkan' && (
-                              <>
-                                <div className="text-[10.5px] text-[#6B675E] mt-0.5">
-                                  Cair <strong className="text-[#2D2A26]">{formatRupiah(ord.net_amount)}</strong>
-                                </div>
-                                <div className="mt-1">
-                                  <span
-                                    className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                      ord.net_profit_after_ads >= 0
-                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                        : 'bg-rose-50 text-rose-700 border border-rose-200'
-                                    }`}
-                                  >
-                                    {ord.net_profit_after_ads >= 0 ? '+' : ''}
-                                    {formatRupiah(ord.net_profit_after_ads)} ({ord.margin_after_ads_pct}%)
-                                  </span>
-                                </div>
-                              </>
-                            )
+                            <>
+                              <div className="font-bold text-[#1C1B19] text-[13px]">
+                                {formatRupiah(ord.gross_amount)}
+                              </div>
+                              {ord.stage !== 'dibatalkan' && (
+                                <>
+                                  <div className="text-[10.5px] text-[#6B675E] mt-0.5">
+                                    Cair <strong className="text-[#2D2A26]">{formatRupiah(ord.net_amount)}</strong>
+                                  </div>
+                                  <div className="mt-1">
+                                    <span
+                                      className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        ord.net_profit_after_ads >= 0
+                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                          : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                      }`}
+                                    >
+                                      {ord.net_profit_after_ads >= 0 ? '+' : ''}
+                                      {formatRupiah(ord.net_profit_after_ads)} ({ord.margin_after_ads_pct}%)
+                                    </span>
+                                  </div>
+                                </>
+                              )}
+                            </>
                           ) : (
-                            <div className="text-[10.5px] text-[#7D786E] mt-0.5">
-                              {ord.total_qty} pcs · {ord.is_cod ? 'COD' : 'Non-COD'}
+                            <div className="space-y-0.5">
+                              <div className="font-bold text-[#1C1B19] text-[12.5px]">
+                                {ord.total_qty} pcs
+                              </div>
+                              <div className="text-[10.5px] text-[#7D786E]">
+                                {ord.is_cod ? 'COD' : 'Non-COD'}
+                              </div>
                             </div>
                           )}
                         </td>
@@ -3926,15 +3965,16 @@ export default function DaftarPesananSellerCenter({
                                 </p>
                               )}
                             </div>
-                            <div className="text-right shrink-0 tabular-nums">
-                              <p className="font-semibold text-slate-800">
-                                {formatRupiah(it.unit_price * it.qty)}
-                              </p>
-                              <p className="text-[10px] text-slate-400">
-                                @{formatRupiah(it.unit_price)}
-                                {canSeeProfit ? ` · HPP ${formatRupiah(it.unit_hpp * it.qty)}` : ''}
-                              </p>
-                            </div>
+                            {canSeeProfit && (
+                              <div className="text-right shrink-0 tabular-nums">
+                                <p className="font-semibold text-slate-800">
+                                  {formatRupiah(it.unit_price * it.qty)}
+                                </p>
+                                <p className="text-[10px] text-slate-400">
+                                  @{formatRupiah(it.unit_price)} · HPP {formatRupiah(it.unit_hpp * it.qty)}
+                                </p>
+                              </div>
+                            )}
                           </div>
                         ))
                       ) : (
@@ -3943,8 +3983,8 @@ export default function DaftarPesananSellerCenter({
                         </p>
                       )}
 
-                      {/* Info Diskon / Subsidi Harga Jual Per Pesanan */}
-                      {(fb.seller_discount > 0 || fb.platform_discount > 0) && (
+                      {/* Info Diskon / Subsidi Harga Jual Per Pesanan (Owner Only) */}
+                      {canSeeProfit && (fb.seller_discount > 0 || fb.platform_discount > 0) && (
                         <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[10px] tabular-nums">
                           {fb.catalog_price > ord.gross_amount && (
                             <span className="text-slate-400 line-through">
@@ -4034,14 +4074,14 @@ export default function DaftarPesananSellerCenter({
                     {/* Kolom 3: Keuangan Seller Center (Omzet -> Potongan % -> Dana Cair -> Net Profit) + Aksi */}
                     <div className="lg:col-span-4 lg:border-l lg:border-slate-100 lg:pl-4 flex flex-col items-start lg:items-end justify-between gap-2">
                       <div className="w-full lg:text-right tabular-nums space-y-0.5">
-                        <div className="flex items-center justify-between lg:justify-end gap-2">
-                          <span className="text-[11px] text-slate-500">Harga Pesanan:</span>
-                          <span className="text-sm font-bold text-slate-900">
-                            {formatRupiah(ord.gross_amount)}
-                          </span>
-                        </div>
                         {canSeeProfit ? (
                           <>
+                            <div className="flex items-center justify-between lg:justify-end gap-2">
+                              <span className="text-[11px] text-slate-500">Harga Pesanan:</span>
+                              <span className="text-sm font-bold text-slate-900">
+                                {formatRupiah(ord.gross_amount)}
+                              </span>
+                            </div>
                             {ord.stage !== 'dibatalkan' && ord.admin_fee > 0 && (
                               <div className="flex items-center justify-between lg:justify-end gap-2 text-[11px]">
                                 <span className="text-amber-700">

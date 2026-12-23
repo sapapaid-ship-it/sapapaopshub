@@ -28,7 +28,6 @@ import {
   FileSpreadsheet,
   X,
 } from 'lucide-react';
-import { COURIER_LIST } from '@/lib/courier-detector';
 import { formatRupiah, formatTanggalID } from '@/lib/format';
 import { Channel } from '@/lib/types';
 import TablePagination from '@/components/TablePagination';
@@ -38,6 +37,7 @@ export type HubSection = 'outbound' | 'batal_telat' | 'validasi';
 
 interface WorkflowSummary {
   outbound_today: number;
+  printed_pending_count?: number;
   late_cancel_count: number;
   late_cancel_confirmed?: number;
   courier_unscanned_count: number;
@@ -48,6 +48,19 @@ interface WorkflowSummary {
   green_validation_count: number;
   green_today_count: number;
   total_refund_at_risk_red: number;
+}
+
+interface PrintedPendingItem {
+  id: string;
+  tracking_no: string;
+  order_no: string;
+  channel: string;
+  courier: string;
+  printed_at: string | null;
+  printed_by: string | null;
+  item_summary: string | null;
+  customer_name: string | null;
+  delivery_status: string;
 }
 
 interface OutboundScanItem {
@@ -124,7 +137,14 @@ interface WorkflowResponse {
   outbound_today: {
     total: number;
     by_courier: Array<{ courier: string; count: number }>;
+    by_channel?: Array<{ channel: string; count: number }>;
     recent_scans: OutboundScanItem[];
+  };
+  printed_pending?: {
+    total: number;
+    by_channel: Array<{ channel: string; count: number }>;
+    by_courier: Array<{ courier: string; count: number }>;
+    items: PrintedPendingItem[];
   };
   late_cancels: LateCancelItem[];
   validation_queue: ValidationQueueRow[];
@@ -132,10 +152,13 @@ interface WorkflowResponse {
 
 interface OutboundResultCard {
   id: string;
-  result: 'ok' | 'cancelled' | 'duplicate' | 'error';
+  result: 'ok' | 'cancelled' | 'duplicate' | 'not_found' | 'error';
+  double_reason?: 'rescan' | 'double_package_same_order';
   tracking_no: string;
   order_no: string | null;
+  channel?: string;
   courier: string;
+  is_printed?: boolean;
   item_summary: string | null;
   customer_name: string | null;
   is_cod?: boolean;
@@ -158,6 +181,35 @@ interface ValidationResultCard {
   time: string;
 }
 
+let sharedAudioCtx: AudioContext | null = null;
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function formatChannelBadge(ch?: string | null): { label: string; cls: string } {
+  const c = String(ch || '').toLowerCase();
+  if (c === 'shopee') return { label: 'SHOPEE', cls: 'bg-orange-500 text-white' };
+  if (c === 'tiktok') return { label: 'TIKTOK SHOP', cls: 'bg-slate-900 text-white' };
+  if (c === 'lazada') return { label: 'LAZADA', cls: 'bg-blue-600 text-white' };
+  if (c === 'reseller') return { label: 'RESELLER', cls: 'bg-violet-600 text-white' };
+  return { label: 'AUTO', cls: 'bg-slate-500 text-white' };
+}
+
 function playWarehouseSound(
   kind: 'ok' | 'green' | 'cancel_alarm' | 'duplicate' | 'error',
   soundOn: boolean,
@@ -165,11 +217,8 @@ function playWarehouseSound(
 ) {
   if (!soundOn) return;
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (AudioCtx) {
-      const ctx = new AudioCtx();
+    const ctx = getSharedAudioContext();
+    if (ctx) {
       const now = ctx.currentTime;
       if (kind === 'cancel_alarm') {
         // Sirine keras 4x agar operator langsung berhenti!
@@ -185,16 +234,17 @@ function playWarehouseSound(
           osc.stop(now + off + 0.11);
         });
       } else if (kind === 'duplicate') {
-        [0, 0.14].forEach((off) => {
+        // 3x nada peringatan tegas "DOUBLE! DOUBLE! DOUBLE!"
+        [0, 0.13, 0.26].forEach((off) => {
           const osc = ctx.createOscillator();
           const gain = ctx.createGain();
           osc.type = 'square';
-          osc.frequency.value = 300;
-          gain.gain.value = 0.18;
+          osc.frequency.value = 340;
+          gain.gain.value = 0.22;
           osc.connect(gain);
           gain.connect(ctx.destination);
           osc.start(now + off);
-          osc.stop(now + off + 0.1);
+          osc.stop(now + off + 0.09);
         });
       } else if (kind === 'green') {
         // Nada naik ceria untuk Approved Hijau!
@@ -214,15 +264,21 @@ function playWarehouseSound(
           osc.stop(now + off + 0.09);
         });
       } else if (kind === 'ok') {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = 1040;
-        gain.gain.value = 0.12;
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.08);
+        // Nada konfirmasi OK cepat & jernih
+        [
+          { off: 0, f: 880 },
+          { off: 0.07, f: 1175 },
+        ].forEach(({ off, f }) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = f;
+          gain.gain.value = 0.13;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(now + off);
+          osc.stop(now + off + 0.07);
+        });
       } else {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
@@ -244,7 +300,10 @@ function playWarehouseSound(
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(speech);
       u.lang = 'id-ID';
-      u.rate = 1.18;
+      const voices = window.speechSynthesis.getVoices();
+      const idVoice = voices.find((v) => v.lang.toLowerCase().startsWith('id'));
+      if (idVoice) u.voice = idVoice;
+      u.rate = kind === 'ok' ? 1.25 : 1.15;
       u.volume = 1;
       window.speechSynthesis.speak(u);
     } catch {
@@ -281,17 +340,16 @@ export default function WarehouseScannerHub({
   const [focusLock, setFocusLock] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(true);
 
-  // TAB 1: Outbound Scanner state
+  // TAB 1: Outbound Scanner state (100% auto-deteksi marketplace & kurir — tanpa filter!)
   const outboundInputRef = useRef<HTMLInputElement>(null);
-  const outboundQueueRef = useRef<string[]>([]);
+  const outboundQueueRef = useRef<Array<{ code: string; forceUnknown?: boolean }>>([]);
   const outboundProcessingRef = useRef(false);
   const [outboundCode, setOutboundCode] = useState('');
   const [outboundQueueLen, setOutboundQueueLen] = useState(0);
-  const [outboundChannel, setOutboundChannel] = useState<Channel>('tiktok');
-  const [outboundCourier, setOutboundCourier] = useState('auto');
   const [checkLiveTikTok, setCheckLiveTikTok] = useState(true);
   const [lastOutbound, setLastOutbound] = useState<OutboundResultCard | null>(null);
   const [outboundSessionFeed, setOutboundSessionFeed] = useState<OutboundResultCard[]>([]);
+  const [printedQueueSearch, setPrintedQueueSearch] = useState('');
 
   // TAB 2: Cek Ulang Batal Telat state
   const [recheckingLive, setRecheckingLive] = useState(false);
@@ -328,9 +386,9 @@ export default function WarehouseScannerHub({
   const onSummaryChangeRef = useRef(onSummaryChange);
   onSummaryChangeRef.current = onSummaryChange;
 
-  const loadWorkflow = useCallback(async (silent = false) => {
+  const loadWorkflow = useCallback(async (silent = false, forceFresh = false) => {
     const cacheKey = 'resi:workflow:full';
-    if (!silent) {
+    if (!silent && !forceFresh) {
       const cached = getClientCache<WorkflowResponse>(cacheKey, 90_000);
       if (cached && cached.ok) {
         setData(cached);
@@ -340,6 +398,8 @@ export default function WarehouseScannerHub({
       } else {
         setLoading(true);
       }
+    } else if (!silent && forceFresh) {
+      setLoading(true);
     }
     try {
       const res = await fetch('/api/resi/workflow', { cache: 'no-store' });
@@ -407,7 +467,9 @@ export default function WarehouseScannerHub({
     let needsRefresh = false;
 
     while (outboundQueueRef.current.length > 0) {
-      const code = outboundQueueRef.current.shift()!;
+      const nextItem = outboundQueueRef.current.shift()!;
+      const code = nextItem.code;
+      const forceUnknown = Boolean(nextItem.forceUnknown);
       setOutboundQueueLen(outboundQueueRef.current.length);
       const nowTime = new Date().toLocaleTimeString('id-ID');
 
@@ -418,8 +480,7 @@ export default function WarehouseScannerHub({
           body: JSON.stringify({
             action: 'scan_outbound',
             code,
-            channel: outboundChannel,
-            courier_override: outboundCourier,
+            force_unknown: forceUnknown,
             check_live_tiktok: checkLiveTikTok,
             operator_name: operatorName || 'Admin Gudang',
           }),
@@ -443,31 +504,40 @@ export default function WarehouseScannerHub({
           continue;
         }
 
-        const resultType = json.result as 'ok' | 'cancelled' | 'duplicate';
+        const resultType = json.result as 'ok' | 'cancelled' | 'duplicate' | 'not_found';
         if (resultType === 'cancelled') {
           playWarehouseSound(
             'cancel_alarm',
             soundEnabled,
-            json.speech || 'STOP! Paket dibatalkan! Jangan diserahkan ke kurir!'
+            json.speech || 'Batal! Paket batal!'
           );
           needsRefresh = true;
         } else if (resultType === 'duplicate') {
           playWarehouseSound(
             'duplicate',
             soundEnabled,
-            json.speech || 'Double scan! Paket ini sudah discan!'
+            json.speech || 'Double! Double! Double!'
+          );
+        } else if (resultType === 'not_found') {
+          playWarehouseSound(
+            'error',
+            soundEnabled,
+            json.speech || 'Resi tidak ditemukan!'
           );
         } else {
-          playWarehouseSound('ok', soundEnabled);
+          playWarehouseSound('ok', soundEnabled, json.speech || 'Oke');
           needsRefresh = true;
         }
 
         const card: OutboundResultCard = {
           id: `${Date.now()}-${Math.random()}`,
           result: resultType,
+          double_reason: json.double_reason,
           tracking_no: String(json.tracking_no || code),
           order_no: json.order_no ? String(json.order_no) : null,
+          channel: json.channel ? String(json.channel) : undefined,
           courier: String(json.courier || '-'),
+          is_printed: typeof json.is_printed === 'boolean' ? json.is_printed : undefined,
           item_summary: json.item_summary ? String(json.item_summary) : null,
           customer_name: json.customer_name ? String(json.customer_name) : null,
           is_cod: Boolean(json.is_cod),
@@ -500,8 +570,6 @@ export default function WarehouseScannerHub({
       onMutated?.();
     }
   }, [
-    outboundChannel,
-    outboundCourier,
     checkLiveTikTok,
     operatorName,
     soundEnabled,
@@ -509,15 +577,21 @@ export default function WarehouseScannerHub({
     onMutated,
   ]);
 
+  function enqueueOutboundScan(raw: string, forceUnknown = false) {
+    const clean = raw.trim().toUpperCase();
+    if (!clean) return;
+    outboundQueueRef.current.push({ code: clean, forceUnknown });
+    setOutboundQueueLen(outboundQueueRef.current.length);
+    outboundInputRef.current?.focus();
+    processOutboundQueue();
+  }
+
   function handleSubmitOutbound(e: React.FormEvent) {
     e.preventDefault();
     const clean = outboundCode.trim().toUpperCase();
     if (!clean) return;
     setOutboundCode('');
-    outboundQueueRef.current.push(clean);
-    setOutboundQueueLen(outboundQueueRef.current.length);
-    outboundInputRef.current?.focus();
-    processOutboundQueue();
+    enqueueOutboundScan(clean, false);
   }
 
   // =========================================================================
@@ -810,13 +884,16 @@ export default function WarehouseScannerHub({
     setImportingList(true);
     setToast(null);
     try {
-      const items = lines.map((code) => ({
-        tracking_no: /^\d{15,}$/.test(code) ? '' : code,
-        order_no: /^\d{15,}$/.test(code) ? code : '',
-        channel: pasteCancelChannel,
-        reason: 'Daftar Resi Batal / Gagal Kirim (Paste Manual) — Menunggu Scan Fisik',
-        return_kind: 'batal_gagal_kirim',
-      }));
+      const items = lines.map((code) => {
+        const isOrderId = /^\d{15,22}$/.test(code) || /^\d{6}[A-Z0-9]{8}$/.test(code);
+        return {
+          tracking_no: isOrderId ? '' : code,
+          order_no: isOrderId ? code : '',
+          channel: pasteCancelChannel,
+          reason: 'Daftar Resi Batal / Gagal Kirim (Paste Manual) — Menunggu Scan Fisik',
+          return_kind: 'batal_gagal_kirim',
+        };
+      });
       const res = await fetch('/api/resi/workflow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -922,8 +999,24 @@ export default function WarehouseScannerHub({
     setValPage(1);
   }, [valColorFilter, valSearch]);
 
+  const filteredPrintedPending = useMemo(() => {
+    const items = data?.printed_pending?.items ?? [];
+    const q = printedQueueSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (it) =>
+        it.tracking_no.toLowerCase().includes(q) ||
+        it.order_no.toLowerCase().includes(q) ||
+        it.courier.toLowerCase().includes(q) ||
+        it.channel.toLowerCase().includes(q) ||
+        (it.item_summary ?? '').toLowerCase().includes(q) ||
+        (it.customer_name ?? '').toLowerCase().includes(q)
+    );
+  }, [data, printedQueueSearch]);
+
   const summary = data?.summary ?? {
     outbound_today: 0,
+    printed_pending_count: 0,
     late_cancel_count: 0,
     late_cancel_confirmed: 0,
     courier_unscanned_count: 0,
@@ -964,20 +1057,31 @@ export default function WarehouseScannerHub({
       )}
 
       {/* ================================================================== */}
-      {/* SECTION 1: SCAN RESI TERKIRIM (OUTBOUND NYAMAN + ALARM BATAL LIVE) */}
+      {/* SECTION 1: STASIUN SCAN RESI (AUTO-DETEKSI MARKETPLACE & KURIR)    */}
       {/* ================================================================== */}
       {activeSection === 'outbound' && (
         <div className="space-y-5">
-          {/* Counter Hari Ini per Ekspedisi */}
+          {/* Counter Hari Ini: Menunggu Validasi (Sudah Diprint) + Tervalidasi OK + Per Ekspedisi */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-            <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl p-4 shadow-sm col-span-2 sm:col-span-1">
+            <div className="bg-gradient-to-br from-amber-600 to-orange-700 text-white rounded-2xl p-4 shadow-sm">
+              <div className="text-[11px] font-semibold text-amber-100 uppercase tracking-wide">
+                Sudah Diprint · Belum Scan
+              </div>
+              <p className="mt-1 text-3xl font-black tabular-nums">
+                {summary.printed_pending_count ?? data?.printed_pending?.total ?? 0}
+              </p>
+              <p className="text-[11px] text-amber-100/90 mt-0.5">
+                Perlu validasi scanner gudang
+              </p>
+            </div>
+            <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white rounded-2xl p-4 shadow-sm">
               <div className="text-[11px] font-semibold text-indigo-200 uppercase tracking-wide">
-                Terkirim Hari Ini
+                Tervalidasi OK Hari Ini
               </div>
               <p className="mt-1 text-3xl font-black tabular-nums">{summary.outbound_today}</p>
-              <p className="text-[11px] text-slate-300 mt-0.5">Paket lolos scan keluar</p>
+              <p className="text-[11px] text-slate-300 mt-0.5">Lolos scan &amp; siap pickup</p>
             </div>
-            {(data?.outbound_today.by_courier ?? []).slice(0, 5).map((c) => (
+            {(data?.outbound_today.by_courier ?? []).slice(0, 4).map((c) => (
               <div
                 key={c.courier}
                 className="bg-white rounded-2xl p-4 border border-slate-200/90 shadow-xs"
@@ -987,12 +1091,12 @@ export default function WarehouseScannerHub({
                   <span className="truncate">{c.courier}</span>
                 </div>
                 <p className="mt-1.5 text-2xl font-black text-slate-900 tabular-nums">{c.count}</p>
-                <p className="text-[10.5px] text-slate-400">paket hari ini</p>
+                <p className="text-[10.5px] text-slate-400">paket OK hari ini</p>
               </div>
             ))}
           </div>
 
-          {/* KARTU SCANNER UTAMA (NYAMAN, BESAR, CEPAT, AUTO-FOCUS LOCK) */}
+          {/* KARTU SCANNER UTAMA (TANPA FILTER MARKETPLACE — AUTO DETEKSI + SUARA OKE / BATAL / DOUBLE!) */}
           <div className="bg-white rounded-3xl border-2 border-slate-900/90 shadow-sm overflow-hidden">
             <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -1001,10 +1105,10 @@ export default function WarehouseScannerHub({
                 </span>
                 <div>
                   <h2 className="text-sm sm:text-base font-extrabold tracking-tight">
-                    Stasiun Scan Resi Terkirim (Setelah Packing)
+                    Stasiun Scan Resi Warehouse (Auto-Deteksi Tanpa Filter)
                   </h2>
                   <p className="text-[11px] text-slate-300">
-                    Tembak barcode paket setelah dipacking — jika batal langsung bunyi alarm keras &amp; otomatis masuk antrian cek fisik!
+                    Langsung tembak barcode paket yang sudah diprint — otomatis deteksi Marketplace &amp; Jasa Kirim. Suara: <strong>&ldquo;Oke&rdquo;</strong> · <strong>&ldquo;Batal!&rdquo;</strong> · <strong>&ldquo;Double! Double! Double!&rdquo;</strong>
                   </p>
                 </div>
               </div>
@@ -1018,10 +1122,10 @@ export default function WarehouseScannerHub({
                       ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
                       : 'bg-white/10 border-white/15 text-slate-300'
                   }`}
-                  title="Cek langsung status batal terbaru ke API TikTok saat scan"
+                  title="Cek langsung status batal terbaru ke API Shopee & TikTok saat scan"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  Cek Batal Live TikTok: {checkLiveTikTok ? 'ON' : 'OFF'}
+                  Cek Batal Live Shopee/TikTok: {checkLiveTikTok ? 'ON' : 'OFF'}
                 </button>
                 <button
                   type="button"
@@ -1055,7 +1159,7 @@ export default function WarehouseScannerHub({
             </div>
 
             <div className="p-5 space-y-4">
-              {/* Input Barcode Besar */}
+              {/* Input Barcode Besar — TANPA FILTER MARKETPLACE! */}
               <form onSubmit={handleSubmitOutbound} className="space-y-3">
                 <div className="flex flex-col md:flex-row gap-2.5">
                   <div className="relative flex-1">
@@ -1066,7 +1170,7 @@ export default function WarehouseScannerHub({
                       onChange={(e) => setOutboundCode(e.target.value)}
                       disabled={!canWrite}
                       autoComplete="off"
-                      placeholder="TEMBAK BARCODE RESI PAKET (J&T / GTL / SPX / SICEPAT / JNE) LALU ENTER..."
+                      placeholder="LANGSUNG TEMBAK BARCODE RESI PAKET (SHOPEE / TIKTOK / SEMUA KURIR)..."
                       className="w-full pl-12 pr-28 py-4 rounded-2xl border-2 border-indigo-300 focus:border-indigo-600 focus:ring-4 focus:ring-indigo-100 text-base sm:text-lg font-mono font-bold uppercase tracking-wider bg-indigo-50/30 focus:bg-white outline-none transition-all"
                     />
                     {outboundQueueLen > 0 && (
@@ -1080,35 +1184,19 @@ export default function WarehouseScannerHub({
                     disabled={!canWrite || !outboundCode.trim()}
                     className="px-6 py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-sm shadow-sm disabled:opacity-50 shrink-0"
                   >
-                    Scan Keluar
+                    Validasi Scan
                   </button>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-slate-600">Default jika resi baru:</span>
-                    <select
-                      value={outboundChannel}
-                      onChange={(e) => setOutboundChannel(e.target.value as Channel)}
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
-                    >
-                      <option value="tiktok">TikTok Shop</option>
-                      <option value="shopee">Shopee</option>
-                      <option value="lazada">Lazada</option>
-                      <option value="reseller">Reseller</option>
-                    </select>
-                    <select
-                      value={outboundCourier}
-                      onChange={(e) => setOutboundCourier(e.target.value)}
-                      className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
-                    >
-                      <option value="auto">Auto Deteksi Kurir</option>
-                      {COURIER_LIST.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                      Auto-Deteksi Marketplace &amp; Jasa Kirim Aktif (Tanpa Filter)
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Valid → <strong>&ldquo;Oke&rdquo;</strong> · Batal/RTS → <strong>&ldquo;Batal!&rdquo;</strong> · Double → <strong>&ldquo;Double! Double! Double!&rdquo;</strong>
+                    </span>
                   </div>
                   <div className="flex items-center gap-2">
                     <span>
@@ -1131,10 +1219,12 @@ export default function WarehouseScannerHub({
                     lastOutbound.result === 'cancelled'
                       ? 'bg-rose-600 text-white border-rose-800 shadow-lg shadow-rose-600/30 animate-pulse'
                       : lastOutbound.result === 'duplicate'
-                        ? 'bg-amber-100 text-amber-950 border-amber-400'
-                        : lastOutbound.result === 'ok'
-                          ? 'bg-emerald-50 text-emerald-950 border-emerald-400'
-                          : 'bg-rose-50 text-rose-900 border-rose-300'
+                        ? 'bg-amber-500 text-white border-amber-700 shadow-lg shadow-amber-500/30 animate-pulse'
+                        : lastOutbound.result === 'not_found'
+                          ? 'bg-amber-50 text-amber-950 border-amber-400'
+                          : lastOutbound.result === 'ok'
+                            ? 'bg-emerald-50 text-emerald-950 border-emerald-400'
+                            : 'bg-rose-50 text-rose-900 border-rose-300'
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1143,6 +1233,8 @@ export default function WarehouseScannerHub({
                         {lastOutbound.result === 'cancelled' ? (
                           <Ban className="w-9 h-9 text-white" />
                         ) : lastOutbound.result === 'duplicate' ? (
+                          <AlertTriangle className="w-9 h-9 text-white" />
+                        ) : lastOutbound.result === 'not_found' ? (
                           <AlertTriangle className="w-8 h-8 text-amber-600" />
                         ) : lastOutbound.result === 'ok' ? (
                           <CheckCircle2 className="w-8 h-8 text-emerald-600" />
@@ -1154,40 +1246,57 @@ export default function WarehouseScannerHub({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-base sm:text-lg font-black tracking-tight">
                             {lastOutbound.result === 'cancelled'
-                              ? 'STOP! PAKET DIBATALKAN — JANGAN SERAHKAN KE KURIR!'
+                              ? 'BATAL! PAKET BATAL / RTS — JANGAN SERAHKAN KE KURIR!'
                               : lastOutbound.result === 'duplicate'
-                                ? 'PERINGATAN DOUBLE SCAN!'
-                                : lastOutbound.result === 'ok'
-                                  ? 'TERKIRIM OK — SIAP DISERAHKAN KE KURIR'
-                                  : 'GAGAL SCAN'}
+                                ? 'DOUBLE! DOUBLE! DOUBLE! — PAKET SUDAH PERNAH DISCAN OK!'
+                                : lastOutbound.result === 'not_found'
+                                  ? 'RESI TIDAK DITEMUKAN DI DAFTAR PRINT / DATABASE'
+                                  : lastOutbound.result === 'ok'
+                                    ? 'OKE! PAKET VALID — SIAP DISERAHKAN KE KURIR'
+                                    : 'GAGAL SCAN'}
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-lg text-xs font-mono font-bold ${
-                              lastOutbound.result === 'cancelled'
+                              lastOutbound.result === 'cancelled' || lastOutbound.result === 'duplicate'
                                 ? 'bg-black/25 text-white'
                                 : 'bg-white/80 text-slate-900 border border-slate-200'
                             }`}
                           >
                             {lastOutbound.tracking_no}
                           </span>
+                          {lastOutbound.channel && lastOutbound.channel !== 'unknown' && (
+                            <span
+                              className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold ${
+                                formatChannelBadge(lastOutbound.channel).cls
+                              }`}
+                            >
+                              {formatChannelBadge(lastOutbound.channel).label}
+                            </span>
+                          )}
                           <span
                             className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
                               lastOutbound.result === 'cancelled'
                                 ? 'bg-white text-rose-700'
-                                : 'bg-slate-900 text-white'
+                                : lastOutbound.result === 'duplicate'
+                                  ? 'bg-white text-amber-800'
+                                  : 'bg-slate-900 text-white'
                             }`}
                           >
                             {lastOutbound.courier}
                           </span>
                           {lastOutbound.is_cod && (
-                            <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-amber-500 text-white">
+                            <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-amber-500 text-white border border-white/40">
                               COD
                             </span>
                           )}
                         </div>
                         <p
                           className={`text-xs sm:text-sm font-semibold ${
-                            lastOutbound.result === 'cancelled' ? 'text-rose-100' : 'text-slate-700'
+                            lastOutbound.result === 'cancelled'
+                              ? 'text-rose-100'
+                              : lastOutbound.result === 'duplicate'
+                                ? 'text-amber-50'
+                                : 'text-slate-700'
                           }`}
                         >
                           {lastOutbound.message}
@@ -1195,7 +1304,9 @@ export default function WarehouseScannerHub({
                         {(lastOutbound.item_summary || lastOutbound.customer_name) && (
                           <div
                             className={`text-xs font-bold flex flex-wrap gap-x-4 gap-y-1 pt-0.5 ${
-                              lastOutbound.result === 'cancelled' ? 'text-white' : 'text-slate-800'
+                              lastOutbound.result === 'cancelled' || lastOutbound.result === 'duplicate'
+                                ? 'text-white'
+                                : 'text-slate-800'
                             }`}
                           >
                             {lastOutbound.item_summary && (
@@ -1230,10 +1341,115 @@ export default function WarehouseScannerHub({
                         Tarik Paket &amp; Lanjut Scan
                       </button>
                     )}
+                    {lastOutbound.result === 'duplicate' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLastOutbound(null);
+                          outboundInputRef.current?.focus();
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-white text-amber-800 font-black text-xs shadow-sm hover:bg-amber-50 shrink-0"
+                      >
+                        Pisahkan Paket Double
+                      </button>
+                    )}
+                    {lastOutbound.result === 'not_found' && canWrite && (
+                      <button
+                        type="button"
+                        onClick={() => enqueueOutboundScan(lastOutbound.tracking_no, true)}
+                        className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-sm shrink-0"
+                      >
+                        Catat Manual Tetap Kirim
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
             </div>
+          </div>
+
+          {/* ANTRIAN RESI SUDAH DIPRINT (MENUNGGU SCAN VALIDASI GUDANG) */}
+          <div className="bg-white rounded-2xl border border-amber-200/90 p-4 shadow-xs space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Package className="w-4 h-4 text-amber-600" />
+                  Antrian Resi Sudah Diprint — Menunggu Scan Validasi ({data?.printed_pending?.total ?? 0})
+                </h3>
+                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                  {(data?.printed_pending?.by_channel ?? []).map((ch) => (
+                    <span
+                      key={ch.channel}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${formatChannelBadge(ch.channel).cls}`}
+                    >
+                      {formatChannelBadge(ch.channel).label}: {ch.count}
+                    </span>
+                  ))}
+                  {(data?.printed_pending?.by_courier ?? []).slice(0, 5).map((cr) => (
+                    <span
+                      key={cr.courier}
+                      className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-semibold"
+                    >
+                      {cr.courier}: {cr.count}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={printedQueueSearch}
+                    onChange={(e) => setPrintedQueueSearch(e.target.value)}
+                    placeholder="Cari resi / kurir / SKU..."
+                    className="pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs w-48"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadWorkflow(false, true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+            {filteredPrintedPending.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">
+                Semua resi yang sudah diprint telah divalidasi oleh scanner gudang!
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+                {filteredPrintedPending.slice(0, 90).map((it) => {
+                  const chBadge = formatChannelBadge(it.channel);
+                  return (
+                    <div
+                      key={it.id}
+                      className="p-2.5 rounded-xl border border-amber-200/80 bg-amber-50/40 text-xs flex items-start justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${chBadge.cls}`}>
+                            {chBadge.label}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-slate-700">
+                            {it.courier}
+                          </span>
+                          <span className="font-mono font-bold text-slate-900">{it.tracking_no}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 truncate mt-1">
+                          {it.item_summary || `#${it.order_no}`}
+                        </p>
+                      </div>
+                      <span className="text-[10px] text-amber-700 font-semibold shrink-0">
+                        Belum Scan
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Grid Bawah: Log Scan Sesi Ini + Scan Hari Ini dari DB */}
@@ -1273,14 +1489,29 @@ export default function WarehouseScannerHub({
                       }`}
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-bold">
+                        <div className="flex items-center gap-1.5 flex-wrap font-bold">
                           <span className="font-mono">{item.tracking_no}</span>
-                          <span className="px-1.5 py-0.5 rounded bg-white/80 text-[10px] border border-slate-200">
+                          {item.channel && item.channel !== 'unknown' && (
+                            <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${formatChannelBadge(item.channel).cls}`}>
+                              {formatChannelBadge(item.channel).label}
+                            </span>
+                          )}
+                          <span className="px-1.5 py-0.5 rounded bg-white/80 text-[10px] border border-slate-200 text-slate-800">
                             {item.courier}
                           </span>
                           {item.result === 'cancelled' && (
                             <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px]">
                               BATAL!
+                            </span>
+                          )}
+                          {item.result === 'duplicate' && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-600 text-white text-[10px]">
+                              DOUBLE!
+                            </span>
+                          )}
+                          {item.result === 'not_found' && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-700 text-white text-[10px]">
+                              TIDAK DITEMUKAN
                             </span>
                           )}
                         </div>
@@ -1312,7 +1543,7 @@ export default function WarehouseScannerHub({
                   )}
                   <button
                     type="button"
-                    onClick={() => loadWorkflow(false)}
+                    onClick={() => loadWorkflow(false, true)}
                     className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 hover:underline"
                   >
                     <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
@@ -1338,6 +1569,9 @@ export default function WarehouseScannerHub({
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono font-bold text-slate-900">{s.tracking_no}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${formatChannelBadge(s.channel).cls}`}>
+                            {formatChannelBadge(s.channel).label}
+                          </span>
                           <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-semibold text-slate-700">
                             {s.courier}
                           </span>
@@ -2038,7 +2272,9 @@ export default function WarehouseScannerHub({
                                 <div className="text-[10.5px] font-bold text-emerald-800">
                                   {row.status === 'valid_damaged'
                                     ? 'Rusak (No Restock)'
-                                    : 'Bagus (+Restock)'}
+                                    : row.status === 'valid_restock'
+                                      ? 'Bagus (+Restock)'
+                                      : 'Datang (Belum Restock)'}
                                 </div>
                               </div>
                             ) : (

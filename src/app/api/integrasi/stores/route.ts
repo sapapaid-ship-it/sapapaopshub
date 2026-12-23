@@ -41,8 +41,9 @@ function sanitizeStoreForClient(row: MarketplaceStoreRecord) {
 }
 
 export async function GET() {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { user, errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;
+  const isOwner = user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -118,6 +119,26 @@ export async function GET() {
       },
     };
   });
+
+  if (!isOwner && payload.body.ok && Array.isArray((payload.body as { stores?: unknown[] }).stores)) {
+    const cleanStores = ((payload.body as { stores: Array<Record<string, unknown>> }).stores).map(
+      (s) => ({
+        ...s,
+        last_sync_note:
+          typeof s.last_sync_note === 'string'
+            ? s.last_sync_note
+                .replace(/\s*·\s*Shopee Ads Hari Ini:[^·.]*/gi, '')
+                .replace(/\s*·\s*Finance:[^·.]*/gi, '')
+                .replace(/\s*·\s*Escrow Aktual:[^·.]*/gi, '')
+                .trim()
+            : s.last_sync_note,
+      })
+    );
+    return NextResponse.json(
+      { ...payload.body, stores: cleanStores },
+      { status: payload.status }
+    );
+  }
 
   return NextResponse.json(payload.body, { status: payload.status });
 }

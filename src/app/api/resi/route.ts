@@ -131,7 +131,7 @@ export async function GET(req: NextRequest) {
               .order('id', { ascending: false })
               .range(from, to);
             if (!fetchAllHistory) {
-              q = q.gte('shipped_at', sinceIso);
+              q = q.or(`shipped_at.gte.${sinceIso},shipped_at.is.null`);
             }
             return q;
           },
@@ -185,7 +185,7 @@ export async function GET(req: NextRequest) {
           wave.map((chunk) =>
             supabase
               .from('orders')
-              .select('order_no, customer_name, order_items(sku, product_name, qty)')
+              .select('order_no, customer_name, notes, order_items(sku, product_name, qty)')
               .in('order_no', chunk)
           )
         );
@@ -2090,17 +2090,20 @@ export async function PATCH(req: NextRequest) {
       updateFields.delivery_status = body.delivery_status;
     }
 
-    const { error } = await supabase
+    const { data: updatedShip, error } = await supabase
       .from('shipments')
       .update(updateFields)
-      .eq('id', body.shipment_id);
+      .eq('id', body.shipment_id)
+      .select('order_no')
+      .maybeSingle();
 
     if (error) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
     }
 
-    // Sinkronkan status ke tabel orders jika ada ID Pesanan terkait
-    if (body.order_no && body.delivery_status) {
+    // Sinkronkan status ke tabel orders (ambil order_no dari body atau dari row shipments di DB!)
+    const resolvedOrderNo = String(body.order_no || updatedShip?.order_no || '').trim();
+    if (resolvedOrderNo && body.delivery_status) {
       const mappedOrderStatus =
         body.delivery_status === 'cancelled'
           ? 'cancelled'
@@ -2110,7 +2113,7 @@ export async function PATCH(req: NextRequest) {
       await supabase
         .from('orders')
         .update({ status: mappedOrderStatus })
-        .eq('order_no', body.order_no.trim());
+        .eq('order_no', resolvedOrderNo);
     }
 
     return NextResponse.json({

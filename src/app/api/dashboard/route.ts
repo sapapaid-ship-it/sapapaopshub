@@ -143,7 +143,7 @@ export async function GET(req: NextRequest) {
                 let q = supabase
                   .from('orders')
                   .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes')
-                  .neq('status', 'cancelled')
+                  .not('status', 'in', '("cancelled","returned")')
                   .gte('order_date', monthStartDate)
                   .lte('order_date', monthEndDate)
                   .order('order_date', { ascending: false })
@@ -232,7 +232,7 @@ export async function GET(req: NextRequest) {
                 ? 'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
                 : 'id, channel, store_name, status, gross_amount, order_items(qty)'
             )
-            .neq('status', 'cancelled')
+            .not('status', 'in', '("cancelled","returned")')
             .gte('order_date', startDate)
             .lte('order_date', endDate)
             .order('order_date', { ascending: false })

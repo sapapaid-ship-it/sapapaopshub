@@ -199,19 +199,39 @@ export async function GET(req: NextRequest) {
       };
     });
 
+    const safePurchases = isOwner
+      ? purchases
+      : purchases.map((p) => ({
+          ...p,
+          subtotal_amount: 0,
+          shipping_cost: 0,
+          other_cost: 0,
+          total_amount: 0,
+          paid_amount: 0,
+          remaining_amount: 0,
+          konveksi_purchase_items: (
+            (p.konveksi_purchase_items as Array<Record<string, unknown>>) || []
+          ).map((it) => ({
+            ...it,
+            unit_cost: 0,
+            subtotal: 0,
+          })),
+          konveksi_payments: [],
+        }));
+
     return NextResponse.json({
       ok: true,
       kpi: {
         total_purchases: purchases.length,
         total_qty: totalQty,
-        total_amount: totalAmount,
-        total_paid: totalPaid,
-        total_remaining: totalRemaining,
+        total_amount: isOwner ? totalAmount : 0,
+        total_paid: isOwner ? totalPaid : 0,
+        total_remaining: isOwner ? totalRemaining : 0,
         unpaid_count: unpaidCount,
       },
       suppliers,
       variants,
-      purchases,
+      purchases: safePurchases,
     });
   } catch (err) {
     return NextResponse.json(
@@ -447,6 +467,7 @@ export async function POST(req: NextRequest) {
     invalidateServerCache('stock:');
     invalidateServerCache('dashboard:');
     invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('keuangan:');
     invalidateServerCache('produk:');
     await logActivity(auth.user, {
       module: 'konveksi',
@@ -537,21 +558,6 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    // Atomic claim stock_synced = false -> true SEBELUM insert mutasi agar klik ganda tidak pernah menggandakan stok!
-    const { data: claimed, error: claimErr } = await supabase
-      .from('konveksi_purchases')
-      .update({ stock_synced: true, updated_at: new Date().toISOString() })
-      .eq('id', body.purchase_id)
-      .eq('stock_synced', false)
-      .select('id');
-
-    if (claimErr || !claimed || claimed.length === 0) {
-      return NextResponse.json(
-        { ok: false, error: 'Stok nota ini sudah sedang/pernah dimasukkan ke gudang.' },
-        { status: 409 }
-      );
-    }
-
     const items = (purchase.konveksi_purchase_items || []) as Array<{
       variant_id: string | null;
       item_name: string;
@@ -569,21 +575,45 @@ export async function PATCH(req: NextRequest) {
         created_by: auth.user.full_name,
       }));
 
-    if (movements.length > 0) {
-      const { error: mvErr } = await supabase
-        .from('inventory_movements')
-        .insert(movements);
-      if (mvErr) {
-        // Rollback stock_synced jika gagal insert mutasi stok
-        await supabase
-          .from('konveksi_purchases')
-          .update({ stock_synced: false, updated_at: new Date().toISOString() })
-          .eq('id', body.purchase_id);
-        return NextResponse.json(
-          { ok: false, error: `Gagal memperbarui stok gudang: ${mvErr.message}` },
-          { status: 500 }
-        );
-      }
+    if (movements.length === 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'Belum ada item pada nota ini yang cocok dengan varian di Master Produk. Daftarkan SKU terlebih dahulu sebelum sync stok.',
+        },
+        { status: 400 }
+      );
+    }
+
+    // Atomic claim stock_synced = false -> true SEBELUM insert mutasi agar klik ganda tidak pernah menggandakan stok!
+    const { data: claimed, error: claimErr } = await supabase
+      .from('konveksi_purchases')
+      .update({ stock_synced: true, updated_at: new Date().toISOString() })
+      .eq('id', body.purchase_id)
+      .eq('stock_synced', false)
+      .select('id');
+
+    if (claimErr || !claimed || claimed.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Stok nota ini sudah sedang/pernah dimasukkan ke gudang.' },
+        { status: 409 }
+      );
+    }
+
+    const { error: mvErr } = await supabase
+      .from('inventory_movements')
+      .insert(movements);
+    if (mvErr) {
+      // Rollback stock_synced jika gagal insert mutasi stok
+      await supabase
+        .from('konveksi_purchases')
+        .update({ stock_synced: false, updated_at: new Date().toISOString() })
+        .eq('id', body.purchase_id);
+      return NextResponse.json(
+        { ok: false, error: `Gagal memperbarui stok gudang: ${mvErr.message}` },
+        { status: 500 }
+      );
     }
 
     const autoSyncPatch =
@@ -640,11 +670,36 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  // Samakan nominal tercatat di konveksi_payments dengan jumlah efektif agar buku besar tidak selisih
+  // Samakan nominal tercatat di konveksi_payments dengan jumlah efektif + optimistic lock pada paid_amount!
+  const currentPaid = Number(purchase.paid_amount || 0);
   const effectivePay = Math.min(payAmount, currentRemaining);
-  const nextPaid = Number(purchase.paid_amount || 0) + effectivePay;
+  const nextPaid = currentPaid + effectivePay;
   const nextRemaining = Math.max(0, Number(purchase.total_amount) - nextPaid);
   const nextStatus = nextRemaining === 0 ? 'paid' : 'partial';
+
+  const { data: lockedPurch, error: purchUpdErr } = await supabase
+    .from('konveksi_purchases')
+    .update({
+      paid_amount: nextPaid,
+      remaining_amount: nextRemaining,
+      payment_status: nextStatus,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', body.purchase_id)
+    .eq('paid_amount', currentPaid)
+    .select('id');
+  if (purchUpdErr) {
+    return NextResponse.json(
+      { ok: false, error: `Gagal memperbarui status pembayaran nota: ${purchUpdErr.message}` },
+      { status: 500 }
+    );
+  }
+  if (!lockedPurch || lockedPurch.length === 0) {
+    return NextResponse.json(
+      { ok: false, error: 'Pembayaran nota ini sedang diproses di tab lain. Muat ulang halaman lalu cek kembali.' },
+      { status: 409 }
+    );
+  }
 
   const { error: payInsErr } = await supabase.from('konveksi_payments').insert({
     purchase_id: body.purchase_id,
@@ -655,24 +710,18 @@ export async function PATCH(req: NextRequest) {
     created_by: auth.user.full_name,
   });
   if (payInsErr) {
+    // Rollback paid_amount bila gagal menulis riwayat pembayaran
+    await supabase
+      .from('konveksi_purchases')
+      .update({
+        paid_amount: currentPaid,
+        remaining_amount: currentRemaining,
+        payment_status: currentPaid > 0 ? 'partial' : 'unpaid',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', body.purchase_id);
     return NextResponse.json(
       { ok: false, error: `Gagal mencatat pembayaran: ${payInsErr.message}` },
-      { status: 500 }
-    );
-  }
-
-  const { error: purchUpdErr } = await supabase
-    .from('konveksi_purchases')
-    .update({
-      paid_amount: nextPaid,
-      remaining_amount: nextRemaining,
-      payment_status: nextStatus,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', body.purchase_id);
-  if (purchUpdErr) {
-    return NextResponse.json(
-      { ok: false, error: `Gagal memperbarui status pembayaran nota: ${purchUpdErr.message}` },
       { status: 500 }
     );
   }
@@ -704,6 +753,34 @@ export async function DELETE(req: NextRequest) {
 
   const supabase = getSupabaseAdmin();
   if (!supabase) return NextResponse.json({ ok: true, is_demo: true });
+
+  // Cegah penghapusan nota yang sudah sync stok atau sudah ada cicilan pembayaran (anti phantom stock!)
+  const { data: existingPo } = await supabase
+    .from('konveksi_purchases')
+    .select('id, po_number, stock_synced, paid_amount')
+    .eq('id', id)
+    .maybeSingle();
+  if (!existingPo) {
+    return NextResponse.json({ ok: false, error: 'Nota konveksi tidak ditemukan.' }, { status: 404 });
+  }
+  if (existingPo.stock_synced) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Nota ${existingPo.po_number} sudah masuk stok gudang dan tidak boleh dihapus langsung agar tidak meninggalkan stok hantu. Lakukan penyesuaian via Stock Opname.`,
+      },
+      { status: 400 }
+    );
+  }
+  if (Number(existingPo.paid_amount || 0) > 0) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Nota ${existingPo.po_number} sudah memiliki catatan pembayaran Rp${Number(existingPo.paid_amount).toLocaleString('id-ID')} dan tidak boleh dihapus langsung.`,
+      },
+      { status: 400 }
+    );
+  }
 
   const { error } = await supabase
     .from('konveksi_purchases')

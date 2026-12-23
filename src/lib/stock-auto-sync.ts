@@ -484,9 +484,12 @@ export async function buildMultiChannelStockPlan(
         } else {
           riskReason = `Etalase (${lastPushed}) lebih tinggi dari target aman (${safeTargetStock})`;
         }
-      } else if (lastPushed === null && rawWarehouseStock <= safetyBuffer && rawWarehouseStock > 0) {
+      } else if (lastPushed === null && rawWarehouseStock <= safetyBuffer) {
         isOversellRisk = true;
-        riskReason = `Stok tipis (${rawWarehouseStock} ≤ buffer ${safetyBuffer}) & belum pernah di-push`;
+        riskReason =
+          rawWarehouseStock === 0
+            ? 'Stok gudang KOSONG (0) & belum pernah di-push (rawan etalase masih > 0!)'
+            : `Stok tipis (${rawWarehouseStock} ≤ buffer ${safetyBuffer}) & belum pernah di-push`;
       }
 
       if (needsPush) deltaCount += 1;

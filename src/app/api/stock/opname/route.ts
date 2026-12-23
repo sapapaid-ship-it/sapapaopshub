@@ -4,6 +4,7 @@ import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function GET() {
   const auth = await requirePermission('stok');
@@ -265,6 +266,12 @@ export async function POST(req: NextRequest) {
             triggerSource: 'stock_opname',
           })
         : null;
+
+    invalidateServerCache('stock:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('produk:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
 
     await logActivity(auth.user, {
       module: 'opname',

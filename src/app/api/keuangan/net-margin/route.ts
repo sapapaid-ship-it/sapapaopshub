@@ -89,6 +89,7 @@ export async function GET(req: NextRequest) {
   const payload = await getOrComputeCached(`keuangan:net-margin:${month}`, 45_000, async () => {
     const [ordersRes, retRes, adsRes, hostRes, cfRes] = await Promise.all([
       fetchAllRows<{
+        order_no?: string;
         channel: string;
         store_name: string | null;
         status: string;
@@ -101,14 +102,16 @@ export async function GET(req: NextRequest) {
         (from, to) =>
           supabase
             .from('orders')
-            .select('id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+            .select('id, order_no, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
             .gte('order_date', startDate)
             .lte('order_date', endDate)
-            .order('id', { ascending: true })
+            .order('order_date', { ascending: false })
+            .order('id', { ascending: false })
             .range(from, to),
         { pageSize: 1000, maxRows: 50000, initialParallel: true }
       ),
       fetchAllRows<{
+        order_no?: string | null;
         channel: string;
         refund_amount: number;
         compensation_amount?: number | null;
@@ -117,10 +120,10 @@ export async function GET(req: NextRequest) {
         (from, to) =>
           supabase
             .from('returns')
-            .select('id, channel, refund_amount, compensation_amount, status')
+            .select('id, order_no, channel, refund_amount, compensation_amount, status')
             .gte('created_at', `${startDate}T00:00:00+07:00`)
-            .lte('created_at', `${endDate}T23:59:59+07:00`)
-            .neq('status', 'rejected')
+            .lte('created_at', `${endDate}T23:59:59.999+07:00`)
+            .in('status', ['valid_restock', 'valid_damaged'])
             .order('id', { ascending: true })
             .range(from, to),
         { pageSize: 1000, maxRows: 20000, initialParallel: true }
@@ -246,10 +249,15 @@ export async function GET(req: NextRequest) {
     return r;
   };
 
+  const orderStoreAndStatusMap = new Map<string, { store_name: string | null; status: string }>();
   for (const o of ordersRes.data ?? []) {
+    const st = String(o.status || '').toLowerCase();
+    if (o.order_no) {
+      orderStoreAndStatusMap.set(String(o.order_no).trim(), { store_name: o.store_name, status: st });
+    }
     const row = ensureRow(o.channel, o.store_name);
     const gross = Number(o.gross_amount || 0);
-    if (String(o.status || '').toLowerCase() === 'cancelled') {
+    if (st === 'cancelled' || st === 'returned') {
       row.cancelled_count += 1;
       row.cancelled_value += gross;
       continue;
@@ -266,9 +274,15 @@ export async function GET(req: NextRequest) {
     row.hpp += Number(o.total_hpp || 0);
   }
 
+  // Hanya potong retur tervalidasi yang order induknya belum di-exclude sebagai cancelled/returned (cegah double-deduction RTS!)
+  // serta petakan ke store_name aktual milik order agar retur By.Fanna / Fanna.Official tidak menumpuk di SAPAPA GROUP!
   for (const r of retRes.data ?? []) {
+    const ordInfo = r.order_no ? orderStoreAndStatusMap.get(String(r.order_no).trim()) : undefined;
+    if (ordInfo && (ordInfo.status === 'cancelled' || ordInfo.status === 'returned')) {
+      continue;
+    }
     const ch = String(r.channel || 'shopee').toLowerCase();
-    const row = ensureRow(ch, '');
+    const row = ensureRow(ch, ordInfo?.store_name || '');
     const netRefund = Math.max(0, Number(r.refund_amount || 0) - Number(r.compensation_amount || 0));
     row.refund_retur += netRefund;
   }
@@ -303,12 +317,18 @@ export async function GET(req: NextRequest) {
   for (const h of hostRes.data ?? []) {
     opex.host_live += Number(h.base_fee || 0) + Number(h.commission_amount || 0);
   }
+  const hasHostTableEntries = opex.host_live > 0;
   for (const c of cfRes.data ?? []) {
     const text = `${c.category || ''} ${c.description || ''}`.toLowerCase();
     const amt = Number(c.amount || 0);
+    // Kecualikan pengeluaran non-opex agar tidak double-count dengan HPP / Ads / Prive
+    if (/konveksi|top.?up.?ads|iklan|prive|pindah.?buku|transfer.?rekening/.test(text)) {
+      continue;
+    }
     if (/gaji|payroll|bonus|karyawan|kasbon/.test(text)) opex.gaji += amt;
-    else if (/host|live|affiliate/.test(text)) opex.host_live += amt;
-    else if (/pack|plastik|lakban|polymailer|label|bubble/.test(text)) opex.packaging += amt;
+    else if (/host|live|affiliate/.test(text)) {
+      if (!hasHostTableEntries) opex.host_live += amt;
+    } else if (/pack|plastik|lakban|polymailer|label|bubble/.test(text)) opex.packaging += amt;
     else if (/sewa|listrik|wifi|internet|gudang|kantor/.test(text)) opex.sewa += amt;
     else opex.lain_lain += amt;
   }

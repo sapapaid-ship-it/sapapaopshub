@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { hashPassword, requireRole } from '@/lib/auth';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import { logActivity } from '@/lib/activity-logger';
 import { getAllRoles } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabase';
@@ -288,6 +289,7 @@ export async function PATCH(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+  invalidateServerCache(`auth:user:${body.id}`);
 
   await logActivity(auth.user, {
     module: 'users',
@@ -361,6 +363,7 @@ export async function DELETE(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+  invalidateServerCache(`auth:user:${id}`);
 
   return NextResponse.json({
     ok: true,

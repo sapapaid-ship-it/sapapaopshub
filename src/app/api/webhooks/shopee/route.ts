@@ -177,8 +177,10 @@ export async function POST(req: NextRequest) {
       [3, 4, 29].includes(eventCodeNum)
     ) {
       const rawPushStatus = String(dataObj.status || dataObj.order_status || '').toUpperCase();
-      const isCancelledPush =
-        rawPushStatus === 'CANCELLED' ||
+      // Hanya CANCELLED final yang boleh auto-restore stok sebelum kirim!
+      // TO_RETURN (pengajuan retur, barang belum balik) & IN_CANCEL (belum disetujui) TIDAK boleh auto-restore prematur!
+      const isFinalCancelledPush = rawPushStatus === 'CANCELLED';
+      const isReturnOrPendingCancel =
         rawPushStatus === 'IN_CANCEL' ||
         rawPushStatus === 'TO_RETURN' ||
         eventCodeNum === 29;
@@ -201,6 +203,8 @@ export async function POST(req: NextRequest) {
             const patch: Record<string, unknown> = { tracking_no: cleanTrk };
             if (detCourier && detCourier !== 'Lainnya') patch.courier = detCourier;
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
+            invalidateServerCache('seller-center:resp:');
+            invalidateServerCache('resi:');
           }
           shouldWriteSyncLog = false;
           return NextResponse.json({ ok: true, received: true, fast_path: 'code_4_tracking_update' });
@@ -233,13 +237,17 @@ export async function POST(req: NextRequest) {
             existingShip.delivery_status !== 'delivered' &&
             existingShip.delivery_status !== 'returned'
           ) {
-            await supabase
-              .from('shipments')
-              .update({
-                delivery_status: targetDelivery,
-                courier_last_status: `Shopee ${rawPushStatus}`,
-              })
-              .eq('id', existingShip.id);
+            const patch: Record<string, unknown> = {
+              delivery_status: targetDelivery,
+              courier_last_status: `Shopee ${rawPushStatus}`,
+            };
+            if (existingShip.delivery_status === 'pending_scan' && targetDelivery === 'shipped') {
+              patch.shipped_at = new Date().toISOString();
+            }
+            await supabase.from('shipments').update(patch).eq('id', existingShip.id);
+            invalidateServerCache('seller-center:resp:');
+            invalidateServerCache('resi:');
+            invalidateServerCache('paket-rekap:');
           }
           shouldWriteSyncLog = false;
           return NextResponse.json({ ok: true, received: true, fast_path: `code_3_${targetDelivery}` });
@@ -258,11 +266,13 @@ export async function POST(req: NextRequest) {
         );
         if (syncRes.ok) {
           itemsProcessed = Math.max(1, syncRes.orders_upserted + syncRes.shipments_upserted);
-          const autoStock = await applyWebhookOrderStockDeductionAndSync(supabase, {
-            sourceStore: matchedStore,
-            orderNo: orderSn,
-            isCancelledEvent: isCancelledPush,
-          });
+          const autoStock = isReturnOrPendingCancel
+            ? { deducted_variants: 0, restored_variants: 0, cross_channel_pushed: 0 }
+            : await applyWebhookOrderStockDeductionAndSync(supabase, {
+                sourceStore: matchedStore,
+                orderNo: orderSn,
+                isCancelledEvent: isFinalCancelledPush,
+              });
           const stockSyncSuffix =
             autoStock.deducted_variants > 0
               ? ` | Auto-Sync Stok: -${autoStock.deducted_variants} varian, push ${autoStock.cross_channel_pushed} SKU ke channel lain.`

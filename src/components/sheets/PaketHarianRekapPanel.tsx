@@ -229,7 +229,13 @@ export default function PaketHarianRekapPanel({
             <input
               type="month"
               value={month}
-              onChange={(e) => setMonth(e.target.value)}
+              onChange={(e) => {
+                const nextM = e.target.value;
+                setMonth(nextM);
+                if (nextM && selectedDate.slice(0, 7) !== nextM) {
+                  setSelectedDate(`${nextM}-01`);
+                }
+              }}
               className="px-3 py-1.5 rounded-xl border border-[#E6E3DC] text-xs font-mono bg-[#FAF9F7]"
             />
           </div>
@@ -481,7 +487,12 @@ export default function PaketHarianRekapPanel({
                   <button
                     key={m.month}
                     type="button"
-                    onClick={() => setMonth(m.month)}
+                    onClick={() => {
+                      setMonth(m.month);
+                      if (selectedDate.slice(0, 7) !== m.month) {
+                        setSelectedDate(`${m.month}-01`);
+                      }
+                    }}
                     className="flex flex-col items-center gap-1 group"
                     title={`${MONTH_NAMES[idx]}: ${m.total_paket.toLocaleString('id-ID')} paket`}
                   >

@@ -287,9 +287,10 @@ export async function GET(req: NextRequest) {
     // Sehingga aksi "Tandai Sudah Print / Reset Print / Cetak Resi" HANYA me-refresh printMap (~180ms)
     // tanpa perlu men-download ulang 4.700+ baris pesanan dari Supabase!
     const datasetCacheKey = `seller-center:ds:${isOwner ? 1 : 0}:${channel}:${dateFrom}:${dateTo}`;
-    const orderSelectCols = isOwner
-      ? 'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at'
-      : 'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, created_at';
+    // Tetap select `notes` di server untuk non-owner agar deteksi COD & [TO_RETURN] tetap akurat
+    // (blok ||FEE:... selalu di-strip sebelum dikirim ke client!).
+    const orderSelectCols =
+      'id, order_no, channel, store_name, order_date, customer_name, customer_phone, status, gross_amount, admin_fee, net_amount, total_hpp, notes, created_at';
 
     const [dataset, printMeta] = await Promise.all([
       getOrComputeCached(datasetCacheKey, 120_000, async () => {
@@ -333,7 +334,9 @@ export async function GET(req: NextRequest) {
               .order('id', { ascending: false })
               .range(from, to);
             if (channel !== 'all') qShp = qShp.eq('channel', channel);
-            if (shipFromIso) qShp = qShp.gte('shipped_at', shipFromIso);
+            if (shipFromIso) {
+              qShp = qShp.or(`shipped_at.gte.${shipFromIso},shipped_at.is.null`);
+            }
             return qShp;
           },
           { pageSize: 1000, maxRows: 50000, concurrency: 3 }
@@ -416,7 +419,9 @@ export async function GET(req: NextRequest) {
       const existingOrderNoSet = new Set(ordersList.map((o) => o.order_no.trim()));
       const shipByOrderNo = new Map<string, ShipmentDbRow>();
       for (const s of shipData) {
-        if (s.order_no) shipByOrderNo.set(s.order_no.trim(), s);
+        const ono = s.order_no ? s.order_no.trim() : '';
+        // shipData sudah terurut DESC — jangan timpa shipment terbaru dengan baris lama!
+        if (ono && !shipByOrderNo.has(ono)) shipByOrderNo.set(ono, s);
       }
       const missingPendingOrderNos: string[] = [];
       for (const ps of pendingShipData) {
@@ -466,21 +471,37 @@ export async function GET(req: NextRequest) {
         });
       }
       for (const r of retData) {
-        if (r.order_no) retByOrderNo.set(r.order_no.trim(), r);
+        const ono = r.order_no ? r.order_no.trim() : '';
+        if (ono && !retByOrderNo.has(ono)) retByOrderNo.set(ono, r);
         if (r.original_tracking_no) {
-          retByTracking.set(r.original_tracking_no.trim().toUpperCase(), r);
+          const k = r.original_tracking_no.trim().toUpperCase();
+          if (!retByTracking.has(k)) retByTracking.set(k, r);
         }
         if (r.return_tracking_no) {
-          retByTracking.set(r.return_tracking_no.trim().toUpperCase(), r);
+          const k = r.return_tracking_no.trim().toUpperCase();
+          if (!retByTracking.has(k)) retByTracking.set(k, r);
         }
       }
 
       // ---- Bangun Peta Risiko Pembeli (Sering Retur / Batal / Blacklist COD) ----
-      const blacklistByName = new Map<string, string | null>();
+      const isMaskedOrShortName = (raw: string | null | undefined): boolean => {
+        const s = String(raw || '').trim();
+        if (!s || s.includes('*')) return true;
+        const alphaOnly = s.replace(/[^a-zA-Z]/g, '');
+        return alphaOnly.length < 3;
+      };
+      const blacklistByKey = new Map<string, string | null>();
+      const blacklistByCleanName = new Map<string, string | null>();
       const blacklistByPhone = new Map<string, string | null>();
       for (const p of (profData ?? []) as CustomerProfileRow[]) {
         if (!p.is_cod_blacklist) continue;
-        if (p.customer_key) blacklistByName.set(normalizeBuyerName(p.customer_key), p.blacklist_reason);
+        if (p.customer_key) {
+          const rawKey = String(p.customer_key).trim().toLowerCase();
+          blacklistByKey.set(rawKey, p.blacklist_reason);
+          if (!isMaskedOrShortName(p.customer_key) && !rawKey.includes('|')) {
+            blacklistByCleanName.set(normalizeBuyerName(p.customer_key), p.blacklist_reason);
+          }
+        }
         const ph = normalizeBuyerPhone(p.phone);
         if (ph) blacklistByPhone.set(ph, p.blacklist_reason);
       }
@@ -524,9 +545,17 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      // Samakan window retur dengan window ordersList agar tidak membagi all-time returns dengan 7-day orders!
       for (const r of retData) {
+        if (String(r.status || '').toLowerCase() === 'rejected') continue;
+        if (dateFrom && r.created_at) {
+          const retYmd = new Date(new Date(r.created_at).getTime() + 7 * 3600 * 1000)
+            .toISOString()
+            .slice(0, 10);
+          if (retYmd < dateFrom) continue;
+        }
         const ordCust = r.order_no ? orderCustomerByNo.get(r.order_no.trim()) : undefined;
-        const rawName = r.buyer_username || ordCust?.name || '';
+        const rawName = ordCust?.name || r.buyer_username || '';
         const rawPhone = ordCust?.phone || '';
         const keys: string[] = [];
         const idKey = buildBuyerIdentityKey(rawName, rawPhone);
@@ -557,11 +586,14 @@ export async function GET(req: NextRequest) {
           reasons: Array.from(new Set([...(byId?.reasons || []), ...(byPhone?.reasons || [])])),
         };
         const normName = normalizeBuyerName(name);
+        const allowNameOnlyMatch = !isMaskedOrShortName(name);
         const isBl =
-          Boolean(idKey && (blacklistByName.has(idKey) || blacklistByName.has(normName))) ||
+          Boolean(idKey && blacklistByKey.has(idKey)) ||
+          Boolean(allowNameOnlyMatch && normName && blacklistByCleanName.has(normName)) ||
           Boolean(phNorm && blacklistByPhone.has(phNorm));
         const blReason =
-          (idKey ? blacklistByName.get(idKey) || blacklistByName.get(normName) : null) ||
+          (idKey ? blacklistByKey.get(idKey) : null) ||
+          (allowNameOnlyMatch && normName ? blacklistByCleanName.get(normName) : null) ||
           (phNorm ? blacklistByPhone.get(phNorm) : null) ||
           null;
         return classifyBuyerRisk({
@@ -1122,14 +1154,15 @@ export async function GET(req: NextRequest) {
     else contentCounts.single += 1;
   }
 
+  const allowSubStatusFilter = stage === 'semua' || stage === 'perlu_dikirim';
   const stageFiltered = stageBase.filter((r) => {
     const isPrintedNow = resolvePrintInfo(r).is_printed;
     if (printStatusFilter === 'printed' && !isPrintedNow) return false;
     if (printStatusFilter === 'unprinted' && isPrintedNow) return false;
-    if (subStatusFilter === 'awaiting_shipment' && r.subStatus !== 'awaiting_shipment') {
+    if (allowSubStatusFilter && subStatusFilter === 'awaiting_shipment' && r.subStatus !== 'awaiting_shipment') {
       return false;
     }
-    if (subStatusFilter === 'awaiting_collection' && r.subStatus !== 'awaiting_collection') {
+    if (allowSubStatusFilter && subStatusFilter === 'awaiting_collection' && r.subStatus !== 'awaiting_collection') {
       return false;
     }
     if (contentFilter === 'single' && r.isMultiItem) return false;
@@ -1194,7 +1227,8 @@ export async function GET(req: NextRequest) {
 
   const effectiveFrom = dateFrom || minOrderDate;
   const effectiveTo = dateTo || maxOrderDate;
-  let totalAdsFromTable = 0;
+  let tiktokAdsFromTable = 0;
+  let nonTiktokAdsFromTable = 0;
   for (const a of (adsRows ?? []) as Array<{
     ad_date?: string;
     platform?: string;
@@ -1208,13 +1242,17 @@ export async function GET(req: NextRequest) {
     if (channel === 'shopee' && !plat.includes('shopee')) continue;
     if (channel === 'lazada' && !plat.includes('lazada')) continue;
     if (channel === 'reseller') continue;
-    totalAdsFromTable += Number(a.spend_amount || 0);
+    const amt = Number(a.spend_amount || 0);
+    if (plat.includes('tiktok')) tiktokAdsFromTable += amt;
+    else nonTiktokAdsFromTable += amt;
   }
 
-  const totalAds = isSubsetView
-    ? totalAllocatedAds
-    : Math.max(totalAdsFromTable, totalOrderGmvMaxAds);
-  const extraAdsNotInOrderFees = Math.max(0, totalAds - totalOrderGmvMaxAds);
+  // Hitung per-channel agar GMV Max TikTok TIDAK menelan biaya Shopee/Meta Ads!
+  const tiktokAdsEffective = Math.max(tiktokAdsFromTable, totalOrderGmvMaxAds);
+  const totalAdsFullView = tiktokAdsEffective + nonTiktokAdsFromTable;
+  const extraAdsNotInOrderFees =
+    Math.max(0, tiktokAdsEffective - totalOrderGmvMaxAds) + nonTiktokAdsFromTable;
+  const totalAds = isSubsetView ? totalAllocatedAds : totalAdsFullView;
   const avgFeePct =
     totalOmzet > 0 ? Number(((totalAdminFee / totalOmzet) * 100).toFixed(2)) : 0;
   const acosPct = totalOmzet > 0 ? Number(((totalAds / totalOmzet) * 100).toFixed(2)) : 0;
@@ -1246,7 +1284,7 @@ export async function GET(req: NextRequest) {
     const rawItems = itemsByOrderId.get(r.order.id) ?? [];
     const items = isOwner
       ? rawItems
-      : rawItems.map((it) => ({ ...it, unit_hpp: 0 }));
+      : rawItems.map((it) => ({ ...it, unit_price: 0, unit_hpp: 0, subtotal: 0 }));
     const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0);
     const gross = Number(r.order.gross_amount || 0);
     const hpp = Number(r.order.total_hpp || 0);
@@ -1255,11 +1293,11 @@ export async function GET(req: NextRequest) {
       ? r.feeBreakdown
       : {
           source: 'estimated',
-          catalog_price: r.feeBreakdown.catalog_price,
-          seller_discount: r.feeBreakdown.seller_discount,
-          platform_discount: r.feeBreakdown.platform_discount,
-          buyer_paid: r.feeBreakdown.buyer_paid,
-          seller_revenue: r.feeBreakdown.seller_revenue,
+          catalog_price: 0,
+          seller_discount: 0,
+          platform_discount: 0,
+          buyer_paid: 0,
+          seller_revenue: 0,
           platform_commission: 0,
           dynamic_commission: 0,
           program_cashback_fee: 0,
@@ -1288,7 +1326,7 @@ export async function GET(req: NextRequest) {
       sub_status: r.subStatus,
       is_cod: r.isCod,
       print_info: resolvePrintInfo(r),
-      gross_amount: gross,
+      gross_amount: isOwner ? gross : 0,
       admin_fee: isOwner ? r.effectiveFees : 0,
       admin_fee_pct: isOwner && !isDead ? r.feeBreakdown.total_fees_pct : 0,
       net_amount: isOwner ? r.effectiveNet : 0,

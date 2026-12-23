@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { getTodayDateWIB } from '@/lib/format';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function GET() {
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'absensi');
@@ -89,13 +90,49 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  const validStatuses = new Set(['hadir', 'terlambat', 'izin', 'sakit']);
+  const shiftStatus = validStatuses.has(String(body.shift_status || 'hadir'))
+    ? String(body.shift_status || 'hadir')
+    : 'hadir';
+  const todayWib = getTodayDateWIB();
+
+  // Cegah double check-in pada tanggal WIB yang sama (agar payroll tidak menghitung 2 hari kerja!)
+  const { data: existingToday } = await supabase
+    .from('attendances')
+    .select('id')
+    .eq('employee_name', employeeName)
+    .eq('attendance_date', todayWib)
+    .limit(1);
+  if (existingToday && existingToday.length > 0) {
+    return NextResponse.json(
+      { ok: false, error: `${employeeName} sudah tercatat absen masuk hari ini (${todayWib}).` },
+      { status: 409 }
+    );
+  }
+
+  // Jika Owner menginput atas nama karyawan lain, cocokkan user_id & role asli karyawan tersebut
+  let targetUserId = auth.user.id;
+  let targetRole: string = auth.user.role;
+  if (auth.user.role === 'owner' && employeeName !== auth.user.full_name) {
+    const { data: empUser } = await supabase
+      .from('app_users')
+      .select('id, role')
+      .ilike('full_name', employeeName)
+      .limit(1)
+      .maybeSingle();
+    if (empUser) {
+      targetUserId = Number(empUser.id);
+      targetRole = String(empUser.role || 'staff');
+    }
+  }
+
   const { error } = await supabase.from('attendances').insert({
-    user_id: auth.user.id,
+    user_id: targetUserId,
     employee_name: employeeName,
-    role: auth.user.role,
-    attendance_date: getTodayDateWIB(),
+    role: targetRole,
+    attendance_date: todayWib,
     check_in_at: new Date().toISOString(),
-    shift_status: body.shift_status || 'hadir',
+    shift_status: shiftStatus,
     selfie_data_url: body.selfie_data_url,
     location_note: body.location_note || null,
     notes: body.notes || null,
@@ -104,6 +141,7 @@ export async function POST(req: NextRequest) {
   if (error) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
+  invalidateServerCache('payroll:');
 
   return NextResponse.json({
     ok: true,
@@ -135,11 +173,12 @@ export async function PATCH(req: NextRequest) {
     });
   }
 
-  // Cegah IDOR: karyawan non-owner hanya boleh check-out absensinya sendiri
+  // Cegah IDOR & cegah overwrite check_out_at yang sudah tercatat sebelumnya!
   let updQuery = supabase
     .from('attendances')
     .update({ check_out_at: new Date().toISOString() })
-    .eq('id', body.id);
+    .eq('id', body.id)
+    .is('check_out_at', null);
   if (auth.user.role !== 'owner') {
     updQuery = updQuery.eq('employee_name', auth.user.full_name);
   }
@@ -151,10 +190,11 @@ export async function PATCH(req: NextRequest) {
   }
   if (!updatedRows || updatedRows.length === 0) {
     return NextResponse.json(
-      { ok: false, error: 'Data absensi tidak ditemukan atau bukan milik akun Anda.' },
-      { status: 403 }
+      { ok: false, error: 'Data absensi tidak ditemukan, sudah absen pulang, atau bukan milik akun Anda.' },
+      { status: 409 }
     );
   }
+  invalidateServerCache('payroll:');
 
   return NextResponse.json({
     ok: true,

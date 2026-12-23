@@ -3074,7 +3074,14 @@ export default function ResiPage() {
             })()}
             <TablePagination
               totalItems={filteredShipments.length}
-              page={shipPage}
+              page={
+                shipPageSize > 0
+                  ? Math.min(
+                      shipPage,
+                      Math.max(1, Math.ceil(filteredShipments.length / shipPageSize))
+                    )
+                  : 1
+              }
               pageSize={shipPageSize}
               onPageChange={setShipPage}
               onPageSizeChange={setShipPageSize}

@@ -7,6 +7,8 @@ import {
   OWNER_ONLY_PERMISSION_SET,
   PermissionKey,
 } from './permissions';
+import { getSupabaseAdmin } from './supabase';
+import { getOrComputeCached } from './server-ttl-cache';
 import { SessionUser, UserRole } from './types';
 
 export function hashPassword(password: string): string {
@@ -28,7 +30,43 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export async function getSessionUser(): Promise<SessionUser | null> {
   const cookieStore = await cookies();
   const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
-  return verifySessionToken(token);
+  const session = await verifySessionToken(token);
+  if (!session) return null;
+
+  // Verifikasi ringan (cache 30 dtk, langsung di-invalidate saat edit/hapus user)
+  // agar akun yang dinonaktifkan atau diubah role-nya langsung tercabut tanpa menunggu 7 hari!
+  const supabase = getSupabaseAdmin();
+  if (supabase && session.id > 0) {
+    try {
+      const liveUser = await getOrComputeCached(
+        `auth:user:${session.id}`,
+        30_000,
+        async () => {
+          const { data, error } = await supabase
+            .from('app_users')
+            .select('id, username, full_name, role, is_active')
+            .eq('id', session.id)
+            .maybeSingle();
+          if (error) return { skipped: true as const, user: null };
+          return { skipped: false as const, user: data };
+        }
+      );
+      if (!liveUser.skipped) {
+        if (!liveUser.user || liveUser.user.is_active === false) {
+          return null;
+        }
+        return {
+          ...session,
+          role: liveUser.user.role as UserRole,
+          full_name: String(liveUser.user.full_name || session.full_name),
+          username: String(liveUser.user.username || session.username),
+        };
+      }
+    } catch {
+      // Fallback ke cookie terverifikasi HMAC bila DB sementara tidak terjangkau
+    }
+  }
+  return session;
 }
 
 /**
@@ -91,6 +129,8 @@ const BUILTIN_NON_OWNER_ROLES = new Set<string>([
   'admin_gudang',
   'admin_cs',
   'admin_keuangan',
+  'staff_packing',
+  'admin_toko',
 ]);
 
 /**

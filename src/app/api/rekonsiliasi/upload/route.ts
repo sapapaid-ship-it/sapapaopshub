@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { logActivity } from '@/lib/activity-logger';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
   ParsedSettlementItem,
   parseWeeklySettlementBuffer,
@@ -468,9 +469,29 @@ export async function POST(req: NextRequest) {
 
     const periodLabel = `${parsed.period_start} s/d ${parsed.period_end}`;
 
+    // Cek apakah API Ads harian (Shopee Ads API / TikTok GMV Max / TikTok Marketing API / Daily Extra)
+    // sudah aktif di rentang tanggal yang sama — hindari double/triple-count iklan dari Excel mingguan!
+    const targetPlatform = parsed.channel === 'shopee' ? 'shopee_ads' : 'tiktok_ads';
+    const { data: existingApiAds } = await supabase
+      .from('ad_spends')
+      .select('id, settlement_batch_key')
+      .eq('platform', targetPlatform)
+      .gte('ad_date', parsed.period_start)
+      .lte('ad_date', parsed.period_end)
+      .limit(50);
+    const hasDailyApiAds = (existingApiAds ?? []).some((row) => {
+      const k = String(row.settlement_batch_key || '');
+      return (
+        k.startsWith('shopee_ads_daily_') ||
+        k.startsWith('tiktok_gmv_max_') ||
+        k.startsWith('tiktok_marketing_api_') ||
+        k.startsWith('daily_extra_ads_tiktok_')
+      );
+    });
+
     if (parsed.channel === 'shopee') {
       const topup = Number(parsed.ads_breakdown.shopee_ads_topup || 0);
-      if (topup > 0) {
+      if (topup > 0 && !hasDailyApiAds) {
         adsInserts.push({
           ad_date: parsed.period_end,
           platform: 'shopee_ads',
@@ -484,9 +505,10 @@ export async function POST(req: NextRequest) {
     } else if (parsed.channel === 'tiktok') {
       const gmvPay = Number(parsed.ads_breakdown.tiktok_gmv_ads_payment || 0);
       const gmvMax = Number(parsed.ads_breakdown.tiktok_gmv_max_fee || 0);
-      const affAds = Number(parsed.ads_breakdown.tiktok_affiliate_ads_fee || 0);
+      // Catatan: tiktok_affiliate_ads_fee TIDAK lagi dimasukkan ke ad_spends karena sudah terhitung
+      // dalam komponen affiliate_commission di orders.admin_fee (mencegah double-count laba!).
 
-      if (gmvPay > 0) {
+      if (gmvPay > 0 && !hasDailyApiAds) {
         adsInserts.push({
           ad_date: parsed.period_end,
           platform: 'tiktok_ads',
@@ -497,7 +519,7 @@ export async function POST(req: NextRequest) {
           settlement_batch_key: parsed.batch_key,
         });
       }
-      if (gmvMax > 0) {
+      if (gmvMax > 0 && !hasDailyApiAds) {
         adsInserts.push({
           ad_date: parsed.period_end,
           platform: 'tiktok_ads',
@@ -505,17 +527,6 @@ export async function POST(req: NextRequest) {
           spend_amount: gmvMax,
           store_name: parsed.store_name,
           notes: `Auto-push mingguan potongan GMV Max per pesanan (${parsed.file_name})`,
-          settlement_batch_key: parsed.batch_key,
-        });
-      }
-      if (affAds > 0) {
-        adsInserts.push({
-          ad_date: parsed.period_end,
-          platform: 'tiktok_ads',
-          campaign_name: `Komisi Iklan Toko Afiliasi TikTok (${periodLabel})`,
-          spend_amount: affAds,
-          store_name: parsed.store_name,
-          notes: `Auto-push mingguan komisi iklan afiliasi (${parsed.file_name})`,
           settlement_batch_key: parsed.batch_key,
         });
       }
@@ -527,6 +538,13 @@ export async function POST(req: NextRequest) {
         console.error('Failed to push weekly ads:', adsErr.message);
       }
     }
+
+    invalidateServerCache('rekonsiliasi:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('biaya:');
+    invalidateServerCache('seller-center:');
 
     await logActivity(auth.user, {
       module: 'rekonsiliasi',

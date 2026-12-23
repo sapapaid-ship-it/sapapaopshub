@@ -26,9 +26,19 @@ import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export const maxDuration = 60;
 
+function stripFinancialNoteForNonOwner(text: string | null | undefined): string {
+  if (!text) return '';
+  return String(text)
+    .replace(/\s*·\s*Shopee Ads Hari Ini:[^·.]*/gi, '')
+    .replace(/\s*·\s*Finance:[^·.]*/gi, '')
+    .replace(/\s*·\s*Escrow Aktual:[^·.]*/gi, '')
+    .trim();
+}
+
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { user, errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;
+  const isOwner = user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -36,11 +46,15 @@ export async function GET(req: NextRequest) {
   }
 
   const limit = Math.min(200, Math.max(10, Number(req.nextUrl.searchParams.get('limit') || 60)));
-  const { data, error } = await supabase
+  let q = supabase
     .from('marketplace_sync_logs')
     .select('*')
     .order('created_at', { ascending: false })
     .limit(limit);
+  if (!isOwner) {
+    q = q.not('sync_type', 'in', '("settlement","ads")');
+  }
+  const { data, error } = await q;
 
   if (error) {
     if (isMissingTableError(error)) {
@@ -54,9 +68,17 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
   }
 
+  const safeLogs = isOwner
+    ? (data ?? [])
+    : (data ?? []).map((row: Record<string, unknown>) => ({
+        ...row,
+        message: stripFinancialNoteForNonOwner(row.message as string | null),
+        payload: null,
+      }));
+
   return NextResponse.json({
     ok: true,
-    logs: data ?? [],
+    logs: safeLogs,
     migration_required: false,
   });
 }
@@ -188,22 +210,25 @@ export async function POST(req: NextRequest) {
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
                 syncShopeeReturnsAndFailedPackages(supabase, store, 14),
-                syncShopeeAdsPerformance(supabase, store, 14).catch(() => null),
+                isOwner ? syncShopeeAdsPerformance(supabase, store, 14).catch(() => null) : Promise.resolve(null),
               ])
             : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
         const escSuffix =
-          syncRes.escrow_enriched && syncRes.escrow_enriched > 0
+          isOwner && syncRes.escrow_enriched && syncRes.escrow_enriched > 0
             ? ` · Escrow Aktual: ${syncRes.escrow_enriched} order`
             : '';
         const adsSuffix =
-          adsRes && adsRes.ok
+          isOwner && adsRes && adsRes.ok
             ? ` · Shopee Ads Hari Ini: Rp ${adsRes.today_spend_rp.toLocaleString('id-ID')} (ROAS ${adsRes.avg_roas}x, Saldo Rp ${adsRes.ads_balance_rp.toLocaleString('id-ID')})`
             : '';
         const retSuffix =
           retRes && retRes.ok
             ? ` · Retur/Gagal: ${retRes.returns_inserted + retRes.rts_cancelled_inserted} baru (${retRes.pending_physical_validation} menunggu scan fisik).`
             : '';
+        const publicNote = syncRes.ok
+          ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${retSuffix}`
+          : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
         const note = syncRes.ok
           ? `Tarik ${syncRes.fetched} order Shopee: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${escSuffix}${adsSuffix}${retSuffix}`
           : `Sync order Shopee gagal: ${syncRes.error || 'Error API'}`;
@@ -213,7 +238,7 @@ export async function POST(req: NextRequest) {
           .update({
             last_sync_at: nowIso,
             last_sync_status: status,
-            last_sync_note: note,
+            last_sync_note: publicNote,
             updated_at: nowIso,
           })
           .eq('id', store.id);
@@ -227,14 +252,14 @@ export async function POST(req: NextRequest) {
           status,
           items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
           items_failed: syncRes.ok ? 0 : 1,
-          message: note,
+          message: publicNote,
           payload: syncRes as unknown as Record<string, unknown>,
         });
 
         summary.push({
           store: store.store_name,
           status,
-          note,
+          note: isOwner ? note : publicNote,
           imported: syncRes.orders_upserted,
         });
         continue;
@@ -258,19 +283,22 @@ export async function POST(req: NextRequest) {
         const [finRes, retRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
-                syncTikTokFinanceSettlements(supabase, store, 3),
+                isOwner ? syncTikTokFinanceSettlements(supabase, store, 3) : Promise.resolve(null),
                 syncTikTokReturnsAndFailedPackages(supabase, store, 14),
               ])
             : [null, null];
         const status = syncRes.ok ? 'success' : 'failed';
         const finSuffix =
-          finRes && finRes.ok
+          isOwner && finRes && finRes.ok
             ? ` · Finance: ${finRes.orders_settled_updated} settlement aktual (${finRes.avg_fee_pct}%, GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')})`
             : '';
         const retSuffix =
           retRes && retRes.ok
             ? ` · Retur/Gagal: ${retRes.returns_inserted + retRes.rts_cancelled_inserted} baru (${retRes.pending_physical_validation} menunggu validasi fisik).`
             : '';
+        const publicNote = syncRes.ok
+          ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${retSuffix}`
+          : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
         const note = syncRes.ok
           ? `Tarik ${syncRes.fetched} order TikTok: ${syncRes.orders_upserted} order baru/diperbarui, ${syncRes.shipments_upserted} resi baru, ${syncRes.shipments_linked} resi gudang tertaut.${finSuffix}${retSuffix}`
           : `Sync order TikTok gagal: ${syncRes.error || 'Error API'}`;
@@ -280,7 +308,7 @@ export async function POST(req: NextRequest) {
           .update({
             last_sync_at: nowIso,
             last_sync_status: status,
-            last_sync_note: note,
+            last_sync_note: publicNote,
             updated_at: nowIso,
           })
           .eq('id', store.id);
@@ -294,14 +322,14 @@ export async function POST(req: NextRequest) {
           status,
           items_processed: syncRes.orders_upserted + syncRes.shipments_upserted,
           items_failed: syncRes.ok ? 0 : 1,
-          message: note,
+          message: publicNote,
           payload: syncRes as unknown as Record<string, unknown>,
         });
 
         summary.push({
           store: store.store_name,
           status,
-          note,
+          note: isOwner ? note : publicNote,
           imported: syncRes.orders_upserted,
         });
         continue;

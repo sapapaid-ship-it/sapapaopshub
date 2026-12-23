@@ -72,10 +72,11 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       ok: true,
       is_demo: true,
+      is_owner: isOwner,
       action_center: {
         return_discrepancies: { count: 3, items: [] },
-        negative_settlements: { count: 2, total_minus: -185000, items: [] },
-        konveksi_due: { count: 1, total_remaining: 4500000, items: [] },
+        negative_settlements: { count: isOwner ? 2 : 0, total_minus: isOwner ? -185000 : 0, items: [] },
+        konveksi_due: { count: isOwner ? 1 : 0, total_remaining: isOwner ? 4500000 : 0, items: [] },
         low_stock_critical: { count: 4, items: [] },
         unregistered_products: { count: 0, total_orders: 0, total_qty: 0, items: [] },
       },
@@ -122,7 +123,7 @@ export async function GET(req: NextRequest) {
               let q = supabase
                 .from('orders')
                 .select('id, channel, order_date, gross_amount, admin_fee, net_amount, total_hpp, store_name, notes')
-                .neq('status', 'cancelled')
+                .not('status', 'in', '("cancelled","returned")')
                 .gte('order_date', trendStart)
                 .lte('order_date', endDate)
                 .order('order_date', { ascending: false })
@@ -394,6 +395,7 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     ok: true,
     is_demo: false,
+    is_owner: isOwner,
     action_center: {
       return_discrepancies: {
         count: discrepancies.length,

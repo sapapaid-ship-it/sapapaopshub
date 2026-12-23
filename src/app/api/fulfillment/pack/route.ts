@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
+import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import { expandSicepatTrackingVariants } from '@/lib/tracking-utils';
 import { isMissingTableError } from '@/lib/marketplace-connectors';
 import { isPlaceholderBuyer, normalizeBuyerName } from '@/lib/buyer-risk';
@@ -74,9 +75,25 @@ export async function GET(req: NextRequest) {
   if (shipment.order_no) {
     const { data: ord } = await supabase
       .from('orders')
-      .select('id, customer_name, notes')
+      .select('id, status, customer_name, notes')
       .eq('order_no', shipment.order_no)
       .maybeSingle();
+
+    if (
+      shipment.delivery_status === 'cancelled' ||
+      shipment.delivery_status === 'returned' ||
+      ord?.status === 'cancelled' ||
+      ord?.status === 'returned'
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          is_cancelled: true,
+          error: `STOP! Resi "${trackingParam}" (Order #${shipment.order_no}) berstatus BATAL / RETUR — JANGAN DIPACKING!`,
+        },
+        { status: 409 }
+      );
+    }
 
     if (ord) {
       if (!customerName && ord.customer_name) customerName = ord.customer_name;
@@ -226,6 +243,47 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Nomor resi wajib diisi.' }, { status: 400 });
   }
 
+  // Guard anti-packing paket BATAL / RETUR!
+  const checkVariants = expandSicepatTrackingVariants(trackingNo);
+  const { data: checkShips } = await supabase
+    .from('shipments')
+    .select('id, order_no, delivery_status')
+    .in('tracking_no', checkVariants)
+    .limit(2);
+  const matchedShip = checkShips?.[0] ?? null;
+  const linkedOrderNo = String(body.order_no || matchedShip?.order_no || '').trim();
+  if (
+    matchedShip?.delivery_status === 'cancelled' ||
+    matchedShip?.delivery_status === 'returned'
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `STOP! Resi ${trackingNo} berstatus BATAL/RETUR — tidak boleh dipacking atau ditandai dikirim!`,
+      },
+      { status: 409 }
+    );
+  }
+  if (linkedOrderNo) {
+    const [{ data: ordCheck }, { data: retCheck }] = await Promise.all([
+      supabase.from('orders').select('status').eq('order_no', linkedOrderNo).maybeSingle(),
+      supabase.from('returns').select('id').eq('order_no', linkedOrderNo).limit(1),
+    ]);
+    if (
+      ordCheck?.status === 'cancelled' ||
+      ordCheck?.status === 'returned' ||
+      (retCheck && retCheck.length > 0)
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `STOP! Pesanan #${linkedOrderNo} berstatus BATAL/RETUR — dilarang dipacking!`,
+        },
+        { status: 409 }
+      );
+    }
+  }
+
   const itemsVerified = Array.isArray(body.items_verified) ? body.items_verified : [];
   const totalPcs = itemsVerified.reduce((acc, it) => acc + Math.max(1, Number(it.qty || 1)), 0);
 
@@ -271,6 +329,11 @@ export async function POST(req: NextRequest) {
       .eq('delivery_status', 'pending_scan')
       .select('id');
     markedShipped = Boolean(updated && updated.length > 0);
+    if (markedShipped) {
+      invalidateServerCache('seller-center:');
+      invalidateServerCache('resi:');
+      invalidateServerCache('paket-rekap:');
+    }
   }
 
   await logActivity(user, {

@@ -1475,7 +1475,9 @@ export async function syncShopeeFinanceSettlements(
             admin_fee: parsed.total_fees,
             net_amount: parsed.net_settlement,
             notes: encodeOrderNotesWithFees(ord.decoded.cleanNote, parsed),
-            ...(deliveredOrderNos.has(ord.order_no) ? { settlement_status: 'settled' } : {}),
+            ...(deliveredOrderNos.has(ord.order_no)
+              ? { settlement_status: 'settled', settled_amount: parsed.net_settlement }
+              : {}),
           })
           .eq('id', ord.id)
       );
@@ -2346,22 +2348,36 @@ export async function syncShopeeAdsPerformance(
   }
 
   const rows = Array.from(byDate.values()).sort((a, b) => a.iso_date.localeCompare(b.iso_date));
-  const batchKeys = rows.map((r) => `shopee_ads_daily_${r.iso_date}`);
+  const storeKeyPrefix = `shopee_ads_daily_${ready.store.id}_`;
+  const scopedBatchKeys = rows.map((r) => `${storeKeyPrefix}${r.iso_date}`);
+  const legacyBatchKeys = rows.map((r) => `shopee_ads_daily_${r.iso_date}`);
+  const allLookupKeys = Array.from(new Set([...scopedBatchKeys, ...legacyBatchKeys]));
 
   const { data: existingRows } =
-    batchKeys.length > 0
+    allLookupKeys.length > 0
       ? await supabase
           .from('ad_spends')
-          .select('id, settlement_batch_key, spend_amount, notes')
-          .in('settlement_batch_key', batchKeys)
+          .select('id, store_name, settlement_batch_key, spend_amount, notes')
+          .in('settlement_batch_key', allLookupKeys)
       : { data: [] };
 
-  const existingByKey = new Map(
-    (existingRows ?? []).map((x) => [
-      String(x.settlement_batch_key),
-      { id: String(x.id), spend_amount: Number(x.spend_amount || 0), notes: String(x.notes || '') },
-    ])
-  );
+  const existingByKey = new Map<
+    string,
+    { id: string; spend_amount: number; notes: string; store_name: string }
+  >();
+  for (const x of existingRows ?? []) {
+    const bk = String(x.settlement_batch_key || '');
+    const sn = String(x.store_name || '');
+    // Legacy key tanpa store_id hanya dicocokkan ke toko dengan store_name sama agar multi-toko tidak saling timpa!
+    if (bk.startsWith(storeKeyPrefix) || sn.toLowerCase() === ready.store.store_name.toLowerCase()) {
+      existingByKey.set(bk, {
+        id: String(x.id),
+        spend_amount: Number(x.spend_amount || 0),
+        notes: String(x.notes || ''),
+        store_name: sn,
+      });
+    }
+  }
 
   let rowsUpserted = 0;
   let totalSpend = 0;
@@ -2378,15 +2394,18 @@ export async function syncShopeeAdsPerformance(
     }
     if (r.expense <= 0) continue;
 
-    const batchKey = `shopee_ads_daily_${r.iso_date}`;
+    const batchKey = `${storeKeyPrefix}${r.iso_date}`;
+    const legacyKey = `shopee_ads_daily_${r.iso_date}`;
     const noteText = `Auto-sync Shopee Ads API v2 · GMV Rp ${r.broad_gmv.toLocaleString('id-ID')} · ROAS ${r.broad_roas.toFixed(2)}x · ${r.broad_order} order · ${r.clicks.toLocaleString('id-ID')} klik`;
-    const ex = existingByKey.get(batchKey);
+    const ex = existingByKey.get(batchKey) ?? existingByKey.get(legacyKey);
     if (ex) {
       if (ex.spend_amount !== r.expense || ex.notes !== noteText) {
         await supabase
           .from('ad_spends')
           .update({
             spend_amount: r.expense,
+            store_name: ready.store.store_name,
+            settlement_batch_key: batchKey,
             campaign_name: `Shopee Ads Real-Time (${r.iso_date})`,
             notes: noteText,
           })

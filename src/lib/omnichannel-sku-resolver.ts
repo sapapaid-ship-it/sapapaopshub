@@ -295,28 +295,43 @@ export function buildOmnichannelSkuIndex(
 function pickBestVariantInGroup(
   group: ProductGroupEntry,
   rawColor: string,
-  rawSize: string
-): MasterVariantForResolver & { prodName: string } {
+  rawSize: string,
+  strictVariantMatch = false
+): (MasterVariantForResolver & { prodName: string }) | null {
   const targetSize = normalizeSizeToken(rawSize);
   const targetColor = normTight(rawColor);
   const aliases = COLOR_ALIASES[targetColor] || (targetColor ? [targetColor] : []);
 
-  let best = group.variants[0];
+  let best: (MasterVariantForResolver & { prodName: string }) | null = null;
   let bestScore = -1;
+  let bestColorMatched = false;
+  let bestSizeMatched = false;
 
   for (const v of group.variants) {
     let score = 0;
+    let colorMatched = !targetColor;
+    let sizeMatched = !targetSize;
     const vSize = normalizeSizeToken(v.size || '');
     const vColor = normTight(v.color || '');
 
     if (targetSize) {
-      if (vSize === targetSize) score += 16;
-      else if (vSize && (vSize.includes(targetSize) || targetSize.includes(vSize))) score += 7;
+      if (vSize === targetSize) {
+        score += 16;
+        sizeMatched = true;
+      } else if (vSize && (vSize.includes(targetSize) || targetSize.includes(vSize))) {
+        score += 7;
+        sizeMatched = true;
+      }
     }
     if (targetColor) {
-      if (vColor === targetColor) score += 12;
-      else if (aliases.some((a) => vColor === a || (a.length >= 3 && (vColor.includes(a) || a.includes(vColor))))) {
+      if (vColor === targetColor) {
+        score += 12;
+        colorMatched = true;
+      } else if (
+        aliases.some((a) => vColor === a || (a.length >= 3 && (vColor.includes(a) || a.includes(vColor))))
+      ) {
         score += 7;
+        colorMatched = true;
       }
     }
     if (Number(v.hpp || 0) > 0) score += 3;
@@ -324,10 +339,18 @@ function pickBestVariantInGroup(
     if (score > bestScore) {
       bestScore = score;
       best = v;
+      bestColorMatched = colorMatched;
+      bestSizeMatched = sizeMatched;
     }
   }
 
-  return best;
+  // Pada smart-matching otomatis, JANGAN petakan warna/ukuran baru yang tidak ada di katalog ke varian #1!
+  if (strictVariantMatch) {
+    if (targetColor && !bestColorMatched) return null;
+    if (targetSize && !bestSizeMatched) return null;
+  }
+
+  return best ?? group.variants[0] ?? null;
 }
 
 function tokenWeight(tok: string): number {
@@ -511,7 +534,7 @@ export function resolveMarketplaceLineItem(params: {
           tokenizeModelName(baseVar.prodName).join('')
         );
         if (group && group.variants.length > 1) {
-          chosen = pickBestVariantInGroup(group, color, size);
+          chosen = pickBestVariantInGroup(group, color, size, false) ?? baseVar;
         }
       }
       return [
@@ -544,21 +567,23 @@ export function resolveMarketplaceLineItem(params: {
     ];
   }
 
-  // 3. Smart Model + Color + Size resolver
+  // 3. Smart Model + Color + Size resolver (ketat pada warna & ukuran agar varian baru tidak memotong stok warna salah!)
   const smartHit = findBestProductGroup(cleanSku, cleanTitle, size, params.index);
   if (smartHit) {
-    const chosen = pickBestVariantInGroup(smartHit.group, color, size);
-    return [
-      {
-        variant_id: chosen.id,
-        sku: chosen.sku.toUpperCase(),
-        product_name: chosen.prodName || cleanTitle || chosen.sku,
-        qty_multiplier: 1,
-        unit_hpp: Number(chosen.hpp || 0),
-        fallback_price: pickPrice(chosen),
-        match_source: 'smart_model_variant',
-      },
-    ];
+    const chosen = pickBestVariantInGroup(smartHit.group, color, size, true);
+    if (chosen) {
+      return [
+        {
+          variant_id: chosen.id,
+          sku: chosen.sku.toUpperCase(),
+          product_name: chosen.prodName || cleanTitle || chosen.sku,
+          qty_multiplier: 1,
+          unit_hpp: Number(chosen.hpp || 0),
+          fallback_price: pickPrice(chosen),
+          match_source: 'smart_model_variant',
+        },
+      ];
+    }
   }
 
   // 4. Unmatched fallback

@@ -124,32 +124,42 @@ export async function POST(req: NextRequest) {
       ) {
         const { data: existingShip } = await supabase
           .from('shipments')
-          .select('id, delivery_status')
+          .select('id, delivery_status, tracking_no')
           .eq('order_no', orderId)
           .eq('channel', 'tiktok')
           .limit(1)
           .maybeSingle();
 
         if (existingShip) {
+          const curTrk = String(existingShip.tracking_no || '').trim();
+          const hasRealTrk = Boolean(curTrk) && !curTrk.startsWith('ORD-') && !curTrk.startsWith('TT-');
           if (eventType === 4 || orderStatus === 'AWAITING_COLLECTION') {
-            return NextResponse.json({ ok: true, received: true, fast_path: 'tiktok_arrange_noop' });
-          }
-          const targetDelivery =
-            orderStatus === 'DELIVERED' || orderStatus === 'COMPLETED' ? 'delivered' : 'shipped';
-          if (
-            existingShip.delivery_status !== targetDelivery &&
-            existingShip.delivery_status !== 'delivered' &&
-            existingShip.delivery_status !== 'returned'
-          ) {
-            await supabase
-              .from('shipments')
-              .update({
+            // Hanya noop bila resi asli sudah tersimpan; jika masih placeholder/kosong, lanjut tarik detail agar resi SC langsung masuk!
+            if (hasRealTrk) {
+              return NextResponse.json({ ok: true, received: true, fast_path: 'tiktok_arrange_noop' });
+            }
+          } else {
+            const targetDelivery =
+              orderStatus === 'DELIVERED' || orderStatus === 'COMPLETED' ? 'delivered' : 'shipped';
+            if (
+              existingShip.delivery_status !== targetDelivery &&
+              existingShip.delivery_status !== 'delivered' &&
+              existingShip.delivery_status !== 'returned'
+            ) {
+              const patch: Record<string, unknown> = {
                 delivery_status: targetDelivery,
                 courier_last_status: `TikTok ${orderStatus}`,
-              })
-              .eq('id', existingShip.id);
+              };
+              if (existingShip.delivery_status === 'pending_scan' && targetDelivery === 'shipped') {
+                patch.shipped_at = new Date().toISOString();
+              }
+              await supabase.from('shipments').update(patch).eq('id', existingShip.id);
+              invalidateServerCache('seller-center:resp:');
+              invalidateServerCache('resi:');
+              invalidateServerCache('paket-rekap:');
+            }
+            return NextResponse.json({ ok: true, received: true, fast_path: `tiktok_${targetDelivery}` });
           }
-          return NextResponse.json({ ok: true, received: true, fast_path: `tiktok_${targetDelivery}` });
         }
       }
 

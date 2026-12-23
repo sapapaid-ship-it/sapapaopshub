@@ -228,7 +228,29 @@ export function parseMarketplaceFile(
   const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
-  if (sheet) repairWorksheetRef(sheet);
+  if (sheet) {
+    repairWorksheetRef(sheet);
+    // Konversi sel tanggal numerik Excel langsung ke YYYY-MM-DD sebelum sheet_to_json({ raw: false })
+    // agar tanggal 1–12 tidak pernah tertukar antara M/D/YY (US) dan D/M/YY (ID)!
+    for (const addr of Object.keys(sheet)) {
+      if (addr.startsWith('!')) continue;
+      const cell = sheet[addr] as XLSX.CellObject | undefined;
+      if (
+        cell &&
+        cell.t === 'n' &&
+        typeof cell.v === 'number' &&
+        cell.v > 35000 &&
+        cell.v < 60000 &&
+        typeof cell.w === 'string' &&
+        /[/-]/.test(cell.w)
+      ) {
+        const parsed = XLSX.SSF.parse_date_code(cell.v);
+        if (parsed && parsed.y >= 2000 && parsed.m >= 1 && parsed.m <= 12 && parsed.d >= 1 && parsed.d <= 31) {
+          cell.w = `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+        }
+      }
+    }
+  }
   // Gunakan raw: false agar ID pesanan/resi 18 digit TikTok tidak rusak presisinya jadi float
   const rawRows = sheet
     ? XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
@@ -660,7 +682,29 @@ export function parseMarketplaceReturnsFile(
   const workbook = XLSX.read(buffer, { type: 'array', raw: true });
   const firstSheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[firstSheetName];
-  if (sheet) repairWorksheetRef(sheet);
+  if (sheet) {
+    repairWorksheetRef(sheet);
+    // Konversi sel tanggal numerik Excel langsung ke YYYY-MM-DD sebelum sheet_to_json({ raw: false })
+    // agar tanggal 1–12 tidak pernah tertukar antara M/D/YY (US) dan D/M/YY (ID)!
+    for (const addr of Object.keys(sheet)) {
+      if (addr.startsWith('!')) continue;
+      const cell = sheet[addr] as XLSX.CellObject | undefined;
+      if (
+        cell &&
+        cell.t === 'n' &&
+        typeof cell.v === 'number' &&
+        cell.v > 35000 &&
+        cell.v < 60000 &&
+        typeof cell.w === 'string' &&
+        /[/-]/.test(cell.w)
+      ) {
+        const parsed = XLSX.SSF.parse_date_code(cell.v);
+        if (parsed && parsed.y >= 2000 && parsed.m >= 1 && parsed.m <= 12 && parsed.d >= 1 && parsed.d <= 31) {
+          cell.w = `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+        }
+      }
+    }
+  }
   const rawRowsRaw = sheet
     ? XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
         defval: '',

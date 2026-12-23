@@ -29,6 +29,7 @@ interface TrendPoint {
 interface InsightsResponse {
   ok: boolean;
   is_demo?: boolean;
+  is_owner?: boolean;
   action_center: {
     return_discrepancies: {
       count: number;
@@ -177,6 +178,7 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
     );
   }
 
+  const isOwnerView = Boolean(data.is_owner ?? data.true_roas !== null);
   const ac = data.action_center;
   const unreg = ac.unregistered_products ?? {
     count: 0,
@@ -292,13 +294,15 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 </div>
               </div>
             </div>
-            <Link
-              href="/produk"
-              onClick={(e) => e.stopPropagation()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-bold hover:bg-amber-800 shrink-0 w-fit transition-colors duration-150"
-            >
-              Tambah di Master Produk <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-            </Link>
+            {isOwnerView && (
+              <Link
+                href="/produk"
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-bold hover:bg-amber-800 shrink-0 w-fit transition-colors duration-150"
+              >
+                Tambah di Master Produk <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </Link>
+            )}
           </div>
         )}
 
@@ -356,13 +360,15 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 <Scale className="w-3.5 h-3.5" aria-hidden="true" />
                 Pesanan Minus (Rekon)
               </span>
-              <Link
-                href="/rekonsiliasi"
-                onClick={(e) => e.stopPropagation()}
-                className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
-              >
-                Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
-              </Link>
+              {isOwnerView && (
+                <Link
+                  href="/rekonsiliasi"
+                  onClick={(e) => e.stopPropagation()}
+                  className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+                >
+                  Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
+                </Link>
+              )}
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
               {ac.negative_settlements.count}{' '}
@@ -393,13 +399,15 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                 <Factory className="w-3.5 h-3.5" aria-hidden="true" />
                 Konveksi Jatuh Tempo
               </span>
-              <Link
-                href="/konveksi"
-                onClick={(e) => e.stopPropagation()}
-                className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
-              >
-                Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
-              </Link>
+              {isOwnerView && (
+                <Link
+                  href="/konveksi"
+                  onClick={(e) => e.stopPropagation()}
+                  className="text-[11px] text-indigo-700 hover:underline inline-flex items-center gap-0.5"
+                >
+                  Buka <ArrowRight className="w-3 h-3" aria-hidden="true" />
+                </Link>
+              )}
             </div>
             <div className="text-2xl font-bold text-slate-900 mt-1">
               {ac.konveksi_due.count}{' '}
@@ -474,9 +482,11 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
                           </span>{' '}
                           <span className="text-rose-700">— {it.marketplace_status}</span>
                         </div>
-                        <span className="font-semibold text-slate-700">
-                          {formatRupiah(it.refund_amount)}
-                        </span>
+                        {isOwnerView && (
+                          <span className="font-semibold text-slate-700">
+                            {formatRupiah(it.refund_amount)}
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>

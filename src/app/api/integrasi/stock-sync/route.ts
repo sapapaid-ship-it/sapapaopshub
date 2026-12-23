@@ -241,7 +241,21 @@ export async function POST(req: NextRequest) {
     const reservedChannel = String(body.reserved_channel || 'promo_all').trim().toLowerCase() as StockLockChannel;
     const label = String(body.label || '').trim() || 'Cadangan Promo / Flash Sale';
     const expiresAtRaw = String(body.expires_at || '').trim();
-    const expiresAt = expiresAtRaw ? new Date(expiresAtRaw).toISOString() : null;
+    let expiresAt: string | null = null;
+    if (expiresAtRaw) {
+      // Input datetime-local tanpa timezone offset selalu dianggap WIB (+07:00) agar konsisten di server UTC Vercel!
+      const normalized = /[zZ]|[+-]\d{2}:\d{2}$/.test(expiresAtRaw)
+        ? expiresAtRaw
+        : `${expiresAtRaw.length === 16 ? `${expiresAtRaw}:00` : expiresAtRaw}+07:00`;
+      const parsedDt = new Date(normalized);
+      if (Number.isNaN(parsedDt.getTime())) {
+        return NextResponse.json(
+          { ok: false, error: 'Format tanggal berakhir kunci stok tidak valid.' },
+          { status: 400 }
+        );
+      }
+      expiresAt = parsedDt.toISOString();
+    }
     const isActive = body.is_active !== false;
     const lockId = String(body.id || '').trim() || `LOCK-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 

@@ -80,15 +80,16 @@ export async function GET(req: NextRequest) {
         fetchAllRows<{
           variant_id: string;
           movement_type: string;
+          reference_type?: string | null;
           qty_change: number;
           created_at: string;
         }>(
           (from, to) =>
             supabase
               .from('inventory_movements')
-              .select('id, variant_id, movement_type, qty_change, created_at')
+              .select('id, variant_id, movement_type, reference_type, qty_change, created_at')
               .gte('created_at', `${startDate}T00:00:00+07:00`)
-              .lte('created_at', `${endDate}T23:59:59+07:00`)
+              .lte('created_at', `${endDate}T23:59:59.999+07:00`)
               .order('id', { ascending: true })
               .range(from, to),
           { pageSize: 1000, maxRows: 25000, initialParallel: true }
@@ -104,7 +105,7 @@ export async function GET(req: NextRequest) {
               .select('id, channel, status, order_items(variant_id, sku, qty)')
               .gte('order_date', startDate)
               .lte('order_date', endDate)
-              .neq('status', 'cancelled')
+              .not('status', 'in', '("cancelled","returned")')
               .order('id', { ascending: true })
               .range(from, to),
           { pageSize: 1000, maxRows: 25000, initialParallel: true }
@@ -120,8 +121,8 @@ export async function GET(req: NextRequest) {
               .from('returns')
               .select('id, variant_id, sku, qty, status')
               .gte('created_at', `${startDate}T00:00:00+07:00`)
-              .lte('created_at', `${endDate}T23:59:59+07:00`)
-              .neq('status', 'rejected')
+              .lte('created_at', `${endDate}T23:59:59.999+07:00`)
+              .eq('status', 'valid_restock')
               .order('id', { ascending: true })
               .range(from, to),
           { pageSize: 1000, maxRows: 10000, initialParallel: true }
@@ -184,10 +185,14 @@ export async function GET(req: NextRequest) {
     const row = byId.get(mv.variant_id);
     if (!row) continue;
     const q = Number(mv.qty_change || 0);
-    if (mv.movement_type === 'in' && q > 0) {
+    const refType = String(mv.reference_type || '');
+    if (refType === 'webhook_cancel_auto' || mv.movement_type === 'return_restock') {
+      if (q > 0) row.retur += q;
+    } else if (mv.movement_type === 'in' && q > 0) {
       row.masuk += q;
-    } else if (mv.movement_type === 'return_restock' && q > 0) {
-      row.retur += q;
+    } else if (mv.movement_type === 'adjustment') {
+      if (q > 0) row.masuk += q;
+      else if (q < 0) row.total_keluar += Math.abs(q);
     }
   }
 

@@ -80,6 +80,7 @@ export async function GET(req: NextRequest) {
           supabase
             .from('returns')
             .select('id, channel, buyer_username, return_kind, order_no, reason, refund_amount, status, arrival_status, office_scanned')
+            .neq('status', 'rejected')
             .order('id', { ascending: false })
             .range(from, to),
         { pageSize: 1000, maxRows: 15000, initialParallel: true }
@@ -149,7 +150,7 @@ export async function GET(req: NextRequest) {
   const returnOnlyBuyers = new Map<string, { name: string; phone: string | null; channels: Set<string> }>();
   for (const r of returnRows) {
     const fromOrder = r.order_no ? orderLookupByNo.get(String(r.order_no).trim()) : undefined;
-    const rawName = String(r.buyer_username || fromOrder?.customer_name || '').trim();
+    const rawName = String(fromOrder?.customer_name || r.buyer_username || '').trim();
     const rawPhone = fromOrder?.phone || null;
     const key = buildBuyerIdentityKey(rawName, rawPhone);
     if (!key) continue;
@@ -237,9 +238,12 @@ export async function GET(req: NextRequest) {
     const key = existingPhoneKey || idKey;
     if (phoneNorm && !keyByPhone.has(phoneNorm)) keyByPhone.set(phoneNorm, key);
 
-    const prof = profileMap.get(key) || profileMap.get(nameKey);
+    const allowNameFallback = !rawName.includes('*') && rawName.replace(/[^a-zA-Z]/g, '').length >= 3;
+    const prof = profileMap.get(key) || (allowNameFallback ? profileMap.get(nameKey) : undefined);
     const retInfo = returnInfoByKey.get(key) || returnInfoByKey.get(idKey);
-    const isCancelled = String(o.status || '').toLowerCase() === 'cancelled';
+    const ordStatus = String(o.status || '').toLowerCase();
+    const isCancelled = ordStatus === 'cancelled';
+    const isDeadForSpend = ordStatus === 'cancelled' || ordStatus === 'returned';
     const isCod =
       String(o.notes || '').toUpperCase().includes('COD') &&
       !String(o.notes || '').toUpperCase().includes('NON-COD');
@@ -249,7 +253,7 @@ export async function GET(req: NextRequest) {
       existing.total_orders += 1;
       if (isCancelled) {
         existing.cancelled_orders += 1;
-      } else {
+      } else if (!isDeadForSpend) {
         existing.completed_orders += 1;
         existing.total_spent += Number(o.gross_amount || 0);
       }
@@ -266,10 +270,10 @@ export async function GET(req: NextRequest) {
         phone: prof?.phone || o.customer_phone || null,
         channels: new Set([o.channel]),
         total_orders: 1,
-        completed_orders: isCancelled ? 0 : 1,
+        completed_orders: isDeadForSpend ? 0 : 1,
         cancelled_orders: isCancelled ? 1 : 0,
         cod_orders: isCod ? 1 : 0,
-        total_spent: isCancelled ? 0 : Number(o.gross_amount || 0),
+        total_spent: isDeadForSpend ? 0 : Number(o.gross_amount || 0),
         total_returns: retInfo?.count || 0,
         rts_count: retInfo?.rts_count || 0,
         unscanned_returns: retInfo?.unscanned_count || 0,
@@ -483,11 +487,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Nama pelanggan wajib diisi.' }, { status: 400 });
   }
 
-  const key = normalizeBuyerName(name);
+  const cleanPhone = body.phone ? String(body.phone).trim() : null;
+  // Gunakan buildBuyerIdentityKey(name, phone) agar nama bermasker TikTok (M***) tidak pernah mem-blacklist pembeli lain!
+  const key = buildBuyerIdentityKey(name, cleanPhone) || normalizeBuyerName(name);
   const payload = {
     customer_key: key,
     customer_name: name,
-    phone: body.phone ? String(body.phone).trim() : null,
+    phone: cleanPhone,
     channels: Array.isArray(body.channels) ? body.channels : [],
     is_vip: Boolean(body.is_vip),
     is_cod_blacklist: Boolean(body.is_cod_blacklist),
@@ -524,6 +530,7 @@ export async function POST(req: NextRequest) {
     summary: `${payload.is_cod_blacklist ? 'Blacklist COD' : payload.is_vip ? 'Tandai VIP' : 'Update profil'} pelanggan ${name}`,
   });
   invalidateServerCache('crm:');
+  invalidateServerCache('seller-center:');
 
   return NextResponse.json({ ok: true, profile: data });
 }

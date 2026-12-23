@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
-import { requireRole } from '@/lib/auth';
+import { requirePermission, requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   DEMO_CASHFLOW,
@@ -31,7 +31,7 @@ export async function GET() {
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
-  const canSeeOpsAll = role !== 'admin_cs' && role !== 'admin_gudang';
+  const canSeeOpsAll = role === 'owner' || role === 'admin_keuangan';
 
   const supabase = getSupabaseAdmin();
 
@@ -245,7 +245,12 @@ export async function GET() {
         role,
         can_manage_all: canSeeOpsAll,
         variants,
-        returns: role === 'admin_cs' ? [] : retRes.data ?? [],
+        returns:
+          role === 'admin_cs'
+            ? []
+            : ((retRes.data ?? []) as Array<Record<string, unknown>>).map((r) =>
+                isOwner ? r : { ...r, refund_amount: 0 }
+              ),
         hosts: canSeeOpsAll ? hostRes.data ?? [] : [],
         cashflow: canSeeOpsAll ? cfRes.data ?? [] : [],
         reseller_orders: resellerOrders,
@@ -295,6 +300,12 @@ export async function POST(req: NextRequest) {
     );
   }
   invalidateServerCache('operations:');
+  invalidateServerCache('stock:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('produk:');
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -477,7 +488,9 @@ export async function POST(req: NextRequest) {
       Math.max(0, Math.round(Number(body.discount_amount || 0)))
     );
     const shippingFee = Math.max(0, Math.round(Number(body.shipping_fee || 0)));
-    const totalGross = Math.max(0, itemsSubtotal - discountAmount + shippingFee);
+    // Omzet produk murni tidak memasukkan ongkir pass-through agar laba Dashboard/Keuangan tidak menggelembung!
+    const itemsNetRevenue = Math.max(0, itemsSubtotal - discountAmount);
+    const totalGross = itemsNetRevenue + shippingFee;
 
     const paidAmount =
       paymentStatus === 'lunas'
@@ -516,9 +529,9 @@ export async function POST(req: NextRequest) {
         customer_name: customerName,
         customer_phone: customerPhone || null,
         status: 'completed',
-        gross_amount: totalGross,
+        gross_amount: itemsNetRevenue,
         admin_fee: 0,
-        net_amount: totalGross,
+        net_amount: itemsNetRevenue,
         total_hpp: totalHpp,
         notes: encodedNotes,
       })
@@ -670,8 +683,17 @@ export async function POST(req: NextRequest) {
       (s, r) => s + Number(r.amount || 0),
       0
     );
-    const totalGross = Number(ord.gross_amount || 0);
-    const currentRemaining = Math.max(0, totalGross - alreadyPaid);
+    const existingMeta = decodeOfflineOrderMeta(
+      ord.notes,
+      ord.store_name,
+      ord.order_no,
+      Number(ord.gross_amount || 0)
+    );
+    const invoiceTotal =
+      existingMeta.sub > 0
+        ? Math.max(0, existingMeta.sub - existingMeta.disc + existingMeta.ship)
+        : Number(ord.gross_amount || 0);
+    const currentRemaining = Math.max(0, invoiceTotal - alreadyPaid);
     if (currentRemaining <= 0) {
       return NextResponse.json(
         { ok: false, error: `Nota ${ord.order_no} sudah lunas.` },
@@ -679,20 +701,35 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const existingMeta = decodeOfflineOrderMeta(
-      ord.notes,
-      ord.store_name,
-      ord.order_no,
-      totalGross
-    );
     const appliedPay = Math.min(payNow, currentRemaining);
     const newPaid = alreadyPaid + appliedPay;
-    const newRemaining = Math.max(0, totalGross - newPaid);
+    const newRemaining = Math.max(0, invoiceTotal - newPaid);
     const todayStr = getTodayDateWIB();
     const cfCategory =
       existingMeta.mode === 'offline' ? 'Penjualan Offline' : 'Penjualan Reseller';
     const labelMode =
       existingMeta.mode === 'offline' ? 'Pembelian Offline' : 'Order Reseller';
+
+    const cleanUserNote = stripOfflineOrderMeta(ord.notes);
+    const newStatusLabel =
+      newRemaining === 0
+        ? `LUNAS (${todayStr})`
+        : `DP Rp${newPaid.toLocaleString('id-ID')} (Sisa Rp${newRemaining.toLocaleString('id-ID')})`;
+    const updatedNotes = encodeOfflineOrderNotes(cleanUserNote, newStatusLabel, existingMeta);
+
+    // Optimistic lock pada notes agar double-click "Lunasi" tidak meng-insert 2 baris cashflow
+    const { data: lockedOrd, error: lockErr } = await supabase
+      .from('orders')
+      .update({ notes: updatedNotes })
+      .eq('id', ord.id)
+      .eq('notes', ord.notes)
+      .select('id');
+    if (lockErr || !lockedOrd || lockedOrd.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: 'Pelunasan nota ini sedang diproses di permintaan lain. Refresh halaman.' },
+        { status: 409 }
+      );
+    }
 
     const { error: cfErr } = await supabase.from('cashflow').insert({
       flow_date: todayStr,
@@ -705,20 +742,12 @@ export async function POST(req: NextRequest) {
     });
 
     if (cfErr) {
+      await supabase.from('orders').update({ notes: ord.notes }).eq('id', ord.id);
       return NextResponse.json({ ok: false, error: cfErr.message }, { status: 500 });
     }
-
-    const cleanUserNote = stripOfflineOrderMeta(ord.notes);
-    const newStatusLabel =
-      newRemaining === 0
-        ? `LUNAS (${todayStr})`
-        : `DP Rp${newPaid.toLocaleString('id-ID')} (Sisa Rp${newRemaining.toLocaleString('id-ID')})`;
-    const updatedNotes = encodeOfflineOrderNotes(cleanUserNote, newStatusLabel, existingMeta);
-
-    await supabase
-      .from('orders')
-      .update({ notes: updatedNotes })
-      .eq('id', ord.id);
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('keuangan:');
+    invalidateServerCache('seller-center:');
 
     await logActivity(auth.user, {
       module: 'keuangan',
@@ -841,11 +870,20 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'operasional');
+  const auth = await requirePermission('resi');
   if (auth.errorResponse) return auth.errorResponse;
   invalidateServerCache('operations:');
   invalidateServerCache('stock:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
+  invalidateServerCache('seller-center:');
+  invalidateServerCache('produk:');
+  invalidateServerCache('stock:');
   invalidateServerCache('resi:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('dashboard-insights:');
+  invalidateServerCache('keuangan:');
 
   let body: { return_id?: string; status?: ReturnStatus; validated_by?: string };
   try {
@@ -939,6 +977,10 @@ export async function PATCH(req: NextRequest) {
         { status: 500 }
       );
     }
+    await triggerAutoStockSyncSafe(supabase, {
+      variantIds: [String(existing.variant_id)],
+      triggerSource: 'operations_return_restock',
+    });
   }
 
   return NextResponse.json({
