@@ -630,7 +630,7 @@ export default function WarehouseScannerHub({
   }
 
   // =========================================================================
-  // PROCESSOR 2: CEK ULANG BATAL TELAT LIVE KE TIKTOK
+  // PROCESSOR 2: CEK ULANG BATAL TELAT LIVE KE TIKTOK & SHOPEE
   // =========================================================================
   async function handleRecheckLateCancelsLive() {
     setRecheckingLive(true);
@@ -654,13 +654,13 @@ export default function WarehouseScannerHub({
             `Perhatian! Ditemukan ${json.late_cancels_found} paket batal telat!`
           );
         }
-        await loadWorkflow(true);
+        await loadWorkflow(true, true);
         onMutated?.();
       } else {
-        setToast({ type: 'error', text: json.error || 'Gagal cek ulang ke TikTok Live.' });
+        setToast({ type: 'error', text: json.error || 'Gagal cek ulang ke TikTok & Shopee Live.' });
       }
     } catch {
-      setToast({ type: 'error', text: 'Koneksi bermasalah saat cek ulang TikTok Live.' });
+      setToast({ type: 'error', text: 'Koneksi bermasalah saat cek ulang TikTok & Shopee Live.' });
     } finally {
       setRecheckingLive(false);
     }
@@ -1688,8 +1688,8 @@ export default function WarehouseScannerHub({
               >
                 <RefreshCw className={`w-4 h-4 ${recheckingLive ? 'animate-spin' : ''}`} />
                 {recheckingLive
-                  ? 'Mengecek Live ke TikTok...'
-                  : 'Cek Ulang Batal Telat ke TikTok Live'}
+                  ? 'Mengecek Live TikTok & Shopee...'
+                  : 'Cek Ulang Batal Telat (TikTok & Shopee Live)'}
               </button>
               <button
                 type="button"
@@ -1770,7 +1770,7 @@ export default function WarehouseScannerHub({
                   Aman! Tidak ada paket Batal Telat atau Gagal Scan Kurir yang tertunda.
                 </p>
                 <p className="text-xs text-slate-500">
-                  Klik tombol &ldquo;Cek Ulang Batal Telat ke TikTok Live&rdquo; kapan saja setelah kurir selesai pickup.
+                  Klik tombol &ldquo;Cek Ulang Batal Telat (TikTok &amp; Shopee Live)&rdquo; kapan saja setelah kurir selesai pickup.
                 </p>
               </div>
             ) : (
@@ -2188,7 +2188,7 @@ export default function WarehouseScannerHub({
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs disabled:opacity-60"
                   >
                     <RotateCcw className={`w-3.5 h-3.5 ${syncingReturns ? 'animate-spin' : ''}`} />
-                    {syncingReturns ? 'Menarik Data...' : 'Tarik Retur & Batal Live TikTok'}
+                    {syncingReturns ? 'Menarik TikTok & Shopee...' : 'Tarik Retur & Batal (TikTok & Shopee Live)'}
                   </button>
 
                   <input

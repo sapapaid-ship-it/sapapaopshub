@@ -1527,13 +1527,24 @@ export async function POST(req: NextRequest) {
       { channel: 'tiktok' | 'shopee'; status: string; cancelReason: string }
     >();
 
-    if (ttStore && ttOrderIds.length > 0) {
-      for (let i = 0; i < ttOrderIds.length; i += 50) {
-        const det = await fetchTikTokOrderDetail({
-          store: ttStore,
-          orderIds: ttOrderIds.slice(i, i + 50),
-        });
-        if (det.ok) {
+    // Cek API LIVE TikTok Shop & Shopee SECARA PARALEL agar cepat (tidak menunggu satu per satu!)
+    await Promise.all([
+      (async () => {
+        if (!ttStore || ttOrderIds.length === 0) return;
+        const chunks: string[][] = [];
+        for (let i = 0; i < ttOrderIds.length; i += 50) {
+          chunks.push(ttOrderIds.slice(i, i + 50));
+        }
+        const results = await Promise.all(
+          chunks.map((chunk) =>
+            fetchTikTokOrderDetail({
+              store: ttStore,
+              orderIds: chunk,
+            })
+          )
+        );
+        for (const det of results) {
+          if (!det.ok) continue;
           for (const o of det.orders) {
             const oid = String(o.id || o.order_id || '').trim();
             const st = String(o.status || '').toUpperCase();
@@ -1546,16 +1557,23 @@ export async function POST(req: NextRequest) {
             }
           }
         }
-      }
-    }
-
-    if (shpStore && shpOrderSns.length > 0) {
-      for (let i = 0; i < shpOrderSns.length; i += 50) {
-        const det = await fetchShopeeOrderDetails({
-          store: shpStore,
-          orderSnList: shpOrderSns.slice(i, i + 50),
-        });
-        if (det.ok) {
+      })(),
+      (async () => {
+        if (!shpStore || shpOrderSns.length === 0) return;
+        const chunks: string[][] = [];
+        for (let i = 0; i < shpOrderSns.length; i += 50) {
+          chunks.push(shpOrderSns.slice(i, i + 50));
+        }
+        const results = await Promise.all(
+          chunks.map((chunk) =>
+            fetchShopeeOrderDetails({
+              store: shpStore,
+              orderSnList: chunk,
+            })
+          )
+        );
+        for (const det of results) {
+          if (!det.ok) continue;
           for (const o of det.orders) {
             const sn = String(o.order_sn || '').trim();
             const st = String(o.order_status || '').toUpperCase();
@@ -1568,8 +1586,8 @@ export async function POST(req: NextRequest) {
             }
           }
         }
-      }
-    }
+      })(),
+    ]);
 
     let lateCancelsFound = 0;
     let addedToValidationRed = 0;
@@ -1577,6 +1595,17 @@ export async function POST(req: NextRequest) {
     let courierConfirmedInTransit = 0;
     const nowMs = Date.now();
     const allCandidates = [...ttCandidates, ...shpCandidates];
+
+    // Kelompokkan update status biasa secara batch (.in('id', ...)) agar tidak menjalankan 500 query satu-persatu!
+    const inTransitByStatus = new Map<string, string[]>();
+    const notPickedByStatus = new Map<string, string[]>();
+    const cancelledJobs: Array<{
+      s: (typeof allCandidates)[number];
+      oid: string;
+      live: { channel: 'tiktok' | 'shopee'; status: string; cancelReason: string };
+      staffScanned: boolean;
+      chLabel: string;
+    }> = [];
 
     for (const s of allCandidates) {
       const oid = String(s.order_no || '');
@@ -1594,33 +1623,7 @@ export async function POST(req: NextRequest) {
         live.status === 'IN_CANCEL'
       ) {
         lateCancelsFound += 1;
-        await Promise.all([
-          supabase.from('orders').update({ status: 'cancelled' }).eq('order_no', oid),
-          supabase
-            .from('shipments')
-            .update({
-              delivery_status: 'cancelled',
-              is_pinned: true,
-              issue_tag: staffScanned
-                ? 'Batal Telat (Sudah Scan Gudang — Gagal Scan Kurir)'
-                : `Dibatalkan Live ${chLabel}`,
-              courier_last_status: `CANCELLED (${live.cancelReason || 'Batal'})`,
-              courier_last_checked_at: nowIso,
-            })
-            .eq('id', s.id),
-        ]);
-
-        const ins = await ensureRedReturnRecord({
-          orderNo: oid,
-          trackingNo: s.tracking_no,
-          channel: live.channel,
-          courier: s.courier || detectCourier(stripTrackingSuffix(s.tracking_no)),
-          reason: staffScanned
-            ? `Batal Telat Setelah Scan Gudang — Gagal Scan Jasa Kirim (${live.cancelReason || `Cancel ${chLabel}`})`
-            : `Pesanan Dibatalkan Setelah Resi Terbit (${live.cancelReason || `Cancel ${chLabel}`})`,
-          itemSummary: s.item_summary,
-        });
-        if (ins.inserted) addedToValidationRed += 1;
+        cancelledJobs.push({ s, oid, live, staffScanned, chLabel });
       } else if (
         (live.status === 'AWAITING_COLLECTION' ||
           live.status === 'AWAITING_SHIPMENT' ||
@@ -1630,13 +1633,10 @@ export async function POST(req: NextRequest) {
         hoursSinceScan >= 4
       ) {
         courierNotPickedUpCount += 1;
-        await supabase
-          .from('shipments')
-          .update({
-            courier_last_status: `BELUM DISCAN KURIR (${live.status})`,
-            courier_last_checked_at: nowIso,
-          })
-          .eq('id', s.id);
+        const label = `BELUM DISCAN KURIR (${live.status})`;
+        const list = notPickedByStatus.get(label) ?? [];
+        list.push(s.id);
+        notPickedByStatus.set(label, list);
       } else if (
         live.status === 'IN_TRANSIT' ||
         live.status === 'SHIPPED' ||
@@ -1645,20 +1645,69 @@ export async function POST(req: NextRequest) {
         live.status === 'COMPLETED'
       ) {
         courierConfirmedInTransit += 1;
-        await supabase
-          .from('shipments')
-          .update({
-            courier_last_status: live.status,
-            courier_last_checked_at: nowIso,
-          })
-          .eq('id', s.id);
+        const list = inTransitByStatus.get(live.status) ?? [];
+        list.push(s.id);
+        inTransitByStatus.set(live.status, list);
       }
     }
 
-    // Sekalian sinkronkan Retur/Refund terbaru dari TikTok & Shopee (14 hari terakhir)
-    const [ttRetSync, shpRetSync] = await Promise.all([
-      ttStore ? syncTikTokReturnsAndFailedPackages(supabase, ttStore, 14) : Promise.resolve(null),
-      shpStore ? syncShopeeReturnsAndFailedPackages(supabase, shpStore, 14) : Promise.resolve(null),
+    const batchUpdatePromises: Array<PromiseLike<unknown>> = [];
+    for (const [statusLabel, ids] of inTransitByStatus.entries()) {
+      for (let i = 0; i < ids.length; i += 200) {
+        batchUpdatePromises.push(
+          supabase
+            .from('shipments')
+            .update({ courier_last_status: statusLabel, courier_last_checked_at: nowIso })
+            .in('id', ids.slice(i, i + 200))
+        );
+      }
+    }
+    for (const [statusLabel, ids] of notPickedByStatus.entries()) {
+      for (let i = 0; i < ids.length; i += 200) {
+        batchUpdatePromises.push(
+          supabase
+            .from('shipments')
+            .update({ courier_last_status: statusLabel, courier_last_checked_at: nowIso })
+            .in('id', ids.slice(i, i + 200))
+        );
+      }
+    }
+
+    // Proses paket batal + batch update status kurir + sync retur 5 hari terbaru (TikTok & Shopee) secara paralel
+    const [, , ttRetSync, shpRetSync] = await Promise.all([
+      Promise.all(batchUpdatePromises),
+      (async () => {
+        for (const job of cancelledJobs) {
+          await Promise.all([
+            supabase.from('orders').update({ status: 'cancelled' }).eq('order_no', job.oid),
+            supabase
+              .from('shipments')
+              .update({
+                delivery_status: 'cancelled',
+                is_pinned: true,
+                issue_tag: job.staffScanned
+                  ? 'Batal Telat (Sudah Scan Gudang — Gagal Scan Kurir)'
+                  : `Dibatalkan Live ${job.chLabel}`,
+                courier_last_status: `CANCELLED (${job.live.cancelReason || 'Batal'})`,
+                courier_last_checked_at: nowIso,
+              })
+              .eq('id', job.s.id),
+          ]);
+          const ins = await ensureRedReturnRecord({
+            orderNo: job.oid,
+            trackingNo: job.s.tracking_no,
+            channel: job.live.channel,
+            courier: job.s.courier || detectCourier(stripTrackingSuffix(job.s.tracking_no)),
+            reason: job.staffScanned
+              ? `Batal Telat Setelah Scan Gudang — Gagal Scan Jasa Kirim (${job.live.cancelReason || `Cancel ${job.chLabel}`})`
+              : `Pesanan Dibatalkan Setelah Resi Terbit (${job.live.cancelReason || `Cancel ${job.chLabel}`})`,
+            itemSummary: job.s.item_summary,
+          });
+          if (ins.inserted) addedToValidationRed += 1;
+        }
+      })(),
+      ttStore ? syncTikTokReturnsAndFailedPackages(supabase, ttStore, 5) : Promise.resolve(null),
+      shpStore ? syncShopeeReturnsAndFailedPackages(supabase, shpStore, 5) : Promise.resolve(null),
     ]);
     const totalChecked = ttOrderIds.length + shpOrderSns.length;
     const totalAddedRed =
