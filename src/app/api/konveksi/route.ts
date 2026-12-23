@@ -3,7 +3,7 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 
@@ -23,6 +23,7 @@ export async function GET(req: NextRequest) {
   const isOwner = auth.user.role === 'owner';
 
   const sp = req.nextUrl.searchParams;
+  const pdfId = (sp.get('pdf_id') || '').trim();
   const supplier = (sp.get('supplier') || 'all').trim();
   const paymentStatus = (sp.get('payment_status') || 'all').trim();
   const search = (sp.get('search') || '').trim().toLowerCase();
@@ -46,11 +47,32 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  try {
-    let q = supabase
+  // Lazy-load PDF lampiran PO hanya saat tombol "PDF" diklik (hindari payload 10-50MB pada list!)
+  if (pdfId) {
+    const { data: pdfRow, error: pdfErr } = await supabase
       .from('konveksi_purchases')
-      .select(
-        `
+      .select('id, po_number, pdf_file_name, pdf_data_url')
+      .eq('id', pdfId)
+      .maybeSingle();
+    if (pdfErr || !pdfRow) {
+      return NextResponse.json({ ok: false, error: 'Lampiran PDF tidak ditemukan.' }, { status: 404 });
+    }
+    return NextResponse.json({
+      ok: true,
+      pdf_file_name: pdfRow.pdf_file_name || `${pdfRow.po_number || 'PO'}.pdf`,
+      pdf_data_url: pdfRow.pdf_data_url || null,
+    });
+  }
+
+  try {
+    const baseData = await getOrComputeCached(
+      `konveksi:list:${isOwner ? 1 : 0}:${supplier}:${paymentStatus}`,
+      45_000,
+      async () => {
+        let q = supabase
+          .from('konveksi_purchases')
+          .select(
+            `
         id,
         po_number,
         purchase_date,
@@ -67,7 +89,6 @@ export async function GET(req: NextRequest) {
         due_date,
         stock_synced,
         pdf_file_name,
-        pdf_data_url,
         notes,
         created_by,
         created_at,
@@ -78,28 +99,33 @@ export async function GET(req: NextRequest) {
           id, payment_date, amount, payment_method, notes, created_by, created_at
         )
       `
-      )
-      .order('purchase_date', { ascending: false })
-      .order('created_at', { ascending: false })
-      .limit(200);
+          )
+          .order('purchase_date', { ascending: false })
+          .order('created_at', { ascending: false })
+          .limit(200);
 
-    if (supplier !== 'all') q = q.eq('supplier_name', supplier);
-    if (paymentStatus !== 'all') q = q.eq('payment_status', paymentStatus);
+        if (supplier !== 'all') q = q.eq('supplier_name', supplier);
+        if (paymentStatus !== 'all') q = q.eq('payment_status', paymentStatus);
 
-    const [purchRes, allSuppRes, varRes] = await Promise.all([
-      q,
-      supabase.from('konveksi_purchases').select('supplier_name'),
-      fetchAllRows<Record<string, unknown>>(
-        (from, to) =>
-          supabase
-            .from('product_variants')
-            .select('id, sku, color, size, hpp, stock_qty, products(name)')
-            .order('sku', { ascending: true })
-            .order('id', { ascending: true })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 5000, initialParallel: true }
-      ),
-    ]);
+        const [purchRes, allSuppRes, varRes] = await Promise.all([
+          q,
+          supabase.from('konveksi_purchases').select('supplier_name'),
+          fetchAllRows<Record<string, unknown>>(
+            (from, to) =>
+              supabase
+                .from('product_variants')
+                .select('id, sku, color, size, hpp, stock_qty, products(name)')
+                .order('sku', { ascending: true })
+                .order('id', { ascending: true })
+                .range(from, to),
+            { pageSize: 1000, maxRows: 5000, concurrency: 2 }
+          ),
+        ]);
+        return { purchRes, allSuppRes, varRes };
+      }
+    );
+
+    const { purchRes, allSuppRes, varRes } = baseData;
 
     if (purchRes.error) {
       return NextResponse.json({
@@ -109,7 +135,11 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    let purchases = purchRes.data ?? [];
+    let purchases = (purchRes.data ?? []).map((p) => ({
+      ...p,
+      has_pdf: Boolean(p.pdf_file_name),
+      pdf_data_url: null as string | null,
+    }));
     if (search) {
       purchases = purchases.filter((p) => {
         const itemsText = (
@@ -413,6 +443,7 @@ export async function POST(req: NextRequest) {
           })
         : null;
 
+    invalidateServerCache('konveksi:');
     invalidateServerCache('stock:');
     invalidateServerCache('dashboard:');
     invalidateServerCache('dashboard-insights:');
@@ -563,6 +594,12 @@ export async function PATCH(req: NextRequest) {
           })
         : null;
 
+    invalidateServerCache('konveksi:');
+    invalidateServerCache('stock:');
+    invalidateServerCache('dashboard:');
+    invalidateServerCache('dashboard-insights:');
+    invalidateServerCache('keuangan:');
+
     return NextResponse.json({
       ok: true,
       auto_synced_skus: autoSyncPatch?.total_processed ?? 0,
@@ -640,6 +677,7 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('konveksi:');
   invalidateServerCache('dashboard:');
   invalidateServerCache('dashboard-insights:');
   invalidateServerCache('keuangan:');
@@ -678,6 +716,7 @@ export async function DELETE(req: NextRequest) {
     );
   }
 
+  invalidateServerCache('konveksi:');
   invalidateServerCache('dashboard:');
   invalidateServerCache('dashboard-insights:');
   invalidateServerCache('keuangan:');

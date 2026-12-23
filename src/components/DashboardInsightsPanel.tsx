@@ -161,7 +161,21 @@ export default function DashboardInsightsPanel({ startDate, endDate, store }: Pr
     };
   }, [startDate, endDate, store, trendDays]);
 
-  if (!data) return null;
+  if (!data) {
+    return (
+      <div className="rounded-2xl border border-[#E5E1D8] bg-white/80 p-4 shadow-xs space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="h-4 w-48 rounded-md bg-[#EFECE4]" />
+          <div className="h-4 w-24 rounded-md bg-[#EFECE4]" />
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {[0, 1, 2, 3].map((k) => (
+            <div key={k} className="h-16 rounded-xl bg-[#F6F4EF] border border-[#EFECE4]" />
+          ))}
+        </div>
+      </div>
+    );
+  }
 
   const ac = data.action_center;
   const unreg = ac.unregistered_products ?? {

@@ -208,6 +208,8 @@ export function prefetchRouteData(href: string): void {
     prefetchClientJson('operasional:main', '/api/operations', 60_000);
   } else if (href === '/integrasi') {
     prefetchClientJson('integrasi:stores', '/api/integrasi/stores', 60_000);
+  } else if (href === '/konveksi') {
+    prefetchClientJson('konveksi:all', '/api/konveksi', 60_000);
   }
 }
 

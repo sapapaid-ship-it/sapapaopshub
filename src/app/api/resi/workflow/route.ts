@@ -184,9 +184,10 @@ export async function GET(req: NextRequest) {
                 'id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, courier_last_status, issue_tag, created_at'
               )
               .gte('shipped_at', sevenDaysAgoIso)
-              .order('id', { ascending: true })
+              .order('shipped_at', { ascending: false })
+              .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 20000, concurrency: 2 }
+          { pageSize: 1000, maxRows: 20000, concurrency: 3 }
         ),
         fetchAllRows<{
           id: string;
@@ -338,8 +339,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 20_000, async () => {
-    // Muat shipments 7 hari terakhir + semua returns secara paralel penuh (initialParallel: true)
+  const fullPayload = await getOrComputeCached(`resi:workflow:full:${todayWib}`, 45_000, async () => {
     const [{ data: recentShipments }, { data: allReturns }] = await Promise.all([
       fetchAllRows<{
         id: string;
@@ -368,7 +368,7 @@ export async function GET(req: NextRequest) {
             .order('shipped_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 50000, concurrency: 8, initialParallel: true }
+        { pageSize: 1000, maxRows: 25000, concurrency: 3 }
       ),
       fetchAllRows<{
         id: string;

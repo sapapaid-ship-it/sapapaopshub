@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
   isMissingTableError,
   MarketplaceStoreRecord,
@@ -53,17 +54,24 @@ export async function GET() {
     });
   }
 
-  // Ambil daftar toko yang terdeteksi otomatis dari orders (max 1000 terbaru)
-  const detectedMap = new Map<string, { store_name: string; channel: string; order_count: number }>();
-  try {
-    const { data: orderSample } = await supabase
-      .from('orders')
-      .select('store_name, channel')
-      .not('store_name', 'is', null)
-      .order('created_at', { ascending: false })
-      .limit(1000);
+  const payload = await getOrComputeCached('integrasi:stores:list', 60_000, async () => {
+    // Ambil daftar toko yang terdeteksi otomatis dari orders (pakai index order_date DESC, id DESC!)
+    const detectedMap = new Map<string, { store_name: string; channel: string; order_count: number }>();
+    const [orderSampleRes, storesRes] = await Promise.all([
+      supabase
+        .from('orders')
+        .select('store_name, channel')
+        .not('store_name', 'is', null)
+        .order('order_date', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(600),
+      supabase
+        .from('marketplace_stores')
+        .select('*')
+        .order('created_at', { ascending: true }),
+    ]);
 
-    for (const row of (orderSample ?? []) as Array<{ store_name?: string | null; channel?: string | null }>) {
+    for (const row of (orderSampleRes.data ?? []) as Array<{ store_name?: string | null; channel?: string | null }>) {
       const name = String(row.store_name || '').trim();
       const ch = String(row.channel || '').trim().toLowerCase();
       if (!name || !['shopee', 'tiktok', 'lazada', 'tokopedia'].includes(ch)) continue;
@@ -75,42 +83,43 @@ export async function GET() {
         detectedMap.set(key, { store_name: name, channel: ch, order_count: 1 });
       }
     }
-  } catch {
-    // Abaikan jika gagal sample orders
-  }
 
-  const { data, error } = await supabase
-    .from('marketplace_stores')
-    .select('*')
-    .order('created_at', { ascending: true });
-
-  if (error) {
-    if (isMissingTableError(error)) {
-      return NextResponse.json({
-        ok: true,
-        stores: [],
-        detected_stores: Array.from(detectedMap.values()),
-        migration_required: true,
-        migration_file: 'migration_omnichannel_v4.sql',
-      });
+    if (storesRes.error) {
+      if (isMissingTableError(storesRes.error)) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            stores: [],
+            detected_stores: Array.from(detectedMap.values()),
+            migration_required: true,
+            migration_file: 'migration_omnichannel_v4.sql',
+          },
+        };
+      }
+      return { status: 500, body: { ok: false, error: storesRes.error.message } };
     }
-    return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
-  }
 
-  const stores = ((data ?? []) as MarketplaceStoreRecord[]).map(sanitizeStoreForClient);
-  const existingKeys = new Set(
-    stores.map((s) => `${s.channel}|${s.store_name.toLowerCase()}`)
-  );
-  const detectedStores = Array.from(detectedMap.values()).filter(
-    (d) => !existingKeys.has(`${d.channel}|${d.store_name.toLowerCase()}`)
-  );
+    const stores = ((storesRes.data ?? []) as MarketplaceStoreRecord[]).map(sanitizeStoreForClient);
+    const existingKeys = new Set(
+      stores.map((s) => `${s.channel}|${s.store_name.toLowerCase()}`)
+    );
+    const detectedStores = Array.from(detectedMap.values()).filter(
+      (d) => !existingKeys.has(`${d.channel}|${d.store_name.toLowerCase()}`)
+    );
 
-  return NextResponse.json({
-    ok: true,
-    stores,
-    detected_stores: detectedStores,
-    migration_required: false,
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        stores,
+        detected_stores: detectedStores,
+        migration_required: false,
+      },
+    };
   });
+
+  return NextResponse.json(payload.body, { status: payload.status });
 }
 
 export async function POST(req: NextRequest) {
@@ -191,6 +200,9 @@ export async function POST(req: NextRequest) {
     summary: `Menambahkan toko omnichannel "${storeName}" (${channel.toUpperCase()}, mode ${mode})`,
   });
 
+  invalidateServerCache('integrasi:stores');
+  invalidateServerCache('webhook:');
+
   return NextResponse.json({
     ok: true,
     store: sanitizeStoreForClient(data as MarketplaceStoreRecord),
@@ -270,6 +282,9 @@ export async function PATCH(req: NextRequest) {
     summary: `Memperbarui konfigurasi toko "${data.store_name}" (${String(data.channel).toUpperCase()})`,
   });
 
+  invalidateServerCache('integrasi:stores');
+  invalidateServerCache('webhook:');
+
   return NextResponse.json({
     ok: true,
     store: sanitizeStoreForClient(data as MarketplaceStoreRecord),
@@ -307,6 +322,9 @@ export async function DELETE(req: NextRequest) {
     target_id: id,
     summary: `Menghapus toko omnichannel ID ${id}`,
   });
+
+  invalidateServerCache('integrasi:stores');
+  invalidateServerCache('webhook:');
 
   return NextResponse.json({ ok: true });
 }

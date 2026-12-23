@@ -39,7 +39,8 @@ async function getCachedStores(
       .from('orders')
       .select('store_name')
       .not('store_name', 'is', null)
-      .order('created_at', { ascending: false })
+      .order('order_date', { ascending: false })
+      .order('id', { ascending: false })
       .limit(300),
     supabase
       .from('shipments')
@@ -145,7 +146,8 @@ export async function GET(req: NextRequest) {
                   .neq('status', 'cancelled')
                   .gte('order_date', monthStartDate)
                   .lte('order_date', monthEndDate)
-                  .order('id', { ascending: true })
+                  .order('order_date', { ascending: false })
+                  .order('id', { ascending: false })
                   .range(from, to);
                 if (hasStoreFilter) q = q.eq('store_name', storeFilter);
                 return q;
@@ -159,7 +161,8 @@ export async function GET(req: NextRequest) {
                   .select('id, spend_amount, store_name')
                   .gte('ad_date', monthStartDate)
                   .lte('ad_date', monthEndDate)
-                  .order('id', { ascending: true })
+                  .order('ad_date', { ascending: false })
+                  .order('id', { ascending: false })
                   .range(from, to);
                 if (hasStoreFilter) q = q.eq('store_name', storeFilter);
                 return q;
@@ -232,7 +235,8 @@ export async function GET(req: NextRequest) {
             .neq('status', 'cancelled')
             .gte('order_date', startDate)
             .lte('order_date', endDate)
-            .order('id', { ascending: true })
+            .order('order_date', { ascending: false })
+            .order('id', { ascending: false })
             .range(from, to);
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
@@ -248,7 +252,8 @@ export async function GET(req: NextRequest) {
             .in('delivery_status', ['shipped', 'delivered', 'returned'])
             .gte('shipped_at', startIsoWib)
             .lte('shipped_at', endIsoWib)
-            .order('id', { ascending: true })
+            .order('shipped_at', { ascending: false })
+            .order('id', { ascending: false })
             .range(from, to);
           if (hasStoreFilter) q = q.eq('store_name', storeFilter);
           return q;
@@ -264,7 +269,8 @@ export async function GET(req: NextRequest) {
                 .select('id, spend_amount, store_name')
                 .gte('ad_date', startDate)
                 .lte('ad_date', endDate)
-                .order('id', { ascending: true })
+                .order('ad_date', { ascending: false })
+                .order('id', { ascending: false })
                 .range(from, to);
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;

@@ -22,7 +22,12 @@ import {
   Zap,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
-import { fetchSessionMe } from '@/lib/client-cache';
+import {
+  fetchSessionMe,
+  getClientCache,
+  getClientCacheAgeMs,
+  setClientCache,
+} from '@/lib/client-cache';
 const CatalogFuzzyAuditPanel = dynamic(
   () => import('@/components/sheets/CatalogFuzzyAuditPanel'),
   { ssr: false, loading: () => <div className="py-10 text-center text-xs text-slate-400">Memuat Audit Katalog…</div> }
@@ -193,12 +198,34 @@ export default function IntegrasiPage() {
   const [mapsLoaded, setMapsLoaded] = useState(false);
   const [logsLoaded, setLogsLoaded] = useState(false);
 
-  const loadStoresOnly = useCallback(async () => {
-    setLoading(true);
+  const loadStoresOnly = useCallback(async (forceFresh = false) => {
+    const cacheKey = 'integrasi:stores';
+    if (!forceFresh) {
+      const cached = getClientCache<{
+        ok?: boolean;
+        migration_required?: boolean;
+        stores?: StoreItem[];
+        detected_stores?: DetectedStore[];
+      }>(cacheKey, 120_000);
+      if (cached && cached.ok) {
+        setMigrationRequired(Boolean(cached.migration_required));
+        setStores(cached.stores ?? []);
+        setDetectedStores(cached.detected_stores ?? []);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 30_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
-      const storesRes = await fetch('/api/integrasi/stores').then((r) => r.json());
+      const storesRes = await fetch('/api/integrasi/stores', { cache: 'no-store' }).then((r) =>
+        r.json()
+      );
       setMigrationRequired(Boolean(storesRes.migration_required));
       if (storesRes.ok) {
+        setClientCache(cacheKey, storesRes);
         setStores(storesRes.stores ?? []);
         setDetectedStores(storesRes.detected_stores ?? []);
       }
@@ -237,7 +264,7 @@ export default function IntegrasiPage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    await loadStoresOnly();
+    await loadStoresOnly(true);
     const tasks: Promise<void>[] = [];
     if (mapsLoaded) tasks.push(loadMappings());
     if (logsLoaded) tasks.push(loadLogs());
@@ -254,12 +281,14 @@ export default function IntegrasiPage() {
   }, [tab, mapsLoaded, logsLoaded, loadMappings, loadLogs]);
 
   useEffect(() => {
+    let forceOnOauth = false;
     if (typeof window !== 'undefined') {
       setOrigin(window.location.origin);
       const sp = new URLSearchParams(window.location.search);
       const oauth = sp.get('oauth');
       const ch = sp.get('channel');
       if (oauth === 'success') {
+        forceOnOauth = true;
         setFeedback({
           type: 'success',
           text: `OAuth ${String(ch || '').toUpperCase()} berhasil terhubung untuk toko "${sp.get('store') || ''}"!`,
@@ -271,7 +300,7 @@ export default function IntegrasiPage() {
         });
       }
     }
-    loadStoresOnly();
+    loadStoresOnly(forceOnOauth);
     fetchSessionMe().then((u) => {
       setIsOwner(u?.role === 'owner');
     });

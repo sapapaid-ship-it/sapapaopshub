@@ -75,50 +75,42 @@ export async function GET() {
     });
   }
 
-  const { adsRes, feeRes, ordersMonthRes, dailyExtraCfg } =
-    await getOrComputeCached(`biaya:${monthPrefix}`, 120_000, async () => {
-      const [aRes, fRes, oRes, cfg] = await Promise.all([
-        fetchAllRows<Record<string, unknown>>(
-          (from, to) =>
-            supabase
-              .from('ad_spends')
-              .select('*, products(name)')
-              .gte('ad_date', `${monthPrefix}-01`)
-              .order('ad_date', { ascending: false })
-              .order('created_at', { ascending: false })
-              .order('id', { ascending: false })
-              .range(from, to),
-          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
-        ),
-        supabase
-          .from('marketplace_fee_settings')
-          .select('*')
-          .order('channel', { ascending: true }),
-        fetchAllRows<OrderForBiaya>(
-          (from, to) =>
-            supabase
-              .from('orders')
-              .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
-              .gte('order_date', `${monthPrefix}-01`)
-              .neq('status', 'cancelled')
-              .order('order_date', { ascending: false })
-              .order('id', { ascending: false })
-              .range(from, to),
-          { pageSize: 1000, maxRows: 50000, concurrency: 3 }
-        ),
-        getDailyExtraAdsConfig(supabase),
-      ]);
-      return {
-        adsRes: aRes,
-        feeRes: fRes,
-        ordersMonthRes: oRes,
-        dailyExtraCfg: cfg,
-      };
-    });
+  const computedBiaya = await getOrComputeCached(`biaya:computed:${monthPrefix}`, 120_000, async () => {
+    const [adsRes, feeRes, ordersMonthRes, dailyExtraCfg] = await Promise.all([
+      fetchAllRows<Record<string, unknown>>(
+        (from, to) =>
+          supabase
+            .from('ad_spends')
+            .select('*, products(name)')
+            .gte('ad_date', `${monthPrefix}-01`)
+            .order('ad_date', { ascending: false })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+      ),
+      supabase
+        .from('marketplace_fee_settings')
+        .select('*')
+        .order('channel', { ascending: true }),
+      fetchAllRows<OrderForBiaya>(
+        (from, to) =>
+          supabase
+            .from('orders')
+            .select('id, order_no, channel, store_name, order_date, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, notes')
+            .gte('order_date', `${monthPrefix}-01`)
+            .neq('status', 'cancelled')
+            .order('order_date', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to),
+        { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+      ),
+      getDailyExtraAdsConfig(supabase),
+    ]);
 
-  if (adsRes.error) {
-    return NextResponse.json({ ok: false, error: adsRes.error.message }, { status: 500 });
-  }
+    if (adsRes.error) {
+      return { error: adsRes.error.message, payload: null };
+    }
 
   const feeSettingsList = (feeRes.data?.length ? feeRes.data : DEMO_FEE_SETTINGS) as ChannelFeeSettingRow[];
   const feeSettingMap = new Map<string, ChannelFeeSettingRow>();
@@ -344,31 +336,46 @@ export async function GET() {
   const actualTiktokTelemetry = computeTelemetry(settledTiktokRows, 'tiktok');
   const actualShopeeTelemetry = computeTelemetry(settledShopeeRows, 'shopee');
 
-  return NextResponse.json({
-    ok: true,
-    is_demo: false,
-    ad_spends: adSpends,
-    fee_settings: feeSettingsList,
-    month_summary: {
-      total_ads: totalAdsEffective,
-      omzet_kotor: omzetMonth,
-      total_marketplace_fees: totalFeesMonth,
-      total_affiliate_fees: totalAffiliateMonth,
-      affiliate_pct:
-        omzetMonth > 0 ? Number(((totalAffiliateMonth / omzetMonth) * 100).toFixed(2)) : 0,
-      total_hpp: totalHppMonth,
-      roas: roasMonth,
-      acos_pct: acosMonth,
-      order_count: decodedOrders.length,
-      avg_ads_per_order: avgAdsPerOrder,
-      net_profit_after_ads: netProfitAfterAdsMonth,
-      margin_after_ads_pct: marginAfterAdsPct,
-    },
-    actual_tiktok_telemetry: actualTiktokTelemetry,
-    actual_shopee_telemetry: actualShopeeTelemetry,
-    order_margin_preview: orderMarginPreview,
-    daily_extra_ads_config: dailyExtraCfg,
-  }, { headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=60' } });
+    return {
+      error: null as string | null,
+      payload: {
+        ok: true,
+        is_demo: false,
+        ad_spends: adSpends,
+        fee_settings: feeSettingsList,
+        month_summary: {
+          total_ads: totalAdsEffective,
+          omzet_kotor: omzetMonth,
+          total_marketplace_fees: totalFeesMonth,
+          total_affiliate_fees: totalAffiliateMonth,
+          affiliate_pct:
+            omzetMonth > 0 ? Number(((totalAffiliateMonth / omzetMonth) * 100).toFixed(2)) : 0,
+          total_hpp: totalHppMonth,
+          roas: roasMonth,
+          acos_pct: acosMonth,
+          order_count: decodedOrders.length,
+          avg_ads_per_order: avgAdsPerOrder,
+          net_profit_after_ads: netProfitAfterAdsMonth,
+          margin_after_ads_pct: marginAfterAdsPct,
+        },
+        actual_tiktok_telemetry: actualTiktokTelemetry,
+        actual_shopee_telemetry: actualShopeeTelemetry,
+        order_margin_preview: orderMarginPreview,
+        daily_extra_ads_config: dailyExtraCfg,
+      },
+    };
+  });
+
+  if (computedBiaya.error || !computedBiaya.payload) {
+    return NextResponse.json(
+      { ok: false, error: computedBiaya.error || 'Gagal memuat data biaya.' },
+      { status: 500 }
+    );
+  }
+
+  return NextResponse.json(computedBiaya.payload, {
+    headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=60' },
+  });
 }
 
 export async function POST(req: NextRequest) {

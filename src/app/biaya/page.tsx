@@ -298,7 +298,7 @@ export default function BiayaPage() {
       setCampaignName('');
       setSpendAmount('');
       setNotes('');
-      loadBiaya();
+      loadBiaya(true);
     } else {
       setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan biaya ads.' });
     }
@@ -330,7 +330,7 @@ export default function BiayaPage() {
     const json = await res.json();
     if (json.ok) {
       setFeedback({ type: 'success', text: json.message });
-      if (!isDemo) loadBiaya();
+      if (!isDemo) loadBiaya(true);
     } else {
       setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan pengaturan.' });
     }
@@ -353,7 +353,7 @@ export default function BiayaPage() {
       const json = await res.json();
       if (json.ok) {
         setFeedback({ type: 'success', text: json.message });
-        await loadBiaya();
+        await loadBiaya(true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan tambahan biaya ads harian.' });
       }
@@ -374,7 +374,7 @@ export default function BiayaPage() {
       const json = await res.json();
       if (json.ok) {
         setFeedback({ type: 'success', text: json.message || 'Biaya Ads & potongan aktual TikTok berhasil disinkronkan!' });
-        await loadBiaya();
+        await loadBiaya(true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal sinkronisasi biaya live.' });
       }

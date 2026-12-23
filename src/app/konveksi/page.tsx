@@ -20,6 +20,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import {
+  getClientCache,
+  getClientCacheAgeMs,
+  invalidateClientCache,
+  setClientCache,
+} from '@/lib/client-cache';
 
 interface VariantOption {
   id: string;
@@ -70,6 +76,7 @@ interface PurchaseRow {
   due_date: string | null;
   stock_synced: boolean;
   pdf_file_name: string | null;
+  has_pdf?: boolean;
   pdf_data_url: string | null;
   notes: string | null;
   created_by: string;
@@ -173,15 +180,44 @@ export default function KonveksiPage() {
   const [payMethodInput, setPayMethodInput] = useState('Transfer Bank');
   const [payNoteInput, setPayNoteInput] = useState('');
   const [savingPayment, setSavingPayment] = useState(false);
+  const [debouncedSearch, setDebouncedSearch] = useState('');
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 200);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const fetchData = useCallback(async (forceFresh = false) => {
+    const params = new URLSearchParams();
+    if (supplierFilter !== 'all') params.set('supplier', supplierFilter);
+    if (statusFilter !== 'all') params.set('payment_status', statusFilter);
+    if (debouncedSearch) params.set('search', debouncedSearch);
+    const cacheKey = `konveksi:${params.toString() || 'all'}`;
+
+    if (!forceFresh) {
+      const cached = getClientCache<{
+        ok?: boolean;
+        kpi?: KpiData;
+        suppliers?: string[];
+        variants?: VariantOption[];
+        purchases?: PurchaseRow[];
+      }>(cacheKey, 120_000);
+      if (cached && cached.ok) {
+        if (cached.kpi) setKpi(cached.kpi);
+        setSuppliers(cached.suppliers ?? []);
+        setVariants(cached.variants ?? []);
+        setPurchases(cached.purchases ?? []);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 30_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
+
     setLoadError(null);
     try {
-      const params = new URLSearchParams();
-      if (supplierFilter !== 'all') params.set('supplier', supplierFilter);
-      if (statusFilter !== 'all') params.set('payment_status', statusFilter);
-      if (search.trim()) params.set('search', search.trim());
       const res = await fetch(`/api/konveksi?${params.toString()}`, {
         cache: 'no-store',
       });
@@ -190,6 +226,7 @@ export default function KonveksiPage() {
         if (json.needs_migration) setNeedsMigration(true);
         setLoadError(json.error || 'Gagal memuat data pembelian konveksi.');
       } else {
+        setClientCache(cacheKey, json);
         setNeedsMigration(false);
         setKpi(json.kpi);
         setSuppliers(json.suppliers ?? []);
@@ -201,7 +238,7 @@ export default function KonveksiPage() {
     } finally {
       setLoading(false);
     }
-  }, [supplierFilter, statusFilter, search]);
+  }, [supplierFilter, statusFilter, debouncedSearch]);
 
   useEffect(() => {
     fetchData();
@@ -409,7 +446,8 @@ export default function KonveksiPage() {
           text: json.message || 'Nota pembelian konveksi berhasil disimpan!',
         });
         resetForm();
-        await fetchData();
+        invalidateClientCache('konveksi:');
+        await fetchData(true);
       }
     } catch {
       setFeedback({
@@ -445,7 +483,8 @@ export default function KonveksiPage() {
       } else {
         setFeedback({ type: 'success', text: json.message });
         setPayTarget(null);
-        await fetchData();
+        invalidateClientCache('konveksi:');
+        await fetchData(true);
       }
     } finally {
       setSavingPayment(false);
@@ -467,7 +506,8 @@ export default function KonveksiPage() {
       const json = await res.json();
       if (json.ok) {
         setFeedback({ type: 'success', text: json.message });
-        await fetchData();
+        invalidateClientCache('konveksi:');
+        await fetchData(true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal sinkron stok.' });
       }
@@ -487,7 +527,8 @@ export default function KonveksiPage() {
       const json = await res.json();
       if (json.ok) {
         setFeedback({ type: 'success', text: `Nota ${po} berhasil dihapus.` });
-        await fetchData();
+        invalidateClientCache('konveksi:');
+        await fetchData(true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal menghapus nota.' });
       }
@@ -564,7 +605,7 @@ export default function KonveksiPage() {
             {showForm ? 'Sembunyikan Form' : 'Tambah Pembelian'}
           </button>
           <button
-            onClick={fetchData}
+            onClick={() => fetchData(true)}
             disabled={loading}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
           >
@@ -1238,14 +1279,32 @@ export default function KonveksiPage() {
                           </div>
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                          {p.pdf_data_url && (
+                          {(p.pdf_data_url || p.has_pdf || p.pdf_file_name) && (
                             <button
-                              onClick={() =>
-                                openPdfAttachment(
-                                  p.pdf_data_url!,
-                                  p.pdf_file_name || `${p.po_number}.pdf`
-                                )
-                              }
+                              onClick={async () => {
+                                if (p.pdf_data_url) {
+                                  openPdfAttachment(
+                                    p.pdf_data_url,
+                                    p.pdf_file_name || `${p.po_number}.pdf`
+                                  );
+                                  return;
+                                }
+                                try {
+                                  const r = await fetch(
+                                    `/api/konveksi?pdf_id=${encodeURIComponent(p.id)}`,
+                                    { cache: 'no-store' }
+                                  );
+                                  const j = await r.json();
+                                  if (j.ok && j.pdf_data_url) {
+                                    openPdfAttachment(
+                                      j.pdf_data_url,
+                                      j.pdf_file_name || `${p.po_number}.pdf`
+                                    );
+                                  }
+                                } catch {
+                                  // ignore
+                                }
+                              }}
                               className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
                             >
                               <FileText className="h-3 w-3" /> PDF

@@ -311,7 +311,8 @@ export async function GET(req: NextRequest) {
             let qOrd = supabase
               .from('orders')
               .select(orderSelectCols)
-              .order('id', { ascending: true })
+              .order('order_date', { ascending: false })
+              .order('id', { ascending: false })
               .range(from, to);
             if (channel !== 'all') qOrd = qOrd.eq('channel', channel);
             if (dateFrom) qOrd = qOrd.gte('order_date', dateFrom);
@@ -328,7 +329,8 @@ export async function GET(req: NextRequest) {
                 'id, tracking_no, order_no, channel, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, order_note'
               )
               .not('order_no', 'is', null)
-              .order('id', { ascending: true })
+              .order('shipped_at', { ascending: false })
+              .order('id', { ascending: false })
               .range(from, to);
             if (channel !== 'all') qShp = qShp.eq('channel', channel);
             if (shipFromIso) qShp = qShp.gte('shipped_at', shipFromIso);

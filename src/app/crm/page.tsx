@@ -17,7 +17,12 @@ import {
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 import { formatRupiah } from '@/lib/format';
-import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
+import {
+  getClientCache,
+  getClientCacheAgeMs,
+  invalidateClientCache,
+  setClientCache,
+} from '@/lib/client-cache';
 
 interface CustomerItem {
   customer_key: string;
@@ -224,7 +229,8 @@ export default function CrmPage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    await Promise.all([loadCustomers(), loadCs()]);
+    invalidateClientCache('crm:customers:');
+    await Promise.all([loadCustomers(true), loadCs()]);
   }, [loadCustomers, loadCs]);
 
   useEffect(() => {
@@ -265,7 +271,8 @@ export default function CrmPage() {
         type: 'success',
         text: `Status "${cust.customer_name}" diperbarui.`,
       });
-      await loadCustomers();
+      invalidateClientCache('crm:customers:');
+      await loadCustomers(true);
     }
   }
 

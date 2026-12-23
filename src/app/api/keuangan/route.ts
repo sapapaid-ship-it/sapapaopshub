@@ -157,7 +157,8 @@ export async function GET(req: NextRequest) {
               .neq('status', 'cancelled')
               .gte('order_date', effectiveStart)
               .lte('order_date', effectiveEnd)
-              .order('id', { ascending: true })
+              .order('order_date', { ascending: false })
+              .order('id', { ascending: false })
               .range(from, to),
           { pageSize: 1000, maxRows: 50000, initialParallel: true }
         ),

@@ -167,7 +167,7 @@ export default function KeuanganPage() {
         setAccountName('');
         setAmount('');
         setNotes('');
-        loadKeuangan(Boolean(startDate && endDate));
+        loadKeuangan(Boolean(startDate && endDate), true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal menyimpan pos neraca.' });
       }
@@ -185,7 +185,7 @@ export default function KeuanganPage() {
       const res = await fetch(`/api/keuangan?id=${id}`, { method: 'DELETE' });
       const json = await res.json();
       if (json.ok) {
-        loadKeuangan(Boolean(startDate && endDate));
+        loadKeuangan(Boolean(startDate && endDate), true);
       } else {
         setFeedback({ type: 'error', text: json.error || 'Gagal menghapus pos neraca.' });
       }
@@ -400,7 +400,7 @@ export default function KeuanganPage() {
                 className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-sm"
               />
               <button
-                onClick={() => loadKeuangan(true)}
+                onClick={() => loadKeuangan(true, true)}
                 className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700"
               >
                 Terapkan

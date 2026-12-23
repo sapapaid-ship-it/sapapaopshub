@@ -125,12 +125,13 @@ export async function GET(req: NextRequest) {
                 .neq('status', 'cancelled')
                 .gte('order_date', trendStart)
                 .lte('order_date', endDate)
-                .order('id', { ascending: true })
+                .order('order_date', { ascending: false })
+                .order('id', { ascending: false })
                 .range(from, to);
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;
             },
-            { pageSize: 1000, maxRows: 50000, initialParallel: true }
+            { pageSize: 1000, maxRows: 50000, concurrency: 3 }
           )
         : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
@@ -141,7 +142,8 @@ export async function GET(req: NextRequest) {
               .select('id, ad_date, spend_amount, store_name')
               .gte('ad_date', trendStart)
               .lte('ad_date', endDate)
-              .order('id', { ascending: true })
+              .order('ad_date', { ascending: false })
+              .order('id', { ascending: false })
               .range(from, to);
             if (hasStoreFilter) q = q.eq('store_name', storeFilter);
             return q;
