@@ -1021,7 +1021,8 @@ export interface ShopeeReconcileStatusSummary {
  */
 export async function reconcileActiveShopeeStatuses(
   supabase: SupabaseClient,
-  store: MarketplaceStoreRecord
+  store: MarketplaceStoreRecord,
+  options?: { alreadyUpsertedOrderSns?: Set<string> }
 ): Promise<ShopeeReconcileStatusSummary> {
   const ready = await ensureFreshShopeeStore(supabase, store);
   if (!ready.ok) {
@@ -1073,18 +1074,34 @@ export async function reconcileActiveShopeeStatuses(
   const livePerluSns = Array.from(new Set([...rtsSns, ...procSns, ...retrySns]));
   const livePerluSet = new Set(livePerluSns);
 
-  if (livePerluSns.length > 0) {
+  const perluToFetch = options?.alreadyUpsertedOrderSns
+    ? livePerluSns.filter((sn) => !options.alreadyUpsertedOrderSns!.has(sn))
+    : livePerluSns;
+
+  if (perluToFetch.length > 0) {
     const rawLive: Array<Record<string, unknown>> = [];
-    for (let i = 0; i < livePerluSns.length; i += 50) {
-      const det = await fetchShopeeOrderDetails({
-        store: ready.store,
-        orderSnList: livePerluSns.slice(i, i + 50),
-      });
-      if (det.ok) rawLive.push(...det.orders);
+    const perluChunks: string[][] = [];
+    for (let i = 0; i < perluToFetch.length; i += 50) {
+      perluChunks.push(perluToFetch.slice(i, i + 50));
+    }
+    for (let i = 0; i < perluChunks.length; i += 4) {
+      const wave = await Promise.all(
+        perluChunks.slice(i, i + 4).map((chunk) =>
+          fetchShopeeOrderDetails({
+            store: ready.store,
+            orderSnList: chunk,
+          })
+        )
+      );
+      for (const det of wave) {
+        if (det.ok) rawLive.push(...det.orders);
+      }
     }
     if (rawLive.length > 0) {
       const trkMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawLive);
-      await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawLive, trkMap);
+      await upsertShopeeOrdersIntoOpsHub(supabase, ready.store, rawLive, trkMap, {
+        skipEscrowFetch: true,
+      });
     }
   }
 
@@ -1133,18 +1150,28 @@ export async function reconcileActiveShopeeStatuses(
   let promotedCancelled = 0;
   const refreshedRaw: Array<Record<string, unknown>> = [];
 
+  const staleChunks: string[][] = [];
   for (let i = 0; i < staleSns.length; i += 50) {
-    const det = await fetchShopeeOrderDetails({
-      store: ready.store,
-      orderSnList: staleSns.slice(i, i + 50),
-    });
-    if (!det.ok) continue;
-    for (const o of det.orders) {
-      const st = String(o.order_status || '').toUpperCase();
-      if (st === 'COMPLETED') promotedDelivered += 1;
-      else if (st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE') promotedShipped += 1;
-      else if (st === 'CANCELLED' || st === 'IN_CANCEL') promotedCancelled += 1;
-      refreshedRaw.push(o);
+    staleChunks.push(staleSns.slice(i, i + 50));
+  }
+  for (let i = 0; i < staleChunks.length; i += 4) {
+    const wave = await Promise.all(
+      staleChunks.slice(i, i + 4).map((chunk) =>
+        fetchShopeeOrderDetails({
+          store: ready.store,
+          orderSnList: chunk,
+        })
+      )
+    );
+    for (const det of wave) {
+      if (!det.ok) continue;
+      for (const o of det.orders) {
+        const st = String(o.order_status || '').toUpperCase();
+        if (st === 'COMPLETED') promotedDelivered += 1;
+        else if (st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE') promotedShipped += 1;
+        else if (st === 'CANCELLED' || st === 'IN_CANCEL') promotedCancelled += 1;
+        refreshedRaw.push(o);
+      }
     }
   }
 
@@ -1244,25 +1271,34 @@ export async function syncShopeeOrdersForStore(
 
   if (allOrderSns.length > 0) {
     const rawOrders: Array<Record<string, unknown>> = [];
+    const detailChunks: string[][] = [];
     for (let i = 0; i < allOrderSns.length; i += 50) {
-      const chunk = allOrderSns.slice(i, i + 50);
-      const detRes = await fetchShopeeOrderDetails({
-        store: ready.store,
-        orderSnList: chunk,
-      });
-      if (!detRes.ok) {
-        return {
-          ok: false,
-          fetched: rawOrders.length,
-          orders_upserted: 0,
-          shipments_upserted: 0,
-          shipments_linked: 0,
-          escrow_enriched: 0,
-          skipped: 0,
-          error: detRes.error,
-        };
+      detailChunks.push(allOrderSns.slice(i, i + 50));
+    }
+    for (let i = 0; i < detailChunks.length; i += 4) {
+      const wave = await Promise.all(
+        detailChunks.slice(i, i + 4).map((chunk) =>
+          fetchShopeeOrderDetails({
+            store: ready.store,
+            orderSnList: chunk,
+          })
+        )
+      );
+      for (const detRes of wave) {
+        if (!detRes.ok) {
+          return {
+            ok: false,
+            fetched: rawOrders.length,
+            orders_upserted: 0,
+            shipments_upserted: 0,
+            shipments_linked: 0,
+            escrow_enriched: 0,
+            skipped: 0,
+            error: detRes.error,
+          };
+        }
+        rawOrders.push(...detRes.orders);
       }
-      rawOrders.push(...detRes.orders);
     }
 
     const trackingMap = await resolveMissingTrackingNumbers(supabase, ready.store, rawOrders);
@@ -1272,7 +1308,9 @@ export async function syncShopeeOrdersForStore(
   }
 
   if (upsertSummary.ok && !options?.skipReconcile) {
-    await reconcileActiveShopeeStatuses(supabase, ready.store);
+    await reconcileActiveShopeeStatuses(supabase, ready.store, {
+      alreadyUpsertedOrderSns: new Set(allOrderSns),
+    });
   }
 
   return upsertSummary;
@@ -1616,12 +1654,12 @@ export async function syncShopeeProductsToOpsHub(
     if (m.marketplace_item_id) mapByItemModelKey.set(key, m);
   }
 
-  // 3. Tarik daftar model untuk item ber-variasi (`has_model = true`) secara paralel terkendali (concurrency 12)
+  // 3. Tarik daftar model untuk item ber-variasi (`has_model = true`) secara paralel terkendali (concurrency 20)
   const itemsWithModel = baseItems.filter((it) => Boolean(it.has_model));
   const modelsByItemId = new Map<number, Array<Record<string, unknown>>>();
 
-  for (let i = 0; i < itemsWithModel.length; i += 12) {
-    const batch = itemsWithModel.slice(i, i + 12);
+  for (let i = 0; i < itemsWithModel.length; i += 20) {
+    const batch = itemsWithModel.slice(i, i + 20);
     const settled = await Promise.all(
       batch.map(async (it) => {
         const iid = Number(it.item_id || 0);
@@ -1752,25 +1790,42 @@ export async function syncShopeeProductsToOpsHub(
 
       if (!seenMappingKeys.has(itemModelKey)) {
         seenMappingKeys.add(itemModelKey);
-        const mpSkuLabel = `${u.modelSku || itemName.slice(0, 48)}${u.modelName ? ` (${u.modelName})` : ''} #${itemId}`.slice(0, 120);
-        mappingUpserts.push({
-          existingId: existingMap?.id,
-          payload: {
-            store_id: ready.store.id,
-            channel: 'shopee',
-            marketplace_sku: existingMap?.marketplace_sku || mpSkuLabel,
-            marketplace_item_id: String(itemId),
-            marketplace_model_id: u.modelId,
-            marketplace_product_name: itemName.slice(0, 180),
-            mapping_type: 'single',
-            components: [{ variant_id: matchedVariantId, sku: matchedMasterSku, qty: 1 }],
-            sync_enabled: existingMap?.sync_enabled ?? true,
-            last_pushed_stock: u.stock,
-            last_pushed_at: nowIso,
-            notes: 'Auto-link katalog Shopee -> Master SKU (Omnichannel Resolver)',
-            updated_at: nowIso,
-          },
-        });
+        const nextProductName = itemName.slice(0, 180);
+        const existingCompVarId =
+          existingMap &&
+          Array.isArray(existingMap.components) &&
+          existingMap.components.length === 1
+            ? String(existingMap.components[0]?.variant_id || '')
+            : '';
+        const needsMappingWrite =
+          !existingMap ||
+          existingCompVarId !== matchedVariantId ||
+          String(existingMap.marketplace_item_id || '') !== String(itemId) ||
+          String(existingMap.marketplace_model_id || '0') !== u.modelId ||
+          String(existingMap.marketplace_product_name || '') !== nextProductName ||
+          Number(existingMap.last_pushed_stock ?? -1) !== u.stock;
+
+        if (needsMappingWrite) {
+          const mpSkuLabel = `${u.modelSku || itemName.slice(0, 48)}${u.modelName ? ` (${u.modelName})` : ''} #${itemId}`.slice(0, 120);
+          mappingUpserts.push({
+            existingId: existingMap?.id,
+            payload: {
+              store_id: ready.store.id,
+              channel: 'shopee',
+              marketplace_sku: existingMap?.marketplace_sku || mpSkuLabel,
+              marketplace_item_id: String(itemId),
+              marketplace_model_id: u.modelId,
+              marketplace_product_name: nextProductName,
+              mapping_type: 'single',
+              components: [{ variant_id: matchedVariantId, sku: matchedMasterSku, qty: 1 }],
+              sync_enabled: existingMap?.sync_enabled ?? true,
+              last_pushed_stock: u.stock,
+              last_pushed_at: nowIso,
+              notes: 'Auto-link katalog Shopee -> Master SKU (Omnichannel Resolver)',
+              updated_at: nowIso,
+            },
+          });
+        }
       }
     }
   }
@@ -1825,7 +1880,7 @@ export async function syncShopeeProductsToOpsHub(
     models_fetched: modelsFetched,
     variants_matched: matchedVariantIds.size,
     prices_updated: priceUpdates.length,
-    mappings_upserted: mappingsUpserted,
+    mappings_upserted: seenMappingKeys.size,
     unmatched_models: unmatchedModels,
     unmatched_samples: unmatchedSamples,
   };

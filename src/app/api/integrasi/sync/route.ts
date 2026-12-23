@@ -206,7 +206,10 @@ export async function POST(req: NextRequest) {
         Boolean(store.access_token);
 
       if (hasLiveCreds && store.channel === 'shopee') {
-        const syncRes = await syncShopeeOrdersForStore(supabase, store, 3);
+        const syncRes = await syncShopeeOrdersForStore(supabase, store, 3, {
+          maxPages: 3,
+          skipEscrowFetch: true,
+        });
         const [retRes, adsRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
@@ -272,7 +275,7 @@ export async function POST(req: NextRequest) {
           supabase,
           store,
           3,
-          customRange ? Math.min(40, Math.max(1, Number(body.max_pages || 20))) : 6,
+          customRange ? Math.min(40, Math.max(1, Number(body.max_pages || 20))) : 3,
           customRange
             ? {
                 createTimeGe: body.create_time_ge,
@@ -284,7 +287,7 @@ export async function POST(req: NextRequest) {
         const [finRes, retRes] =
           syncRes.ok && !(isOwner && body.skip_side_syncs)
             ? await Promise.all([
-                isOwner ? syncTikTokFinanceSettlements(supabase, store, 2) : Promise.resolve(null),
+                isOwner ? syncTikTokFinanceSettlements(supabase, store, 1) : Promise.resolve(null),
                 syncTikTokReturnsAndFailedPackages(supabase, store, 5),
               ])
             : [null, null];
@@ -487,104 +490,105 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === 'sync_finance') {
-    const summary: Array<{ store: string; status: string; note: string }> = [];
-    for (const store of stores) {
-      const hasLiveCreds =
-        store.mode !== 'manual' &&
-        store.status === 'connected' &&
-        Boolean(store.access_token);
+    const summary = await Promise.all(
+      stores.map(async (store): Promise<{ store: string; status: string; note: string }> => {
+        const hasLiveCreds =
+          store.mode !== 'manual' &&
+          store.status === 'connected' &&
+          Boolean(store.access_token);
 
-      if (hasLiveCreds && store.channel === 'tiktok') {
-        const stLimit = Math.min(25, Math.max(1, Number(body.statement_limit || 5)));
-        const stOffset = Math.max(0, Number(body.statement_offset || 0));
-        const finRes = await syncTikTokFinanceSettlements(supabase, store, stLimit, stOffset);
-        const rtAdsRes = await syncTikTokMarketingAdsRealtime(supabase, {
-          daysBack: 7,
-          storeName: store.store_name,
-        }).catch(() => null);
-        const rtSuffix =
-          rtAdsRes && rtAdsRes.ok
-            ? ` · Ads Real-Time Hari Ini: Rp ${rtAdsRes.today_spend_rp.toLocaleString('id-ID')}`
-            : '';
-        const status = finRes.ok ? 'success' : 'failed';
-        const note = finRes.ok
-          ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.${rtSuffix}`
-          : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
+        if (hasLiveCreds && store.channel === 'tiktok') {
+          const stLimit = Math.min(25, Math.max(1, Number(body.statement_limit || 5)));
+          const stOffset = Math.max(0, Number(body.statement_offset || 0));
+          const finRes = await syncTikTokFinanceSettlements(supabase, store, stLimit, stOffset);
+          const rtAdsRes = await syncTikTokMarketingAdsRealtime(supabase, {
+            daysBack: 7,
+            storeName: store.store_name,
+          }).catch(() => null);
+          const rtSuffix =
+            rtAdsRes && rtAdsRes.ok
+              ? ` · Ads Real-Time Hari Ini: Rp ${rtAdsRes.today_spend_rp.toLocaleString('id-ID')}`
+              : '';
+          const status = finRes.ok ? 'success' : 'failed';
+          const note = finRes.ok
+            ? `Sync Finance TikTok (${finRes.statements_checked} statement / ${finRes.transactions_scanned} transaksi): ${finRes.orders_settled_updated} order terupdate potongan aktual (${finRes.avg_fee_pct}%), GMV Max Ads Rp ${finRes.gmv_max_ads_synced_rp.toLocaleString('id-ID')} tercatat ke Biaya Ads.${rtSuffix}`
+            : `Sync Finance TikTok gagal: ${finRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+          await Promise.all([
+            supabase
+              .from('marketplace_stores')
+              .update({
+                last_sync_at: nowIso,
+                last_sync_status: status,
+                last_sync_note: note,
+                updated_at: nowIso,
+              })
+              .eq('id', store.id),
+            supabase.from('marketplace_sync_logs').insert({
+              store_id: store.id,
+              store_name: store.store_name,
+              channel: store.channel,
+              sync_type: 'settlement',
+              direction: 'inbound',
+              status,
+              items_processed: finRes.orders_settled_updated + finRes.ad_spend_rows_upserted,
+              items_failed: finRes.ok ? 0 : 1,
+              message: note,
+              payload: finRes as unknown as Record<string, unknown>,
+            }),
+          ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'settlement',
-          direction: 'inbound',
-          status,
-          items_processed: finRes.orders_settled_updated + finRes.ad_spend_rows_upserted,
-          items_failed: finRes.ok ? 0 : 1,
-          message: note,
-          payload: finRes as unknown as Record<string, unknown>,
-        });
+          return { store: store.store_name, status, note };
+        }
 
-        summary.push({ store: store.store_name, status, note });
-        continue;
-      }
+        if (hasLiveCreds && store.channel === 'shopee') {
+          const [finRes, adsRes] = await Promise.all([
+            syncShopeeFinanceSettlements(supabase, store, 150),
+            syncShopeeAdsPerformance(supabase, store, 30).catch(() => null),
+          ]);
+          const status = finRes.ok ? 'success' : 'failed';
+          const adsSuffix =
+            adsRes && adsRes.ok
+              ? ` · Shopee Ads Real-Time (${adsRes.days_synced} hari): Total Rp ${adsRes.total_spend_rp.toLocaleString('id-ID')} (Hari ini Rp ${adsRes.today_spend_rp.toLocaleString('id-ID')}, ROAS ${adsRes.avg_roas}x, Saldo Rp ${adsRes.ads_balance_rp.toLocaleString('id-ID')})`
+              : '';
+          const note = finRes.ok
+            ? `Sync Escrow & Ads Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).${adsSuffix}`
+            : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
 
-      if (hasLiveCreds && store.channel === 'shopee') {
-        const [finRes, adsRes] = await Promise.all([
-          syncShopeeFinanceSettlements(supabase, store, 150),
-          syncShopeeAdsPerformance(supabase, store, 30).catch(() => null),
-        ]);
-        const status = finRes.ok ? 'success' : 'failed';
-        const adsSuffix =
-          adsRes && adsRes.ok
-            ? ` · Shopee Ads Real-Time (${adsRes.days_synced} hari): Total Rp ${adsRes.total_spend_rp.toLocaleString('id-ID')} (Hari ini Rp ${adsRes.today_spend_rp.toLocaleString('id-ID')}, ROAS ${adsRes.avg_roas}x, Saldo Rp ${adsRes.ads_balance_rp.toLocaleString('id-ID')})`
-            : '';
-        const note = finRes.ok
-          ? `Sync Escrow & Ads Shopee (${finRes.orders_scanned} order dipindai): ${finRes.orders_settled_updated} order terupdate harga & potongan aktual (${finRes.avg_fee_pct}%, Afiliasi AMS Rp ${finRes.total_affiliate_fee_rp.toLocaleString('id-ID')}).${adsSuffix}`
-          : `Sync Escrow Shopee gagal: ${finRes.error || 'Error API'}`;
+          await Promise.all([
+            supabase
+              .from('marketplace_stores')
+              .update({
+                last_sync_at: nowIso,
+                last_sync_status: status,
+                last_sync_note: note,
+                updated_at: nowIso,
+              })
+              .eq('id', store.id),
+            supabase.from('marketplace_sync_logs').insert({
+              store_id: store.id,
+              store_name: store.store_name,
+              channel: store.channel,
+              sync_type: 'settlement',
+              direction: 'inbound',
+              status,
+              items_processed: finRes.orders_settled_updated,
+              items_failed: finRes.ok ? 0 : 1,
+              message: note,
+              payload: finRes as unknown as Record<string, unknown>,
+            }),
+          ]);
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+          return { store: store.store_name, status, note };
+        }
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'settlement',
-          direction: 'inbound',
-          status,
-          items_processed: finRes.orders_settled_updated,
-          items_failed: finRes.ok ? 0 : 1,
-          message: note,
-          payload: finRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({ store: store.store_name, status, note });
-        continue;
-      }
-
-      summary.push({
-        store: store.store_name,
-        status: 'queued',
-        note: 'Sync Finance aktual saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
-      });
-    }
+        return {
+          store: store.store_name,
+          status: 'queued',
+          note: 'Sync Finance aktual saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
+        };
+      })
+    );
 
     await logActivity(user, {
       module: 'integrasi',
@@ -602,87 +606,88 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === 'sync_returns') {
-    const summary: Array<{ store: string; status: string; note: string }> = [];
-    for (const store of stores) {
-      const hasLiveCreds =
-        store.mode !== 'manual' &&
-        store.status === 'connected' &&
-        Boolean(store.access_token);
+    const summary = await Promise.all(
+      stores.map(async (store): Promise<{ store: string; status: string; note: string }> => {
+        const hasLiveCreds =
+          store.mode !== 'manual' &&
+          store.status === 'connected' &&
+          Boolean(store.access_token);
 
-      if (hasLiveCreds && store.channel === 'tiktok') {
-        const retRes = await syncTikTokReturnsAndFailedPackages(supabase, store, 30);
-        const status = retRes.ok ? 'success' : 'failed';
-        const note = retRes.ok
-          ? `Sync Retur & Gagal Kirim TikTok (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
-          : `Sync Retur TikTok gagal: ${retRes.error || 'Error API'}`;
+        if (hasLiveCreds && store.channel === 'tiktok') {
+          const retRes = await syncTikTokReturnsAndFailedPackages(supabase, store, 30);
+          const status = retRes.ok ? 'success' : 'failed';
+          const note = retRes.ok
+            ? `Sync Retur & Gagal Kirim TikTok (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
+            : `Sync Retur TikTok gagal: ${retRes.error || 'Error API'}`;
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+          await Promise.all([
+            supabase
+              .from('marketplace_stores')
+              .update({
+                last_sync_at: nowIso,
+                last_sync_status: status,
+                last_sync_note: note,
+                updated_at: nowIso,
+              })
+              .eq('id', store.id),
+            supabase.from('marketplace_sync_logs').insert({
+              store_id: store.id,
+              store_name: store.store_name,
+              channel: store.channel,
+              sync_type: 'orders',
+              direction: 'inbound',
+              status,
+              items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
+              items_failed: retRes.ok ? 0 : 1,
+              message: note,
+              payload: retRes as unknown as Record<string, unknown>,
+            }),
+          ]);
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'orders',
-          direction: 'inbound',
-          status,
-          items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
-          items_failed: retRes.ok ? 0 : 1,
-          message: note,
-          payload: retRes as unknown as Record<string, unknown>,
-        });
+          return { store: store.store_name, status, note };
+        }
 
-        summary.push({ store: store.store_name, status, note });
-        continue;
-      }
+        if (hasLiveCreds && store.channel === 'shopee') {
+          const retRes = await syncShopeeReturnsAndFailedPackages(supabase, store, 30);
+          const status = retRes.ok ? 'success' : 'failed';
+          const note = retRes.ok
+            ? `Sync Retur & Gagal Kirim Shopee (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
+            : `Sync Retur Shopee gagal: ${retRes.error || 'Error API'}`;
 
-      if (hasLiveCreds && store.channel === 'shopee') {
-        const retRes = await syncShopeeReturnsAndFailedPackages(supabase, store, 30);
-        const status = retRes.ok ? 'success' : 'failed';
-        const note = retRes.ok
-          ? `Sync Retur & Gagal Kirim Shopee (${retRes.returns_fetched} pengajuan retur): ${retRes.returns_inserted} retur baru + ${retRes.rts_cancelled_inserted} paket batal/RTS baru (${retRes.pending_physical_validation} menunggu validasi scan fisik kantor).`
-          : `Sync Retur Shopee gagal: ${retRes.error || 'Error API'}`;
+          await Promise.all([
+            supabase
+              .from('marketplace_stores')
+              .update({
+                last_sync_at: nowIso,
+                last_sync_status: status,
+                last_sync_note: note,
+                updated_at: nowIso,
+              })
+              .eq('id', store.id),
+            supabase.from('marketplace_sync_logs').insert({
+              store_id: store.id,
+              store_name: store.store_name,
+              channel: store.channel,
+              sync_type: 'orders',
+              direction: 'inbound',
+              status,
+              items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
+              items_failed: retRes.ok ? 0 : 1,
+              message: note,
+              payload: retRes as unknown as Record<string, unknown>,
+            }),
+          ]);
 
-        await supabase
-          .from('marketplace_stores')
-          .update({
-            last_sync_at: nowIso,
-            last_sync_status: status,
-            last_sync_note: note,
-            updated_at: nowIso,
-          })
-          .eq('id', store.id);
+          return { store: store.store_name, status, note };
+        }
 
-        await supabase.from('marketplace_sync_logs').insert({
-          store_id: store.id,
-          store_name: store.store_name,
-          channel: store.channel,
-          sync_type: 'orders',
-          direction: 'inbound',
-          status,
-          items_processed: retRes.returns_inserted + retRes.rts_cancelled_inserted + retRes.returns_updated,
-          items_failed: retRes.ok ? 0 : 1,
-          message: note,
-          payload: retRes as unknown as Record<string, unknown>,
-        });
-
-        summary.push({ store: store.store_name, status, note });
-        continue;
-      }
-
-      summary.push({
-        store: store.store_name,
-        status: 'queued',
-        note: 'Auto-sync Retur & Gagal Kirim saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
-      });
-    }
+        return {
+          store: store.store_name,
+          status: 'queued',
+          note: 'Auto-sync Retur & Gagal Kirim saat ini aktif untuk TikTok Shop & Shopee OAuth Live.',
+        };
+      })
+    );
 
     await logActivity(user, {
       module: 'integrasi',

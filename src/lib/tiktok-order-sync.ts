@@ -913,7 +913,12 @@ export async function syncTikTokOrdersForStore(
   const upsertSummary = await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, allOrders);
   if (upsertSummary.ok && !options?.skipReconcile) {
     // Otomatis rekonsiliasi status "Perlu Dikirim" agar 100% cocok dengan Seller Center TikTok (AWAITING_SHIPMENT + AWAITING_COLLECTION)
-    await reconcileActiveTikTokStatuses(supabase, ready.store);
+    const upsertedIds = new Set(
+      allOrders.map((o) => String(o.id || o.order_id || '').trim()).filter(Boolean)
+    );
+    await reconcileActiveTikTokStatuses(supabase, ready.store, {
+      alreadyUpsertedOrderIds: upsertedIds,
+    });
   }
   return upsertSummary;
 }
@@ -939,7 +944,8 @@ export interface TikTokReconcileStatusSummary {
  */
 export async function reconcileActiveTikTokStatuses(
   supabase: SupabaseClient,
-  store: MarketplaceStoreRecord
+  store: MarketplaceStoreRecord,
+  options?: { alreadyUpsertedOrderIds?: Set<string> }
 ): Promise<TikTokReconcileStatusSummary> {
   const ready = await ensureFreshTikTokStore(supabase, store);
   if (!ready.ok) {
@@ -986,9 +992,15 @@ export async function reconcileActiveTikTokStatuses(
     livePerluOrders.map((o) => String(o.id || o.order_id || '').trim()).filter(Boolean)
   );
 
-  // Pastikan semua order Perlu Dikirim live sudah ada di DB
-  if (livePerluOrders.length > 0) {
-    await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, livePerluOrders);
+  // Pastikan semua order Perlu Dikirim live sudah ada di DB (skip yang baru saja di-upsert)
+  const livePerluToUpsert = options?.alreadyUpsertedOrderIds
+    ? livePerluOrders.filter((o) => {
+        const id = String(o.id || o.order_id || '').trim();
+        return Boolean(id) && !options.alreadyUpsertedOrderIds!.has(id);
+      })
+    : livePerluOrders;
+  if (livePerluToUpsert.length > 0) {
+    await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, livePerluToUpsert);
   }
 
   // Temukan semua order TikTok di DB yang masih tampak sebagai "Perlu Dikirim" namun TIDAK ada di livePerluIdSet
@@ -1035,28 +1047,37 @@ export async function reconcileActiveTikTokStatuses(
   let promotedShipped = 0;
   let promotedCancelled = 0;
 
-  // Query detail live TikTok (chunk 50) & update semua order yang sudah berpindah status!
+  // Query detail live TikTok (chunk 50, paralel 4 wave) & update semua order yang sudah berpindah status!
   const refreshedRawOrders: Array<Record<string, unknown>> = [];
   const unpaidToCancelNos: string[] = [];
+  const staleChunks: string[][] = [];
   for (let i = 0; i < staleOrderIds.length; i += 50) {
-    const chunk = staleOrderIds.slice(i, i + 50);
-    const det = await fetchTikTokOrderDetail({ store: ready.store, orderIds: chunk });
-    if (!det.ok) continue;
-    for (const o of det.orders) {
-      const st = String(o.status || '').toUpperCase();
-      if (st === 'COMPLETED' || st === 'DELIVERED') {
-        promotedDelivered += 1;
-        refreshedRawOrders.push(o);
-      } else if (st === 'IN_TRANSIT') {
-        promotedShipped += 1;
-        refreshedRawOrders.push(o);
-      } else if (st === 'CANCELLED') {
-        promotedCancelled += 1;
-        refreshedRawOrders.push(o);
-      } else if (st === 'UNPAID') {
-        promotedCancelled += 1;
-        const oid = String(o.id || o.order_id || '').trim();
-        if (oid) unpaidToCancelNos.push(oid);
+    staleChunks.push(staleOrderIds.slice(i, i + 50));
+  }
+  for (let i = 0; i < staleChunks.length; i += 4) {
+    const wave = await Promise.all(
+      staleChunks.slice(i, i + 4).map((chunk) =>
+        fetchTikTokOrderDetail({ store: ready.store, orderIds: chunk })
+      )
+    );
+    for (const det of wave) {
+      if (!det.ok) continue;
+      for (const o of det.orders) {
+        const st = String(o.status || '').toUpperCase();
+        if (st === 'COMPLETED' || st === 'DELIVERED') {
+          promotedDelivered += 1;
+          refreshedRawOrders.push(o);
+        } else if (st === 'IN_TRANSIT') {
+          promotedShipped += 1;
+          refreshedRawOrders.push(o);
+        } else if (st === 'CANCELLED') {
+          promotedCancelled += 1;
+          refreshedRawOrders.push(o);
+        } else if (st === 'UNPAID') {
+          promotedCancelled += 1;
+          const oid = String(o.id || o.order_id || '').trim();
+          if (oid) unpaidToCancelNos.push(oid);
+        }
       }
     }
   }
@@ -1283,7 +1304,7 @@ export async function syncTikTokStockToOpsHub(
   );
 
   const detailedProducts: Array<Record<string, unknown>> = [];
-  const CONCURRENCY = 12;
+  const CONCURRENCY = 20;
   for (let i = 0; i < productIds.length; i += CONCURRENCY) {
     const batch = productIds.slice(i, i + CONCURRENCY);
     const settled = await Promise.all(
@@ -1531,6 +1552,7 @@ export async function syncTikTokStockToOpsHub(
     last_pushed_stock: number;
   }> = [];
   let totalStockSynced = 0;
+  let totalExistingLinked = 0;
 
   for (const entry of resolvedStockByVariantId.values()) {
     totalStockSynced += entry.qty;
@@ -1554,12 +1576,19 @@ export async function syncTikTokStockToOpsHub(
     const existingMap =
       mapByModelId.get(entry.tiktokSkuId) || mapByMasterSku.get(entry.masterSku);
     if (existingMap && entry.tiktokProductId && entry.tiktokSkuId) {
-      mappingUpdates.push({
-        id: existingMap.id,
-        marketplace_item_id: entry.tiktokProductId,
-        marketplace_model_id: entry.tiktokSkuId,
-        last_pushed_stock: entry.qty,
-      });
+      totalExistingLinked += 1;
+      const needsUpdate =
+        String(existingMap.marketplace_item_id || '') !== entry.tiktokProductId ||
+        String(existingMap.marketplace_model_id || '') !== entry.tiktokSkuId ||
+        Number(existingMap.last_pushed_stock ?? -1) !== entry.qty;
+      if (needsUpdate) {
+        mappingUpdates.push({
+          id: existingMap.id,
+          marketplace_item_id: entry.tiktokProductId,
+          marketplace_model_id: entry.tiktokSkuId,
+          last_pushed_stock: entry.qty,
+        });
+      }
     }
   }
 
@@ -1606,7 +1635,7 @@ export async function syncTikTokStockToOpsHub(
     prices_updated: priceUpdates.length,
     products_created: productsCreated,
     variants_created: variantsCreated,
-    mappings_linked: mappingUpdates.length + variantsCreated,
+    mappings_linked: totalExistingLinked + variantsCreated,
     unmatched_skus: unmatchedSkus,
     total_stock_synced: totalStockSynced,
   };
