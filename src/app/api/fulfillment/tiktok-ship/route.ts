@@ -11,6 +11,7 @@ import {
   type ThermalPicklistRow,
 } from '@/lib/thermal-label-stamp';
 import { uploadPrintBatchPdf } from '@/lib/print-pdf-storage';
+import { loadMpDirectOverrides, makeDirectMpId } from '@/lib/marketplace-direct-catalog';
 import {
   fetchTikTokOrderDetail,
   fetchTikTokPackageHandoverSlots,
@@ -728,6 +729,12 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const mpDirectOverrides = await loadMpDirectOverrides(supabase).catch(() => ({
+      version: 1 as const,
+      updated_at: '',
+      by_id: {} as Record<string, { rack_location?: string }>,
+    }));
+
     // Lapis 3: Validasi Status LIVE TikTok (tangkap pesanan yang baru dibatalkan pembeli beberapa detik lalu!)
     const liveOrdersToSyncDb: Array<Record<string, unknown>> = [];
     for (const ord of liveOrders) {
@@ -782,6 +789,11 @@ export async function POST(req: NextRequest) {
           const prodName = String(li.product_name || nativeSku || 'Produk').trim();
           const key = `${prodName}|${rawVarName}|${nativeSku}`;
           const prev = groupedLive.get(key);
+          const ttProdId = String(li.product_id || '').trim();
+          const ttSkuId = String(li.sku_id || '0').trim() || '0';
+          const directRack = ttProdId
+            ? String(mpDirectOverrides.by_id[makeDirectMpId('tiktok', ttProdId, ttSkuId)]?.rack_location || '').trim()
+            : '';
           if (prev) {
             prev.qty += 1;
           } else {
@@ -791,7 +803,7 @@ export async function POST(req: NextRequest) {
               color: varParts[0] || '',
               size: varParts.slice(1).join(' ') || '',
               variant_label: rawVarName,
-              rack_location: dbMetaList[liIdx]?.rack_location || defaultRack,
+              rack_location: directRack || dbMetaList[liIdx]?.rack_location || defaultRack,
               qty: 1,
             });
           }

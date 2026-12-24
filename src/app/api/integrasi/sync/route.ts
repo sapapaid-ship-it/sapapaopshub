@@ -11,18 +11,19 @@ import {
   syncTikTokFinanceSettlements,
   syncTikTokOrdersForStore,
   syncTikTokReturnsAndFailedPackages,
-  syncTikTokStockToOpsHub,
 } from '@/lib/tiktok-order-sync';
 import {
   syncShopeeAdsPerformance,
   syncShopeeFinanceSettlements,
   syncShopeeOrdersForStore,
-  syncShopeeProductsToOpsHub,
   syncShopeeReturnsAndFailedPackages,
 } from '@/lib/shopee-order-sync';
+import {
+  pullDirectShopeeCatalog,
+  pullDirectTikTokCatalog,
+} from '@/lib/marketplace-direct-catalog';
 import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
 import { syncVariantStockAcrossChannels } from '@/lib/stock-auto-sync';
-import { reconcileLiveArchiveCatalog } from '@/lib/product-live-archive';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export const maxDuration = 60;
@@ -403,140 +404,72 @@ export async function POST(req: NextRequest) {
   }
 
   if (action === 'pull_stock') {
-    let tiktokLivePayload: { itemIds: string[]; stockByVariant: Record<string, number> } | null = null;
-    let shopeeLivePayload: { itemIds: string[]; stockByVariant: Record<string, number> } | null = null;
-
-    // Jalankan tarik katalog TikTok & Shopee SECARA PARALEL agar tidak menyentuh timeout 60 detik!
+    // Tarik katalog langsung dari masing-masing marketplace (TikTok & Shopee terpisah, TANPA cross-matching!)
     const summary = await Promise.all(
       stores.map(async (store): Promise<{ store: string; status: string; note: string }> => {
-      const hasLiveCreds =
-        store.mode !== 'manual' &&
-        store.status === 'connected' &&
-        Boolean(store.access_token);
+        const hasLiveCreds =
+          store.mode !== 'manual' &&
+          store.status === 'connected' &&
+          Boolean(store.access_token);
 
-      if (hasLiveCreds && store.channel === 'tiktok') {
-        const pullRes = await syncTikTokStockToOpsHub(supabase, store);
-        const status = pullRes.ok ? 'success' : 'failed';
-        if (pullRes.ok && pullRes.live_item_ids && pullRes.live_stock_by_variant) {
-          tiktokLivePayload = {
-            itemIds: pullRes.live_item_ids,
-            stockByVariant: pullRes.live_stock_by_variant,
-          };
+        if (hasLiveCreds && (store.channel === 'tiktok' || store.channel === 'shopee')) {
+          const pullRes =
+            store.channel === 'tiktok'
+              ? await pullDirectTikTokCatalog(supabase, store)
+              : await pullDirectShopeeCatalog(supabase, store);
+          const status = pullRes.ok ? 'success' : 'failed';
+          const mpLabel = store.channel === 'tiktok' ? 'TikTok Shop' : 'Shopee';
+          const note = pullRes.ok
+            ? `Tarik langsung katalog ${mpLabel}: ${pullRes.live_products} produk live (${pullRes.live_variants} varian berstok) dari total ${pullRes.products_fetched} produk / ${pullRes.variants_fetched} varian (${pullRes.habis_variants} varian habis masuk arsip).`
+            : `Tarik katalog ${mpLabel} gagal: ${pullRes.error || 'Error API'}`;
+
+          await Promise.all([
+            supabase
+              .from('marketplace_stores')
+              .update({
+                last_sync_at: nowIso,
+                last_sync_status: status,
+                last_sync_note: note,
+                updated_at: nowIso,
+              })
+              .eq('id', store.id),
+            supabase.from('marketplace_sync_logs').insert({
+              store_id: store.id,
+              store_name: store.store_name,
+              channel: store.channel,
+              sync_type: 'catalog_pull',
+              direction: 'inbound',
+              status,
+              items_processed: pullRes.variants_fetched,
+              items_failed: pullRes.ok ? 0 : 1,
+              message: note,
+              payload: pullRes as unknown as Record<string, unknown>,
+            }),
+          ]);
+
+          return { store: store.store_name, status, note };
         }
-        const { live_item_ids: _ttItems, live_stock_by_variant: _ttStocks, ...logPayload } = pullRes;
-        void _ttItems;
-        void _ttStocks;
-        const note = pullRes.ok
-          ? `Tarik stok & harga live TikTok (${pullRes.products_fetched} produk / ${pullRes.skus_fetched} SKU): ${pullRes.variants_matched} varian tertaut (${pullRes.variants_updated} stok & ${pullRes.prices_updated} harga jual diperbarui, ${pullRes.products_created} produk & ${pullRes.variants_created} varian baru otomatis diimpor, ${pullRes.mappings_linked} SKU ID ditautkan).`
-          : `Tarik stok TikTok gagal: ${pullRes.error || 'Error API'}`;
 
-        await Promise.all([
-          supabase
-            .from('marketplace_stores')
-            .update({
-              last_sync_at: nowIso,
-              last_sync_status: status,
-              last_sync_note: note,
-              updated_at: nowIso,
-            })
-            .eq('id', store.id),
-          supabase.from('marketplace_sync_logs').insert({
-            store_id: store.id,
-            store_name: store.store_name,
-            channel: store.channel,
-            sync_type: 'stock_push',
-            direction: 'inbound',
-            status,
-            items_processed: pullRes.variants_updated,
-            items_failed: pullRes.ok ? 0 : 1,
-            message: note,
-            payload: logPayload as unknown as Record<string, unknown>,
-          }),
-        ]);
-
-        return { store: store.store_name, status, note };
-      }
-
-      if (hasLiveCreds && store.channel === 'shopee') {
-        const pullRes = await syncShopeeProductsToOpsHub(supabase, store);
-        const status = pullRes.ok ? 'success' : 'failed';
-        if (pullRes.ok && pullRes.live_item_ids && pullRes.live_stock_by_variant) {
-          shopeeLivePayload = {
-            itemIds: pullRes.live_item_ids,
-            stockByVariant: pullRes.live_stock_by_variant,
-          };
-        }
-        const { live_item_ids: _shItems, live_stock_by_variant: _shStocks, ...logPayload } = pullRes;
-        void _shItems;
-        void _shStocks;
-        const note = pullRes.ok
-          ? `Sinkron Katalog Shopee (${pullRes.products_fetched} produk / ${pullRes.models_fetched} variasi): ${pullRes.variants_matched} Master SKU tertaut otomatis (${pullRes.mappings_upserted} mapping Shopee, ${pullRes.prices_updated} harga jual Shopee diperbarui tanpa menimpa stok TikTok; ${pullRes.unmatched_models} variasi belum cocok).`
-          : `Sinkron katalog Shopee gagal: ${pullRes.error || 'Error API'}`;
-
-        await Promise.all([
-          supabase
-            .from('marketplace_stores')
-            .update({
-              last_sync_at: nowIso,
-              last_sync_status: status,
-              last_sync_note: note,
-              updated_at: nowIso,
-            })
-            .eq('id', store.id),
-          supabase.from('marketplace_sync_logs').insert({
-            store_id: store.id,
-            store_name: store.store_name,
-            channel: store.channel,
-            sync_type: 'stock_push',
-            direction: 'inbound',
-            status,
-            items_processed: pullRes.mappings_upserted,
-            items_failed: pullRes.ok ? 0 : 1,
-            message: note,
-            payload: logPayload as unknown as Record<string, unknown>,
-          }),
-        ]);
-
-        return { store: store.store_name, status, note };
-      }
-
-      return {
-        store: store.store_name,
-        status: 'queued',
-        note: `Tarik katalog/stok live saat ini aktif untuk TikTok Shop & Shopee OAuth Live.`,
-      };
-    })
+        return {
+          store: store.store_name,
+          status: 'queued',
+          note: `Tarik katalog/stok live saat ini aktif untuk TikTok Shop & Shopee OAuth Live.`,
+        };
+      })
     );
-
-    const archiveSummary =
-      tiktokLivePayload || shopeeLivePayload
-        ? await reconcileLiveArchiveCatalog(supabase, {
-            tiktok: tiktokLivePayload,
-            shopee: shopeeLivePayload,
-          }).catch(() => null)
-        : null;
 
     await logActivity(user, {
       module: 'integrasi',
       action: 'pull_stock',
-      summary: `Menarik katalog, harga & stok live marketplace ke Master Katalog untuk ${stores.length} toko${
-        archiveSummary
-          ? ` (Master Live: ${archiveSummary.live_products} produk / ${archiveSummary.live_variants} SKU · Arsip: ${archiveSummary.archived_products} produk / ${archiveSummary.archived_variants} SKU)`
-          : ''
-      }`,
+      summary: `Menarik katalog langsung per marketplace (${stores.length} toko): ${summary.map((s) => `${s.store} [${s.status}]`).join(', ')}`,
     });
     invalidateServerCache();
-
-    const archiveSuffix = archiveSummary
-      ? ` | Master Produk Live: ${archiveSummary.live_products} produk (${archiveSummary.live_variants} SKU) aktif · ${archiveSummary.archived_products} produk (${archiveSummary.archived_variants} SKU) habis/tidak live diarsipkan otomatis.`
-      : '';
 
     return NextResponse.json({
       ok: true,
       action,
       summary,
-      archive_summary: archiveSummary,
-      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | ') + archiveSuffix,
+      message: summary.map((s) => `${s.store}: ${s.note}`).join(' | '),
     });
   }
 

@@ -38,6 +38,7 @@ import {
   type ThermalPicklistRow,
 } from '@/lib/thermal-label-stamp';
 import { uploadPrintBatchPdf } from '@/lib/print-pdf-storage';
+import { loadMpDirectOverrides, makeDirectMpId } from '@/lib/marketplace-direct-catalog';
 
 export const maxDuration = 60;
 
@@ -534,6 +535,12 @@ export async function POST(req: NextRequest) {
       docFailReason?: string;
     }
 
+    const mpDirectOverrides = await loadMpDirectOverrides(supabase).catch(() => ({
+      version: 1 as const,
+      updated_at: '',
+      by_id: {} as Record<string, { rack_location?: string }>,
+    }));
+
     const rawJobs: ShopeePkgJob[] = [];
     const liveCancelledOrShipped: Array<Record<string, unknown>> = [];
 
@@ -575,13 +582,18 @@ export async function POST(req: NextRequest) {
         const modelParts = rawModelName.split(',').map((s) => s.trim()).filter(Boolean);
         const nativeSku = String(li.model_sku || li.item_sku || li.item_name || 'SKU').trim();
         const nativeName = String(li.item_name || nativeSku || 'Produk').trim();
+        const shItemId = String(li.item_id || '').trim();
+        const shModelId = String(li.model_id || '0').trim() || '0';
+        const directRack = shItemId
+          ? String(mpDirectOverrides.by_id[makeDirectMpId('shopee', shItemId, shModelId)]?.rack_location || '').trim()
+          : '';
         return {
           sku: nativeSku,
           product_name: nativeName,
           color: modelParts[0] || '',
           size: modelParts.slice(1).join(' ') || '',
           variant_label: rawModelName,
-          rack_location: dbMetaList[idx]?.rack_location || defaultRack,
+          rack_location: directRack || dbMetaList[idx]?.rack_location || defaultRack,
           qty: Math.max(1, Number(li.model_quantity_purchased || 1)),
         };
       });
