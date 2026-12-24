@@ -21,7 +21,7 @@ export const maxDuration = 60;
 export async function GET(req: NextRequest) {
   const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.user.role === 'viewer';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

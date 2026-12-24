@@ -95,7 +95,7 @@ function isValidTrackingFormat(tn: string): boolean {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'staff_packing', 'admin_toko'], 'resi');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_cs', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
   const isOwner = auth.user.role === 'owner';
 

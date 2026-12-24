@@ -25,7 +25,7 @@ function getPrevMonthStr(ym: string): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const rawMonthParam = req.nextUrl.searchParams.get('month') || '';

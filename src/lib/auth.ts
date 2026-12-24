@@ -99,6 +99,9 @@ export async function requirePermission(
     return { user, permissions: roleInfo.permissions, errorResponse: null };
   }
   if (OWNER_ONLY_PERMISSION_SET.has(permission)) {
+    if (user.role === 'viewer' && permission !== 'users') {
+      return { user, permissions: roleInfo.permissions, errorResponse: null };
+    }
     return {
       user: null,
       permissions: roleInfo.permissions,

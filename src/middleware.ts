@@ -53,6 +53,23 @@ export async function middleware(req: NextRequest) {
     return NextResponse.redirect(loginUrl);
   }
 
+  // Akun khusus Viewer (Read-Only AI Agent): BLOKIR TOTAL semua method write/mutate (POST/PUT/PATCH/DELETE)!
+  if (
+    user.role === 'viewer' &&
+    pathname.startsWith('/api/') &&
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS'
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: 'Forbidden: Akun Viewer bersifat Read-Only dan tidak diizinkan mengubah atau menghapus data.',
+      },
+      { status: 403 }
+    );
+  }
+
   // Pembatasan akses halaman & API sekarang dikontrol dinamis oleh app_roles (RBAC)
   // melalui AppShell (UI guard) dan requirePermission/requireRole di masing-masing API route.
   return NextResponse.next();
