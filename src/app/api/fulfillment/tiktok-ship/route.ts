@@ -7,6 +7,7 @@ import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
   buildStandalonePicklistPdfBytes,
+  formatMarketplaceLabelItem,
   type ThermalPicklistRow,
 } from '@/lib/thermal-label-stamp';
 import { uploadPrintBatchPdf } from '@/lib/print-pdf-storage';
@@ -643,6 +644,7 @@ export async function POST(req: NextRequest) {
       product_name: string;
       color: string;
       size: string;
+      variant_label?: string;
       rack_location: string;
       qty: number;
     }
@@ -766,29 +768,38 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      let orderItems: PackageItemMeta[] = oid ? [...(dbOrderItemMap.get(oid) ?? [])] : [];
-      if (orderItems.length === 0 && Array.isArray(ord.line_items)) {
+      const dbMetaList = oid ? (dbOrderItemMap.get(oid) ?? []) : [];
+      const defaultRack = dbMetaList.find((x) => x.rack_location)?.rack_location || '';
+      let orderItems: PackageItemMeta[] = [];
+      // Gunakan 100% nama produk, variasi, & SKU asli dari TikTok Shop (JANGAN diubah ke Master SKU OpsHub!)
+      if (Array.isArray(ord.line_items) && ord.line_items.length > 0) {
         const groupedLive = new Map<string, PackageItemMeta>();
+        let liIdx = 0;
         for (const li of ord.line_items as Array<Record<string, unknown>>) {
-          const sku = String(li.seller_sku || li.sku_name || 'UNKNOWN').trim().toUpperCase();
-          const skuName = String(li.sku_name || '').trim();
-          const prodName = String(li.product_name || sku).trim();
-          const key = `${sku}|${skuName}`;
+          const nativeSku = String(li.seller_sku || li.sku_name || li.product_name || 'SKU').trim();
+          const rawVarName = String(li.sku_name || '').trim().replace(/,\s*/g, ', ');
+          const varParts = rawVarName.split(',').map((s) => s.trim()).filter(Boolean);
+          const prodName = String(li.product_name || nativeSku || 'Produk').trim();
+          const key = `${prodName}|${rawVarName}|${nativeSku}`;
           const prev = groupedLive.get(key);
           if (prev) {
             prev.qty += 1;
           } else {
             groupedLive.set(key, {
-              sku,
+              sku: nativeSku,
               product_name: prodName,
-              color: skuName,
-              size: '',
-              rack_location: '',
+              color: varParts[0] || '',
+              size: varParts.slice(1).join(' ') || '',
+              variant_label: rawVarName,
+              rack_location: dbMetaList[liIdx]?.rack_location || defaultRack,
               qty: 1,
             });
           }
+          liIdx += 1;
         }
         orderItems = Array.from(groupedLive.values());
+      } else {
+        orderItems = [...dbMetaList];
       }
 
       const existing = pkgMap.get(pkgId);
@@ -871,14 +882,14 @@ export async function POST(req: NextRequest) {
     const packages = eligiblePackagesRaw.map((pkg) => {
       const mergedItemsMap = new Map<string, PackageItemMeta>();
       for (const it of pkg.items) {
-        const k = `${it.sku}|${it.color}|${it.size}`;
+        const k = `${it.product_name}|${it.variant_label || `${it.color}|${it.size}`}|${it.sku}`;
         const prev = mergedItemsMap.get(k);
         if (prev) prev.qty += it.qty;
         else mergedItemsMap.set(k, { ...it });
       }
       const items = Array.from(mergedItemsMap.values()).sort((a, b) =>
-        `${a.rack_location}|${a.product_name}|${a.color}|${a.size}|${a.sku}`.localeCompare(
-          `${b.rack_location}|${b.product_name}|${b.color}|${b.size}|${b.sku}`,
+        `${a.rack_location}|${a.product_name}|${a.variant_label || a.color}|${a.size}|${a.sku}`.localeCompare(
+          `${b.rack_location}|${b.product_name}|${b.variant_label || b.color}|${b.size}|${b.sku}`,
           'id',
           { numeric: true }
         )
@@ -1192,14 +1203,11 @@ export async function POST(req: NextRequest) {
           try {
             const srcDoc = await PDFDocument.load(item.buf);
             const pages = await mergedPdf.copyPages(srcDoc, srcDoc.getPageIndices());
-            const skuSummaryLine = safePdfAscii(
-              item.pkg.items
-                .map(
-                  (it) =>
-                    `${it.qty}x ${it.sku}${it.color ? ` (${it.color}${it.size ? `/${it.size}` : ''})` : ''}`
-                )
-                .join(', ')
+            const maxLabelChars = item.pkg.items.length > 1 ? 38 : 60;
+            const perItemTexts = item.pkg.items.map((it) =>
+              formatMarketplaceLabelItem(it, maxLabelChars)
             );
+            const skuSummaryLine = safePdfAscii(perItemTexts.join(', '));
             const isReprintPkg = allowReprint && item.pkg.prevPrintCount >= 1;
             const nextPrintNumber = item.pkg.prevPrintCount + 1;
 
@@ -1312,11 +1320,7 @@ export async function POST(req: NextRequest) {
                       }
                     }
 
-                    // Nama barang / SKU: BOLD & BESAR (otomatis pilih ukuran terbesar 10-12.5pt 1 baris atau 8.5-10.8pt per item)
-                    const perItemTexts = item.pkg.items.map(
-                      (it) =>
-                        `${it.qty}x ${it.sku}${it.color ? ` (${it.color}${it.size ? `/${it.size}` : ''})` : ''}`
-                    );
+                    // Nama produk & variasi asli TikTok: BOLD & BESAR (otomatis pilih ukuran terbesar)
                     const fitted = fitBoldItemLines(
                       skuSummaryLine,
                       stampFontBold,
@@ -1526,23 +1530,12 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Susun ringkasan Picklist Ambil Rak berdasarkan paket yang berhasil digabung
-    const picklistMap = new Map<
-      string,
-      {
-        sku: string;
-        product_name: string;
-        color: string;
-        size: string;
-        rack_location: string;
-        total_qty: number;
-        package_count: number;
-      }
-    >();
+    // Susun ringkasan Picklist Ambil Rak berdasarkan nama produk & variasi asli TikTok
+    const picklistMap = new Map<string, ThermalPicklistRow>();
     for (const pkg of mergedPackages) {
       const seenSkuInPkg = new Set<string>();
       for (const it of pkg.items) {
-        const k = `${it.rack_location}|${it.sku}|${it.color}|${it.size}`;
+        const k = `${it.rack_location}|${it.product_name}|${it.variant_label || `${it.color}|${it.size}`}|${it.sku}`;
         const prev = picklistMap.get(k);
         if (prev) {
           prev.total_qty += it.qty;
@@ -1556,6 +1549,7 @@ export async function POST(req: NextRequest) {
             product_name: it.product_name,
             color: it.color,
             size: it.size,
+            variant_label: it.variant_label,
             rack_location: it.rack_location,
             total_qty: it.qty,
             package_count: 1,

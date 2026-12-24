@@ -1033,6 +1033,7 @@ export default function DaftarPesananSellerCenter({
         product_name: string;
         color: string;
         size: string;
+        variant_label?: string;
         rack_location: string;
         total_qty: number;
         package_count: number;
@@ -1374,7 +1375,7 @@ export default function DaftarPesananSellerCenter({
           // Multi-wave (>35 paket): gabungkan seluruh baris picklist jadi 1 file PDF Picklist A4 utuh per marketplace!
           const aggMap = new Map<string, PicklistItemRow>();
           for (const r of acc.picklistRows) {
-            const k = `${r.rack_location || '-'}|${r.sku}|${r.color || ''}|${r.size || ''}`;
+            const k = `${r.rack_location || '-'}|${r.product_name}|${r.variant_label || `${r.color || ''}|${r.size || ''}`}|${r.sku}`;
             const prev = aggMap.get(k);
             if (prev) {
               prev.total_qty += Number(r.total_qty || 0);

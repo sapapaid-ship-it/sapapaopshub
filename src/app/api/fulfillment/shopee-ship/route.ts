@@ -567,25 +567,35 @@ export async function POST(req: NextRequest) {
       const rawItems = Array.isArray(ord.item_list)
         ? (ord.item_list as Array<Record<string, unknown>>)
         : [];
-      const fallbackItems: ThermalPackageItemMeta[] = rawItems.map((li) => ({
-        sku: String(li.model_sku || li.item_sku || 'SKU').trim().toUpperCase(),
-        product_name: String(li.item_name || 'Produk').trim(),
-        color: String(li.model_name || '').split(',')[0]?.trim() || '',
-        size: String(li.model_name || '').split(',')[1]?.trim() || '',
-        rack_location: '',
-        qty: Math.max(1, Number(li.model_quantity_purchased || 1)),
-      }));
-      const itemsSrc = dbOrderItemMap.get(sn)?.length ? dbOrderItemMap.get(sn)! : fallbackItems;
+      const dbMetaList = dbOrderItemMap.get(sn) ?? [];
+      const defaultRack = dbMetaList.find((x) => x.rack_location)?.rack_location || '';
+      // Gunakan 100% nama produk, variasi, & SKU asli dari Shopee (JANGAN diubah ke Master SKU OpsHub!)
+      const nativeShopeeItems: ThermalPackageItemMeta[] = rawItems.map((li, idx) => {
+        const rawModelName = String(li.model_name || '').trim().replace(/,\s*/g, ', ');
+        const modelParts = rawModelName.split(',').map((s) => s.trim()).filter(Boolean);
+        const nativeSku = String(li.model_sku || li.item_sku || li.item_name || 'SKU').trim();
+        const nativeName = String(li.item_name || nativeSku || 'Produk').trim();
+        return {
+          sku: nativeSku,
+          product_name: nativeName,
+          color: modelParts[0] || '',
+          size: modelParts.slice(1).join(' ') || '',
+          variant_label: rawModelName,
+          rack_location: dbMetaList[idx]?.rack_location || defaultRack,
+          qty: Math.max(1, Number(li.model_quantity_purchased || 1)),
+        };
+      });
+      const itemsSrc = nativeShopeeItems.length > 0 ? nativeShopeeItems : dbMetaList;
       const mergedItemMap = new Map<string, ThermalPackageItemMeta>();
       for (const it of itemsSrc) {
-        const k = `${it.sku}|${it.color}|${it.size}`;
+        const k = `${it.product_name}|${it.variant_label || `${it.color}|${it.size}`}|${it.sku}`;
         const prev = mergedItemMap.get(k);
         if (prev) prev.qty += it.qty;
         else mergedItemMap.set(k, { ...it });
       }
       const items = Array.from(mergedItemMap.values()).sort((a, b) =>
-        `${a.rack_location}|${a.product_name}|${a.color}|${a.size}|${a.sku}`.localeCompare(
-          `${b.rack_location}|${b.product_name}|${b.color}|${b.size}|${b.sku}`,
+        `${a.rack_location}|${a.product_name}|${a.variant_label || a.color}|${a.size}|${a.sku}`.localeCompare(
+          `${b.rack_location}|${b.product_name}|${b.variant_label || b.color}|${b.size}|${b.sku}`,
           'id',
           { numeric: true }
         )
@@ -594,7 +604,7 @@ export async function POST(req: NextRequest) {
       const isMulti = items.length > 1;
       const totalQty = items.reduce((s, x) => s + x.qty, 0);
       const sortKey = first
-        ? `${isMulti ? '1' : '0'}|${(first.rack_location || 'ZZZ').toUpperCase()}|${first.product_name.toUpperCase()}|${first.color.toUpperCase()}|${first.size.toUpperCase()}|${first.sku}|${String(totalQty).padStart(3, '0')}|${sn}`
+        ? `${isMulti ? '1' : '0'}|${(first.rack_location || 'ZZZ').toUpperCase()}|${first.product_name.toUpperCase()}|${(first.variant_label || first.color).toUpperCase()}|${first.size.toUpperCase()}|${first.sku.toUpperCase()}|${String(totalQty).padStart(3, '0')}|${sn}`
         : `2|ZZZ|${sn}`;
 
       rawJobs.push({
@@ -1103,12 +1113,12 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Susun Picklist Ambil Rak di halaman pertama
+    // Susun Picklist Ambil Rak berdasarkan nama produk & variasi asli Shopee
     const picklistMap = new Map<string, ThermalPicklistRow>();
     for (const job of mergedJobs) {
       const seen = new Set<string>();
       for (const it of job.items) {
-        const k = `${it.rack_location}|${it.sku}|${it.color}|${it.size}`;
+        const k = `${it.rack_location}|${it.product_name}|${it.variant_label || `${it.color}|${it.size}`}|${it.sku}`;
         const prev = picklistMap.get(k);
         if (prev) {
           prev.total_qty += it.qty;
@@ -1122,6 +1132,7 @@ export async function POST(req: NextRequest) {
             product_name: it.product_name,
             color: it.color,
             size: it.size,
+            variant_label: it.variant_label,
             rack_location: it.rack_location,
             total_qty: it.qty,
             package_count: 1,

@@ -9,6 +9,7 @@ export interface ThermalPackageItemMeta {
   product_name: string;
   color: string;
   size: string;
+  variant_label?: string;
   rack_location: string;
   qty: number;
 }
@@ -18,9 +19,30 @@ export interface ThermalPicklistRow {
   product_name: string;
   color: string;
   size: string;
+  variant_label?: string;
   rack_location: string;
   total_qty: number;
   package_count: number;
+}
+
+/**
+ * Format nama barang pada resi thermal mengikuti nama produk & variasi asli TikTok/Shopee
+ * tanpa diubah ke SKU Master OpsHub. Variasi (warna/ukuran) selalu dijamin tampil utuh.
+ */
+export function formatMarketplaceLabelItem(
+  it: ThermalPackageItemMeta,
+  maxNameChars = 58
+): string {
+  const rawName = safePdfAscii(it.product_name || it.sku || 'Produk');
+  const rawVar = safePdfAscii(
+    it.variant_label ||
+      [it.color, it.size].filter((x) => x && x !== '-').join(', ')
+  );
+  const shortName =
+    rawName.length > maxNameChars
+      ? `${rawName.slice(0, Math.max(12, maxNameChars - 3)).trimEnd()}...`
+      : rawName;
+  return `${it.qty}x ${shortName}${rawVar ? ` (${rawVar})` : ''}`;
 }
 
 export function safePdfAscii(s: string): string {
@@ -222,10 +244,14 @@ export function stampThermalLabelPage(params: {
     }
   }
 
-  const perItemTexts = items.map(
-    (it) =>
-      `${it.qty}x ${it.sku}${it.color ? ` (${it.color}${it.size ? `/${it.size}` : ''})` : ''}`
-  );
+  const maxNameChars = compactMode
+    ? items.length > 1
+      ? 32
+      : 48
+    : items.length > 1
+      ? 38
+      : 60;
+  const perItemTexts = items.map((it) => formatMarketplaceLabelItem(it, maxNameChars));
   const skuSummaryLine = safePdfAscii(perItemTexts.join(', '));
 
   if (compactMode) {
@@ -542,12 +568,18 @@ export async function insertPicklistCoverPages(params: {
       y -= 13;
 
       for (const row of coverChunks[cIdx]) {
-        const titleLine = safePdfAscii(row.sku).slice(0, 28);
-        const subLine = [row.product_name, row.color, row.size]
-          .map((x) => safePdfAscii(x))
+        const titleLine = safePdfAscii(row.product_name || row.sku || '-').slice(0, 32);
+        const varTxt = safePdfAscii(
+          row.variant_label || [row.color, row.size].filter((x) => x && x !== '-').join(', ')
+        );
+        const skuHint = safePdfAscii(row.sku || '');
+        const subLine = [
+          varTxt,
+          skuHint && skuHint.toLowerCase() !== titleLine.toLowerCase() ? `SKU: ${skuHint}` : '',
+        ]
           .filter(Boolean)
-          .join(' / ')
-          .slice(0, 34);
+          .join(' | ')
+          .slice(0, 38);
         const rackTxt = safePdfAscii(row.rack_location || '-').slice(0, 9);
 
         pg.drawText(`[ ] ${titleLine}`, { x: 12, y, size: 8, font: fontBold, color: rgb(0.06, 0.09, 0.16) });
@@ -614,9 +646,11 @@ export async function buildStandalonePicklistPdfBytes(params: {
   const rowsPerPage = 24;
 
   const sorted = [...picklistSummary].sort((a, b) =>
-    `${a.rack_location || 'ZZZ'}|${a.sku}`.localeCompare(`${b.rack_location || 'ZZZ'}|${b.sku}`, 'id', {
-      numeric: true,
-    })
+    `${a.rack_location || 'ZZZ'}|${a.product_name || a.sku}|${a.variant_label || a.color}|${a.size}`.localeCompare(
+      `${b.rack_location || 'ZZZ'}|${b.product_name || b.sku}|${b.variant_label || b.color}|${b.size}`,
+      'id',
+      { numeric: true }
+    )
   );
   const totalPcs = sorted.reduce((s, r) => s + Math.max(0, Number(r.total_qty || 0)), 0);
   const totalUniqueSku = sorted.length;
@@ -719,7 +753,7 @@ export async function buildStandalonePicklistPdfBytes(params: {
 
     pg.drawText('CEK', { x: colCheckX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
     pg.drawText('NO', { x: colNoX, y: y + 1, size: 8.2, font: fontBold, color: rgb(1, 1, 1) });
-    pg.drawText('SKU / NAMA BARANG / WARNA & UKURAN', {
+    pg.drawText('NAMA PRODUK MARKETPLACE / VARIASI & SKU', {
       x: colSkuX,
       y: y + 1,
       size: 8.2,
@@ -767,16 +801,22 @@ export async function buildStandalonePicklistPdfBytes(params: {
         color: rgb(0.32, 0.34, 0.38),
       });
 
-      const skuText = safePdfAscii(row.sku || '-').slice(0, 44);
-      const subParts = [row.product_name, row.color, row.size]
-        .map((x) => safePdfAscii(x))
-        .filter((x) => x && x !== '-');
-      const subText = subParts.join(' / ').slice(0, 56);
+      const mainNameText = safePdfAscii(row.product_name || row.sku || '-').slice(0, 48);
+      const varPart = safePdfAscii(
+        row.variant_label ||
+          [row.color, row.size].filter((x) => x && x !== '-').join(', ')
+      );
+      const skuPart = safePdfAscii(row.sku || '');
+      const subParts = [
+        varPart ? `Variasi: ${varPart}` : '',
+        skuPart && skuPart.toLowerCase() !== mainNameText.toLowerCase() ? `SKU: ${skuPart}` : '',
+      ].filter(Boolean);
+      const subText = subParts.join('  |  ').slice(0, 62);
 
-      pg.drawText(skuText, {
+      pg.drawText(mainNameText, {
         x: colSkuX,
         y: y + 7,
-        size: 10,
+        size: 9.5,
         font: fontBold,
         color: rgb(0.06, 0.07, 0.1),
       });
