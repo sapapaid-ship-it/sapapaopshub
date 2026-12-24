@@ -106,7 +106,7 @@ const NAV_ITEMS: NavItem[] = [
   {
     permKey: 'produk',
     href: '/produk',
-    label: 'Produk & Kalkulator',
+    label: 'Master Produk',
     shortLabel: 'Produk',
     section: 'Katalog & Gudang',
     icon: Calculator,

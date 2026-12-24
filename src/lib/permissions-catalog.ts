@@ -27,7 +27,6 @@ export interface PermissionDefinition {
 export const OWNER_ONLY_PERMISSIONS: PermissionKey[] = [
   'keuangan',
   'biaya',
-  'produk',
   'users',
 ];
 
@@ -79,11 +78,10 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   },
   {
     key: 'produk',
-    label: 'Produk & Kalkulator Margin',
-    description: 'Master produk, HPP, biaya packing, profitabilitas SKU & simulasi harga jual (Khusus Owner)',
+    label: 'Master Produk & Katalog',
+    description: 'Master produk live & arsip, foto produk, SKU/varian & harga jual (HPP, Kalkulator Margin & Analisa Profit tetap khusus Owner)',
     section: 'Katalog & Gudang',
     href: '/produk',
-    owner_only: true,
   },
   {
     key: 'stok',

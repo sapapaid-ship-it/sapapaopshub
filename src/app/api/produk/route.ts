@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
-import { requireRole } from '@/lib/auth';
+import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { DEMO_FEE_SETTINGS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { loadProductImagesMap } from '@/lib/product-image-store';
@@ -15,8 +15,9 @@ import {
 export const maxDuration = 60;
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
 
   const supabase = getSupabaseAdmin();
 
@@ -24,8 +25,11 @@ export async function GET() {
     return NextResponse.json({
       ok: true,
       is_demo: true,
-      variants: DEMO_VARIANTS,
-      fee_settings: DEMO_FEE_SETTINGS,
+      can_see_finance: isOwner,
+      variants: isOwner
+        ? DEMO_VARIANTS
+        : DEMO_VARIANTS.map((v) => ({ ...v, hpp: 0, packing_cost: 0 })),
+      fee_settings: isOwner ? DEMO_FEE_SETTINGS : [],
     });
   }
 
@@ -183,7 +187,19 @@ export async function GET() {
   if (!computed.ok) {
     return NextResponse.json({ ok: false, error: computed.error }, { status: 500 });
   }
-  return NextResponse.json(computed);
+  if (!isOwner) {
+    return NextResponse.json({
+      ...computed,
+      can_see_finance: false,
+      variants: computed.variants.map((v) => ({
+        ...v,
+        hpp: 0,
+        packing_cost: 0,
+      })),
+      fee_settings: [],
+    });
+  }
+  return NextResponse.json({ ...computed, can_see_finance: true });
 }
 
 interface VariantInput {
@@ -203,8 +219,9 @@ interface VariantInput {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
   invalidateServerCache('produk:');
   invalidateServerCache('stock:');
   invalidateServerCache('operations:');
@@ -282,8 +299,8 @@ export async function POST(req: NextRequest) {
         sku,
         color: v.color || '-',
         size: v.size || 'All Size',
-        hpp: Number(v.hpp || 0),
-        packing_cost: Number(v.packing_cost || 0),
+        hpp: isOwner ? Number(v.hpp || 0) : 0,
+        packing_cost: isOwner ? Number(v.packing_cost || 0) : 0,
         harga_jual_shopee: Number(v.harga_jual_shopee || v.harga_fix || 0),
         harga_jual_tiktok: Number(v.harga_jual_tiktok || v.harga_fix || 0),
         harga_jual_lazada: Number(v.harga_jual_lazada || v.harga_fix || 0),
@@ -347,8 +364,9 @@ interface BulkRowUpdate {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requirePermission('produk');
   if (auth.errorResponse) return auth.errorResponse;
+  const isOwner = auth.user.role === 'owner';
   invalidateServerCache('produk:');
   invalidateServerCache('stock:');
   invalidateServerCache('operations:');
@@ -450,10 +468,10 @@ export async function PATCH(req: NextRequest) {
 
     const fields = body.fields ?? {};
     const updatePayload: Record<string, unknown> = {};
-    if (fields.hpp !== undefined && Number.isFinite(Number(fields.hpp))) {
+    if (isOwner && fields.hpp !== undefined && Number.isFinite(Number(fields.hpp))) {
       updatePayload.hpp = Math.max(0, Number(fields.hpp));
     }
-    if (fields.packing_cost !== undefined && Number.isFinite(Number(fields.packing_cost))) {
+    if (isOwner && fields.packing_cost !== undefined && Number.isFinite(Number(fields.packing_cost))) {
       updatePayload.packing_cost = Math.max(0, Number(fields.packing_cost));
     }
     if (
@@ -629,10 +647,10 @@ export async function PATCH(req: NextRequest) {
       if (!targetId) continue;
 
       const payload: Record<string, unknown> = { updated_at: nowIso };
-      if (r.hpp !== undefined && Number.isFinite(Number(r.hpp))) {
+      if (isOwner && r.hpp !== undefined && Number.isFinite(Number(r.hpp))) {
         payload.hpp = Math.max(0, Number(r.hpp));
       }
-      if (r.packing_cost !== undefined && Number.isFinite(Number(r.packing_cost))) {
+      if (isOwner && r.packing_cost !== undefined && Number.isFinite(Number(r.packing_cost))) {
         payload.packing_cost = Math.max(0, Number(r.packing_cost));
       }
       if (
@@ -733,8 +751,6 @@ export async function PATCH(req: NextRequest) {
   }
 
   const singlePayload: Record<string, unknown> = {
-    hpp: Number(body.hpp || 0),
-    packing_cost: Number(body.packing_cost || 0),
     harga_jual_shopee: Number(body.harga_jual_shopee || 0),
     harga_jual_tiktok: Number(body.harga_jual_tiktok || 0),
     harga_jual_lazada: Number(body.harga_jual_lazada || 0),
@@ -742,6 +758,10 @@ export async function PATCH(req: NextRequest) {
     harga_reseller: Number(body.harga_reseller || 0),
     updated_at: new Date().toISOString(),
   };
+  if (isOwner) {
+    singlePayload.hpp = Number(body.hpp || 0);
+    singlePayload.packing_cost = Number(body.packing_cost || 0);
+  }
   if (body.min_stock_alert !== undefined) {
     singlePayload.min_stock_alert = Math.max(0, Math.round(Number(body.min_stock_alert)));
   }
@@ -757,6 +777,8 @@ export async function PATCH(req: NextRequest) {
 
   return NextResponse.json({
     ok: true,
-    message: 'Data harga & HPP varian berhasil diperbarui.',
+    message: isOwner
+      ? 'Data harga & HPP varian berhasil diperbarui.'
+      : 'Data harga varian berhasil diperbarui.',
   });
 }

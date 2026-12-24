@@ -120,6 +120,7 @@ export default function ProdukMarginPage() {
     DEFAULT_MARKETPLACE_FEES
   );
   const [isDemo, setIsDemo] = useState(false);
+  const [canSeeFinance, setCanSeeFinance] = useState(false);
   const [search, setSearch] = useState('');
   const [filterProduct, setFilterProduct] = useState('all');
   const [sortBy, setSortBy] = useState<ProductSortKey>('product_name');
@@ -177,11 +178,13 @@ export default function ProdukMarginPage() {
     if (useCache) {
       const cached = getClientCache<{
         is_demo?: boolean;
+        can_see_finance?: boolean;
         variants?: ProductVariantWithProduct[];
         fee_settings?: MarketplaceFeeSetting[];
       }>('produk:list', 90_000);
       if (cached) {
         setIsDemo(Boolean(cached.is_demo));
+        setCanSeeFinance(Boolean(cached.can_see_finance));
         setVariants(cached.variants ?? []);
         if (Array.isArray(cached.fee_settings)) {
           const map = { ...DEFAULT_MARKETPLACE_FEES };
@@ -198,6 +201,7 @@ export default function ProdukMarginPage() {
       const json = await res.json();
       if (json.ok) {
         setIsDemo(Boolean(json.is_demo));
+        setCanSeeFinance(Boolean(json.can_see_finance));
         setVariants(json.variants ?? []);
         if (Array.isArray(json.fee_settings)) {
           const map = { ...DEFAULT_MARKETPLACE_FEES };
@@ -312,8 +316,12 @@ export default function ProdukMarginPage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         variant_id: editingVariant.id,
-        hpp: editingVariant.hpp,
-        packing_cost: editingVariant.packing_cost ?? 0,
+        ...(canSeeFinance
+          ? {
+              hpp: editingVariant.hpp,
+              packing_cost: editingVariant.packing_cost ?? 0,
+            }
+          : {}),
         harga_jual_shopee: editingVariant.harga_jual_shopee ?? editingVariant.harga_fix,
         harga_jual_tiktok: editingVariant.harga_jual_tiktok ?? editingVariant.harga_fix,
         harga_jual_lazada: editingVariant.harga_jual_lazada ?? editingVariant.harga_fix,
@@ -790,8 +798,7 @@ export default function ProdukMarginPage() {
         const d = inlineDrafts[v.id];
         return {
           variant_id: v.id,
-          hpp: d.hpp,
-          packing_cost: d.packing_cost,
+          ...(canSeeFinance ? { hpp: d.hpp, packing_cost: d.packing_cost } : {}),
           harga_jual_shopee: d.harga_jual_shopee,
           harga_fix: d.harga_jual_shopee,
           harga_jual_tiktok: d.harga_jual_tiktok,
@@ -879,8 +886,12 @@ export default function ProdukMarginPage() {
       Ukuran: v.size,
       Stok: v.stock_qty,
       'Min Stok': v.min_stock_alert,
-      HPP: v.hpp,
-      'Biaya Packing': v.packing_cost ?? 0,
+      ...(canSeeFinance
+        ? {
+            HPP: v.hpp,
+            'Biaya Packing': v.packing_cost ?? 0,
+          }
+        : {}),
       'Harga Shopee': v.harga_jual_shopee ?? v.harga_fix,
       'Harga TikTok': v.harga_jual_tiktok ?? v.harga_fix,
       'Harga Lazada': v.harga_jual_lazada ?? v.harga_fix,
@@ -994,6 +1005,13 @@ export default function ProdukMarginPage() {
     packing: number,
     channel: Channel
   ) {
+    if (!canSeeFinance) {
+      return (
+        <div className="font-semibold text-slate-900 tabular-nums">
+          {formatRupiah(sellingPrice)}
+        </div>
+      );
+    }
     const m = calculateChannelMargin(
       sellingPrice,
       hpp,
@@ -1025,11 +1043,15 @@ export default function ProdukMarginPage() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">
-            Master Produk, Edit Massal &amp; Penjualan Produk
+            {canSeeFinance
+              ? 'Master Produk, Edit Massal & Penjualan Produk'
+              : 'Master Produk & Katalog Gudang'}
           </h1>
           <p className="text-sm text-slate-500">
-            Atur HPP &amp; harga channel secara massal, kalkulasi margin bersih, dan pantau
-            performa penjualan berdasarkan produk.{isDemo && ' (Mode Demo)'}
+            {canSeeFinance
+              ? 'Atur HPP & harga channel secara massal, kalkulasi margin bersih, dan pantau performa penjualan berdasarkan produk.'
+              : 'Kelola katalog produk live & arsip, foto produk, SKU/varian, serta harga jual per channel.'}
+            {isDemo && ' (Mode Demo)'}
           </p>
         </div>
 
@@ -1054,14 +1076,16 @@ export default function ProdukMarginPage() {
               <Camera className="w-3.5 h-3.5" />
               Cocokkan via Foto
             </button>
-            <button
-              type="button"
-              onClick={() => setShowCalc(!showCalc)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
-            >
-              <Calculator className="w-4 h-4 text-indigo-600" />
-              {showCalc ? 'Tutup Kalkulator' : 'Kalkulator Margin'}
-            </button>
+            {canSeeFinance && (
+              <button
+                type="button"
+                onClick={() => setShowCalc(!showCalc)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
+              >
+                <Calculator className="w-4 h-4 text-indigo-600" />
+                {showCalc ? 'Tutup Kalkulator' : 'Kalkulator Margin'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setShowForm(!showForm)}
@@ -1102,64 +1126,68 @@ export default function ProdukMarginPage() {
             </span>
           )}
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('sku_profit');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
-            activeTab === 'sku_profit'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-50'
-          }`}
-        >
-          <TrendingUp className="w-4 h-4" />
-          Analisa Profit SKU &amp; Forecast PO
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('sales');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
-            activeTab === 'sales'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <BarChart3 className="w-4 h-4" />
-          Data Penjualan Berdasarkan Produk
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setActiveTab('matrix_gilfan');
-            setFeedback(null);
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
-            activeTab === 'matrix_gilfan'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-          }`}
-        >
-          <Table2 className="w-4 h-4" />
-          Matriks M1–M4, Harga Fix &amp; DATA Gilfan
-        </button>
+        {canSeeFinance && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('sku_profit');
+                setFeedback(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+                activeTab === 'sku_profit'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-50'
+              }`}
+            >
+              <TrendingUp className="w-4 h-4" />
+              Analisa Profit SKU &amp; Forecast PO
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('sales');
+                setFeedback(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+                activeTab === 'sales'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <BarChart3 className="w-4 h-4" />
+              Data Penjualan Berdasarkan Produk
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('matrix_gilfan');
+                setFeedback(null);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+                activeTab === 'matrix_gilfan'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Table2 className="w-4 h-4" />
+              Matriks M1–M4, Harga Fix &amp; DATA Gilfan
+            </button>
+          </>
+        )}
       </div>
 
-      {activeTab === 'sku_profit' ? (
+      {canSeeFinance && activeTab === 'sku_profit' ? (
         <SkuProfitAnalyticsPanel />
-      ) : activeTab === 'sales' ? (
+      ) : canSeeFinance && activeTab === 'sales' ? (
         <ProductSalesTab />
-      ) : activeTab === 'matrix_gilfan' ? (
+      ) : canSeeFinance && activeTab === 'matrix_gilfan' ? (
         <SalesMatrixGilfanPanel />
       ) : (
         <div className="space-y-6">
 
       {/* Kalkulator Marketplace Standalone */}
-      {showCalc && (
+      {canSeeFinance && showCalc && (
         <div className="bg-white rounded-2xl p-5 border border-indigo-200 shadow-xs space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
@@ -1337,8 +1365,8 @@ export default function ProdukMarginPage() {
         >
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Calculator className="w-5 h-5 text-indigo-600" />
-              Tambah Produk Baru + Kalkulator Margin Live
+              <Package className="w-5 h-5 text-indigo-600" />
+              {canSeeFinance ? 'Tambah Produk Baru + Kalkulator Margin Live' : 'Tambah Produk & Varian Baru'}
             </h2>
           </div>
 
@@ -1457,30 +1485,34 @@ export default function ProdukMarginPage() {
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-sm"
                       />
                     </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                        HPP Produk (Rp)
-                      </label>
-                      <input
-                        type="number"
-                        value={dv.hpp}
-                        onChange={(e) => updateDraft(idx, 'hpp', e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                        Biaya Packing (Rp)
-                      </label>
-                      <input
-                        type="number"
-                        value={dv.packing_cost}
-                        onChange={(e) =>
-                          updateDraft(idx, 'packing_cost', e.target.value)
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-sm"
-                      />
-                    </div>
+                    {canSeeFinance && (
+                      <>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            HPP Produk (Rp)
+                          </label>
+                          <input
+                            type="number"
+                            value={dv.hpp}
+                            onChange={(e) => updateDraft(idx, 'hpp', e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Biaya Packing (Rp)
+                          </label>
+                          <input
+                            type="number"
+                            value={dv.packing_cost}
+                            onChange={(e) =>
+                              updateDraft(idx, 'packing_cost', e.target.value)
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-sm"
+                          />
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
@@ -1551,41 +1583,43 @@ export default function ProdukMarginPage() {
                     </div>
                   </div>
 
-                  {/* Live Margin Preview */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200">
-                    {[
-                      { label: 'Shopee', m: mShopee },
-                      { label: 'TikTok', m: mTiktok },
-                      { label: 'Lazada', m: mLazada },
-                      { label: 'Reseller', m: mReseller },
-                    ].map(({ label, m }) => (
-                      <div
-                        key={label}
-                        className={`p-2 rounded-lg border text-xs ${
-                          m.isLowMargin
-                            ? 'bg-rose-50 border-rose-300 text-rose-800'
-                            : 'bg-white border-slate-200 text-slate-700'
-                        }`}
-                      >
-                        <div className="font-bold flex items-center justify-between">
-                          <span>{label}</span>
-                          <span
-                            className={
-                              m.isLowMargin ? 'text-rose-600' : 'text-emerald-600'
-                            }
-                          >
-                            {m.marginPct}%
-                          </span>
+                  {/* Live Margin Preview (Khusus Owner) */}
+                  {canSeeFinance && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200">
+                      {[
+                        { label: 'Shopee', m: mShopee },
+                        { label: 'TikTok', m: mTiktok },
+                        { label: 'Lazada', m: mLazada },
+                        { label: 'Reseller', m: mReseller },
+                      ].map(({ label, m }) => (
+                        <div
+                          key={label}
+                          className={`p-2 rounded-lg border text-xs ${
+                            m.isLowMargin
+                              ? 'bg-rose-50 border-rose-300 text-rose-800'
+                              : 'bg-white border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          <div className="font-bold flex items-center justify-between">
+                            <span>{label}</span>
+                            <span
+                              className={
+                                m.isLowMargin ? 'text-rose-600' : 'text-emerald-600'
+                              }
+                            >
+                              {m.marginPct}%
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            Pot. MP: -{formatRupiah(m.marketplaceFee)}
+                          </div>
+                          <div className="font-semibold mt-0.5">
+                            Net: {formatRupiah(m.netProfit)}/pcs
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          Pot. MP: -{formatRupiah(m.marketplaceFee)}
-                        </div>
-                        <div className="font-semibold mt-0.5">
-                          Net: {formatRupiah(m.netProfit)}/pcs
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1629,39 +1663,43 @@ export default function ProdukMarginPage() {
           className="bg-white rounded-2xl p-5 border-2 border-amber-300 shadow-xs space-y-4"
         >
           <h3 className="text-base font-bold text-slate-900">
-            Edit HPP &amp; Harga Channel: {editingVariant.sku} (
+            {canSeeFinance ? 'Edit HPP & Harga Channel' : 'Edit Harga Channel'}: {editingVariant.sku} (
             {editingVariant.product_name})
           </h3>
-          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                HPP
-              </label>
-              <input
-                type="number"
-                value={editingVariant.hpp}
-                onChange={(e) =>
-                  setEditingVariant({ ...editingVariant, hpp: Number(e.target.value) })
-                }
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Packing
-              </label>
-              <input
-                type="number"
-                value={editingVariant.packing_cost ?? 0}
-                onChange={(e) =>
-                  setEditingVariant({
-                    ...editingVariant,
-                    packing_cost: Number(e.target.value),
-                  })
-                }
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
+          <div className={`grid grid-cols-2 ${canSeeFinance ? 'sm:grid-cols-6' : 'sm:grid-cols-4'} gap-3`}>
+            {canSeeFinance && (
+              <>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    HPP
+                  </label>
+                  <input
+                    type="number"
+                    value={editingVariant.hpp}
+                    onChange={(e) =>
+                      setEditingVariant({ ...editingVariant, hpp: Number(e.target.value) })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Packing
+                  </label>
+                  <input
+                    type="number"
+                    value={editingVariant.packing_cost ?? 0}
+                    onChange={(e) =>
+                      setEditingVariant({
+                        ...editingVariant,
+                        packing_cost: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+                  />
+                </div>
+              </>
+            )}
             <div>
               <label className="block text-xs font-semibold text-orange-700 mb-1">
                 Shopee
@@ -1793,31 +1831,35 @@ export default function ProdukMarginPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                HPP {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
-              </label>
-              <input
-                type="number"
-                value={bulkHpp}
-                onChange={(e) => setBulkHpp(e.target.value)}
-                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Packing {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
-              </label>
-              <input
-                type="number"
-                value={bulkPacking}
-                onChange={(e) => setBulkPacking(e.target.value)}
-                placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
-              />
-            </div>
+          <div className={`grid grid-cols-2 sm:grid-cols-3 ${canSeeFinance ? 'lg:grid-cols-8' : 'lg:grid-cols-6'} gap-2.5`}>
+            {canSeeFinance && (
+              <>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    HPP {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+                  </label>
+                  <input
+                    type="number"
+                    value={bulkHpp}
+                    onChange={(e) => setBulkHpp(e.target.value)}
+                    placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Packing {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
+                  </label>
+                  <input
+                    type="number"
+                    value={bulkPacking}
+                    onChange={(e) => setBulkPacking(e.target.value)}
+                    placeholder={bulkMode === 'set' ? 'Tetap' : bulkMode === 'delta_rp' ? '+/- Rp' : '+/- %'}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white text-xs"
+                  />
+                </div>
+              </>
+            )}
             <div>
               <label className="block text-[11px] font-semibold text-orange-700 mb-1">
                 Shopee {bulkMode === 'delta_pct' ? '(%)' : '(Rp)'}
@@ -2146,11 +2188,11 @@ export default function ProdukMarginPage() {
                   <option value="product_name">Nama Produk</option>
                   <option value="sku">Kode SKU</option>
                   <option value="stock_qty">Stok</option>
-                  <option value="hpp_total">HPP + Packing</option>
+                  {canSeeFinance && <option value="hpp_total">HPP + Packing</option>}
                   <option value="shopee_price">Harga Shopee</option>
-                  <option value="shopee_margin">Margin Shopee (%)</option>
+                  {canSeeFinance && <option value="shopee_margin">Margin Shopee (%)</option>}
                   <option value="tiktok_price">Harga TikTok</option>
-                  <option value="tiktok_margin">Margin TikTok (%)</option>
+                  {canSeeFinance && <option value="tiktok_margin">Margin TikTok (%)</option>}
                   <option value="lazada_price">Harga Lazada</option>
                   <option value="reseller_price">Harga Reseller</option>
                 </select>
@@ -2219,34 +2261,36 @@ export default function ProdukMarginPage() {
                     Stok {sortBy === 'stock_qty' ? (sortDir === 'asc' ? '↑' : '↓') : '↕'}
                   </button>
                 </th>
-                <th className="px-4 py-3 text-right">
+                {canSeeFinance && (
+                  <th className="px-4 py-3 text-right">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('hpp_total')}
+                      className="hover:text-indigo-700 font-semibold uppercase"
+                    >
+                      HPP + Pack
+                      {renderSortIcon('hpp_total')}
+                    </button>
+                  </th>
+                )}
+                <th className="px-4 py-3">
                   <button
                     type="button"
-                    onClick={() => toggleSort('hpp_total')}
+                    onClick={() => toggleSort(canSeeFinance ? 'shopee_margin' : 'shopee_price')}
                     className="hover:text-indigo-700 font-semibold uppercase"
                   >
-                    HPP + Pack
-                    {renderSortIcon('hpp_total')}
+                    {canSeeFinance ? 'Shopee (Margin)' : 'Harga Shopee'}
+                    {renderSortIcon(canSeeFinance ? 'shopee_margin' : 'shopee_price')}
                   </button>
                 </th>
                 <th className="px-4 py-3">
                   <button
                     type="button"
-                    onClick={() => toggleSort('shopee_margin')}
+                    onClick={() => toggleSort(canSeeFinance ? 'tiktok_margin' : 'tiktok_price')}
                     className="hover:text-indigo-700 font-semibold uppercase"
                   >
-                    Shopee (Margin)
-                    {renderSortIcon('shopee_margin')}
-                  </button>
-                </th>
-                <th className="px-4 py-3">
-                  <button
-                    type="button"
-                    onClick={() => toggleSort('tiktok_margin')}
-                    className="hover:text-indigo-700 font-semibold uppercase"
-                  >
-                    TikTok (Margin)
-                    {renderSortIcon('tiktok_margin')}
+                    {canSeeFinance ? 'TikTok (Margin)' : 'Harga TikTok'}
+                    {renderSortIcon(canSeeFinance ? 'tiktok_margin' : 'tiktok_price')}
                   </button>
                 </th>
                 <th className="px-4 py-3">
@@ -2418,33 +2462,35 @@ export default function ProdukMarginPage() {
 
                     {inlineEditMode && draft ? (
                       <>
-                        <td className="px-3 py-2 text-right">
-                          <div className="space-y-1">
-                            <input
-                              type="number"
-                              value={draft.hpp}
-                              onChange={(e) =>
-                                updateInlineField(v.id, 'hpp', Number(e.target.value))
-                              }
-                              aria-label="HPP"
-                              className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs text-right font-semibold"
-                            />
-                            <input
-                              type="number"
-                              value={draft.packing_cost}
-                              onChange={(e) =>
-                                updateInlineField(
-                                  v.id,
-                                  'packing_cost',
-                                  Number(e.target.value)
-                                )
-                              }
-                              aria-label="Packing"
-                              placeholder="Pack"
-                              className="w-24 px-2 py-1 rounded-lg border border-slate-200 text-[11px] text-right text-slate-600"
-                            />
-                          </div>
-                        </td>
+                        {canSeeFinance && (
+                          <td className="px-3 py-2 text-right">
+                            <div className="space-y-1">
+                              <input
+                                type="number"
+                                value={draft.hpp}
+                                onChange={(e) =>
+                                  updateInlineField(v.id, 'hpp', Number(e.target.value))
+                                }
+                                aria-label="HPP"
+                                className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs text-right font-semibold"
+                              />
+                              <input
+                                type="number"
+                                value={draft.packing_cost}
+                                onChange={(e) =>
+                                  updateInlineField(
+                                    v.id,
+                                    'packing_cost',
+                                    Number(e.target.value)
+                                  )
+                                }
+                                aria-label="Packing"
+                                placeholder="Pack"
+                                className="w-24 px-2 py-1 rounded-lg border border-slate-200 text-[11px] text-right text-slate-600"
+                              />
+                            </div>
+                          </td>
+                        )}
                         <td className="px-3 py-2">
                           <input
                             type="number"
@@ -2458,18 +2504,20 @@ export default function ProdukMarginPage() {
                             }
                             className="w-24 px-2 py-1 rounded-lg border border-orange-300 text-xs font-semibold"
                           />
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Margin:{' '}
-                            {
-                              calculateChannelMargin(
-                                draft.harga_jual_shopee,
-                                draft.hpp,
-                                draft.packing_cost,
-                                feeSettings.shopee
-                              ).marginPct
-                            }
-                            %
-                          </div>
+                          {canSeeFinance && (
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Margin:{' '}
+                              {
+                                calculateChannelMargin(
+                                  draft.harga_jual_shopee,
+                                  draft.hpp,
+                                  draft.packing_cost,
+                                  feeSettings.shopee
+                                ).marginPct
+                              }
+                              %
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2">
                           <input
@@ -2484,18 +2532,20 @@ export default function ProdukMarginPage() {
                             }
                             className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs font-semibold"
                           />
-                          <div className="text-[10px] text-slate-500 mt-0.5">
-                            Margin:{' '}
-                            {
-                              calculateChannelMargin(
-                                draft.harga_jual_tiktok,
-                                draft.hpp,
-                                draft.packing_cost,
-                                feeSettings.tiktok
-                              ).marginPct
-                            }
-                            %
-                          </div>
+                          {canSeeFinance && (
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Margin:{' '}
+                              {
+                                calculateChannelMargin(
+                                  draft.harga_jual_tiktok,
+                                  draft.hpp,
+                                  draft.packing_cost,
+                                  feeSettings.tiktok
+                                ).marginPct
+                              }
+                              %
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2">
                           <input
@@ -2543,20 +2593,22 @@ export default function ProdukMarginPage() {
                       </>
                     ) : (
                       <>
-                        <td className="px-4 py-3 text-right">
-                          <div className="font-semibold text-slate-800">
-                            {formatRupiah(
-                              v.hpp + pack + Number(feeSettings.shopee?.ops_packing_cost || 0)
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            HPP {formatRupiah(v.hpp)}
-                            {pack > 0 ? ` + Pack ${formatRupiah(pack)}` : ''}
-                            {Number(feeSettings.shopee?.ops_packing_cost || 0) > 0
-                              ? ` + Ops/Pack ${formatRupiah(Number(feeSettings.shopee?.ops_packing_cost || 0))}`
-                              : ''}
-                          </div>
-                        </td>
+                        {canSeeFinance && (
+                          <td className="px-4 py-3 text-right">
+                            <div className="font-semibold text-slate-800">
+                              {formatRupiah(
+                                v.hpp + pack + Number(feeSettings.shopee?.ops_packing_cost || 0)
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              HPP {formatRupiah(v.hpp)}
+                              {pack > 0 ? ` + Pack ${formatRupiah(pack)}` : ''}
+                              {Number(feeSettings.shopee?.ops_packing_cost || 0) > 0
+                                ? ` + Ops/Pack ${formatRupiah(Number(feeSettings.shopee?.ops_packing_cost || 0))}`
+                                : ''}
+                            </div>
+                          </td>
+                        )}
                         <td className="px-4 py-3">
                           {renderMarginBadge(
                             v.harga_jual_shopee ?? v.harga_fix,

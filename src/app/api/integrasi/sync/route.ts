@@ -141,7 +141,11 @@ export async function POST(req: NextRequest) {
     isOwner ||
     roleInfo.permissions.includes('integrasi') ||
     roleInfo.permissions.includes('resi');
-  const canRunStockSync = isOwner || roleInfo.permissions.includes('integrasi');
+  const canRunCatalogPull =
+    isOwner ||
+    roleInfo.permissions.includes('integrasi') ||
+    roleInfo.permissions.includes('produk');
+  const canRunStockPush = isOwner || roleInfo.permissions.includes('integrasi');
 
   if (
     (action === 'sync_orders' || action === 'sync_returns') &&
@@ -155,14 +159,20 @@ export async function POST(req: NextRequest) {
       { status: 403 }
     );
   }
-  if (
-    (action === 'push_stock' || action === 'pull_stock') &&
-    !canRunStockSync
-  ) {
+  if (action === 'pull_stock' && !canRunCatalogPull) {
     return NextResponse.json(
       {
         ok: false,
-        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin sinkronisasi stok omnichannel.`,
+        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin sinkronisasi katalog produk.`,
+      },
+      { status: 403 }
+    );
+  }
+  if (action === 'push_stock' && !canRunStockPush) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: `Forbidden: Role "${roleInfo.label}" tidak memiliki izin push stok omnichannel.`,
       },
       { status: 403 }
     );

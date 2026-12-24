@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { requirePermission } from '@/lib/auth';
+import { getSessionUser } from '@/lib/auth';
+import { getRoleInfo } from '@/lib/permissions';
 import { logActivity } from '@/lib/activity-logger';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
@@ -118,8 +119,18 @@ function splitModelColorSize(modelName: string, sku: string): { color: string; s
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requirePermission('integrasi');
-  if (auth.errorResponse) return auth.errorResponse;
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ ok: false, error: 'Unauthorized: Silakan login terlebih dahulu.' }, { status: 401 });
+  }
+  const roleInfo = await getRoleInfo(user.role);
+  if (
+    user.role !== 'owner' &&
+    !roleInfo.permissions.includes('integrasi') &&
+    !roleInfo.permissions.includes('produk')
+  ) {
+    return NextResponse.json({ ok: false, error: 'Forbidden: Tidak memiliki akses foto produk.' }, { status: 403 });
+  }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -225,8 +236,19 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requirePermission('integrasi');
-  if (auth.errorResponse) return auth.errorResponse;
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ ok: false, error: 'Unauthorized: Silakan login terlebih dahulu.' }, { status: 401 });
+  }
+  const roleInfo = await getRoleInfo(user.role);
+  if (
+    user.role !== 'owner' &&
+    !roleInfo.permissions.includes('integrasi') &&
+    !roleInfo.permissions.includes('produk')
+  ) {
+    return NextResponse.json({ ok: false, error: 'Forbidden: Tidak memiliki akses foto produk.' }, { status: 403 });
+  }
+  const auth = { user };
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
