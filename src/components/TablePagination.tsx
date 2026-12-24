@@ -46,7 +46,8 @@ export default function TablePagination({
           <option value={50}>50 / hal</option>
           <option value={100}>100 / hal</option>
           <option value={200}>200 / hal</option>
-          <option value={0}>Semua</option>
+          <option value={500}>500 / hal</option>
+          <option value={0}>Semua (Max 1.000)</option>
         </select>
       </div>
 

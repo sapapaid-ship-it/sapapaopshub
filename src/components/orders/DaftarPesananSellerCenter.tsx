@@ -366,7 +366,7 @@ export default function DaftarPesananSellerCenter({
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(30);
+  const [pageSize, setPageSize] = useState(50);
   const [selectedOrderNos, setSelectedOrderNos] = useState<Set<string>>(new Set());
   const [expandedDetailIds, setExpandedDetailIds] = useState<Set<string>>(new Set());
   const [expandAllDetails, setExpandAllDetails] = useState(false);
@@ -386,13 +386,14 @@ export default function DaftarPesananSellerCenter({
   const [updatingOrder, setUpdatingOrder] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
-  const [massBatchLimit, setMassBatchLimit] = useState<number>(100);
+  const [massBatchLimit, setMassBatchLimit] = useState<number>(200);
   const [batchProgress, setBatchProgress] = useState<{
     currentWave: number;
     totalWaves: number;
     channelLabel: string;
     processedSoFar: number;
     targetTotal: number;
+    isUnlimited?: boolean;
     failedSoFar: number;
   } | null>(null);
   const [labelDocType, setLabelDocType] = useState<
@@ -421,6 +422,11 @@ export default function DaftarPesananSellerCenter({
         if (typeof parsed.enabled === 'boolean') setIncludeUnboxingNotice(parsed.enabled);
         if (parsed.title) setUnboxingTitle(parsed.title);
         if (parsed.text) setUnboxingText(parsed.text);
+      }
+      const savedBatch = localStorage.getItem('sapapa_mass_batch_limit_v1');
+      if (savedBatch !== null) {
+        const num = Number(savedBatch);
+        if (Number.isFinite(num) && num >= 0) setMassBatchLimit(num);
       }
     } catch {
       // ignore storage errors
@@ -950,8 +956,12 @@ export default function DaftarPesananSellerCenter({
 
     const ttOrderNos = eligibleOrders.filter((o) => o.channel === 'tiktok').map((o) => o.order_no);
     const shOrderNos = eligibleOrders.filter((o) => o.channel === 'shopee').map((o) => o.order_no);
+    const rawRequestedBatch = Number(opts?.batchLimit ?? massBatchLimit);
+    const isUnlimitedBatch = autoBatch && Number.isFinite(rawRequestedBatch) && rawRequestedBatch === 0;
     const requestedTotal = autoBatch
-      ? Math.max(1, Number(opts?.batchLimit ?? massBatchLimit))
+      ? isUnlimitedBatch
+        ? 9999
+        : Math.max(1, Number.isFinite(rawRequestedBatch) ? rawRequestedBatch : 200)
       : ttOrderNos.length + shOrderNos.length;
 
     const CHUNK_SIZE = 35; // Aman di bawah batas 4.5MB & timeout 60 dtk Vercel, lalu otomatis digabung jadi 1 PDF utuh!
@@ -1210,7 +1220,12 @@ export default function DaftarPesananSellerCenter({
                   { ch: 'shopee', endpoint: '/api/fulfillment/shopee-ship', label: 'Shopee' },
                 ];
 
-        const estWavesTotal = Math.max(1, Math.ceil(requestedTotal / CHUNK_SIZE));
+        const estWavesTotal = isUnlimitedBatch
+          ? 0
+          : Math.max(1, Math.ceil(requestedTotal / CHUNK_SIZE));
+        const maxSafetyLoops = isUnlimitedBatch
+          ? 120
+          : Math.max(20, Math.ceil(requestedTotal / 15) + 8);
         let waveCounter = 0;
         let budgetLeft = requestedTotal;
 
@@ -1218,16 +1233,17 @@ export default function DaftarPesananSellerCenter({
           let lastRemForChannel: number | null = null;
           let safetyLoops = 0;
           const excludedForChannel = new Set<string>();
-          while (budgetLeft > 0 && safetyLoops < 12) {
+          while (budgetLeft > 0 && safetyLoops < maxSafetyLoops) {
             safetyLoops += 1;
             waveCounter += 1;
             const take = Math.min(CHUNK_SIZE, budgetLeft);
             setBatchProgress({
               currentWave: waveCounter,
-              totalWaves: Math.max(estWavesTotal, waveCounter),
+              totalWaves: isUnlimitedBatch ? 0 : Math.max(estWavesTotal, waveCounter),
               channelLabel: chCfg.label,
               processedSoFar: wantsPrint ? totalMerged : totalArranged,
               targetTotal: requestedTotal,
+              isUnlimited: isUnlimitedBatch,
               failedSoFar: mergedFailed.length,
             });
             const prevFailedCount = mergedFailed.length;
@@ -2862,15 +2878,26 @@ export default function DaftarPesananSellerCenter({
                 </select>
                 <select
                   value={massBatchLimit}
-                  onChange={(e) => setMassBatchLimit(Number(e.target.value) || 100)}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    const next = Number.isFinite(v) && v >= 0 ? v : 200;
+                    setMassBatchLimit(next);
+                    try {
+                      localStorage.setItem('sapapa_mass_batch_limit_v1', String(next));
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }}
                   className="px-2.5 py-1.5 rounded-xl border border-[#E2DDD3] bg-white text-[11px] font-semibold text-[#2D2A26]"
-                  title="Jumlah maksimal pesanan saat klik Cetak Massal otomatis (otomatis dibagi per 35 & digabung menjadi 1 PDF utuh)"
+                  title="Jumlah maksimal pesanan saat klik Cetak Massal otomatis (otomatis dibagi per 35 & digabung menjadi 1 PDF utuh per marketplace — bisa hingga 500, 1.000, atau Semua Tanpa Batas!)"
                 >
-                  <option value={40}>Batch: Max 40</option>
-                  <option value={50}>Batch: Max 50</option>
-                  <option value={100}>Batch: Max 100</option>
-                  <option value={150}>Batch: Max 150</option>
-                  <option value={200}>Batch: Max 200</option>
+                  <option value={50}>Batch: 50 Resi</option>
+                  <option value={100}>Batch: 100 Resi</option>
+                  <option value={200}>Batch: 200 Resi</option>
+                  <option value={300}>Batch: 300 Resi</option>
+                  <option value={500}>Batch: 500 Resi</option>
+                  <option value={1000}>Batch: 1.000 Resi</option>
+                  <option value={0}>Batch: Semua (Tanpa Batas)</option>
                 </select>
                 {(() => {
                   const selectedMp = selectedOrdersOnPage.filter(
@@ -2900,18 +2927,22 @@ export default function DaftarPesananSellerCenter({
                           ? 'bg-amber-600 hover:bg-amber-700 text-white'
                           : 'bg-gradient-to-b from-[#282623] to-[#151413] hover:from-[#34322E] hover:to-[#1E1D1B] text-[#FAF9F6]'
                       }`}
-                      title="1-Klik Massal (TikTok & Shopee): bisa 50, 100, hingga 200 resi sekaligus! Otomatis dipecah per 35 paket agar aman & digabung menjadi 1 file PDF utuh."
+                      title="1-Klik Massal (TikTok & Shopee): bisa 50, 200, 500, 1.000, hingga Semua Tanpa Batas! Otomatis dipecah per 35 paket agar aman & digabung menjadi 1 file PDF utuh per marketplace."
                     >
                       <Printer className="w-3.5 h-3.5" />
                       {shippingActionBusy === 'arrange_and_print' || shippingActionBusy === 'print'
                         ? batchProgress
-                          ? `Gelombang ${batchProgress.currentWave}/${batchProgress.totalWaves} (${batchProgress.processedSoFar}/${batchProgress.targetTotal})...`
+                          ? batchProgress.isUnlimited
+                            ? `Gelombang ${batchProgress.currentWave} · ${batchProgress.channelLabel} (${batchProgress.processedSoFar} resi)...`
+                            : `Gelombang ${batchProgress.currentWave}/${batchProgress.totalWaves} (${batchProgress.processedSoFar}/${batchProgress.targetTotal})...`
                           : 'Atur Pengiriman & Gabung PDF...'
                         : selectedOrdersOnPage.length > 0
                           ? allSelectedAlreadyPrinted
                             ? `Cetak Ulang Terkontrol (${selectedMp.length})`
                             : `Atur Pengiriman & Print Resi (${selectedMpUnprinted.length})`
-                          : `Atur Pengiriman & Print Massal (Max ${massBatchLimit})`}
+                          : massBatchLimit === 0
+                            ? 'Atur Pengiriman & Print Semua'
+                            : `Atur Pengiriman & Print Massal (Max ${massBatchLimit})`}
                     </button>
                   );
                 })()}

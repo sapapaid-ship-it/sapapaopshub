@@ -261,9 +261,15 @@ export async function GET(req: NextRequest) {
   const explicitDateTo = (sp.get('date_to') || '').trim();
   const q = (sp.get('q') || '').trim().toLowerCase();
   const parsedPage = Number(sp.get('page') || 1);
-  const parsedLimit = Number(sp.get('limit') || 30);
+  const rawLimitParam = sp.get('limit');
+  const parsedLimit = rawLimitParam !== null && rawLimitParam !== '' ? Number(rawLimitParam) : 50;
   const page = Number.isFinite(parsedPage) ? Math.max(1, Math.floor(parsedPage)) : 1;
-  const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(10, Math.floor(parsedLimit))) : 30;
+  const limit =
+    Number.isFinite(parsedLimit) && parsedLimit === 0
+      ? 1000
+      : Number.isFinite(parsedLimit)
+        ? Math.min(1000, Math.max(10, Math.floor(parsedLimit)))
+        : 50;
   const todayWib = getTodayDateWIB();
 
   // Default window 7 hari terakhir (seperti TikTok/Shopee Seller Center) agar initial load < 1 detik
@@ -1315,13 +1321,23 @@ export async function GET(req: NextRequest) {
   const pageOrderIds = pageSlice.map((r) => r.order.id);
   const itemsByOrderId = new Map<string, OrderItemDbRow[]>();
   if (pageOrderIds.length > 0) {
-    const { data: itemRows } = await supabase
-      .from('order_items')
-      .select('id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
-      .in('order_id', pageOrderIds);
-    for (const it of (itemRows ?? []) as OrderItemDbRow[]) {
-      if (!itemsByOrderId.has(it.order_id)) itemsByOrderId.set(it.order_id, []);
-      itemsByOrderId.get(it.order_id)!.push(it);
+    const idChunks: string[][] = [];
+    for (let i = 0; i < pageOrderIds.length; i += 150) {
+      idChunks.push(pageOrderIds.slice(i, i + 150));
+    }
+    const itemResults = await Promise.all(
+      idChunks.map((chunk) =>
+        supabase
+          .from('order_items')
+          .select('id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal')
+          .in('order_id', chunk)
+      )
+    );
+    for (const res of itemResults) {
+      for (const it of (res.data ?? []) as OrderItemDbRow[]) {
+        if (!itemsByOrderId.has(it.order_id)) itemsByOrderId.set(it.order_id, []);
+        itemsByOrderId.get(it.order_id)!.push(it);
+      }
     }
   }
 
