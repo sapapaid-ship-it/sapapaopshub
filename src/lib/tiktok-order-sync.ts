@@ -17,6 +17,7 @@ import {
 } from './marketplace-connectors';
 import { fetchAllRows } from './supabase-paginate';
 import { getOrComputeCached } from './server-ttl-cache';
+import { loadDirectMpHppMap, makeDirectMpOverrideKey } from './mp-direct-overrides';
 import { canonicalizeTrackingForCourier, expandSicepatTrackingVariants } from './tracking-utils';
 import {
   buildOmnichannelSkuIndex,
@@ -251,6 +252,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
   );
   const tiktokFeeSetting = (feeSettingRow ?? null) as ChannelFeeSettingRow | null;
+  const directHppMap = await loadDirectMpHppMap(supabase);
 
   const skuIndex = buildOmnichannelSkuIndex(
     variantRows,
@@ -375,6 +377,17 @@ export async function upsertTikTokOrdersIntoOpsHub(
       });
       const compCount = Math.max(1, resolved.length);
 
+      const ttDirectHpp =
+        li.product_id !== undefined
+          ? directHppMap.get(
+              makeDirectMpOverrideKey(
+                'tiktok',
+                li.product_id as string | number,
+                (li.sku_id as string | number | undefined) ?? '0'
+              )
+            ) || 0
+          : 0;
+
       for (const comp of resolved) {
         const skuKey = comp.sku.toUpperCase();
         const addQty = liQty * comp.qty_multiplier;
@@ -382,6 +395,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
           compCount === 1
             ? liPrice || comp.fallback_price
             : Math.round((liPrice || comp.fallback_price) / compCount);
+        const effectiveUnitHpp =
+          compCount === 1 && ttDirectHpp > 0 ? ttDirectHpp : comp.unit_hpp;
         const prev = groupedItems.get(skuKey);
         if (prev) {
           prev.qty += addQty;
@@ -392,7 +407,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
             product_name: comp.product_name || liDisplayName || skuKey,
             qty: addQty,
             unit_price: unitPrice,
-            unit_hpp: comp.unit_hpp,
+            unit_hpp: effectiveUnitHpp,
           });
         }
       }

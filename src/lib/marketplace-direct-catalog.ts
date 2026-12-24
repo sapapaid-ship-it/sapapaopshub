@@ -302,6 +302,7 @@ export async function saveChannelDirectCatalog(
   );
   invalidateServerCache('mp-direct:');
   invalidateServerCache('produk:');
+  invalidateServerCache('sync:catalog:');
 }
 
 export async function loadMpDirectOverrides(
@@ -350,6 +351,7 @@ export async function saveMpDirectOverrides(
   );
   invalidateServerCache('mp-direct:');
   invalidateServerCache('produk:');
+  invalidateServerCache('sync:catalog:');
 }
 
 export async function mergeMpDirectOverrides(

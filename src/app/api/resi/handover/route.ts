@@ -723,7 +723,7 @@ export async function GET(req: NextRequest) {
 // - action: 'generate_pdf' -> unduh file PDF A4 resmi siap cetak / kirim klaim ekspedisi
 // ============================================================================
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'resi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

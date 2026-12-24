@@ -19,6 +19,7 @@ import {
 } from './marketplace-connectors';
 import { fetchAllRows } from './supabase-paginate';
 import { getOrComputeCached } from './server-ttl-cache';
+import { loadDirectMpHppMap, makeDirectMpOverrideKey } from './mp-direct-overrides';
 import { canonicalizeTrackingForCourier, expandSicepatTrackingVariants } from './tracking-utils';
 import {
   buildOmnichannelSkuIndex,
@@ -113,6 +114,7 @@ export function normalizeShopeeOrderPayload(params: {
   variantBySku: Map<string, VariantLookupRow>;
   mappingBySku: Map<string, SkuMappingRecord>;
   skuIndex?: OmnichannelSkuIndex;
+  directHppMap?: Map<string, number>;
 }): NormalizedShopeeOrder | null {
   const { rawOrder, variantById, mappingBySku } = params;
   const resolvedIndex =
@@ -243,6 +245,17 @@ export function normalizeShopeeOrderPayload(params: {
     });
     const compCount = Math.max(1, resolved.length);
 
+    const shDirectHpp =
+      params.directHppMap && li.item_id !== undefined
+        ? params.directHppMap.get(
+            makeDirectMpOverrideKey(
+              'shopee',
+              li.item_id as string | number,
+              (li.model_id as string | number | undefined) ?? '0'
+            )
+          ) || 0
+        : 0;
+
     for (const comp of resolved) {
       const skuKey = comp.sku.toUpperCase();
       const addQty = liQty * comp.qty_multiplier;
@@ -250,6 +263,8 @@ export function normalizeShopeeOrderPayload(params: {
         compCount === 1
           ? liPrice || comp.fallback_price
           : Math.round((liPrice || comp.fallback_price) / compCount);
+      const effectiveUnitHpp =
+        compCount === 1 && shDirectHpp > 0 ? shDirectHpp : comp.unit_hpp;
       const prev = groupedItems.get(skuKey);
       if (prev) {
         prev.qty += addQty;
@@ -260,7 +275,7 @@ export function normalizeShopeeOrderPayload(params: {
           product_name: comp.product_name || liDisplayName || skuKey,
           qty: addQty,
           unit_price: unitPrice,
-          unit_hpp: comp.unit_hpp,
+          unit_hpp: effectiveUnitHpp,
         });
       }
     }
@@ -449,6 +464,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   }
 
   const skuIndex = buildOmnichannelSkuIndex(variantRows, mapRows, store.id);
+  const directHppMap = await loadDirectMpHppMap(supabase);
 
   const normalizedByOrderNo = new Map<string, NormalizedShopeeOrder>();
   const readyPickupFromScOrderNos: string[] = [];
@@ -463,6 +479,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
       variantBySku,
       mappingBySku,
       skuIndex,
+      directHppMap,
     });
     if (!norm) {
       skipped += 1;

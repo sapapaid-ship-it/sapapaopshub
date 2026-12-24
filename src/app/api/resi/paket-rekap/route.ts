@@ -50,7 +50,7 @@ function shiftDate(ymd: string, deltaDays: number): string {
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'resi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const today = getTodayDateWIB();
@@ -482,7 +482,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'resi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
   invalidateServerCache('paket-rekap:');
   invalidateServerCache('resi:');

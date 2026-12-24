@@ -5,7 +5,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'absensi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -53,7 +53,7 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'absensi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: {
@@ -150,7 +150,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'absensi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   let body: { id?: number };

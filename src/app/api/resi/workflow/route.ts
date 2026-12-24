@@ -919,7 +919,7 @@ export async function GET(req: NextRequest) {
 // - import_cancelled_list: Import daftar resi/pesanan batal (dari download Excel/CSV Shopee/TikTok/Lazada) ke daftar Merah
 // ============================================================================
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'staff_packing'], 'resi');
+  const auth = await requireRole(['owner', 'admin_gudang', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
   invalidateServerCache('resi:workflow:');
   invalidateServerCache('paket-rekap:');
