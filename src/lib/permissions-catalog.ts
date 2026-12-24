@@ -158,6 +158,7 @@ export const ALL_PERMISSIONS: PermissionKey[] = PERMISSION_CATALOG.map(
 export function getPermissionKeyForPath(pathname: string): PermissionKey | null {
   if (pathname === '/') return 'dashboard';
   if (pathname === '/pesanan' || pathname.startsWith('/pesanan/')) return 'resi';
+  if (pathname === '/laporan-harian' || pathname.startsWith('/laporan-harian/')) return 'resi';
   for (const item of PERMISSION_CATALOG) {
     if (
       item.href !== '/' &&

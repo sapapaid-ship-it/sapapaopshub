@@ -88,6 +88,14 @@ const NAV_ITEMS: NavItem[] = [
     icon: PackageCheck,
   },
   {
+    permKey: 'resi',
+    href: '/laporan-harian',
+    label: 'Daily Report Pengiriman',
+    shortLabel: 'Report',
+    section: 'Pesanan & Pengiriman',
+    icon: ClipboardList,
+  },
+  {
     permKey: 'upload',
     href: '/upload',
     label: 'Import Excel & Foto OCR',
