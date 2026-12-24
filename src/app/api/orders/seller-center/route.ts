@@ -675,6 +675,48 @@ export async function GET(req: NextRequest) {
             );
           }
         }
+        // Saat filter `Hari Ini` / jendela tanggal aktif, sisa pesanan `Perlu Dikirim` dari hari kemarin
+        // hanya membawa sebagian omzet tanggal kemarin — tarik total omzet harian utuh 14 hari (ter-cache 60 dtk)
+        // agar rasio ACOS harian tidak pernah membengkak palsu pada pesanan carryover kemarin!
+        if (useDateWindow) {
+          const fourteenDaysAgo = shiftWibYmd(todayWib, -14);
+          const fullDayOmzetObj = await getOrComputeCached<Record<string, number>>(
+            `seller-center:full-day-omzet:${fourteenDaysAgo}:${todayWib}`,
+            60_000,
+            async () => {
+              const { data: recentRevRows } = await fetchAllRows<{
+                order_date?: string | null;
+                channel?: string | null;
+                status?: string | null;
+                gross_amount?: number | null;
+              }>(
+                (from, to) =>
+                  supabase
+                    .from('orders')
+                    .select('order_date, channel, status, gross_amount')
+                    .gte('order_date', fourteenDaysAgo)
+                    .lte('order_date', todayWib)
+                    .neq('status', 'cancelled')
+                    .neq('status', 'returned')
+                    .order('id', { ascending: true })
+                    .range(from, to),
+                { pageSize: 1000, maxRows: 30000, concurrency: 3 }
+              );
+              const out: Record<string, number> = {};
+              for (const row of recentRevRows ?? []) {
+                if (!row.order_date) continue;
+                const c = String(row.channel || 'tiktok').toLowerCase();
+                const key = `${c}|${row.order_date}`;
+                out[key] = (out[key] || 0) + Number(row.gross_amount || 0);
+              }
+              return out;
+            }
+          );
+          for (const [k, fullOmz] of Object.entries(fullDayOmzetObj)) {
+            const cur = omzetByChanDate.get(k) || 0;
+            if (fullOmz > cur) omzetByChanDate.set(k, fullOmz);
+          }
+        }
         for (const [ch, dtSet] of datesWithAdsByChan.entries()) {
           let sumFullOmz = 0;
           let sumFullAds = 0;
