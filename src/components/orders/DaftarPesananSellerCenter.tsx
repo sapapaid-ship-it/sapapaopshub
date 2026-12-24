@@ -330,6 +330,13 @@ const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string; hint: string }> = [
 const CLIENT_CACHE_TTL_MS = 120_000;
 const CLIENT_FRESH_SKIP_MS = 30_000;
 
+function getDisplayTrackingNo(trackingNo?: string | null): string {
+  const tn = String(trackingNo || '').trim();
+  if (!tn) return '';
+  if (tn.startsWith('SHP-') || tn.startsWith('TT-') || tn.startsWith('ORD-')) return '';
+  return tn;
+}
+
 function clearSellerCenterClientCache() {
   invalidateClientCache('seller-center:');
 }
@@ -1595,7 +1602,7 @@ export default function DaftarPesananSellerCenter({
             <div class="resi-box">
               <div class="lbl">Ekspedisi &amp; No. Resi</div>
               <div class="courier">${escapeHtml(ord.shipment?.courier || 'Menunggu Kurir')}</div>
-              <div class="resi mono">${escapeHtml(ord.shipment?.tracking_no || 'BELUM ADA RESI')}</div>
+              <div class="resi mono">${escapeHtml(getDisplayTrackingNo(ord.shipment?.tracking_no) || 'BELUM ADA RESI')}</div>
             </div>
           </div>
 
@@ -1702,7 +1709,7 @@ export default function DaftarPesananSellerCenter({
         Pembeli: o.customer_name,
         Pembayaran: o.is_cod ? 'COD' : 'Non-COD',
         Kurir: o.shipment?.courier || '-',
-        No_Resi: o.shipment?.tracking_no || '-',
+        No_Resi: getDisplayTrackingNo(o.shipment?.tracking_no) || '-',
         Item_SKU: o.items.map((it) => `${it.qty}x ${it.sku}`).join(', '),
         Total_Qty: o.total_qty,
         Risiko_Pembeli: o.buyer_risk?.label || 'Normal',
@@ -3500,7 +3507,7 @@ export default function DaftarPesananSellerCenter({
                       cls: 'bg-slate-700 text-white',
                     };
                     const stPill = STAGE_PILL[ord.stage];
-                    const trackNo = ord.shipment?.tracking_no || '';
+                    const trackNo = getDisplayTrackingNo(ord.shipment?.tracking_no);
                     const trackUrl =
                       trackNo && ord.shipment?.courier
                         ? getCourierTrackingUrl(ord.shipment.courier, trackNo)
@@ -4003,7 +4010,7 @@ export default function DaftarPesananSellerCenter({
                 cls: 'bg-slate-700 text-white',
               };
               const stPill = STAGE_PILL[ord.stage];
-              const trackNo = ord.shipment?.tracking_no || '';
+              const trackNo = getDisplayTrackingNo(ord.shipment?.tracking_no);
               const trackUrl =
                 trackNo && ord.shipment?.courier
                   ? getCourierTrackingUrl(ord.shipment.courier, trackNo)
@@ -4733,7 +4740,7 @@ export default function DaftarPesananSellerCenter({
                     <div className="min-w-0">
                       <div className="font-mono font-bold text-[#1C1B19]">#{ord.order_no}</div>
                       <div className="text-[11px] text-[#6B675E] truncate">
-                        {ord.customer_name} · {ord.shipment?.courier || '-'} ({ord.shipment?.tracking_no || 'Belum ada resi'})
+                        {ord.customer_name} · {ord.shipment?.courier || '-'} ({getDisplayTrackingNo(ord.shipment?.tracking_no) || 'Belum ada resi'})
                       </div>
                     </div>
                     <div className="text-right shrink-0">

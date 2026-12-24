@@ -394,7 +394,7 @@ export async function POST(req: NextRequest) {
       if (
         courierFilter &&
         courierFilter !== 'all' &&
-        (ship?.courier || 'Belum Ada Resi') !== courierFilter
+        (ship?.courier || 'Belum Ada Resi').toLowerCase() !== courierFilter.toLowerCase()
       ) {
         continue;
       }

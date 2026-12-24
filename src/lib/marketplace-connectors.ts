@@ -475,6 +475,7 @@ const SHOPEE_ORDER_DETAIL_OPTIONAL_FIELDS = [
   'package_list',
   'split_up',
   'shipping_carrier',
+  'checkout_shipping_carrier',
   'payment_method',
   'total_amount',
   'note',

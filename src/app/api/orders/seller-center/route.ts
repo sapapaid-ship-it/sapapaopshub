@@ -1066,7 +1066,12 @@ export async function GET(req: NextRequest) {
 
     const baseRows = sourceRows.filter((row) => {
       if (channel !== 'all' && row.order.channel.toLowerCase() !== channel) return false;
-      if (courierFilter !== 'all' && row.courier !== courierFilter) return false;
+      if (
+        courierFilter !== 'all' &&
+        row.courier.toLowerCase() !== courierFilter.toLowerCase()
+      ) {
+        return false;
+      }
       if (paymentFilter === 'cod' && !row.isCod) return false;
       if (paymentFilter === 'non_cod' && row.isCod) return false;
       // Saat pencarian aktif (`q`), jangan potong hasil temuan historis oleh `dateFrom` default

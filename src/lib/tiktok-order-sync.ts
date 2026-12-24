@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { detectCourier } from './courier-detector';
+import { detectCourier, normalizeCourierName } from './courier-detector';
 import { getTodayDateWIB } from './format';
 import {
   fetchTikTokAuthorizedShops,
@@ -342,7 +342,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
         rawLineItems.find((li) => li.shipping_provider_name)?.shipping_provider_name ||
         ''
     ).trim();
-    const courier = canonicalTracking ? detectCourier(canonicalTracking) : rawProvider || 'Lainnya';
+    const detectedFromTrack = canonicalTracking ? detectCourier(canonicalTracking) : 'Lainnya';
+    const courier =
+      detectedFromTrack !== 'Lainnya' ? detectedFromTrack : normalizeCourierName(rawProvider);
 
     const groupedItems = new Map<
       string,
@@ -608,6 +610,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     id: string;
     tracking_no: string;
     order_no: string | null;
+    courier: string | null;
     delivery_status: string;
     shipped_at: string | null;
     scanned_by: string | null;
@@ -621,13 +624,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allTrackVariants.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name')
       .in('tracking_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
         id: String(r.id),
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
+        courier: r.courier ? String(r.courier) : null,
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
@@ -643,13 +647,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allOrderNosForShip.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
         id: String(r.id),
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
+        courier: r.courier ? String(r.courier) : null,
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
@@ -718,6 +723,32 @@ export async function upsertTikTokOrdersIntoOpsHub(
         shipPatch.order_no = p.orderNo;
         shipmentsLinked += 1;
       }
+      if (
+        p.canonicalTracking &&
+        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('TT-'))
+      ) {
+        const primaryKeyUpper = p.canonicalTracking.toUpperCase();
+        const conflictRow = existingShipMap.get(primaryKeyUpper);
+        const canUsePrimary =
+          (!conflictRow || conflictRow.id === existingShip.id) &&
+          !claimedTrackings.has(primaryKeyUpper);
+        const targetTrack = canUsePrimary ? p.canonicalTracking : combinedTrackingKey;
+        const targetConflict = existingShipMap.get(targetTrack.toUpperCase());
+        if (!targetConflict || targetConflict.id === existingShip.id) {
+          shipPatch.tracking_no = targetTrack;
+          claimedTrackings.add(targetTrack.toUpperCase());
+          shipPatch.courier = p.courier;
+        }
+      } else if (
+        p.courier &&
+        p.courier !== 'Lainnya' &&
+        (!existingShip.courier ||
+          existingShip.courier === 'Lainnya' ||
+          existingShip.courier === 'TikTok Logistics' ||
+          existingShip.courier === 'Belum Ada Resi')
+      ) {
+        shipPatch.courier = p.courier;
+      }
       if (p.itemSummary && existingShip.item_summary !== p.itemSummary) {
         shipPatch.item_summary = p.itemSummary;
       }
@@ -777,35 +808,52 @@ export async function upsertTikTokOrdersIntoOpsHub(
     );
   }
 
-  // 7. Pastikan pesanan tanpa nomor resi namun sudah berstatus delivered/shipped di TikTok TIDAK terjebak di "Perlu Dikirim"
-  const noTrackingDoneOrders = preparedList.filter(
+  // 7. Simpan placeholder `TT-<orderNo>` untuk pesanan TikTok tanpa nomor resi (termasuk AWAITING_SHIPMENT / pending_scan!)
+  // agar kurir (J&T, GTL, Pos Indonesia, dll.) langsung bisa difilter SEBELUM atur pengiriman / print,
+  // sekaligus mencegah order delivered/shipped tanpa resi terjebak di "Perlu Dikirim".
+  const noTrackingOrders = preparedList.filter(
     (p) =>
       !p.canonicalTracking &&
-      (p.targetDeliveryStatus === 'delivered' || p.targetDeliveryStatus === 'shipped')
+      (p.targetDeliveryStatus === 'pending_scan' ||
+        p.targetDeliveryStatus === 'delivered' ||
+        p.targetDeliveryStatus === 'shipped')
   );
-  if (noTrackingDoneOrders.length > 0) {
-    const ntOrderNos = noTrackingDoneOrders.map((p) => p.orderNo);
-    const { data: existingNtShips } = await supabase
-      .from('shipments')
-      .select('id, order_no, delivery_status')
-      .in('order_no', ntOrderNos);
-    const ntShipByOrder = new Map(
-      (existingNtShips ?? []).map((s) => [String(s.order_no), s])
-    );
+  if (noTrackingOrders.length > 0) {
     const ntInserts: Array<Record<string, unknown>> = [];
-    const ntUpdates: Array<{ id: string; status: string }> = [];
-    for (const p of noTrackingDoneOrders) {
-      const ex = ntShipByOrder.get(p.orderNo);
+    const ntUpdates: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    for (const p of noTrackingOrders) {
+      const ex = existingShipByOrderMap.get(p.orderNo);
+      const normalizedCourier = normalizeCourierName(p.courier);
       if (ex) {
-        if (ex.delivery_status === 'pending_scan' || (ex.delivery_status === 'shipped' && p.targetDeliveryStatus === 'delivered')) {
-          ntUpdates.push({ id: String(ex.id), status: p.targetDeliveryStatus });
+        const patch: Record<string, unknown> = {};
+        if (
+          normalizedCourier !== 'Lainnya' &&
+          (!ex.courier ||
+            ex.courier === 'Lainnya' ||
+            ex.courier === 'TikTok Logistics' ||
+            ex.courier === 'Belum Ada Resi')
+        ) {
+          patch.courier = normalizedCourier;
+        }
+        if (p.itemSummary && ex.item_summary !== p.itemSummary) {
+          patch.item_summary = p.itemSummary;
+        }
+        if (
+          (ex.delivery_status === 'pending_scan' &&
+            (p.targetDeliveryStatus === 'shipped' || p.targetDeliveryStatus === 'delivered')) ||
+          (ex.delivery_status === 'shipped' && p.targetDeliveryStatus === 'delivered')
+        ) {
+          patch.delivery_status = p.targetDeliveryStatus;
+        }
+        if (Object.keys(patch).length > 0) {
+          ntUpdates.push({ id: ex.id, patch });
         }
       } else {
         ntInserts.push({
           tracking_no: `TT-${p.orderNo}`,
           order_no: p.orderNo,
           channel: 'tiktok',
-          courier: p.courier || 'TikTok Logistics',
+          courier: normalizedCourier,
           delivery_status: p.targetDeliveryStatus,
           shipped_at: p.shippedAtIso,
           scanned_by: 'api_tiktok',
@@ -816,14 +864,17 @@ export async function upsertTikTokOrdersIntoOpsHub(
       }
     }
     if (ntInserts.length > 0) {
-      await supabase
-        .from('shipments')
-        .upsert(ntInserts, { onConflict: 'tracking_no', ignoreDuplicates: true });
+      for (let i = 0; i < ntInserts.length; i += 100) {
+        await supabase
+          .from('shipments')
+          .upsert(ntInserts.slice(i, i + 100), { onConflict: 'tracking_no', ignoreDuplicates: true });
+      }
+      shipmentsUpserted += ntInserts.length;
     }
     for (let i = 0; i < ntUpdates.length; i += 20) {
       await Promise.all(
         ntUpdates.slice(i, i + 20).map((u) =>
-          supabase.from('shipments').update({ delivery_status: u.status }).eq('id', u.id)
+          supabase.from('shipments').update(u.patch).eq('id', u.id)
         )
       );
     }

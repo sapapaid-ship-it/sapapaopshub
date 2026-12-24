@@ -282,12 +282,17 @@ export async function GET(req: NextRequest) {
       const qty = Math.max(1, Number(it.qty || 1));
       totalPcs += qty;
 
+      const isRealTrk =
+        Boolean(s.tracking_no) &&
+        !s.tracking_no.startsWith('SHP-') &&
+        !s.tracking_no.startsWith('TT-') &&
+        !s.tracking_no.startsWith('ORD-');
       const existing = pickMap.get(skuKey);
       if (existing) {
         existing.total_qty += qty;
         existing.order_count += 1;
         existing.shortage = Math.max(0, existing.total_qty - existing.stock_qty);
-        if (existing.sample_trackings.length < 8) {
+        if (isRealTrk && existing.sample_trackings.length < 8) {
           existing.sample_trackings.push(s.tracking_no);
         }
         existing.couriers[s.courier] = (existing.couriers[s.courier] || 0) + qty;
@@ -303,7 +308,7 @@ export async function GET(req: NextRequest) {
           stock_qty: stockQty,
           order_count: 1,
           shortage: Math.max(0, qty - stockQty),
-          sample_trackings: [s.tracking_no],
+          sample_trackings: isRealTrk ? [s.tracking_no] : [],
           couriers: { [s.courier]: qty },
         });
       }

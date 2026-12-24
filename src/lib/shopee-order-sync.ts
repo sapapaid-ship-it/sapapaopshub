@@ -199,6 +199,7 @@ export function normalizeShopeeOrderPayload(params: {
   const rawCarrier = String(
     rawOrder.shipping_carrier ||
       packages.find((p) => p.shipping_carrier)?.shipping_carrier ||
+      rawOrder.checkout_shipping_carrier ||
       ''
   ).trim();
 
@@ -695,6 +696,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
     id: string;
     tracking_no: string;
     order_no: string | null;
+    courier: string | null;
     delivery_status: string;
     shipped_at: string | null;
     scanned_by: string | null;
@@ -708,13 +710,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allTrackVariants.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
       .in('tracking_no', allTrackVariants.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
         id: String(r.id),
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
+        courier: r.courier ? String(r.courier) : null,
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
@@ -729,13 +732,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
       .in('order_no', allOrderNos.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
         id: String(r.id),
         tracking_no: String(r.tracking_no),
         order_no: r.order_no ? String(r.order_no) : null,
+        courier: r.courier ? String(r.courier) : null,
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
@@ -783,11 +787,21 @@ export async function upsertShopeeOrdersIntoOpsHub(
         shipPatch.order_no = norm.orderNo;
         shipmentsLinked += 1;
       }
+      const conflictRow = existingShipMap.get(norm.canonicalTracking.toUpperCase());
       if (
         norm.canonicalTracking &&
-        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('SHP-'))
+        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('SHP-')) &&
+        (!conflictRow || conflictRow.id === existingShip.id)
       ) {
         shipPatch.tracking_no = norm.canonicalTracking;
+        shipPatch.courier = norm.courier;
+      } else if (
+        norm.courier &&
+        norm.courier !== 'Lainnya' &&
+        (!existingShip.courier ||
+          existingShip.courier === 'Lainnya' ||
+          existingShip.courier === 'Belum Ada Resi')
+      ) {
         shipPatch.courier = norm.courier;
       }
       if (norm.itemSummary && existingShip.item_summary !== norm.itemSummary) {
@@ -857,34 +871,54 @@ export async function upsertShopeeOrdersIntoOpsHub(
     );
   }
 
-  // 4. Pastikan order tanpa tracking namun sudah SHIPPED/COMPLETED/TO_RETURN tidak terjebak di "Perlu Dikirim"
-  const noTrackingDoneOrders = normList.filter(
+  // 4. Simpan placeholder `SHP-<orderNo>` untuk order Shopee tanpa resi (termasuk READY_TO_SHIP / pending_scan!)
+  // agar nama jasa kirim (Pos Indonesia, SPX Express, JNE, J&T, dll.) langsung terdeteksi di filter kurir
+  // SEBELUM atur pengiriman / cetak resi, sekaligus menjaga status selesai/dikirim tidak terjebak di "Perlu Dikirim".
+  const noTrackingOrders = normList.filter(
     (n) =>
       !n.canonicalTracking &&
-      (n.targetDeliveryStatus === 'delivered' ||
+      (n.targetDeliveryStatus === 'pending_scan' ||
+        n.targetDeliveryStatus === 'delivered' ||
         n.targetDeliveryStatus === 'shipped' ||
         n.targetDeliveryStatus === 'returned')
   );
-  if (noTrackingDoneOrders.length > 0) {
+  if (noTrackingOrders.length > 0) {
     const ntInserts: Array<Record<string, unknown>> = [];
-    const ntUpdates: Array<{ id: string; status: string }> = [];
-    for (const n of noTrackingDoneOrders) {
+    const ntUpdates: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    for (const n of noTrackingOrders) {
       const ex = existingShipByOrderMap.get(n.orderNo);
+      const normalizedCourier = normalizeCourierName(n.courier);
       if (ex) {
+        const patch: Record<string, unknown> = {};
         if (
-          ex.delivery_status === 'pending_scan' ||
+          normalizedCourier !== 'Lainnya' &&
+          (!ex.courier || ex.courier === 'Lainnya' || ex.courier === 'Belum Ada Resi')
+        ) {
+          patch.courier = normalizedCourier;
+        }
+        if (n.itemSummary && ex.item_summary !== n.itemSummary) {
+          patch.item_summary = n.itemSummary;
+        }
+        if (
+          (ex.delivery_status === 'pending_scan' &&
+            (n.targetDeliveryStatus === 'shipped' ||
+              n.targetDeliveryStatus === 'delivered' ||
+              n.targetDeliveryStatus === 'returned')) ||
           (ex.delivery_status === 'shipped' &&
             (n.targetDeliveryStatus === 'delivered' || n.targetDeliveryStatus === 'returned')) ||
           (ex.delivery_status === 'delivered' && n.targetDeliveryStatus === 'returned')
         ) {
-          ntUpdates.push({ id: ex.id, status: n.targetDeliveryStatus });
+          patch.delivery_status = n.targetDeliveryStatus;
+        }
+        if (Object.keys(patch).length > 0) {
+          ntUpdates.push({ id: ex.id, patch });
         }
       } else {
         ntInserts.push({
           tracking_no: `SHP-${n.orderNo}`,
           order_no: n.orderNo,
           channel: 'shopee',
-          courier: normalizeCourierName(n.courier),
+          courier: normalizedCourier,
           delivery_status: n.targetDeliveryStatus,
           shipped_at: n.shippedAtIso,
           scanned_by: 'api_shopee',
@@ -895,14 +929,17 @@ export async function upsertShopeeOrdersIntoOpsHub(
       }
     }
     if (ntInserts.length > 0) {
-      await supabase
-        .from('shipments')
-        .upsert(ntInserts, { onConflict: 'tracking_no', ignoreDuplicates: true });
+      for (let i = 0; i < ntInserts.length; i += 100) {
+        await supabase
+          .from('shipments')
+          .upsert(ntInserts.slice(i, i + 100), { onConflict: 'tracking_no', ignoreDuplicates: true });
+      }
+      shipmentsUpserted += ntInserts.length;
     }
     for (let i = 0; i < ntUpdates.length; i += 20) {
       await Promise.all(
         ntUpdates.slice(i, i + 20).map((u) =>
-          supabase.from('shipments').update({ delivery_status: u.status }).eq('id', u.id)
+          supabase.from('shipments').update(u.patch).eq('id', u.id)
         )
       );
     }
