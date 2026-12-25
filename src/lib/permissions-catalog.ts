@@ -159,6 +159,7 @@ export function getPermissionKeyForPath(pathname: string): PermissionKey | null 
   if (pathname === '/') return 'dashboard';
   if (pathname === '/pesanan' || pathname.startsWith('/pesanan/')) return 'resi';
   if (pathname === '/laporan-harian' || pathname.startsWith('/laporan-harian/')) return 'resi';
+  if (pathname === '/ads' || pathname.startsWith('/ads/')) return 'biaya';
   for (const item of PERMISSION_CATALOG) {
     if (
       item.href !== '/' &&

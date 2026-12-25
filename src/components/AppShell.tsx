@@ -169,6 +169,14 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     permKey: 'biaya',
+    href: '/ads',
+    label: 'Dashboard Ads',
+    shortLabel: 'Ads',
+    section: 'Keuangan & Admin',
+    icon: Megaphone,
+  },
+  {
+    permKey: 'biaya',
     href: '/biaya',
     label: 'Biaya & Iklan Ads',
     shortLabel: 'Ads/Fee',
