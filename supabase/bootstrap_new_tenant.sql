@@ -913,6 +913,20 @@ FROM return_stats rs;
 -- <<< END: migration_resi.sql
 
 
+-- >>> BEGIN: migration_shipment_status.sql
+-- ============================================================================
+-- SAPAPA OPS HUB — MIGRATION: STATUS PESANAN (SELESAI, DIBATALKAN, DIRETUR)
+-- ============================================================================
+
+ALTER TABLE public.shipments
+  DROP CONSTRAINT IF EXISTS shipments_delivery_status_check;
+
+ALTER TABLE public.shipments
+  ADD CONSTRAINT shipments_delivery_status_check
+  CHECK (delivery_status IN ('shipped', 'delivered', 'returned', 'cancelled'));
+-- <<< END: migration_shipment_status.sql
+
+
 -- >>> BEGIN: migration_pending_scan.sql
 -- ============================================================================
 -- SAPAPA OPS HUB — MIGRATION: STATUS PENDING_SCAN (BELUM DI-SCAN KIRIM)
@@ -960,20 +974,6 @@ COMMENT ON COLUMN public.shipments.is_pinned IS
 COMMENT ON COLUMN public.shipments.issue_tag IS
   'Label/alasan tanda masalah (mis. Pengembalian Bermasalah, Klaim Ekspedisi, dll.)';
 -- <<< END: migration_shipment_pin.sql
-
-
--- >>> BEGIN: migration_shipment_status.sql
--- ============================================================================
--- SAPAPA OPS HUB — MIGRATION: STATUS PESANAN (SELESAI, DIBATALKAN, DIRETUR)
--- ============================================================================
-
-ALTER TABLE public.shipments
-  DROP CONSTRAINT IF EXISTS shipments_delivery_status_check;
-
-ALTER TABLE public.shipments
-  ADD CONSTRAINT shipments_delivery_status_check
-  CHECK (delivery_status IN ('shipped', 'delivered', 'returned', 'cancelled'));
--- <<< END: migration_shipment_status.sql
 
 
 -- >>> BEGIN: migration_tracking.sql
