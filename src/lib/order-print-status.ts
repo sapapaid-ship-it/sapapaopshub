@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import crypto from 'node:crypto';
+import { getOrComputeCached, invalidateServerCache } from './server-ttl-cache';
 
 // ============================================================================
 // PERSISTENT ORDER LABEL / SLIP PRINT STATUS STORE + ANTI-DOUBLE-PRINT LOCK
@@ -138,6 +139,21 @@ export async function getOrderPrintStatusMap(
     // Fallback aman: anggap belum ada yang dicetak jika gagal baca
   }
   return out;
+}
+
+/**
+ * Versi cached in-memory (default TTL 30 dtk) khusus jalur baca cepat seperti
+ * scanner outbound & workflow dashboard — menghindari unduh ulang ~530 KB JSON
+ * dari `app_settings` pada setiap tembakan barcode.
+ * Otomatis di-invalidate setiap kali `markOrdersPrinted` / `markOrdersUnprinted` dipanggil.
+ */
+export async function getOrderPrintStatusMapCached(
+  supabase: SupabaseClient,
+  ttlMs = 30_000
+): Promise<OrderPrintMap> {
+  return getOrComputeCached('order_print_status:v1', ttlMs, () =>
+    getOrderPrintStatusMap(supabase)
+  );
 }
 
 /**
@@ -400,6 +416,7 @@ export async function markOrdersPrinted(
     },
     { onConflict: 'key' }
   );
+  invalidateServerCache('order_print_status:');
 
   // Hapus dari daftar arranged_unprinted karena pesanan kini sudah benar-benar tercetak
   await clearOrdersArrangedUnprinted(supabase, cleanNos);
@@ -444,6 +461,7 @@ export async function markOrdersUnprinted(
       },
       { onConflict: 'key' }
     );
+    invalidateServerCache('order_print_status:');
   }
 
   // Lindungi dari auto-sync Seller Center sampai benar-benar dicetak ulang

@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
@@ -24,16 +24,18 @@ export const maxDuration = 60;
 async function resolveBinderbyteApiKey(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
 ): Promise<string> {
-  let apiKey = (process.env.BINDERBYTE_API_KEY || '').trim();
-  const { data } = await supabase
-    .from('app_settings')
-    .select('value')
-    .eq('key', 'BINDERBYTE_API_KEY')
-    .maybeSingle();
-  if (data?.value && String(data.value).trim()) {
-    apiKey = String(data.value).trim();
-  }
-  return apiKey;
+  return getOrComputeCached('binderbyte:api_key', 300_000, async () => {
+    let apiKey = (process.env.BINDERBYTE_API_KEY || '').trim();
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', 'BINDERBYTE_API_KEY')
+      .maybeSingle();
+    if (data?.value && String(data.value).trim()) {
+      apiKey = String(data.value).trim();
+    }
+    return apiKey;
+  });
 }
 
 async function checkBinderbyteLiveWithKey(
@@ -1599,31 +1601,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Sinkronkan status shipments terkait (tandai returned & lepas tag 'Paket Retur Belum Sampai')
+    // Pindahkan sinkronisasi status shipments terkait & logActivity ke after() agar respons scan masuk instan!
     const uniqShipTracks = Array.from(new Set(shipTracksToMarkReturned));
-    for (let i = 0; i < uniqShipTracks.length; i += 200) {
-      const chunk = uniqShipTracks.slice(i, i + 200);
-      await supabase
-        .from('shipments')
-        .update({
-          delivery_status: 'returned',
-          issue_tag: null,
-          is_pinned: false,
-        })
-        .in('tracking_no', chunk);
-    }
     const uniqShipOrders = Array.from(new Set(shipOrdersToMarkReturned));
-    for (let i = 0; i < uniqShipOrders.length; i += 200) {
-      const chunk = uniqShipOrders.slice(i, i + 200);
-      await supabase
-        .from('shipments')
-        .update({
-          delivery_status: 'returned',
-          issue_tag: null,
-          is_pinned: false,
-        })
-        .in('order_no', chunk);
-    }
 
     const matchedCount = scanResults.filter((r) => r.status === 'matched').length;
     const unmatchedCount = scanResults.filter((r) => r.status === 'recorded_unmatched').length;
@@ -1634,16 +1614,55 @@ export async function POST(req: NextRequest) {
         ? scanResults[0].message
         : `Scan harian selesai (${scanResults.length} resi): ${matchedCount} cocok data marketplace, ${unmatchedCount} dicatat tunggu file mingguan, ${dupCount} duplikat.`;
 
-    await logActivity(auth.user, {
-      module: 'retur',
-      action: 'scan_return_arrival',
-      target_id: trackingList.length === 1 ? trackingList[0] : `${trackingList.length} resi`,
-      summary: summaryMsg,
-      metadata: {
-        matched_count: matchedCount,
-        recorded_unmatched_count: unmatchedCount,
-        duplicate_count: dupCount,
-      },
+    after(async () => {
+      try {
+        const bgTasks: Promise<unknown>[] = [
+          logActivity(auth.user, {
+            module: 'retur',
+            action: 'scan_return_arrival',
+            target_id: trackingList.length === 1 ? trackingList[0] : `${trackingList.length} resi`,
+            summary: summaryMsg,
+            metadata: {
+              matched_count: matchedCount,
+              recorded_unmatched_count: unmatchedCount,
+              duplicate_count: dupCount,
+            },
+          }),
+        ];
+        for (let i = 0; i < uniqShipTracks.length; i += 200) {
+          const chunk = uniqShipTracks.slice(i, i + 200);
+          bgTasks.push(
+            Promise.resolve(
+              supabase
+                .from('shipments')
+                .update({
+                  delivery_status: 'returned',
+                  issue_tag: null,
+                  is_pinned: false,
+                })
+                .in('tracking_no', chunk)
+            )
+          );
+        }
+        for (let i = 0; i < uniqShipOrders.length; i += 200) {
+          const chunk = uniqShipOrders.slice(i, i + 200);
+          bgTasks.push(
+            Promise.resolve(
+              supabase
+                .from('shipments')
+                .update({
+                  delivery_status: 'returned',
+                  issue_tag: null,
+                  is_pinned: false,
+                })
+                .in('order_no', chunk)
+            )
+          );
+        }
+        await Promise.allSettled(bgTasks);
+      } catch (err) {
+        console.error('[scan_return_arrival:after]', err);
+      }
     });
 
     return NextResponse.json({
@@ -2418,20 +2437,33 @@ export async function PATCH(req: NextRequest) {
             { status: 500 }
           );
         }
-        await triggerAutoStockSyncSafe(supabase, {
-          variantIds: Array.from(new Set(restockItems.map((it) => it.variant_id))),
-          triggerSource: 'resi_return_restock',
+        const capturedVariantIds = Array.from(new Set(restockItems.map((it) => it.variant_id)));
+        after(async () => {
+          try {
+            await triggerAutoStockSyncSafe(supabase, {
+              variantIds: capturedVariantIds,
+              triggerSource: 'resi_return_restock',
+            });
+          } catch (err) {
+            console.error('[api/resi:patch:after:stock_sync]', err);
+          }
         });
       }
     }
   }
 
-  await logActivity(auth.user, {
-    module: 'retur',
-    action: body.status ? `validate_${body.status}` : `arrival_${body.arrival_status}`,
-    target_id: existing.return_tracking_no || existing.return_no,
-    summary: `Update retur ${existing.return_no} (${existing.order_no}): ${body.status || body.arrival_status}`,
-    metadata: { return_id: body.return_id, status: body.status, arrival_status: body.arrival_status },
+  after(async () => {
+    try {
+      await logActivity(auth.user, {
+        module: 'retur',
+        action: body.status ? `validate_${body.status}` : `arrival_${body.arrival_status}`,
+        target_id: existing.return_tracking_no || existing.return_no,
+        summary: `Update retur ${existing.return_no} (${existing.order_no}): ${body.status || body.arrival_status}`,
+        metadata: { return_id: body.return_id, status: body.status, arrival_status: body.arrival_status },
+      });
+    } catch (err) {
+      console.error('[api/resi:patch:after:log]', err);
+    }
   });
 
   return NextResponse.json({

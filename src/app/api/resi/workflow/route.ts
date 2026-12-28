@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission, requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
@@ -24,7 +24,7 @@ import {
   syncShopeeReturnsAndFailedPackages,
 } from '@/lib/shopee-order-sync';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
-import { getOrderPrintStatusMap } from '@/lib/order-print-status';
+import { getOrderPrintStatusMapCached } from '@/lib/order-print-status';
 
 export const maxDuration = 60;
 
@@ -189,31 +189,35 @@ function isRowGreen(row: {
 async function getConnectedTikTokStore(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
 ): Promise<MarketplaceStoreRecord | null> {
-  const { data: stores } = await supabase
-    .from('marketplace_stores')
-    .select('*')
-    .eq('channel', 'tiktok')
-    .eq('status', 'connected')
-    .limit(1);
-  const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
-  if (!raw) return null;
-  const ready = await ensureFreshTikTokStore(supabase, raw);
-  return ready.ok ? ready.store : null;
+  return getOrComputeCached('mp_store:connected:tiktok', 180_000, async () => {
+    const { data: stores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'tiktok')
+      .eq('status', 'connected')
+      .limit(1);
+    const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
+    if (!raw) return null;
+    const ready = await ensureFreshTikTokStore(supabase, raw);
+    return ready.ok ? ready.store : null;
+  });
 }
 
 async function getConnectedShopeeStore(
   supabase: NonNullable<ReturnType<typeof getSupabaseAdmin>>
 ): Promise<MarketplaceStoreRecord | null> {
-  const { data: stores } = await supabase
-    .from('marketplace_stores')
-    .select('*')
-    .eq('channel', 'shopee')
-    .eq('status', 'connected')
-    .limit(1);
-  const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
-  if (!raw) return null;
-  const ready = await ensureFreshShopeeStore(supabase, raw);
-  return ready.ok ? ready.store : null;
+  return getOrComputeCached('mp_store:connected:shopee', 180_000, async () => {
+    const { data: stores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('channel', 'shopee')
+      .eq('status', 'connected')
+      .limit(1);
+    const raw = (stores?.[0] as MarketplaceStoreRecord | undefined) ?? null;
+    if (!raw) return null;
+    const ready = await ensureFreshShopeeStore(supabase, raw);
+    return ready.ok ? ready.store : null;
+  });
 }
 
 // ============================================================================
@@ -368,7 +372,7 @@ export async function GET(req: NextRequest) {
               .range(from, to),
           { pageSize: 1000, maxRows: 10000, concurrency: 3 }
         ),
-        getOrderPrintStatusMap(supabase),
+        getOrderPrintStatusMapCached(supabase, 30_000),
       ]);
 
       const checkOrderNos = Array.from(
@@ -586,7 +590,7 @@ export async function GET(req: NextRequest) {
             .range(from, to),
         { pageSize: 1000, maxRows: 15000, concurrency: 3 }
       ),
-      getOrderPrintStatusMap(supabase),
+      getOrderPrintStatusMapCached(supabase, 30_000),
     ]);
 
   // Tarik status & customer_name dari tabel orders secara PARALEL (gelombang 6 chunk -> 8x lebih cepat!)
@@ -1158,14 +1162,33 @@ export async function POST(req: NextRequest) {
     const forceUnknown = body.force_unknown === true;
     const dryRun = body.dry_run === true;
 
-    // 1. Cari di shipments (exact, SiCepat variants, combined tracking_no#suffix, atau order_no) + printStatusMap
-    const [{ data: shpByTrack }, { data: shpCombined }, { data: shpByOrder }, printStatusMap] =
-      await Promise.all([
-        supabase.from('shipments').select('*').in('tracking_no', trackingVariants).limit(5),
-        supabase.from('shipments').select('*').ilike('tracking_no', `${canonical}#%`).limit(5),
-        supabase.from('shipments').select('*').eq('order_no', rawCode).limit(5),
-        getOrderPrintStatusMap(supabase),
-      ]);
+    // 1. HOP 1 (PARALEL): Cari shipments + returns by tracking + cached printStatusMap (~0ms!)
+    const looksLikeOrderCode = /^\d{8,}$/.test(rawCode) || isShopeeOrderSn(rawCode);
+    const [
+      { data: shpByTrack },
+      { data: shpCombined },
+      { data: shpByOrder },
+      { data: retByTrk1 },
+      { data: retByTrk2 },
+      printStatusMap,
+    ] = await Promise.all([
+      supabase.from('shipments').select('*').in('tracking_no', trackingVariants).limit(5),
+      supabase.from('shipments').select('*').ilike('tracking_no', `${canonical}#%`).limit(5),
+      looksLikeOrderCode
+        ? supabase.from('shipments').select('*').eq('order_no', rawCode).limit(5)
+        : Promise.resolve({ data: [] }),
+      supabase
+        .from('returns')
+        .select('id, return_no, order_no, reason, return_kind, arrival_status')
+        .in('original_tracking_no', trackingVariants)
+        .limit(1),
+      supabase
+        .from('returns')
+        .select('id, return_no, order_no, reason, return_kind, arrival_status')
+        .in('return_tracking_no', trackingVariants)
+        .limit(1),
+      getOrderPrintStatusMapCached(supabase, 30_000),
+    ]);
 
     const matchedShipments = [
       ...((shpByTrack ?? []) as Array<Record<string, unknown>>),
@@ -1185,17 +1208,161 @@ export async function POST(req: NextRequest) {
           .filter(Boolean)
       )
     );
-    if (linkedOrderNos.length === 0 && (/^\d{8,}$/.test(rawCode) || isShopeeOrderSn(rawCode))) {
+    if (linkedOrderNos.length === 0 && looksLikeOrderCode) {
       linkedOrderNos.push(rawCode);
     }
 
-    const { data: ordRows } =
-      linkedOrderNos.length > 0
-        ? await supabase
-            .from('orders')
-            .select('id, order_no, channel, status, customer_name, gross_amount, notes, order_items(sku, product_name, qty)')
-            .in('order_no', linkedOrderNos)
-        : { data: [] };
+    const patternChannel = detectChannelFromCode(canonical, rawCode);
+    const earlyRetMatch = (retByTrk1?.[0] || retByTrk2?.[0] || null) as {
+      id: string;
+      return_no: string;
+      order_no: string;
+      reason: string | null;
+      return_kind: string | null;
+      arrival_status: string | null;
+    } | null;
+
+    const earlyShipCancelled = uniqueShipments.some(
+      (s) => String(s.delivery_status) === 'cancelled' || String(s.delivery_status) === 'returned'
+    );
+    const earlyStaffScanned = uniqueShipments.find(
+      (s) =>
+        (s.delivery_status === 'shipped' || s.delivery_status === 'delivered') &&
+        isStaffScanned(String(s.scanned_by || ''))
+    );
+
+    // FAST EXIT: jika resi sama sekali tidak ada di shipments/orders/returns & bukan forceUnknown
+    if (!earlyShipCancelled && !earlyRetMatch && uniqueShipments.length === 0 && linkedOrderNos.length === 0 && !forceUnknown) {
+      return NextResponse.json({
+        ok: true,
+        result: 'not_found',
+        alarm: true,
+        speech: 'Resi tidak ditemukan!',
+        tracking_no: canonical,
+        order_no: null,
+        courier: detectCourier(canonical),
+        channel: patternChannel !== 'unknown' ? patternChannel : 'unknown',
+        is_printed: false,
+        item_summary: null,
+        customer_name: null,
+        is_cod: false,
+        message: `RESI TIDAK DITEMUKAN! ${canonical} belum masuk daftar cetak / database pesanan. Pastikan order sudah di-Sync & Diprint, atau klik "Catat Manual" jika paket benar valid.`,
+      });
+    }
+
+    // Siapkan cek Live Cancel Marketplace SECARA PARALEL di Hop 2 (hemat 500–2500ms serial!)
+    const speculativeChannel =
+      (primaryShp?.channel ? String(primaryShp.channel) : '') ||
+      (patternChannel !== 'unknown' ? patternChannel : '');
+    const shouldSpeculativeLive =
+      checkLiveMarketplace &&
+      !earlyShipCancelled &&
+      !earlyRetMatch &&
+      !earlyStaffScanned &&
+      linkedOrderNos.length > 0 &&
+      (speculativeChannel === 'tiktok' || speculativeChannel === 'shopee');
+
+    type LiveCancelResult = {
+      cancelled: boolean;
+      reason: string;
+      cancelOrderNosToUpdate: string[];
+    };
+
+    const runLiveCancelCheck = async (
+      ch: string,
+      orderNos: string[]
+    ): Promise<LiveCancelResult> => {
+      if (ch === 'tiktok') {
+        const tiktokIds = orderNos.filter((o) => /^\d{8,}$/.test(o));
+        if (tiktokIds.length === 0) return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
+        try {
+          const store = await getConnectedTikTokStore(supabase);
+          if (!store) return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
+          const det = await Promise.race([
+            fetchTikTokOrderDetail({ store, orderIds: tiktokIds }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+          ]);
+          if (det && det.ok) {
+            const cancelledLiveList = det.orders.filter((o) => {
+              const st = String(o.status || '').toUpperCase();
+              return st === 'CANCELLED' || st === 'CANCEL_COMPLETED';
+            });
+            if (cancelledLiveList.length > 0) {
+              const first = cancelledLiveList[0];
+              return {
+                cancelled: true,
+                reason: `Dibatalkan LIVE di TikTok Shop (${String(first.cancel_reason || 'Buyer/System Cancel')})`,
+                cancelOrderNosToUpdate: cancelledLiveList
+                  .map((o) => String(o.id || ''))
+                  .filter(Boolean),
+              };
+            }
+          }
+        } catch {
+          // Jangan gagalkan scan jika TikTok API sedang timeout
+        }
+      } else if (ch === 'shopee') {
+        const shopeeSns = orderNos.filter((o) => /^[A-Z0-9]{10,24}$/i.test(o));
+        if (shopeeSns.length === 0) return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
+        try {
+          const shopeeStore = await getConnectedShopeeStore(supabase);
+          if (!shopeeStore) return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
+          const det = await Promise.race([
+            fetchShopeeOrderDetails({ store: shopeeStore, orderSnList: shopeeSns }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+          ]);
+          if (det && det.ok) {
+            const cancelledLiveList = det.orders.filter((o) => {
+              const st = String(o.order_status || '').toUpperCase();
+              return st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN';
+            });
+            if (cancelledLiveList.length > 0) {
+              const first = cancelledLiveList[0];
+              const liveSt = String(first.order_status || '').toUpperCase();
+              return {
+                cancelled: true,
+                reason: `Dibatalkan/RTS LIVE di Shopee (${liveSt}${first.cancel_reason ? `: ${String(first.cancel_reason)}` : ''})`,
+                cancelOrderNosToUpdate: cancelledLiveList
+                  .filter((c) => String(c.order_status || '').toUpperCase() !== 'TO_RETURN' && c.order_sn)
+                  .map((c) => String(c.order_sn)),
+              };
+            }
+          }
+        } catch {
+          // Jangan gagalkan scan jika Shopee API sedang timeout
+        }
+      }
+      return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
+    };
+
+    // HOP 2 (PARALEL PENUH): orders + returns by order_no + sibling double-scan check + Live Cancel Guard!
+    const [{ data: ordRows }, { data: retByOrd }, { data: siblingShips }, speculativeLiveRes] =
+      await Promise.all([
+        linkedOrderNos.length > 0
+          ? supabase
+              .from('orders')
+              .select('id, order_no, channel, status, customer_name, gross_amount, notes, order_items(sku, product_name, qty)')
+              .in('order_no', linkedOrderNos)
+          : Promise.resolve({ data: [] }),
+        !earlyRetMatch && linkedOrderNos.length > 0
+          ? supabase
+              .from('returns')
+              .select('id, return_no, order_no, reason, return_kind, arrival_status')
+              .in('order_no', linkedOrderNos)
+              .limit(1)
+          : Promise.resolve({ data: [] }),
+        !earlyStaffScanned && linkedOrderNos.length > 0
+          ? supabase
+              .from('shipments')
+              .select('id, tracking_no, order_no, courier, delivery_status, scanned_by, shipped_at')
+              .in('order_no', linkedOrderNos)
+              .in('delivery_status', ['shipped', 'delivered'])
+              .limit(10)
+          : Promise.resolve({ data: [] }),
+        shouldSpeculativeLive
+          ? runLiveCancelCheck(speculativeChannel, linkedOrderNos)
+          : Promise.resolve<LiveCancelResult | null>(null),
+      ]);
 
     const orders = (ordRows ?? []) as Array<{
       id: string;
@@ -1209,15 +1376,7 @@ export async function POST(req: NextRequest) {
     }>;
     const primaryOrd = orders[0] ?? null;
 
-    // 3. Cari di tabel returns apakah resi ini sudah berstatus retur/batal/RTS
-    const [{ data: retByTrk1 }, { data: retByTrk2 }, { data: retByOrd }] = await Promise.all([
-      supabase.from('returns').select('id, return_no, order_no, reason, return_kind, arrival_status').in('original_tracking_no', trackingVariants).limit(1),
-      supabase.from('returns').select('id, return_no, order_no, reason, return_kind, arrival_status').in('return_tracking_no', trackingVariants).limit(1),
-      linkedOrderNos.length > 0
-        ? supabase.from('returns').select('id, return_no, order_no, reason, return_kind, arrival_status').in('order_no', linkedOrderNos).limit(1)
-        : Promise.resolve({ data: [] }),
-    ]);
-    const matchedRet = (retByTrk1?.[0] || retByTrk2?.[0] || retByOrd?.[0] || null) as {
+    const matchedRet = (earlyRetMatch || retByOrd?.[0] || null) as {
       id: string;
       return_no: string;
       order_no: string;
@@ -1231,7 +1390,6 @@ export async function POST(req: NextRequest) {
       primaryShp?.courier && String(primaryShp.courier).trim() && String(primaryShp.courier) !== 'Lainnya'
         ? String(primaryShp.courier)
         : detectCourier(canonical);
-    const patternChannel = detectChannelFromCode(canonical, rawCode);
     const resolvedChannel =
       primaryOrd?.channel ||
       (primaryShp?.channel ? String(primaryShp.channel) : '') ||
@@ -1258,9 +1416,7 @@ export async function POST(req: NextRequest) {
 
     // 4. CEK BATAL / RTS / RETUR DARI DB
     let isCancelled =
-      uniqueShipments.some(
-        (s) => String(s.delivery_status) === 'cancelled' || String(s.delivery_status) === 'returned'
-      ) ||
+      earlyShipCancelled ||
       orders.some(
         (o) =>
           o.status === 'cancelled' ||
@@ -1291,100 +1447,24 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. LIVE MARKETPLACE CANCEL GUARD — TikTok & Shopee (cepat, max 2.5 detik agar scanner tetap ngebut!)
-    if (
-      !isCancelled &&
-      checkLiveMarketplace &&
-      resolvedChannel === 'tiktok' &&
-      linkedOrderNos.some((o) => /^\d{8,}$/.test(o))
-    ) {
-      try {
-        const store = await getConnectedTikTokStore(supabase);
-        if (store) {
-          const tiktokIds = linkedOrderNos.filter((o) => /^\d{8,}$/.test(o));
-          const livePromise = fetchTikTokOrderDetail({ store, orderIds: tiktokIds });
-          const timeoutPromise = new Promise<null>((resolve) =>
-            setTimeout(() => resolve(null), 2500)
-          );
-          const det = await Promise.race([livePromise, timeoutPromise]);
-          if (det && det.ok) {
-            const cancelledLiveList = det.orders.filter((o) => {
-              const st = String(o.status || '').toUpperCase();
-              return st === 'CANCELLED' || st === 'CANCEL_COMPLETED';
-            });
-            if (cancelledLiveList.length > 0) {
-              const cancelledLive = cancelledLiveList[0];
-              isCancelled = true;
-              cancelReason = `Dibatalkan LIVE di TikTok Shop (${String(cancelledLive.cancel_reason || 'Buyer/System Cancel')})`;
-              if (!dryRun) {
-                // Hanya batalkan order yang BENAR-BENAR batal (aman untuk paket gabungan!)
-                const cancelledOnlyIds = cancelledLiveList
-                  .map((o) => String(o.id || ''))
-                  .filter(Boolean);
-                for (const oid of cancelledOnlyIds) {
-                  await supabase
-                    .from('orders')
-                    .update({ status: 'cancelled' })
-                    .eq('order_no', oid);
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Jangan gagalkan scan jika TikTok API sedang timeout
-      }
-    } else if (
-      !isCancelled &&
-      checkLiveMarketplace &&
-      resolvedChannel === 'shopee' &&
-      linkedOrderNos.some((o) => /^[A-Z0-9]{10,24}$/i.test(o))
-    ) {
-      try {
-        const shopeeStore = await getConnectedShopeeStore(supabase);
-        if (shopeeStore) {
-          const shopeeSns = linkedOrderNos.filter((o) => /^[A-Z0-9]{10,24}$/i.test(o));
-          const livePromise = fetchShopeeOrderDetails({
-            store: shopeeStore,
-            orderSnList: shopeeSns,
-          });
-          const timeoutPromise = new Promise<null>((resolve) =>
-            setTimeout(() => resolve(null), 2500)
-          );
-          const det = await Promise.race([livePromise, timeoutPromise]);
-          if (det && det.ok) {
-            const cancelledLiveList = det.orders.filter((o) => {
-              const st = String(o.order_status || '').toUpperCase();
-              return st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN';
-            });
-            if (cancelledLiveList.length > 0) {
-              const cancelledLive = cancelledLiveList[0];
-              isCancelled = true;
-              const liveSt = String(cancelledLive.order_status || '').toUpperCase();
-              cancelReason = `Dibatalkan/RTS LIVE di Shopee (${liveSt}${cancelledLive.cancel_reason ? `: ${String(cancelledLive.cancel_reason)}` : ''})`;
-              if (!dryRun) {
-                for (const cOrd of cancelledLiveList) {
-                  const st = String(cOrd.order_status || '').toUpperCase();
-                  if (st !== 'TO_RETURN' && cOrd.order_sn) {
-                    await supabase
-                      .from('orders')
-                      .update({ status: 'cancelled' })
-                      .eq('order_no', String(cOrd.order_sn));
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Jangan gagalkan scan jika Shopee API sedang timeout
+    // 5. LIVE MARKETPLACE CANCEL GUARD — gunakan hasil paralel Hop 2 (atau fallback jika channel baru diketahui dari orders)
+    let liveCancelOrderNosToUpdate: string[] = [];
+    if (!isCancelled && checkLiveMarketplace && !earlyStaffScanned && linkedOrderNos.length > 0) {
+      const liveRes =
+        shouldSpeculativeLive && speculativeChannel === resolvedChannel
+          ? speculativeLiveRes
+          : await runLiveCancelCheck(resolvedChannel, linkedOrderNos);
+      if (liveRes?.cancelled) {
+        isCancelled = true;
+        cancelReason = liveRes.reason;
+        liveCancelOrderNosToUpdate = liveRes.cancelOrderNosToUpdate;
       }
     }
 
     // JIKA BATAL / RTS -> STOP! BUNYIKAN SUARA "BATAL!" & OTOMATIS MASUKKAN KE ANTRIAN MERAH!
     if (isCancelled) {
       if (!dryRun) {
-        for (const s of uniqueShipments) {
+        if (uniqueShipments.length > 0) {
           await supabase
             .from('shipments')
             .update({
@@ -1392,18 +1472,35 @@ export async function POST(req: NextRequest) {
               is_pinned: true,
               issue_tag: 'STOP! Batal/RTS Terdeteksi Saat Scan Outbound',
             })
-            .eq('id', String(s.id));
+            .in(
+              'id',
+              uniqueShipments.map((s) => String(s.id))
+            );
         }
         const primaryOrderNo = linkedOrderNos[0] || `BATAL-${canonical}`;
-        await ensureRedReturnRecord({
-          orderNo: primaryOrderNo,
-          trackingNo: canonical,
-          channel: resolvedChannel,
-          courier: detectedCourier,
-          reason: `${cancelReason} — Tertangkap saat scan validasi gudang! Cek fisik & kembalikan barang ke rak.`,
-          itemSummary,
-          customerName,
-          refundAmount: Number(primaryOrd?.gross_amount || 0),
+        const capturedCancelReason = cancelReason;
+        const capturedOrdersToCancel = [...liveCancelOrderNosToUpdate];
+        after(async () => {
+          try {
+            if (capturedOrdersToCancel.length > 0) {
+              await supabase
+                .from('orders')
+                .update({ status: 'cancelled' })
+                .in('order_no', capturedOrdersToCancel);
+            }
+            await ensureRedReturnRecord({
+              orderNo: primaryOrderNo,
+              trackingNo: canonical,
+              channel: resolvedChannel,
+              courier: detectedCourier,
+              reason: `${capturedCancelReason} — Tertangkap saat scan validasi gudang! Cek fisik & kembalikan barang ke rak.`,
+              itemSummary,
+              customerName,
+              refundAmount: Number(primaryOrd?.gross_amount || 0),
+            });
+          } catch (err) {
+            console.error('[scan_outbound:after:cancelled]', err);
+          }
         });
       }
 
@@ -1424,22 +1521,12 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 6. CEK DOUBLE SCAN & DOUBLE PAKET (resi yg sama ATAU pesanan yg sama sudah pernah discan OK!)
-    let alreadyStaffScanned = uniqueShipments.find(
-      (s) =>
-        (s.delivery_status === 'shipped' || s.delivery_status === 'delivered') &&
-        isStaffScanned(String(s.scanned_by || ''))
-    );
+    // 6. CEK DOUBLE SCAN & DOUBLE PAKET (hasil siblingShips sudah siap dari Hop 2 — 0ms tambahan!)
+    let alreadyStaffScanned = earlyStaffScanned;
     let doubleReason: 'rescan' | 'double_package_same_order' = 'rescan';
 
-    if (!alreadyStaffScanned && linkedOrderNos.length > 0) {
-      const { data: siblingShips } = await supabase
-        .from('shipments')
-        .select('id, tracking_no, order_no, courier, delivery_status, scanned_by, shipped_at')
-        .in('order_no', linkedOrderNos)
-        .in('delivery_status', ['shipped', 'delivered'])
-        .limit(10);
-      const scannedSibling = ((siblingShips ?? []) as Array<Record<string, unknown>>).find((s) =>
+    if (!alreadyStaffScanned && siblingShips && siblingShips.length > 0) {
+      const scannedSibling = (siblingShips as Array<Record<string, unknown>>).find((s) =>
         isStaffScanned(String(s.scanned_by || ''))
       );
       if (scannedSibling) {
@@ -1480,47 +1567,53 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 7. CEK RISIKO PEMBELI (Sering Retur / COD Bermasalah — hindari nama bermasker seperti M***)
-    let buyerWarning: string | null = null;
-    if (customerName && customerName.length >= 3 && customerName !== '-' && !customerName.includes('*')) {
-      const { count: priorRetCount } = await supabase
-        .from('returns')
-        .select('id', { count: 'exact', head: true })
-        .neq('status', 'rejected')
-        .ilike('buyer_username', customerName);
-      if ((priorRetCount ?? 0) >= 2) {
-        buyerWarning = `Pembeli ini punya riwayat ${priorRetCount}x retur/batal — pastikan QC barang & alamat ekstra teliti!`;
-      }
-    }
+    // 7 & 8. SIMPAN STATUS TERVALIDASI OK + CEK RISIKO PEMBELI SECARA PARALEL (hemat 1 full DB hop!)
+    const shouldCheckBuyerRisk = Boolean(
+      customerName && customerName.length >= 3 && customerName !== '-' && !customerName.includes('*')
+    );
 
-    // 8. SIMPAN / UPDATE STATUS TERVALIDASI OK OLEH STAF GUDANG
-    if (!dryRun) {
-      if (uniqueShipments.length > 0) {
-        const ids = uniqueShipments.map((s) => String(s.id));
-        await supabase
-          .from('shipments')
-          .update({
-            delivery_status: 'shipped',
-            shipped_at: nowIso,
-            scanned_by: operatorName,
+    const writePromise = !dryRun
+      ? uniqueShipments.length > 0
+        ? supabase
+            .from('shipments')
+            .update({
+              delivery_status: 'shipped',
+              shipped_at: nowIso,
+              scanned_by: operatorName,
+              courier: detectedCourier,
+            })
+            .in(
+              'id',
+              uniqueShipments.map((s) => String(s.id))
+            )
+        : supabase.from('shipments').insert({
+            tracking_no: canonical,
+            order_no: linkedOrderNos[0] || null,
+            channel: resolvedChannel,
             courier: detectedCourier,
+            scanned_by: operatorName,
+            shipped_at: nowIso,
+            delivery_status: 'shipped',
+            item_summary: itemSummary,
+            is_pinned: detectedCourier === 'Lainnya',
+            issue_tag: detectedCourier === 'Lainnya' ? 'Kurir Tidak Terdeteksi' : null,
           })
-          .in('id', ids);
-      } else {
-        await supabase.from('shipments').insert({
-          tracking_no: canonical,
-          order_no: linkedOrderNos[0] || null,
-          channel: resolvedChannel,
-          courier: detectedCourier,
-          scanned_by: operatorName,
-          shipped_at: nowIso,
-          delivery_status: 'shipped',
-          item_summary: itemSummary,
-          is_pinned: detectedCourier === 'Lainnya',
-          issue_tag: detectedCourier === 'Lainnya' ? 'Kurir Tidak Terdeteksi' : null,
-        });
-      }
-    }
+      : Promise.resolve(null);
+
+    const buyerRiskPromise = shouldCheckBuyerRisk
+      ? supabase
+          .from('returns')
+          .select('id', { count: 'exact', head: true })
+          .neq('status', 'rejected')
+          .ilike('buyer_username', customerName!)
+      : Promise.resolve({ count: 0 });
+
+    const [, buyerRiskRes] = await Promise.all([writePromise, buyerRiskPromise]);
+    const priorRetCount = buyerRiskRes?.count ?? 0;
+    const buyerWarning =
+      priorRetCount >= 2
+        ? `Pembeli ini punya riwayat ${priorRetCount}x retur/batal — pastikan QC barang & alamat ekstra teliti!`
+        : null;
 
     return NextResponse.json({
       ok: true,
@@ -2096,41 +2189,76 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Lengkapi daftar item/variant dari order_items (mendukung multi-SKU secara presisi!)
+    // 4. Lengkapi daftar item/variant + cek anti-double-restock SECARA PARALEL (hemat 1 full DB hop!)
     let resolvedVariantId = matched.variant_id ? String(matched.variant_id) : null;
     let resolvedSku = String(matched.sku || 'UNKNOWN');
     const resolvedQty = Math.max(1, Number(matched.qty || 1));
     let orderItemsForRestock: Array<{ variant_id: string; sku: string; qty: number }> = [];
 
-    if (matched.order_no && !String(matched.order_no).startsWith('SCAN-')) {
-      const { data: ordForVar } = await supabase
-        .from('orders')
-        .select('id, order_items(variant_id, sku, qty)')
-        .eq('order_no', String(matched.order_no))
-        .maybeSingle();
-      const rawItems = Array.isArray(ordForVar?.order_items)
-        ? (ordForVar.order_items as Array<{
-            variant_id?: string | null;
-            sku?: string | null;
-            qty?: number | null;
-          }>)
-        : [];
-      if (rawItems.length > 0) {
-        if (!resolvedVariantId && rawItems[0]?.variant_id) {
-          resolvedVariantId = String(rawItems[0].variant_id);
-          if (resolvedSku === 'UNKNOWN' && rawItems[0].sku) resolvedSku = String(rawItems[0].sku);
-        }
-        const totalOrderItemQty = rawItems.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0);
-        // Jika retur penuh pesanan (qty retur == total qty order) dan multi-SKU, restock per masing-masing varian!
-        if (rawItems.length > 1 && totalOrderItemQty === resolvedQty) {
-          orderItemsForRestock = rawItems
-            .filter((it) => Boolean(it.variant_id))
-            .map((it) => ({
-              variant_id: String(it.variant_id),
-              sku: String(it.sku || 'UNKNOWN'),
-              qty: Math.max(1, Number(it.qty || 1)),
-            }));
-        }
+    const targetStatus =
+      condition === 'damaged'
+        ? 'valid_damaged'
+        : autoRestock
+          ? 'valid_restock'
+          : 'pending';
+    const refIdsToCheck = Array.from(
+      new Set(
+        [String(matched.return_no || ''), String(matched.order_no || ''), canonical].filter(
+          (x) => x && !x.startsWith('SCAN-')
+        )
+      )
+    );
+    const shouldCheckOrderVars = Boolean(
+      matched.order_no && !String(matched.order_no).startsWith('SCAN-')
+    );
+    const shouldCheckExistingRestock =
+      targetStatus === 'valid_restock' &&
+      autoRestock &&
+      matched.status !== 'valid_restock' &&
+      refIdsToCheck.length > 0;
+
+    const [ordForVarRes, existingRestockRes] = await Promise.all([
+      shouldCheckOrderVars
+        ? supabase
+            .from('orders')
+            .select('id, order_items(variant_id, sku, qty)')
+            .eq('order_no', String(matched.order_no))
+            .maybeSingle()
+        : Promise.resolve({ data: null }),
+      shouldCheckExistingRestock
+        ? supabase
+            .from('inventory_movements')
+            .select('id')
+            .in('reference_id', refIdsToCheck)
+            .in('reference_type', ['return', 'cancel_scan', 'webhook_cancel_auto'])
+            .gt('qty_change', 0)
+            .limit(1)
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const ordForVar = ordForVarRes.data;
+    const rawItems = Array.isArray(ordForVar?.order_items)
+      ? (ordForVar.order_items as Array<{
+          variant_id?: string | null;
+          sku?: string | null;
+          qty?: number | null;
+        }>)
+      : [];
+    if (rawItems.length > 0) {
+      if (!resolvedVariantId && rawItems[0]?.variant_id) {
+        resolvedVariantId = String(rawItems[0].variant_id);
+        if (resolvedSku === 'UNKNOWN' && rawItems[0].sku) resolvedSku = String(rawItems[0].sku);
+      }
+      const totalOrderItemQty = rawItems.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0);
+      // Jika retur penuh pesanan (qty retur == total qty order) dan multi-SKU, restock per masing-masing varian!
+      if (rawItems.length > 1 && totalOrderItemQty === resolvedQty) {
+        orderItemsForRestock = rawItems
+          .filter((it) => Boolean(it.variant_id))
+          .map((it) => ({
+            variant_id: String(it.variant_id),
+            sku: String(it.sku || 'UNKNOWN'),
+            qty: Math.max(1, Number(it.qty || 1)),
+          }));
       }
     }
     if (orderItemsForRestock.length === 0 && resolvedVariantId) {
@@ -2138,12 +2266,6 @@ export async function POST(req: NextRequest) {
     }
 
     // 5. AUTO-APPROVE -> HIJAU! (Jika autoRestock=false & kondisi bagus, JANGAN set valid_restock palsu)
-    const targetStatus =
-      condition === 'damaged'
-        ? 'valid_damaged'
-        : autoRestock
-          ? 'valid_restock'
-          : 'pending';
     const updatePayload: Record<string, unknown> = {
       arrival_status: 'sudah_datang',
       arrived_at: nowIso,
@@ -2171,76 +2293,82 @@ export async function POST(req: NextRequest) {
 
     const updatedRow = (updatedRows?.[0] ?? matched) as Record<string, unknown>;
     let restockedQty = 0;
+    let restockedVariantIds: string[] = [];
 
     // Auto-restock melalui inventory_movements dengan proteksi anti-double-restock lintas jalur!
+    const alreadyRestockedAcrossPaths = Boolean(
+      existingRestockRes.data && existingRestockRes.data.length > 0
+    );
     if (
       targetStatus === 'valid_restock' &&
       autoRestock &&
       orderItemsForRestock.length > 0 &&
       updatedRows &&
       updatedRows.length > 0 &&
-      matched.status !== 'valid_restock'
+      matched.status !== 'valid_restock' &&
+      !alreadyRestockedAcrossPaths
     ) {
-      const refIdsToCheck = Array.from(
-        new Set(
-          [String(matched.return_no || ''), String(matched.order_no || ''), canonical].filter(
-            (x) => x && !x.startsWith('SCAN-')
-          )
-        )
-      );
-      let alreadyRestockedAcrossPaths = false;
-      if (refIdsToCheck.length > 0) {
-        const { data: existingRestockMvs } = await supabase
-          .from('inventory_movements')
-          .select('id')
-          .in('reference_id', refIdsToCheck)
-          .in('reference_type', ['return', 'cancel_scan', 'webhook_cancel_auto'])
-          .gt('qty_change', 0)
-          .limit(1);
-        alreadyRestockedAcrossPaths = Boolean(existingRestockMvs && existingRestockMvs.length > 0);
+      const movementsToInsert = orderItemsForRestock.map((it) => ({
+        variant_id: it.variant_id,
+        movement_type: 'return_restock',
+        qty_change: it.qty,
+        reference_type: 'return',
+        reference_id: String(matched.return_no || canonical),
+        notes: `Auto-Approve Hijau Validasi Fisik Kantor (${canonical}) — ${it.sku}`,
+        created_by: operatorName,
+      }));
+      const { error: mvErr } = await supabase.from('inventory_movements').insert(movementsToInsert);
+      if (!mvErr) {
+        restockedQty = movementsToInsert.reduce((s, m) => s + m.qty_change, 0);
+        restockedVariantIds = Array.from(new Set(movementsToInsert.map((m) => m.variant_id)));
       }
+    }
 
-      if (!alreadyRestockedAcrossPaths) {
-        const movementsToInsert = orderItemsForRestock.map((it) => ({
-          variant_id: it.variant_id,
-          movement_type: 'return_restock',
-          qty_change: it.qty,
-          reference_type: 'return',
-          reference_id: String(matched.return_no || canonical),
-          notes: `Auto-Approve Hijau Validasi Fisik Kantor (${canonical}) — ${it.sku}`,
-          created_by: operatorName,
-        }));
-        const { error: mvErr } = await supabase.from('inventory_movements').insert(movementsToInsert);
-        if (!mvErr) {
-          restockedQty = movementsToInsert.reduce((s, m) => s + m.qty_change, 0);
-          await triggerAutoStockSyncSafe(supabase, {
-            variantIds: Array.from(new Set(movementsToInsert.map((m) => m.variant_id))),
-            triggerSource: 'return_auto_approve_restock',
-          });
+    // Pindahkan side-effect berat (Auto-Sync Stok ke TikTok/Shopee, update shipments, & logActivity)
+    // ke Next.js after() agar respons scanner HIJAU langsung kembali dalam <300ms (hemat 2–5 detik!)
+    const capturedOrderNo = matched.order_no ? String(matched.order_no) : '';
+    const capturedReturnId = matched.id;
+    const capturedReturnNo = String(matched.return_no || '');
+    const capturedRestockedQty = restockedQty;
+    after(async () => {
+      try {
+        const bgTasks: Promise<unknown>[] = [
+          logActivity(auth.user, {
+            module: 'retur',
+            action: 'scan_auto_approve_green',
+            target_id: canonical,
+            summary: `Validasi Fisik HIJAU (${targetStatus}): ${capturedReturnNo} / Order ${capturedOrderNo}${capturedRestockedQty > 0 ? ` (+${capturedRestockedQty} pcs restock)` : ''}`,
+            metadata: {
+              return_id: capturedReturnId,
+              condition,
+              restockedQty: capturedRestockedQty,
+              createdOnTheFly,
+            },
+          }),
+        ];
+        if (capturedOrderNo && !capturedOrderNo.startsWith('SCAN-')) {
+          bgTasks.push(
+            Promise.resolve(
+              supabase
+                .from('shipments')
+                .update({ delivery_status: 'returned' })
+                .eq('order_no', capturedOrderNo)
+                .in('delivery_status', ['shipped', 'pending_scan'])
+            )
+          );
         }
+        if (restockedVariantIds.length > 0) {
+          bgTasks.push(
+            triggerAutoStockSyncSafe(supabase, {
+              variantIds: restockedVariantIds,
+              triggerSource: 'return_auto_approve_restock',
+            })
+          );
+        }
+        await Promise.allSettled(bgTasks);
+      } catch (err) {
+        console.error('[scan_validate_arrival:after]', err);
       }
-    }
-
-    // Sinkronkan tabel shipments terkait menjadi 'returned' jika belum cancelled/returned
-    if (matched.order_no && !String(matched.order_no).startsWith('SCAN-')) {
-      await supabase
-        .from('shipments')
-        .update({ delivery_status: 'returned' })
-        .eq('order_no', String(matched.order_no))
-        .in('delivery_status', ['shipped', 'pending_scan']);
-    }
-
-    await logActivity(auth.user, {
-      module: 'retur',
-      action: 'scan_auto_approve_green',
-      target_id: canonical,
-      summary: `Validasi Fisik HIJAU (${targetStatus}): ${matched.return_no} / Order ${matched.order_no}${restockedQty > 0 ? ` (+${restockedQty} pcs restock)` : ''}`,
-      metadata: {
-        return_id: matched.id,
-        condition,
-        restockedQty,
-        createdOnTheFly,
-      },
     });
 
     return NextResponse.json({

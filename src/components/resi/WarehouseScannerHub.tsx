@@ -185,6 +185,32 @@ interface ValidationResultCard {
 }
 
 let sharedAudioCtx: AudioContext | null = null;
+let cachedIndonesianVoice: SpeechSynthesisVoice | null | undefined = undefined;
+
+function getIndonesianVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  if (cachedIndonesianVoice !== undefined) return cachedIndonesianVoice;
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length > 0) {
+    cachedIndonesianVoice =
+      voices.find((v) => v.lang.toLowerCase().startsWith('id')) || null;
+    return cachedIndonesianVoice;
+  }
+  return null;
+}
+
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  try {
+    window.speechSynthesis.onvoiceschanged = () => {
+      cachedIndonesianVoice = undefined;
+      getIndonesianVoice();
+    };
+    getIndonesianVoice();
+  } catch {
+    // Abaikan
+  }
+}
+
 function getSharedAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -303,8 +329,7 @@ function playWarehouseSound(
       window.speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(speech);
       u.lang = 'id-ID';
-      const voices = window.speechSynthesis.getVoices();
-      const idVoice = voices.find((v) => v.lang.toLowerCase().startsWith('id'));
+      const idVoice = getIndonesianVoice();
       if (idVoice) u.voice = idVoice;
       u.rate = kind === 'ok' ? 1.25 : 1.15;
       u.volume = 1;
@@ -346,7 +371,8 @@ export default function WarehouseScannerHub({
   // TAB 1: Outbound Scanner state (100% auto-deteksi marketplace & kurir — tanpa filter!)
   const outboundInputRef = useRef<HTMLInputElement>(null);
   const outboundQueueRef = useRef<Array<{ code: string; forceUnknown?: boolean }>>([]);
-  const outboundProcessingRef = useRef(false);
+  const outboundInFlightCountRef = useRef(0);
+  const outboundInFlightCodesRef = useRef<Set<string>>(new Set());
   const [outboundCode, setOutboundCode] = useState('');
   const [outboundQueueLen, setOutboundQueueLen] = useState(0);
   const [checkLiveTikTok, setCheckLiveTikTok] = useState(true);
@@ -363,7 +389,9 @@ export default function WarehouseScannerHub({
   // TAB 3: Validasi Fisik (Merah -> Hijau) state
   const valInputRef = useRef<HTMLInputElement>(null);
   const valQueueRef = useRef<string[]>([]);
-  const valProcessingRef = useRef(false);
+  const valInFlightCountRef = useRef(0);
+  const valInFlightCodesRef = useRef<Set<string>>(new Set());
+  const bgSyncTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [valCode, setValCode] = useState('');
   const [valQueueLen, setValQueueLen] = useState(0);
@@ -420,6 +448,215 @@ export default function WarehouseScannerHub({
   useEffect(() => {
     loadWorkflow(false);
   }, [loadWorkflow]);
+
+  // Debounced background sync (3.5 dtk setelah scan terakhir) — nol spam reload berat di tengah burst scan!
+  const scheduleWorkflowSync = useCallback(() => {
+    if (bgSyncTimerRef.current) window.clearTimeout(bgSyncTimerRef.current);
+    bgSyncTimerRef.current = window.setTimeout(() => {
+      bgSyncTimerRef.current = null;
+      void loadWorkflow(true).then(() => {
+        onMutated?.();
+      });
+    }, 3500);
+  }, [loadWorkflow, onMutated]);
+
+  useEffect(() => {
+    return () => {
+      if (bgSyncTimerRef.current) window.clearTimeout(bgSyncTimerRef.current);
+    };
+  }, []);
+
+  // Patch optimistik state lokal untuk scan outbound agar counter & daftar langsung update 0ms!
+  const applyLocalOutboundSuccess = useCallback(
+    (payload: {
+      tracking_no: string;
+      order_no: string | null;
+      channel: string;
+      courier: string;
+      item_summary: string | null;
+      customer_name: string | null;
+      operator: string;
+    }) => {
+      setData((prev) => {
+        if (!prev) return prev;
+        const cleanTn = payload.tracking_no.toUpperCase();
+        const prevPendingItems = prev.printed_pending?.items ?? [];
+        const filteredPending = prevPendingItems.filter(
+          (it) =>
+            it.tracking_no.toUpperCase() !== cleanTn &&
+            (!payload.order_no || it.order_no !== payload.order_no)
+        );
+        const removedPending = prevPendingItems.length - filteredPending.length;
+
+        const nextSummary: WorkflowSummary = {
+          ...prev.summary,
+          outbound_today: (prev.summary.outbound_today ?? 0) + 1,
+          printed_pending_count: Math.max(
+            0,
+            (prev.summary.printed_pending_count ?? prevPendingItems.length) - removedPending
+          ),
+        };
+
+        const existingCourierIdx = prev.outbound_today.by_courier.findIndex(
+          (c) => c.courier === payload.courier
+        );
+        const nextByCourier =
+          existingCourierIdx >= 0
+            ? prev.outbound_today.by_courier.map((c, idx) =>
+                idx === existingCourierIdx ? { ...c, count: c.count + 1 } : c
+              )
+            : [{ courier: payload.courier, count: 1 }, ...prev.outbound_today.by_courier];
+        nextByCourier.sort((a, b) => b.count - a.count);
+
+        const newScanItem: OutboundScanItem = {
+          id: `local-${Date.now()}-${cleanTn}`,
+          tracking_no: cleanTn,
+          order_no: payload.order_no,
+          channel: payload.channel,
+          courier: payload.courier,
+          delivery_status: 'shipped',
+          shipped_at: new Date().toISOString(),
+          scanned_by: payload.operator,
+          item_summary: payload.item_summary,
+          customer_name: payload.customer_name,
+          is_cancelled_alert: false,
+        };
+
+        const nextData: WorkflowResponse = {
+          ...prev,
+          summary: nextSummary,
+          outbound_today: {
+            ...prev.outbound_today,
+            total: (prev.outbound_today.total ?? 0) + 1,
+            by_courier: nextByCourier,
+            recent_scans: [
+              newScanItem,
+              ...prev.outbound_today.recent_scans.filter(
+                (r) => r.tracking_no.toUpperCase() !== cleanTn
+              ),
+            ].slice(0, 120),
+          },
+          ...(prev.printed_pending
+            ? {
+                printed_pending: {
+                  ...prev.printed_pending,
+                  total: Math.max(0, prev.printed_pending.total - removedPending),
+                  items: filteredPending,
+                },
+              }
+            : {}),
+        };
+        setClientCache('resi:workflow:full', nextData);
+        onSummaryChangeRef.current?.(nextSummary);
+        return nextData;
+      });
+    },
+    []
+  );
+
+  // Patch optimistik state lokal untuk validasi fisik (Merah -> Hijau) agar tabel & KPI langsung berubah 0ms!
+  const applyLocalValidationGreen = useCallback((returnRow: Record<string, unknown> | undefined) => {
+    if (!returnRow?.id) return;
+    const rowId = String(returnRow.id);
+    const nowIso = new Date().toISOString();
+    setData((prev) => {
+      if (!prev) return prev;
+      const idx = prev.validation_queue.findIndex((r) => r.id === rowId);
+      let nextQueue: ValidationQueueRow[];
+      const nextSummary: WorkflowSummary = { ...prev.summary };
+
+      if (idx >= 0) {
+        const old = prev.validation_queue[idx];
+        const wasRed = old.color_state === 'red';
+        const updated: ValidationQueueRow = {
+          ...old,
+          arrival_status: 'sudah_datang',
+          arrived_at: String(returnRow.arrived_at || nowIso),
+          office_scanned: true,
+          office_scanned_at: String(returnRow.office_scanned_at || nowIso),
+          received_by: returnRow.received_by ? String(returnRow.received_by) : old.received_by,
+          validated_by: returnRow.validated_by ? String(returnRow.validated_by) : old.validated_by,
+          validated_at: String(returnRow.validated_at || nowIso),
+          status: String(returnRow.status || 'valid_restock'),
+          color_state: 'green',
+          approved: true,
+        };
+        nextQueue = [
+          updated,
+          ...prev.validation_queue.filter((r) => r.id !== rowId),
+        ];
+        if (wasRed) {
+          nextSummary.red_validation_count = Math.max(0, nextSummary.red_validation_count - 1);
+          nextSummary.green_validation_count = (nextSummary.green_validation_count ?? 0) + 1;
+          nextSummary.green_today_count = (nextSummary.green_today_count ?? 0) + 1;
+          nextSummary.total_refund_at_risk_red = Math.max(
+            0,
+            Math.round((nextSummary.total_refund_at_risk_red ?? 0) - Number(old.refund_amount || 0))
+          );
+          if (old.is_overdue_7d) {
+            nextSummary.red_overdue_7d_count = Math.max(0, nextSummary.red_overdue_7d_count - 1);
+          }
+          if (old.validation_bucket === 'pengiriman_gagal') {
+            nextSummary.red_gagal_kirim_count = Math.max(0, (nextSummary.red_gagal_kirim_count ?? 0) - 1);
+            nextSummary.red_batal_count = Math.max(0, nextSummary.red_batal_count - 1);
+          } else if (old.validation_bucket === 'batal_rts' || old.category === 'batal_gagal') {
+            nextSummary.red_batal_rts_count = Math.max(0, (nextSummary.red_batal_rts_count ?? 0) - 1);
+            nextSummary.red_batal_count = Math.max(0, nextSummary.red_batal_count - 1);
+          } else {
+            nextSummary.red_retur_count = Math.max(0, nextSummary.red_retur_count - 1);
+          }
+        }
+      } else {
+        const newRow: ValidationQueueRow = {
+          id: rowId,
+          return_no: String(returnRow.return_no || '-'),
+          order_no: String(returnRow.order_no || '-'),
+          channel: String(returnRow.channel || 'tiktok'),
+          variant_id: returnRow.variant_id ? String(returnRow.variant_id) : null,
+          sku: String(returnRow.sku || 'UNKNOWN'),
+          qty: Number(returnRow.qty || 1),
+          reason: returnRow.reason ? String(returnRow.reason) : null,
+          status: String(returnRow.status || 'valid_restock'),
+          refund_amount: Number(returnRow.refund_amount || 0),
+          original_tracking_no: returnRow.original_tracking_no ? String(returnRow.original_tracking_no) : null,
+          return_tracking_no: returnRow.return_tracking_no ? String(returnRow.return_tracking_no) : null,
+          courier: returnRow.courier ? String(returnRow.courier) : null,
+          arrival_status: 'sudah_datang',
+          arrived_at: String(returnRow.arrived_at || nowIso),
+          received_by: returnRow.received_by ? String(returnRow.received_by) : null,
+          validated_by: returnRow.validated_by ? String(returnRow.validated_by) : null,
+          validated_at: String(returnRow.validated_at || nowIso),
+          unboxing_note: returnRow.unboxing_note ? String(returnRow.unboxing_note) : null,
+          return_kind: returnRow.return_kind ? String(returnRow.return_kind) : 'batal_gagal_kirim',
+          marketplace_status: returnRow.marketplace_status ? String(returnRow.marketplace_status) : null,
+          item_summary: returnRow.item_summary ? String(returnRow.item_summary) : null,
+          buyer_username: returnRow.buyer_username ? String(returnRow.buyer_username) : null,
+          office_scanned: true,
+          office_scanned_at: String(returnRow.office_scanned_at || nowIso),
+          source_format: returnRow.source_format ? String(returnRow.source_format) : null,
+          created_at: String(returnRow.created_at || nowIso),
+          color_state: 'green',
+          approved: true,
+          category: returnRow.return_kind === 'retur_pembeli' ? 'retur_pembeli' : 'batal_gagal',
+          validation_bucket: returnRow.return_kind === 'retur_pembeli' ? 'retur_pembeli' : 'batal_rts',
+          days_waiting: 0,
+          is_overdue_7d: false,
+        };
+        nextQueue = [newRow, ...prev.validation_queue];
+        nextSummary.green_validation_count = (nextSummary.green_validation_count ?? 0) + 1;
+        nextSummary.green_today_count = (nextSummary.green_today_count ?? 0) + 1;
+      }
+
+      const nextData: WorkflowResponse = {
+        ...prev,
+        summary: nextSummary,
+        validation_queue: nextQueue,
+      };
+      setClientCache('resi:workflow:full', nextData);
+      onSummaryChangeRef.current?.(nextSummary);
+      return nextData;
+    });
+  }, []);
 
   // Auto-focus lock untuk scanner USB agar operator bisa scan beruntun tanpa pegang mouse!
   useEffect(() => {
@@ -498,128 +735,154 @@ export default function WarehouseScannerHub({
 
   // =========================================================================
   // PROCESSOR 1: SCAN OUTBOUND (Resi Terkirim + Live Cancel Alarm)
+  // Pipeline paralel hingga 3 resi berbeda sekaligus; resi identik tetap antri ketat (anti-double!)
   // =========================================================================
-  const processOutboundQueue = useCallback(async () => {
-    if (outboundProcessingRef.current) return;
-    outboundProcessingRef.current = true;
-    let needsRefresh = false;
+  const MAX_SCAN_CONCURRENCY = 3;
 
-    while (outboundQueueRef.current.length > 0) {
-      const nextItem = outboundQueueRef.current.shift()!;
+  const processOutboundQueue = useCallback(() => {
+    const updateBadge = () =>
+      setOutboundQueueLen(outboundQueueRef.current.length + outboundInFlightCountRef.current);
+
+    while (
+      outboundInFlightCountRef.current < MAX_SCAN_CONCURRENCY &&
+      outboundQueueRef.current.length > 0
+    ) {
+      // Ambil item pertama yang kode barcodenya tidak sedang diproses (cegah race double-scan resi sama!)
+      const nextIdx = outboundQueueRef.current.findIndex(
+        (it) => !outboundInFlightCodesRef.current.has(it.code)
+      );
+      if (nextIdx === -1) break;
+
+      const [nextItem] = outboundQueueRef.current.splice(nextIdx, 1);
       const code = nextItem.code;
       const forceUnknown = Boolean(nextItem.forceUnknown);
-      setOutboundQueueLen(outboundQueueRef.current.length);
+      outboundInFlightCountRef.current += 1;
+      outboundInFlightCodesRef.current.add(code);
+      updateBadge();
+
       const nowTime = new Date().toLocaleTimeString('id-ID');
 
-      try {
-        const res = await fetch('/api/resi/workflow', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'scan_outbound',
-            code,
-            force_unknown: forceUnknown,
-            check_live_tiktok: checkLiveTikTok,
-            operator_name: operatorName || 'Admin Gudang',
-          }),
-        });
-        const json = await res.json();
-        if (!res.ok || !json.ok) {
-          playWarehouseSound('error', soundEnabled, 'Gagal scan resi!');
+      void (async () => {
+        try {
+          const res = await fetch('/api/resi/workflow', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'scan_outbound',
+              code,
+              force_unknown: forceUnknown,
+              check_live_tiktok: checkLiveTikTok,
+              operator_name: operatorName || 'Admin Gudang',
+            }),
+          });
+          const json = await res.json();
+          if (!res.ok || !json.ok) {
+            playWarehouseSound('error', soundEnabled, 'Gagal scan resi!');
+            const card: OutboundResultCard = {
+              id: `${Date.now()}-${Math.random()}`,
+              result: 'error',
+              tracking_no: code,
+              order_no: null,
+              courier: '-',
+              item_summary: null,
+              customer_name: null,
+              message: json.error || `Gagal memproses resi ${code}`,
+              time: nowTime,
+            };
+            setLastOutbound(card);
+            setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
+            return;
+          }
+
+          const resultType = json.result as 'ok' | 'cancelled' | 'duplicate' | 'not_found';
+          if (resultType === 'cancelled') {
+            playWarehouseSound(
+              'cancel_alarm',
+              soundEnabled,
+              json.speech || 'Batal! Paket batal!'
+            );
+            scheduleWorkflowSync();
+          } else if (resultType === 'duplicate') {
+            playWarehouseSound(
+              'duplicate',
+              soundEnabled,
+              json.speech || 'Double! Double! Double!'
+            );
+          } else if (resultType === 'not_found') {
+            playWarehouseSound(
+              'error',
+              soundEnabled,
+              json.speech || 'Resi tidak ditemukan!'
+            );
+          } else {
+            playWarehouseSound('ok', soundEnabled, json.speech || 'Oke');
+            applyLocalOutboundSuccess({
+              tracking_no: String(json.tracking_no || code),
+              order_no: json.order_no ? String(json.order_no) : null,
+              channel: json.channel ? String(json.channel) : 'tiktok',
+              courier: String(json.courier || '-'),
+              item_summary: json.item_summary ? String(json.item_summary) : null,
+              customer_name: json.customer_name ? String(json.customer_name) : null,
+              operator: operatorName || 'Admin Gudang',
+            });
+            scheduleWorkflowSync();
+          }
+
           const card: OutboundResultCard = {
             id: `${Date.now()}-${Math.random()}`,
+            result: resultType,
+            double_reason: json.double_reason,
+            tracking_no: String(json.tracking_no || code),
+            order_no: json.order_no ? String(json.order_no) : null,
+            channel: json.channel ? String(json.channel) : undefined,
+            courier: String(json.courier || '-'),
+            is_printed: typeof json.is_printed === 'boolean' ? json.is_printed : undefined,
+            item_summary: json.item_summary ? String(json.item_summary) : null,
+            customer_name: json.customer_name ? String(json.customer_name) : null,
+            is_cod: Boolean(json.is_cod),
+            buyer_warning: json.buyer_warning ? String(json.buyer_warning) : null,
+            message: String(json.message || ''),
+            time: nowTime,
+          };
+          setLastOutbound(card);
+          setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
+        } catch {
+          playWarehouseSound('error', soundEnabled);
+          setLastOutbound({
+            id: `${Date.now()}-err`,
             result: 'error',
             tracking_no: code,
             order_no: null,
             courier: '-',
             item_summary: null,
             customer_name: null,
-            message: json.error || `Gagal memproses resi ${code}`,
+            message: `Koneksi gagal saat scan ${code}. Coba tembak ulang.`,
             time: nowTime,
-          };
-          setLastOutbound(card);
-          setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
-          continue;
+          });
+        } finally {
+          outboundInFlightCountRef.current = Math.max(0, outboundInFlightCountRef.current - 1);
+          outboundInFlightCodesRef.current.delete(code);
+          updateBadge();
+          if (outboundQueueRef.current.length > 0) {
+            processOutboundQueue();
+          }
         }
-
-        const resultType = json.result as 'ok' | 'cancelled' | 'duplicate' | 'not_found';
-        if (resultType === 'cancelled') {
-          playWarehouseSound(
-            'cancel_alarm',
-            soundEnabled,
-            json.speech || 'Batal! Paket batal!'
-          );
-          needsRefresh = true;
-        } else if (resultType === 'duplicate') {
-          playWarehouseSound(
-            'duplicate',
-            soundEnabled,
-            json.speech || 'Double! Double! Double!'
-          );
-        } else if (resultType === 'not_found') {
-          playWarehouseSound(
-            'error',
-            soundEnabled,
-            json.speech || 'Resi tidak ditemukan!'
-          );
-        } else {
-          playWarehouseSound('ok', soundEnabled, json.speech || 'Oke');
-          needsRefresh = true;
-        }
-
-        const card: OutboundResultCard = {
-          id: `${Date.now()}-${Math.random()}`,
-          result: resultType,
-          double_reason: json.double_reason,
-          tracking_no: String(json.tracking_no || code),
-          order_no: json.order_no ? String(json.order_no) : null,
-          channel: json.channel ? String(json.channel) : undefined,
-          courier: String(json.courier || '-'),
-          is_printed: typeof json.is_printed === 'boolean' ? json.is_printed : undefined,
-          item_summary: json.item_summary ? String(json.item_summary) : null,
-          customer_name: json.customer_name ? String(json.customer_name) : null,
-          is_cod: Boolean(json.is_cod),
-          buyer_warning: json.buyer_warning ? String(json.buyer_warning) : null,
-          message: String(json.message || ''),
-          time: nowTime,
-        };
-        setLastOutbound(card);
-        setOutboundSessionFeed((prev) => [card, ...prev.slice(0, 59)]);
-      } catch {
-        playWarehouseSound('error', soundEnabled);
-        setLastOutbound({
-          id: `${Date.now()}-err`,
-          result: 'error',
-          tracking_no: code,
-          order_no: null,
-          courier: '-',
-          item_summary: null,
-          customer_name: null,
-          message: `Koneksi gagal saat scan ${code}. Coba tembak ulang.`,
-          time: nowTime,
-        });
-      }
-    }
-
-    outboundProcessingRef.current = false;
-    setOutboundQueueLen(0);
-    if (needsRefresh) {
-      await loadWorkflow(true);
-      onMutated?.();
+      })();
     }
   }, [
     checkLiveTikTok,
     operatorName,
     soundEnabled,
-    loadWorkflow,
-    onMutated,
+    applyLocalOutboundSuccess,
+    scheduleWorkflowSync,
   ]);
 
   function enqueueOutboundScan(raw: string, forceUnknown = false) {
     const clean = raw.trim().toUpperCase();
     if (!clean) return;
+    getSharedAudioContext();
     outboundQueueRef.current.push({ code: clean, forceUnknown });
-    setOutboundQueueLen(outboundQueueRef.current.length);
+    setOutboundQueueLen(outboundQueueRef.current.length + outboundInFlightCountRef.current);
     outboundInputRef.current?.focus();
     processOutboundQueue();
   }
@@ -671,35 +934,108 @@ export default function WarehouseScannerHub({
 
   // =========================================================================
   // PROCESSOR 3: SCAN VALIDASI FISIK RETUR / BATAL (MERAH -> HIJAU AUTO-APPROVE)
+  // Pipeline paralel hingga 3 resi berbeda sekaligus + patch UI lokal 0ms + sync background debounce!
   // =========================================================================
-  const processValidationQueue = useCallback(async () => {
-    if (valProcessingRef.current) return;
-    valProcessingRef.current = true;
-    let needsRefresh = false;
+  const processValidationQueue = useCallback(() => {
+    const updateBadge = () =>
+      setValQueueLen(valQueueRef.current.length + valInFlightCountRef.current);
 
-    while (valQueueRef.current.length > 0) {
-      const code = valQueueRef.current.shift()!;
-      setValQueueLen(valQueueRef.current.length);
+    while (
+      valInFlightCountRef.current < MAX_SCAN_CONCURRENCY &&
+      valQueueRef.current.length > 0
+    ) {
+      const nextIdx = valQueueRef.current.findIndex(
+        (c) => !valInFlightCodesRef.current.has(c)
+      );
+      if (nextIdx === -1) break;
+
+      const [code] = valQueueRef.current.splice(nextIdx, 1);
+      valInFlightCountRef.current += 1;
+      valInFlightCodesRef.current.add(code);
+      updateBadge();
+
       const nowTime = new Date().toLocaleTimeString('id-ID');
 
-      try {
-        const res = await fetch('/api/resi/workflow', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'scan_validate_arrival',
-            code,
-            condition: valCondition,
-            auto_restock: valAutoRestock,
-            note: valNote.trim() || undefined,
-            operator_name: operatorName || 'Admin Gudang',
-          }),
-        });
-        const json = await res.json();
-        if (!res.ok || !json.ok) {
-          playWarehouseSound('error', soundEnabled, 'Gagal validasi resi!');
+      void (async () => {
+        try {
+          const res = await fetch('/api/resi/workflow', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'scan_validate_arrival',
+              code,
+              condition: valCondition,
+              auto_restock: valAutoRestock,
+              note: valNote.trim() || undefined,
+              operator_name: operatorName || 'Admin Gudang',
+            }),
+          });
+          const json = await res.json();
+          if (!res.ok || !json.ok) {
+            playWarehouseSound('error', soundEnabled, 'Gagal validasi resi!');
+            setLastValidation({
+              id: `${Date.now()}-${Math.random()}`,
+              result: 'error',
+              tracking_no: code,
+              order_no: '-',
+              return_no: '-',
+              sku: '-',
+              item_summary: '-',
+              restocked_qty: 0,
+              message: json.error || `Gagal validasi ${code}`,
+              time: nowTime,
+            });
+            return;
+          }
+
+          if (json.result === 'duplicate') {
+            playWarehouseSound(
+              'duplicate',
+              soundEnabled,
+              json.speech || 'Sudah hijau! Paket ini sudah pernah di-approve!'
+            );
+            setLastValidation({
+              id: `${Date.now()}-${Math.random()}`,
+              result: 'duplicate',
+              tracking_no: String(json.tracking_no || code),
+              order_no: String(json.order_no || '-'),
+              return_no: String(json.return_no || '-'),
+              sku: String(json.sku || '-'),
+              item_summary: String(json.item_summary || '-'),
+              restocked_qty: 0,
+              message: String(json.message || ''),
+              time: nowTime,
+            });
+          } else {
+            playWarehouseSound(
+              'green',
+              soundEnabled,
+              json.speech || 'Approved hijau! Paket datang dan cocok!'
+            );
+            if (json.return_row?.id) {
+              setJustApprovedId(String(json.return_row.id));
+              setTimeout(() => setJustApprovedId(null), 6000);
+              applyLocalValidationGreen(json.return_row);
+            }
+            scheduleWorkflowSync();
+            setLastValidation({
+              id: `${Date.now()}-${Math.random()}`,
+              result: 'approved_green',
+              tracking_no: String(json.tracking_no || code),
+              order_no: String(json.order_no || '-'),
+              return_no: String(json.return_no || '-'),
+              sku: String(json.sku || '-'),
+              item_summary: String(json.item_summary || '-'),
+              restocked_qty: Number(json.restocked_qty || 0),
+              condition: json.condition === 'damaged' ? 'damaged' : 'good',
+              message: String(json.message || ''),
+              time: nowTime,
+            });
+          }
+        } catch {
+          playWarehouseSound('error', soundEnabled);
           setLastValidation({
-            id: `${Date.now()}-${Math.random()}`,
+            id: `${Date.now()}-err`,
             result: 'error',
             tracking_no: code,
             order_no: '-',
@@ -707,85 +1043,35 @@ export default function WarehouseScannerHub({
             sku: '-',
             item_summary: '-',
             restocked_qty: 0,
-            message: json.error || `Gagal validasi ${code}`,
+            message: `Koneksi bermasalah saat validasi ${code}.`,
             time: nowTime,
           });
-          continue;
-        }
-
-        if (json.result === 'duplicate') {
-          playWarehouseSound(
-            'duplicate',
-            soundEnabled,
-            json.speech || 'Sudah hijau! Paket ini sudah pernah di-approve!'
-          );
-          setLastValidation({
-            id: `${Date.now()}-${Math.random()}`,
-            result: 'duplicate',
-            tracking_no: String(json.tracking_no || code),
-            order_no: String(json.order_no || '-'),
-            return_no: String(json.return_no || '-'),
-            sku: String(json.sku || '-'),
-            item_summary: String(json.item_summary || '-'),
-            restocked_qty: 0,
-            message: String(json.message || ''),
-            time: nowTime,
-          });
-        } else {
-          playWarehouseSound(
-            'green',
-            soundEnabled,
-            json.speech || 'Approved hijau! Paket datang dan cocok!'
-          );
-          needsRefresh = true;
-          if (json.return_row?.id) {
-            setJustApprovedId(String(json.return_row.id));
-            setTimeout(() => setJustApprovedId(null), 6000);
+        } finally {
+          valInFlightCountRef.current = Math.max(0, valInFlightCountRef.current - 1);
+          valInFlightCodesRef.current.delete(code);
+          updateBadge();
+          if (valQueueRef.current.length > 0) {
+            processValidationQueue();
           }
-          setLastValidation({
-            id: `${Date.now()}-${Math.random()}`,
-            result: 'approved_green',
-            tracking_no: String(json.tracking_no || code),
-            order_no: String(json.order_no || '-'),
-            return_no: String(json.return_no || '-'),
-            sku: String(json.sku || '-'),
-            item_summary: String(json.item_summary || '-'),
-            restocked_qty: Number(json.restocked_qty || 0),
-            condition: json.condition === 'damaged' ? 'damaged' : 'good',
-            message: String(json.message || ''),
-            time: nowTime,
-          });
         }
-      } catch {
-        playWarehouseSound('error', soundEnabled);
-        setLastValidation({
-          id: `${Date.now()}-err`,
-          result: 'error',
-          tracking_no: code,
-          order_no: '-',
-          return_no: '-',
-          sku: '-',
-          item_summary: '-',
-          restocked_qty: 0,
-          message: `Koneksi bermasalah saat validasi ${code}.`,
-          time: nowTime,
-        });
-      }
+      })();
     }
-
-    valProcessingRef.current = false;
-    setValQueueLen(0);
-    if (needsRefresh) {
-      await loadWorkflow(true);
-      onMutated?.();
-    }
-  }, [valCondition, valAutoRestock, valNote, operatorName, soundEnabled, loadWorkflow, onMutated]);
+  }, [
+    valCondition,
+    valAutoRestock,
+    valNote,
+    operatorName,
+    soundEnabled,
+    applyLocalValidationGreen,
+    scheduleWorkflowSync,
+  ]);
 
   function enqueueValidationScan(raw: string) {
     const clean = raw.trim().toUpperCase();
     if (!clean) return;
+    getSharedAudioContext();
     valQueueRef.current.push(clean);
-    setValQueueLen(valQueueRef.current.length);
+    setValQueueLen(valQueueRef.current.length + valInFlightCountRef.current);
     valInputRef.current?.focus();
     processValidationQueue();
   }

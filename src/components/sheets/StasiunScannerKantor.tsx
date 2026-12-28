@@ -91,6 +91,26 @@ const MODE_META: Record<
   },
 };
 
+let stationAudioCtx: AudioContext | null = null;
+function getStationAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!stationAudioCtx || stationAudioCtx.state === 'closed') {
+      stationAudioCtx = new AudioCtx();
+    }
+    if (stationAudioCtx.state === 'suspended') {
+      void stationAudioCtx.resume();
+    }
+    return stationAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
 function playStationTone(
   kind: 'ok_out' | 'ok_in' | 'duplicate' | 'cancelled' | 'error',
   soundOn: boolean,
@@ -98,11 +118,8 @@ function playStationTone(
 ) {
   if (!soundOn) return;
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (AudioCtx) {
-      const ctx = new AudioCtx();
+    const ctx = getStationAudioContext();
+    if (ctx) {
       const now = ctx.currentTime;
       if (kind === 'duplicate' || kind === 'cancelled') {
         [0, 0.13, 0.26].forEach((off) => {
