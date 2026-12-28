@@ -1146,6 +1146,24 @@ export default function DaftarPesananSellerCenter({
           }
         }
 
+        const processedOrderNos: string[] = [];
+        if (Array.isArray(json.results)) {
+          for (const r of json.results as Array<{ order_nos?: string[]; order_no?: string }>) {
+            if (Array.isArray(r.order_nos)) {
+              for (const ono of r.order_nos) {
+                if (ono) processedOrderNos.push(String(ono));
+              }
+            } else if (r.order_no) {
+              processedOrderNos.push(String(r.order_no));
+            }
+          }
+        }
+        if (Array.isArray(json.order_nos)) {
+          for (const ono of json.order_nos as string[]) {
+            if (ono) processedOrderNos.push(String(ono));
+          }
+        }
+
         if (json.double_print_blocked) anyBlocked = true;
 
         const chunkMerged = Number(json.merged_count || 0);
@@ -1207,6 +1225,7 @@ export default function DaftarPesananSellerCenter({
           chunkArranged,
           chunkRem,
           noUnprinted: Boolean(json.no_unprinted_orders),
+          processedOrderNos,
         };
       };
 
@@ -1257,7 +1276,11 @@ export default function DaftarPesananSellerCenter({
               chunkLimit: take,
               excludeOrderNos: Array.from(excludedForChannel),
             });
-            // Kumpulkan order gagal/diblokir dari wave ini agar wave berikutnya TIDAK memilih ulang order gagal yang sama!
+            // Kumpulkan SEMUA order dari wave ini (berhasil, gagal, maupun diblokir)
+            // agar wave berikutnya TIDAK PERNAH memilih ulang order yang sama (anti-double-print lintas wave)!
+            for (const ono of res.processedOrderNos) {
+              if (ono) excludedForChannel.add(ono);
+            }
             for (const f of mergedFailed.slice(prevFailedCount)) {
               if (f.order_no) excludedForChannel.add(f.order_no);
             }
