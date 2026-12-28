@@ -456,3 +456,58 @@ export async function generateAndSaveDailyShippedReport(
   invalidateServerCache('daily-shipped:');
   return snapshot;
 }
+
+/**
+ * Self-healing auto-catchup: cek hari-hari kemarin (H-1 s/d H-lookbackDays) yang belum tercatat
+ * di indeks Daily Report namun memiliki paket `shipped`/`delivered` di database, lalu generate & simpan otomatis.
+ * Dibatasi cache 10 menit per jendela tanggal agar tidak membebani request berulang.
+ */
+export async function ensureRecentMissingDailyShippedReports(
+  supabase: SupabaseClient,
+  lookbackDays = 7
+): Promise<string[]> {
+  const todayWib = getTodayDateWIB();
+  const safeLookback = Math.min(14, Math.max(1, Math.floor(lookbackDays || 7)));
+  return getOrComputeCached(
+    `daily-shipped:catchup:${todayWib}:${safeLookback}`,
+    10 * 60 * 1000,
+    async () => {
+      const existingIndex = await loadDailyShippedReportIndex(supabase);
+      const existingSet = new Set(existingIndex.map((e) => e.report_date));
+      const candidateDates: string[] = [];
+      for (let d = 1; d <= safeLookback; d++) {
+        const ymd = shiftWibDateYmd(todayWib, -d);
+        if (!existingSet.has(ymd)) {
+          candidateDates.push(ymd);
+        }
+      }
+      if (candidateDates.length === 0) return [];
+
+      // Cek paralel apakah tanggal-tanggal yg belum punya report memang memiliki paket terkirim (lewatkan hari libur 0 paket)
+      const checks = await Promise.all(
+        candidateDates.map(async (ymd) => {
+          const { count } = await supabase
+            .from('shipments')
+            .select('id', { count: 'exact', head: true })
+            .in('delivery_status', ['shipped', 'delivered'])
+            .gte('shipped_at', `${ymd}T00:00:00+07:00`)
+            .lte('shipped_at', `${ymd}T23:59:59.999+07:00`);
+          return { ymd, count: count ?? 0 };
+        })
+      );
+
+      const generatedDates: string[] = [];
+      for (const c of checks) {
+        if (c.count > 0) {
+          await generateAndSaveDailyShippedReport(supabase, {
+            reportDate: c.ymd,
+            generatedBy: 'Auto Catch-up Harian',
+            triggerSource: 'cron_midnight',
+          });
+          generatedDates.push(c.ymd);
+        }
+      }
+      return generatedDates;
+    }
+  );
+}

@@ -4,6 +4,7 @@ import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { getTodayDateWIB } from '@/lib/format';
 import {
+  ensureRecentMissingDailyShippedReports,
   generateAndSaveDailyShippedReport,
   isValidYmd,
   loadDailyShippedReportByDate,
@@ -30,6 +31,10 @@ export async function GET(req: NextRequest) {
 
   const today = getTodayDateWIB();
   const requestedDate = (req.nextUrl.searchParams.get('date') || '').trim();
+  // Auto-catchup hari kemarin (maks 7 hari ke belakang) bila cron 00:00 WIB sempat terlewat (skip untuk viewer read-only)
+  if (auth.user.role !== 'viewer') {
+    await ensureRecentMissingDailyShippedReports(supabase, 7).catch(() => {});
+  }
   const history = await loadDailyShippedReportIndex(supabase);
 
   const targetDate = isValidYmd(requestedDate)

@@ -4,6 +4,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { getSessionUser } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import {
+  ensureRecentMissingDailyShippedReports,
   generateAndSaveDailyShippedReport,
   isValidYmd,
   shiftWibDateYmd,
@@ -61,10 +62,14 @@ export async function GET(req: NextRequest) {
     triggerSource: 'cron_midnight',
   });
 
+  // Catch-up juga bila ada hari sebelumnya (maks 3 hari ke belakang) yang sempat terlewat
+  const caughtUp = await ensureRecentMissingDailyShippedReports(supabase, 3).catch(() => []);
+
   return NextResponse.json({
     ok: true,
     report_date: snapshot.report_date,
     summary: snapshot.summary,
+    caught_up_dates: caughtUp,
     generated_at: snapshot.generated_at,
   });
 }
