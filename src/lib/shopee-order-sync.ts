@@ -1463,6 +1463,8 @@ export async function syncSingleShopeeOrderBySn(
   );
   return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, detRes.orders, trackingMap, {
     skipEscrowFetch: true,
+    // Webhook satuan Shopee TIDAK boleh auto-mark status print agar tidak balapan dengan batch cetak aktif Ops Hub!
+    skipAutoMarkSellerCenterPrint: true,
   });
 }
 

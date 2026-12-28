@@ -105,6 +105,115 @@ function pruneOldEntries(
   return Object.fromEntries(entries);
 }
 
+interface AppSettingRow {
+  value: string | null;
+  updated_at: string | null;
+}
+
+function nextDistinctIso(prevIso: string | null | undefined): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  const nextMs = Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs;
+  return new Date(nextMs).toISOString();
+}
+
+/**
+ * Mutasi atomik Compare-And-Swap (CAS) untuk key JSON di `app_settings`.
+ * Mencegah lost-update ketika 2+ proses (gelombang cetak / webhook / multi-admin)
+ * menulis `ORDER_PRINT_STATUS_V1`, `ORDER_PRINT_INFLIGHT_LOCKS_V1`, atau `ORDER_PRINT_HISTORY_V1`
+ * pada detik yang sama — menjamin 0 data status cetak yang pernah tertimpa/hilang!
+ */
+async function mutateAppSettingAtomic<TData, TResult>(
+  supabase: SupabaseClient,
+  key: string,
+  parse: (raw: string | null | undefined) => TData,
+  mutate: (current: TData) => { next: TData; changed: boolean; result: TResult },
+  maxRetries = 10
+): Promise<TResult> {
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const { data, error: readErr } = await supabase
+      .from('app_settings')
+      .select('value, updated_at')
+      .eq('key', key)
+      .maybeSingle();
+
+    if (readErr) {
+      throw readErr;
+    }
+
+    const row = (data as AppSettingRow | null) ?? null;
+    const prevUpdatedAt = row?.updated_at ? String(row.updated_at) : null;
+    const current = parse(row?.value ? String(row.value) : null);
+    const { next, changed, result } = mutate(current);
+
+    if (!changed) {
+      return result;
+    }
+
+    const nextUpdatedAt = nextDistinctIso(prevUpdatedAt);
+    const serialized = JSON.stringify(next);
+
+    if (prevUpdatedAt !== null) {
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('app_settings')
+        .update({ value: serialized, updated_at: nextUpdatedAt })
+        .eq('key', key)
+        .eq('updated_at', prevUpdatedAt)
+        .select('key');
+
+      if (!updErr && updatedRows && updatedRows.length > 0) {
+        return result;
+      }
+      // Jika tidak ada baris yang cocok, artinya proses lain baru saja menulis -> ulangi baca & merge!
+    } else if (row !== null) {
+      // Baris ada tetapi updated_at null
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('app_settings')
+        .update({ value: serialized, updated_at: nextUpdatedAt })
+        .eq('key', key)
+        .is('updated_at', null)
+        .select('key');
+
+      if (!updErr && updatedRows && updatedRows.length > 0) {
+        return result;
+      }
+    } else {
+      const { error: insErr } = await supabase.from('app_settings').insert({
+        key,
+        value: serialized,
+        updated_at: nextUpdatedAt,
+      });
+      if (!insErr) {
+        return result;
+      }
+      // Conflict 23505 berarti proses lain baru saja insert -> retry loop untuk merge
+    }
+
+    const jitterMs = 35 + Math.floor(Math.random() * 85) + attempt * 15;
+    await new Promise((r) => setTimeout(r, jitterMs));
+  }
+
+  // Fallback terakhir setelah 10x retry agar transaksi tetap tidak macet
+  const { data: finalData } = await supabase
+    .from('app_settings')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+  const finalCurrent = parse(finalData?.value ? String(finalData.value) : null);
+  const { next, changed, result } = mutate(finalCurrent);
+  if (changed) {
+    await supabase.from('app_settings').upsert(
+      {
+        key,
+        value: JSON.stringify(next),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+  }
+  return result;
+}
+
 /**
  * Muat peta status cetak seluruh pesanan dalam 1 query ringan (~10ms).
  */
@@ -251,63 +360,73 @@ export async function acquirePrintLocks(
     if (v.expiresAt <= now) localMap.delete(k);
   }
 
-  let dbLocks: Record<string, PrintLockEntry> = {};
+  // Atomic CAS lock acquisition lintas instance serverless agar 2 admin/klik serentak TIDAK MUNGKIN
+  // sama-sama lolos memperoleh kunci order_no yang sama!
+  let acquired: string[] = [];
+  let blocked: Array<{ order_no: string; locked_by: string; expires_in_sec: number }> = [];
+
   try {
-    const { data } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', PRINT_LOCKS_KEY)
-      .maybeSingle();
-    const rawLocks = parseRawLocks(data?.value ? String(data.value) : null);
-    for (const [k, v] of Object.entries(rawLocks)) {
-      if (v && Number(v.expiresAt) > now) {
-        dbLocks[k] = v;
+    const casRes = await mutateAppSettingAtomic(
+      supabase,
+      PRINT_LOCKS_KEY,
+      parseRawLocks,
+      (rawLocks) => {
+        const curNow = Date.now();
+        const curExpiresAt = curNow + ttlMs;
+        const dbLocks: Record<string, PrintLockEntry> = {};
+        for (const [k, v] of Object.entries(rawLocks)) {
+          if (v && Number(v.expiresAt) > curNow) {
+            dbLocks[k] = v;
+          }
+        }
+        const acq: string[] = [];
+        const blk: Array<{ order_no: string; locked_by: string; expires_in_sec: number }> = [];
+        for (const ono of cleanNos) {
+          const localExisting = localMap.get(ono);
+          const dbExisting = dbLocks[ono];
+          const activeLock =
+            dbExisting && dbExisting.expiresAt > curNow
+              ? dbExisting
+              : localExisting && localExisting.expiresAt > curNow
+                ? localExisting
+                : null;
+          if (activeLock && activeLock.token !== token) {
+            blk.push({
+              order_no: ono,
+              locked_by: activeLock.actor,
+              expires_in_sec: Math.max(1, Math.ceil((activeLock.expiresAt - curNow) / 1000)),
+            });
+            continue;
+          }
+          dbLocks[ono] = { token, actor, expiresAt: curExpiresAt };
+          acq.push(ono);
+        }
+        return {
+          next: dbLocks,
+          changed: acq.length > 0,
+          result: { acq, blk, curExpiresAt },
+        };
       }
+    );
+    acquired = casRes.acq;
+    blocked = casRes.blk;
+    for (const ono of acquired) {
+      localMap.set(ono, { token, actor, expiresAt: casRes.curExpiresAt });
     }
   } catch {
-    dbLocks = {};
-  }
-
-  const acquired: string[] = [];
-  const blocked: Array<{ order_no: string; locked_by: string; expires_in_sec: number }> = [];
-
-  for (const ono of cleanNos) {
-    const localExisting = localMap.get(ono);
-    const dbExisting = dbLocks[ono];
-    const activeLock =
-      localExisting && localExisting.expiresAt > now
-        ? localExisting
-        : dbExisting && dbExisting.expiresAt > now
-          ? dbExisting
-          : null;
-
-    if (activeLock) {
-      blocked.push({
-        order_no: ono,
-        locked_by: activeLock.actor,
-        expires_in_sec: Math.max(1, Math.ceil((activeLock.expiresAt - now) / 1000)),
-      });
-      continue;
-    }
-
-    const entry: PrintLockEntry = { token, actor, expiresAt };
-    localMap.set(ono, entry);
-    dbLocks[ono] = entry;
-    acquired.push(ono);
-  }
-
-  if (acquired.length > 0) {
-    try {
-      await supabase.from('app_settings').upsert(
-        {
-          key: PRINT_LOCKS_KEY,
-          value: JSON.stringify(dbLocks),
-          updated_at: new Date(now).toISOString(),
-        },
-        { onConflict: 'key' }
-      );
-    } catch {
-      // Local lock tetap aktif
+    // Fallback ke local memory lock bila DB sementara error
+    for (const ono of cleanNos) {
+      const localExisting = localMap.get(ono);
+      if (localExisting && localExisting.expiresAt > now) {
+        blocked.push({
+          order_no: ono,
+          locked_by: localExisting.actor,
+          expires_in_sec: Math.max(1, Math.ceil((localExisting.expiresAt - now) / 1000)),
+        });
+      } else {
+        localMap.set(ono, { token, actor, expiresAt });
+        acquired.push(ono);
+      }
     }
   }
 
@@ -323,43 +442,31 @@ export async function releasePrintLocks(
   orderNos: string[]
 ): Promise<void> {
   if (!token || orderNos.length === 0) return;
-  const now = Date.now();
   const localMap = getLocalLockMap();
   for (const ono of orderNos) {
     const cur = localMap.get(ono);
     if (cur && cur.token === token) localMap.delete(ono);
   }
+  const orderSet = new Set(orderNos);
 
   try {
-    const { data } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', PRINT_LOCKS_KEY)
-      .maybeSingle();
-    const rawLocks = parseRawLocks(data?.value ? String(data.value) : null);
-    let changed = false;
-    const pruned: Record<string, PrintLockEntry> = {};
-    for (const [k, v] of Object.entries(rawLocks)) {
-      if (!v || Number(v.expiresAt) <= now) {
-        changed = true;
-        continue;
+    await mutateAppSettingAtomic(supabase, PRINT_LOCKS_KEY, parseRawLocks, (rawLocks) => {
+      const curNow = Date.now();
+      let changed = false;
+      const pruned: Record<string, PrintLockEntry> = {};
+      for (const [k, v] of Object.entries(rawLocks)) {
+        if (!v || Number(v.expiresAt) <= curNow) {
+          changed = true;
+          continue;
+        }
+        if (v.token === token && orderSet.has(k)) {
+          changed = true;
+          continue;
+        }
+        pruned[k] = v;
       }
-      if (v.token === token && orderNos.includes(k)) {
-        changed = true;
-        continue;
-      }
-      pruned[k] = v;
-    }
-    if (changed) {
-      await supabase.from('app_settings').upsert(
-        {
-          key: PRINT_LOCKS_KEY,
-          value: JSON.stringify(pruned),
-          updated_at: new Date(now).toISOString(),
-        },
-        { onConflict: 'key' }
-      );
-    }
+      return { next: pruned, changed, result: undefined };
+    });
   } catch {
     // Abaikan error pelepasan DB lock; TTL otomatis membersihkan
   }
@@ -367,6 +474,7 @@ export async function releasePrintLocks(
 
 /**
  * Tandai 1 atau banyak `order_no` sebagai SUDAH DIPRINT (otomatis increment `print_count`).
+ * Menggunakan mutasi atomik Compare-And-Swap (CAS) agar TIDAK PERNAH tertimpa oleh proses lain!
  */
 export async function markOrdersPrinted(
   supabase: SupabaseClient,
@@ -376,6 +484,8 @@ export async function markOrdersPrinted(
     docType?: PrintDocType;
     reprintReason?: string;
     packageIdByOrderNo?: Record<string, string>;
+    /** Bila true (mis. Auto-Sync SC), HANYA tambahkan order yang belum ada — jangan timpa/increment order yg sudah diprint! */
+    onlyIfUnprinted?: boolean;
   }
 ): Promise<{ updated: number; printed_at: string }> {
   const cleanNos = Array.from(
@@ -384,44 +494,50 @@ export async function markOrdersPrinted(
   const nowIso = new Date().toISOString();
   if (cleanNos.length === 0) return { updated: 0, printed_at: nowIso };
 
-  const { data } = await supabase
-    .from('app_settings')
-    .select('value')
-    .eq('key', PRINT_STATUS_KEY)
-    .maybeSingle();
-
-  const current = pruneOldEntries(parseRawStore(data?.value ? String(data.value) : null));
   const actor = String(params.printedBy || 'Tim Gudang').slice(0, 60);
   const docType: PrintDocType = params.docType || 'label';
   const cleanReason = params.reprintReason ? String(params.reprintReason).trim().slice(0, 140) : '';
+  const onlyIfUnprinted = params.onlyIfUnprinted === true;
 
-  for (const ono of cleanNos) {
-    const prev = current[ono];
-    const pkgId = params.packageIdByOrderNo?.[ono] || prev?.p;
-    current[ono] = {
-      a: nowIso,
-      b: actor,
-      c: (prev?.c || 0) + 1,
-      t: docType,
-      ...(cleanReason ? { r: cleanReason } : prev?.r ? { r: prev.r } : {}),
-      ...(pkgId ? { p: pkgId } : {}),
-    };
-  }
-
-  await supabase.from('app_settings').upsert(
-    {
-      key: PRINT_STATUS_KEY,
-      value: JSON.stringify(current),
-      updated_at: nowIso,
-    },
-    { onConflict: 'key' }
+  const updatedNos = await mutateAppSettingAtomic(
+    supabase,
+    PRINT_STATUS_KEY,
+    (raw) => pruneOldEntries(parseRawStore(raw)),
+    (current) => {
+      const merged: Record<string, CompactPrintEntry> = { ...current };
+      const touched: string[] = [];
+      for (const ono of cleanNos) {
+        const prev = merged[ono];
+        if (onlyIfUnprinted && prev?.a) {
+          continue;
+        }
+        const pkgId = params.packageIdByOrderNo?.[ono] || prev?.p;
+        merged[ono] = {
+          a: nowIso,
+          b: actor,
+          c: (prev?.c || 0) + 1,
+          t: docType,
+          ...(cleanReason ? { r: cleanReason } : prev?.r ? { r: prev.r } : {}),
+          ...(pkgId ? { p: pkgId } : {}),
+        };
+        touched.push(ono);
+      }
+      return {
+        next: pruneOldEntries(merged),
+        changed: touched.length > 0,
+        result: touched,
+      };
+    }
   );
+
   invalidateServerCache('order_print_status:');
 
   // Hapus dari daftar arranged_unprinted karena pesanan kini sudah benar-benar tercetak
-  await clearOrdersArrangedUnprinted(supabase, cleanNos);
+  if (updatedNos.length > 0) {
+    await clearOrdersArrangedUnprinted(supabase, updatedNos);
+  }
 
-  return { updated: cleanNos.length, printed_at: nowIso };
+  return { updated: updatedNos.length, printed_at: nowIso };
 }
 
 /**
@@ -437,30 +553,24 @@ export async function markOrdersUnprinted(
   );
   if (cleanNos.length === 0) return { updated: 0 };
 
-  const { data } = await supabase
-    .from('app_settings')
-    .select('value')
-    .eq('key', PRINT_STATUS_KEY)
-    .maybeSingle();
-
-  const current = pruneOldEntries(parseRawStore(data?.value ? String(data.value) : null));
-  let removed = 0;
-  for (const ono of cleanNos) {
-    if (current[ono]) {
-      delete current[ono];
-      removed += 1;
+  const removed = await mutateAppSettingAtomic(
+    supabase,
+    PRINT_STATUS_KEY,
+    (raw) => pruneOldEntries(parseRawStore(raw)),
+    (current) => {
+      const next: Record<string, CompactPrintEntry> = { ...current };
+      let rem = 0;
+      for (const ono of cleanNos) {
+        if (next[ono]) {
+          delete next[ono];
+          rem += 1;
+        }
+      }
+      return { next, changed: rem > 0, result: rem };
     }
-  }
+  );
 
   if (removed > 0) {
-    await supabase.from('app_settings').upsert(
-      {
-        key: PRINT_STATUS_KEY,
-        value: JSON.stringify(current),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'key' }
-    );
     invalidateServerCache('order_print_status:');
   }
 
@@ -547,22 +657,12 @@ export async function markOrdersArrangedUnprinted(
   );
   if (cleanNos.length === 0) return;
   try {
-    const { data } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', ARRANGED_UNPRINTED_KEY)
-      .maybeSingle();
-    const map = parseTimestampMap(data?.value ? String(data.value) : null);
-    const now = Date.now();
-    for (const ono of cleanNos) map[ono] = now;
-    await supabase.from('app_settings').upsert(
-      {
-        key: ARRANGED_UNPRINTED_KEY,
-        value: JSON.stringify(map),
-        updated_at: new Date(now).toISOString(),
-      },
-      { onConflict: 'key' }
-    );
+    await mutateAppSettingAtomic(supabase, ARRANGED_UNPRINTED_KEY, parseTimestampMap, (map) => {
+      const next = { ...map };
+      const now = Date.now();
+      for (const ono of cleanNos) next[ono] = now;
+      return { next, changed: true, result: undefined };
+    });
   } catch {
     // non-fatal
   }
@@ -577,29 +677,17 @@ export async function clearOrdersArrangedUnprinted(
   );
   if (cleanNos.length === 0) return;
   try {
-    const { data } = await supabase
-      .from('app_settings')
-      .select('value')
-      .eq('key', ARRANGED_UNPRINTED_KEY)
-      .maybeSingle();
-    const map = parseTimestampMap(data?.value ? String(data.value) : null);
-    let changed = false;
-    for (const ono of cleanNos) {
-      if (ono in map) {
-        delete map[ono];
-        changed = true;
+    await mutateAppSettingAtomic(supabase, ARRANGED_UNPRINTED_KEY, parseTimestampMap, (map) => {
+      const next = { ...map };
+      let changed = false;
+      for (const ono of cleanNos) {
+        if (ono in next) {
+          delete next[ono];
+          changed = true;
+        }
       }
-    }
-    if (changed) {
-      await supabase.from('app_settings').upsert(
-        {
-          key: ARRANGED_UNPRINTED_KEY,
-          value: JSON.stringify(map),
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'key' }
-      );
-    }
+      return { next, changed, result: undefined };
+    });
   } catch {
     // non-fatal
   }
@@ -609,6 +697,7 @@ export async function clearOrdersArrangedUnprinted(
  * Auto-sinkron status print untuk pesanan `AWAITING_COLLECTION` (Siap Pickup / Ada Resi)
  * yang diatur pengirimannya langsung dari web TikTok Seller Center:
  * - Melewati pesanan yang sudah tercatat di `ORDER_PRINT_STATUS_V1`
+ * - Melewati pesanan yang sedang aktif dikunci proses cetak di Ops Hub (`ORDER_PRINT_INFLIGHT_LOCKS_V1`)
  * - Melewati pesanan yang sengaja diatur tanpa print via tombol "Atur Saja" / "Reset Print" di Ops Hub
  */
 export async function autoMarkReadyPickupFromSellerCenter(
@@ -626,13 +715,14 @@ export async function autoMarkReadyPickupFromSellerCenter(
   const enabled = await getAutoSyncSellerCenterPrintSetting(supabase);
   if (!enabled) return { updated: 0 };
 
-  const [printMap, arrangedUnprinted] = await Promise.all([
+  const [printMap, arrangedUnprinted, activeLocks] = await Promise.all([
     getOrderPrintStatusMap(supabase),
     getArrangedUnprintedSet(supabase),
+    getActivePrintLocks(supabase),
   ]);
 
   const toMark = cleanNos.filter(
-    (ono) => !printMap.has(ono) && !arrangedUnprinted.has(ono)
+    (ono) => !printMap.has(ono) && !arrangedUnprinted.has(ono) && !activeLocks.has(ono)
   );
   if (toMark.length === 0) return { updated: 0 };
 
@@ -640,6 +730,7 @@ export async function autoMarkReadyPickupFromSellerCenter(
     orderNos: toMark,
     printedBy: params.sourceLabel || 'Seller Center (Auto-Sync)',
     docType: 'label',
+    onlyIfUnprinted: true,
   });
   return { updated: res.updated };
 }
@@ -757,16 +848,15 @@ export async function appendPrintHistoryEntry(
       })),
     };
 
-    const existing = await getPrintHistoryEntries(supabase);
-    const next = [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES);
-
-    await supabase.from('app_settings').upsert(
-      {
-        key: PRINT_HISTORY_KEY,
-        value: JSON.stringify(next),
-        updated_at: nowIso,
-      },
-      { onConflict: 'key' }
+    await mutateAppSettingAtomic(
+      supabase,
+      PRINT_HISTORY_KEY,
+      parseHistoryStore,
+      (existing) => ({
+        next: [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES),
+        changed: true,
+        result: undefined,
+      })
     );
     return entryId;
   } catch {

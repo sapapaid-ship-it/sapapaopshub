@@ -177,10 +177,15 @@ export async function POST(req: NextRequest) {
           orderIds: [orderId],
         });
         if (detailRes.ok && detailRes.orders.length > 0) {
+          // PENTING: Webhook real-time TIDAK boleh menandai status print (skipAutoMarkSellerCenterPrint: true)!
+          // Saat Ops Hub menjalankan Atur Pengiriman & Cetak Massal (35 paket), TikTok segera mengirim 35 webhook
+          // serentak sebelum PDF selesai diunduh — auto-mark dari webhook sebelumnya menyebabkan race condition
+          // yang menimpa/menghapus status print batch aktif dan memicu double print!
           const upsertRes = await upsertTikTokOrdersIntoOpsHub(
             supabase,
             fresh.store,
-            detailRes.orders
+            detailRes.orders,
+            { skipAutoMarkSellerCenterPrint: true }
           );
           invalidateServerCache('seller-center:');
           invalidateServerCache('resi:');

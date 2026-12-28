@@ -600,6 +600,45 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    // LAPIS 4B (POST-LOCK TOCTOU GUARD): Setelah kunci atomik diperoleh, baca ulang status print terbaru
+    // agar pesanan yang BARU SAJA selesai dicetak 1 detik lalu oleh tab/wave lain langsung diblokir!
+    let activeOrderNos = lockedOrderNos;
+    if (wantsPrint && !allowReprint) {
+      const freshPrintMap = await getOrderPrintStatusMap(supabase);
+      const verified: string[] = [];
+      for (const ono of lockedOrderNos) {
+        const freshPrev = freshPrintMap.get(ono);
+        if (freshPrev?.is_printed) {
+          blockedDuplicates.push({
+            order_no: ono,
+            code: 'ALREADY_PRINTED',
+            reason: `Baru saja dicetak (${freshPrev.print_count}x) oleh ${freshPrev.printed_by || 'Tim Gudang'} pada ${formatWibShort(freshPrev.printed_at)} — diblokir post-lock anti-double-print.`,
+            printed_by: freshPrev.printed_by,
+            printed_at: freshPrev.printed_at,
+            print_count: freshPrev.print_count,
+          });
+          continue;
+        }
+        verified.push(ono);
+      }
+      activeOrderNos = verified;
+      if (activeOrderNos.length === 0) {
+        const first = blockedDuplicates[0];
+        return NextResponse.json(
+          {
+            ok: false,
+            double_print_blocked: true,
+            blocked_duplicates: blockedDuplicates,
+            remaining_unprinted_count: remainingUnprintedCount,
+            error: first
+              ? `BLOKIR DOUBLE PRINT (#${first.order_no}): ${first.reason}`
+              : 'Seluruh pesanan terpilih sudah berstatus Sudah Diprint.',
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const { data: stores } = await supabase
       .from('marketplace_stores')
       .select('*')
@@ -623,10 +662,10 @@ export async function POST(req: NextRequest) {
 
     // 1. Tarik detail live dari TikTok API (chunk 50) untuk mendapat package_id & status terkini
     const liveOrders: Array<Record<string, unknown>> = [];
-    for (let i = 0; i < lockedOrderNos.length; i += 50) {
+    for (let i = 0; i < activeOrderNos.length; i += 50) {
       const det = await fetchTikTokOrderDetail({
         store,
-        orderIds: lockedOrderNos.slice(i, i + 50),
+        orderIds: activeOrderNos.slice(i, i + 50),
       });
       if (det.ok) {
         liveOrders.push(...det.orders);

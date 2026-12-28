@@ -415,6 +415,45 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    // Lapis 3B (Post-Lock TOCTOU Guard): Setelah kunci atomik diperoleh, verifikasi ulang status print terbaru
+    // agar pesanan yang baru saja dicetak oleh tab/wave lain langsung diblokir!
+    let activeOrderNos = lockedOrderNos;
+    if (wantsPrint && !allowReprint) {
+      const freshPrintMap = await getOrderPrintStatusMap(supabase);
+      const verified: string[] = [];
+      for (const ono of lockedOrderNos) {
+        const freshPrev = freshPrintMap.get(ono);
+        if (freshPrev?.is_printed) {
+          blockedDuplicates.push({
+            order_no: ono,
+            code: 'ALREADY_PRINTED',
+            reason: `Baru saja dicetak (${freshPrev.print_count}x) oleh ${freshPrev.printed_by || 'Staff'} pada ${formatWibShort(freshPrev.printed_at)} — diblokir post-lock anti-double-print.`,
+            printed_by: freshPrev.printed_by,
+            printed_at: freshPrev.printed_at,
+            print_count: freshPrev.print_count,
+          });
+          continue;
+        }
+        verified.push(ono);
+      }
+      activeOrderNos = verified;
+      if (activeOrderNos.length === 0) {
+        const first = blockedDuplicates[0];
+        return NextResponse.json(
+          {
+            ok: false,
+            double_print_blocked: true,
+            blocked_duplicates: blockedDuplicates,
+            remaining_unprinted_count: remainingUnprintedCount,
+            error: first
+              ? `BLOKIR ANTI-DOUBLE-PRINT (${blockedDuplicates.length} pesanan Shopee): ${first.reason}`
+              : 'Seluruh pesanan Shopee terpilih sudah berstatus Sudah Diprint.',
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const { data: stores } = await supabase
       .from('marketplace_stores')
       .select('*')
@@ -443,10 +482,10 @@ export async function POST(req: NextRequest) {
 
     // Tarik detail live dari Shopee API (chunk 50)
     const liveOrders: Array<Record<string, unknown>> = [];
-    for (let i = 0; i < lockedOrderNos.length; i += 50) {
+    for (let i = 0; i < activeOrderNos.length; i += 50) {
       const det = await fetchShopeeOrderDetails({
         store,
-        orderSnList: lockedOrderNos.slice(i, i + 50),
+        orderSnList: activeOrderNos.slice(i, i + 50),
       });
       if (det.ok) liveOrders.push(...det.orders);
     }

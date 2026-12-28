@@ -373,6 +373,7 @@ export default function WarehouseScannerHub({
   const outboundQueueRef = useRef<Array<{ code: string; forceUnknown?: boolean }>>([]);
   const outboundInFlightCountRef = useRef(0);
   const outboundInFlightCodesRef = useRef<Set<string>>(new Set());
+  const lastOutboundSubmitRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const [outboundCode, setOutboundCode] = useState('');
   const [outboundQueueLen, setOutboundQueueLen] = useState(0);
   const [checkLiveTikTok, setCheckLiveTikTok] = useState(true);
@@ -391,6 +392,7 @@ export default function WarehouseScannerHub({
   const valQueueRef = useRef<string[]>([]);
   const valInFlightCountRef = useRef(0);
   const valInFlightCodesRef = useRef<Set<string>>(new Set());
+  const lastValSubmitRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const bgSyncTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [valCode, setValCode] = useState('');
@@ -880,6 +882,17 @@ export default function WarehouseScannerHub({
   function enqueueOutboundScan(raw: string, forceUnknown = false) {
     const clean = raw.trim().toUpperCase();
     if (!clean) return;
+    // Cegah pantulan hardware scanner USB (CR+LF / Enter+Tab dalam <300ms);
+    // tembakan paket double sungguhan (>300ms) tetap 100% masuk & membunyikan alarm DOUBLE!
+    const nowMs = Date.now();
+    if (
+      !forceUnknown &&
+      lastOutboundSubmitRef.current.code === clean &&
+      nowMs - lastOutboundSubmitRef.current.at < 300
+    ) {
+      return;
+    }
+    lastOutboundSubmitRef.current = { code: clean, at: nowMs };
     getSharedAudioContext();
     outboundQueueRef.current.push({ code: clean, forceUnknown });
     setOutboundQueueLen(outboundQueueRef.current.length + outboundInFlightCountRef.current);
@@ -891,6 +904,7 @@ export default function WarehouseScannerHub({
     e.preventDefault();
     const clean = (outboundInputRef.current?.value || outboundCode).trim().toUpperCase();
     if (!clean) return;
+    if (outboundInputRef.current) outboundInputRef.current.value = '';
     setOutboundCode('');
     enqueueOutboundScan(clean, false);
   }
@@ -1069,6 +1083,14 @@ export default function WarehouseScannerHub({
   function enqueueValidationScan(raw: string) {
     const clean = raw.trim().toUpperCase();
     if (!clean) return;
+    const nowMs = Date.now();
+    if (
+      lastValSubmitRef.current.code === clean &&
+      nowMs - lastValSubmitRef.current.at < 300
+    ) {
+      return;
+    }
+    lastValSubmitRef.current = { code: clean, at: nowMs };
     getSharedAudioContext();
     valQueueRef.current.push(clean);
     setValQueueLen(valQueueRef.current.length + valInFlightCountRef.current);
@@ -1080,6 +1102,7 @@ export default function WarehouseScannerHub({
     e.preventDefault();
     const clean = (valInputRef.current?.value || valCode).trim().toUpperCase();
     if (!clean) return;
+    if (valInputRef.current) valInputRef.current.value = '';
     setValCode('');
     enqueueValidationScan(clean);
   }
@@ -1517,6 +1540,7 @@ export default function WarehouseScannerHub({
                         ) {
                           e.preventDefault();
                           if (rawVal) {
+                            e.currentTarget.value = '';
                             setOutboundCode('');
                             enqueueOutboundScan(rawVal, false);
                           }
@@ -2388,6 +2412,7 @@ export default function WarehouseScannerHub({
                       ) {
                         e.preventDefault();
                         if (rawVal) {
+                          e.currentTarget.value = '';
                           setValCode('');
                           enqueueValidationScan(rawVal);
                         }
