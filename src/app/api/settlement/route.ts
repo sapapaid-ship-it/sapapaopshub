@@ -1,0 +1,381 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabase';
+import { requireRole } from '@/lib/auth';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
+import {
+  fetchShopeeEscrowDetail,
+  fetchShopeeEscrowList,
+  fetchTikTokStatements,
+  fetchTikTokStatementTransactions,
+  MarketplaceStoreRecord,
+} from '@/lib/marketplace-connectors';
+import { ensureFreshShopeeStore } from '@/lib/shopee-order-sync';
+import { ensureFreshTikTokStore } from '@/lib/tiktok-order-sync';
+
+export const maxDuration = 60;
+export const dynamic = 'force-dynamic';
+
+function toIso(sec: unknown): string {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return new Date().toISOString();
+  return new Date(n > 1e12 ? n : n * 1000).toISOString();
+}
+
+function num(v: unknown): number {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export interface TikTokStatementRow {
+  id: string;
+  payment_id: string;
+  statement_time: string;
+  payment_time: string | null;
+  payment_status: string;
+  revenue_amount: number;
+  net_sales_amount: number;
+  fee_amount: number;
+  shipping_cost_amount: number;
+  adjustment_amount: number;
+  settlement_amount: number;
+}
+
+export interface TikTokTxRow {
+  id: string;
+  order_id: string;
+  type: string;
+  order_create_time: string | null;
+  revenue_amount: number;
+  settlement_amount: number;
+  fee_tax_amount: number;
+  shipping_cost_amount: number;
+  affiliate_commission: number;
+  gmv_max_ad_fee: number;
+  platform_dynamic_fee: number;
+  cashback_xtra_fee: number;
+}
+
+export interface ShopeeEscrowRow {
+  order_sn: string;
+  release_time: string;
+  payout_amount: number;
+  buyer_total_amount: number | null;
+  commission_fee: number | null;
+  service_transaction_fee: number | null;
+  ams_affiliate_fee: number | null;
+  ads_fee: number | null;
+  seller_voucher: number | null;
+  payment_method: string | null;
+  detailed: boolean;
+}
+
+export async function GET(req: NextRequest) {
+  const auth = await requireRole(['owner', 'viewer']);
+  if (auth.errorResponse) return auth.errorResponse;
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) {
+    return NextResponse.json({
+      ok: true,
+      is_demo: true,
+      days: 14,
+      tiktok_statements: [],
+      tiktok_transactions: [],
+      selected_statement_id: null,
+      shopee_escrows: [],
+      summary: {
+        tiktok_settlement_total: 0,
+        tiktok_revenue_total: 0,
+        tiktok_fee_total: 0,
+        tiktok_affiliate_sample: 0,
+        tiktok_gmv_ads_sample: 0,
+        shopee_payout_total: 0,
+        shopee_order_count: 0,
+        shopee_ams_affiliate_sample: 0,
+        shopee_commission_sample: 0,
+      },
+      diagnostics: [],
+    });
+  }
+
+  const sp = req.nextUrl.searchParams;
+  const days = Math.min(30, Math.max(1, Number(sp.get('days') || 14)));
+  const requestedStatementId = sp.get('statement_id')?.trim() || '';
+  const lookupOrderSn = sp.get('order_sn')?.trim() || '';
+  const force = sp.get('refresh') === '1';
+
+  // On-demand single Shopee order escrow lookup
+  if (lookupOrderSn) {
+    const { data: shopeeStores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('status', 'connected')
+      .eq('channel', 'shopee')
+      .limit(1);
+    const raw = (shopeeStores ?? [])[0] as MarketplaceStoreRecord | undefined;
+    if (!raw) {
+      return NextResponse.json({ ok: false, error: 'Toko Shopee belum terhubung.' }, { status: 404 });
+    }
+    const fresh = await ensureFreshShopeeStore(supabase, raw);
+    if (!fresh.ok || !fresh.store) {
+      return NextResponse.json({ ok: false, error: fresh.error || 'Token Shopee gagal di-refresh.' }, { status: 400 });
+    }
+    const det = await fetchShopeeEscrowDetail({ store: fresh.store, orderSn: lookupOrderSn });
+    if (!det.ok || !det.order_income) {
+      return NextResponse.json({ ok: false, error: det.error || 'Escrow pesanan tidak ditemukan.' }, { status: 404 });
+    }
+    return NextResponse.json({ ok: true, order_sn: lookupOrderSn, order_income: det.order_income });
+  }
+
+  if (force) invalidateServerCache('settlement:live:');
+  const cacheKey = `settlement:live:${days}:${requestedStatementId || 'latest'}`;
+
+  const data = await getOrComputeCached(cacheKey, 60_000, async () => {
+    const { data: rawStores } = await supabase
+      .from('marketplace_stores')
+      .select('*')
+      .eq('status', 'connected')
+      .in('channel', ['shopee', 'tiktok']);
+    const stores = (rawStores ?? []) as MarketplaceStoreRecord[];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cutoffMs = (nowSec - days * 86400) * 1000;
+
+    const tiktokStatements: TikTokStatementRow[] = [];
+    const tiktokTransactions: TikTokTxRow[] = [];
+    let selectedStatementId: string | null = null;
+    const shopeeEscrows: ShopeeEscrowRow[] = [];
+    const diagnostics: Array<{ channel: string; store_name: string; ok: boolean; count: number; error?: string }> = [];
+
+    await Promise.all(
+      stores.map(async (rawStore) => {
+        if (rawStore.channel === 'tiktok') {
+          try {
+            const fresh = await ensureFreshTikTokStore(supabase, rawStore);
+            if (!fresh.ok || !fresh.store) {
+              diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, count: 0, error: fresh.error });
+              return;
+            }
+            const stRes = await fetchTikTokStatements({ store: fresh.store, pageSize: 40 });
+            if (!stRes.ok) {
+              diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, count: 0, error: stRes.error });
+              return;
+            }
+            for (const s of stRes.statements) {
+              const stIso = toIso(s.statement_time);
+              if (Date.parse(stIso) < cutoffMs && tiktokStatements.length >= 10) continue;
+              tiktokStatements.push({
+                id: String(s.id || ''),
+                payment_id: String(s.payment_id || '-'),
+                statement_time: stIso,
+                payment_time: s.payment_time ? toIso(s.payment_time) : null,
+                payment_status: String(s.payment_status || 'UNKNOWN'),
+                revenue_amount: num(s.revenue_amount),
+                net_sales_amount: num(s.net_sales_amount),
+                fee_amount: num(s.fee_amount),
+                shipping_cost_amount: num(s.shipping_cost_amount),
+                adjustment_amount: num(s.adjustment_amount),
+                settlement_amount: num(s.settlement_amount),
+              });
+            }
+
+            selectedStatementId = requestedStatementId || tiktokStatements[0]?.id || null;
+            if (selectedStatementId) {
+              const txRes = await fetchTikTokStatementTransactions({
+                store: fresh.store,
+                statementId: selectedStatementId,
+                pageSize: 60,
+              });
+              if (txRes.ok) {
+                for (const t of txRes.transactions) {
+                  const breakdown = (t.fee_tax_breakdown as Record<string, unknown> | undefined) || {};
+                  const fee = (breakdown.fee as Record<string, unknown> | undefined) || {};
+                  const aff =
+                    Math.abs(num(fee.affiliate_commission_amount)) +
+                    Math.abs(num(fee.affiliate_ads_commission_amount)) +
+                    Math.abs(num(fee.affiliate_partner_commission_amount));
+                  const gmvAds = Math.abs(num(fee.gmv_max_ad_fee_amount));
+                  const dynFee =
+                    Math.abs(num(fee.dynamic_commission_amount)) +
+                    Math.abs(num(fee.platform_commission_amount)) +
+                    Math.abs(num(fee.referral_fee_amount));
+                  const cashbackFee =
+                    Math.abs(num(fee.bonus_cashback_service_fee_amount)) +
+                    Math.abs(num(fee.voucher_xtra_service_fee_amount)) +
+                    Math.abs(num(fee.sfp_service_fee_amount));
+                  tiktokTransactions.push({
+                    id: String(t.id || t.order_id || Math.random()),
+                    order_id: String(t.order_id || '-'),
+                    type: String(t.type || 'ORDER'),
+                    order_create_time: t.order_create_time ? toIso(t.order_create_time) : null,
+                    revenue_amount: num(t.revenue_amount),
+                    settlement_amount: num(t.settlement_amount),
+                    fee_tax_amount: num(t.fee_tax_amount),
+                    shipping_cost_amount: num(t.shipping_cost_amount),
+                    affiliate_commission: aff,
+                    gmv_max_ad_fee: gmvAds,
+                    platform_dynamic_fee: dynFee,
+                    cashback_xtra_fee: cashbackFee,
+                  });
+                }
+              }
+            }
+            diagnostics.push({
+              channel: 'tiktok',
+              store_name: rawStore.store_name,
+              ok: true,
+              count: tiktokStatements.length,
+            });
+          } catch (e) {
+            diagnostics.push({
+              channel: 'tiktok',
+              store_name: rawStore.store_name,
+              ok: false,
+              count: 0,
+              error: e instanceof Error ? e.message : 'TikTok Finance error',
+            });
+          }
+        } else if (rawStore.channel === 'shopee') {
+          try {
+            const fresh = await ensureFreshShopeeStore(supabase, rawStore);
+            if (!fresh.ok || !fresh.store) {
+              diagnostics.push({ channel: 'shopee', store_name: rawStore.store_name, ok: false, count: 0, error: fresh.error });
+              return;
+            }
+            const store = fresh.store;
+            const seenSn = new Set<string>();
+            const rawList: Array<{ order_sn: string; payout_amount: number; escrow_release_time: number }> = [];
+            // Shopee get_escrow_list max 15 days per call -> chunk in 14-day windows
+            let endSec = nowSec;
+            let rem = days;
+            let lastErr: string | undefined;
+            while (rem > 0) {
+              const span = Math.min(14, rem);
+              const startSec = endSec - span * 86400;
+              for (let pageNo = 1; pageNo <= 3; pageNo += 1) {
+                const res = await fetchShopeeEscrowList({
+                  store,
+                  releaseTimeFrom: startSec,
+                  releaseTimeTo: endSec,
+                  pageNo,
+                  pageSize: 50,
+                });
+                if (!res.ok) {
+                  lastErr = res.error;
+                  break;
+                }
+                for (const item of res.escrow_list) {
+                  if (!item.order_sn || seenSn.has(item.order_sn)) continue;
+                  seenSn.add(item.order_sn);
+                  rawList.push(item);
+                }
+                if (!res.more) break;
+              }
+              endSec = startSec;
+              rem -= span;
+            }
+
+            rawList.sort((a, b) => b.escrow_release_time - a.escrow_release_time);
+
+            // Enrich top 18 latest Shopee escrows in parallel batches of 6 for real fee & AMS affiliate breakdown
+            const detailMap = new Map<string, Record<string, unknown>>();
+            const toDetail = rawList.slice(0, 18);
+            for (let i = 0; i < toDetail.length; i += 6) {
+              const slice = toDetail.slice(i, i + 6);
+              await Promise.all(
+                slice.map(async (entry) => {
+                  const d = await fetchShopeeEscrowDetail({ store, orderSn: entry.order_sn });
+                  if (d.ok && d.order_income) {
+                    detailMap.set(entry.order_sn, d.order_income);
+                  }
+                })
+              );
+            }
+
+            for (const entry of rawList) {
+              const inc = detailMap.get(entry.order_sn);
+              if (inc) {
+                const itemsArr = Array.isArray(inc.items) ? (inc.items as Array<Record<string, unknown>>) : [];
+                const amsFee = itemsArr.reduce((s, it) => s + num(it.ams_commission_fee), 0);
+                const sellerVoucher =
+                  num(inc.voucher_from_seller) ||
+                  itemsArr.reduce((s, it) => s + num(it.discount_from_voucher_seller), 0);
+                const serviceFee =
+                  num(inc.service_fee) +
+                  num(inc.seller_transaction_fee) +
+                  num(inc.credit_card_transaction_fee) +
+                  num(inc.delivery_seller_protection_fee_premium_amount);
+                shopeeEscrows.push({
+                  order_sn: entry.order_sn,
+                  release_time: toIso(entry.escrow_release_time),
+                  payout_amount: num(inc.escrow_amount_after_adjustment ?? inc.escrow_amount ?? entry.payout_amount),
+                  buyer_total_amount: num(inc.buyer_total_amount),
+                  commission_fee: num(inc.commission_fee),
+                  service_transaction_fee: serviceFee,
+                  ams_affiliate_fee: amsFee,
+                  ads_fee: num(inc.ads_escrow_top_up_fee_or_technical_support_fee),
+                  seller_voucher: sellerVoucher,
+                  payment_method: inc.buyer_payment_method ? String(inc.buyer_payment_method) : null,
+                  detailed: true,
+                });
+              } else {
+                shopeeEscrows.push({
+                  order_sn: entry.order_sn,
+                  release_time: toIso(entry.escrow_release_time),
+                  payout_amount: entry.payout_amount,
+                  buyer_total_amount: null,
+                  commission_fee: null,
+                  service_transaction_fee: null,
+                  ams_affiliate_fee: null,
+                  ads_fee: null,
+                  seller_voucher: null,
+                  payment_method: null,
+                  detailed: false,
+                });
+              }
+            }
+            diagnostics.push({
+              channel: 'shopee',
+              store_name: rawStore.store_name,
+              ok: rawList.length > 0 || !lastErr,
+              count: rawList.length,
+              error: lastErr,
+            });
+          } catch (e) {
+            diagnostics.push({
+              channel: 'shopee',
+              store_name: rawStore.store_name,
+              ok: false,
+              count: 0,
+              error: e instanceof Error ? e.message : 'Shopee Escrow error',
+            });
+          }
+        }
+      })
+    );
+
+    const summary = {
+      tiktok_settlement_total: tiktokStatements.reduce((s, r) => s + r.settlement_amount, 0),
+      tiktok_revenue_total: tiktokStatements.reduce((s, r) => s + r.revenue_amount, 0),
+      tiktok_fee_total: tiktokStatements.reduce((s, r) => s + Math.abs(r.fee_amount), 0),
+      tiktok_affiliate_sample: tiktokTransactions.reduce((s, t) => s + t.affiliate_commission, 0),
+      tiktok_gmv_ads_sample: tiktokTransactions.reduce((s, t) => s + t.gmv_max_ad_fee, 0),
+      shopee_payout_total: shopeeEscrows.reduce((s, r) => s + r.payout_amount, 0),
+      shopee_order_count: shopeeEscrows.length,
+      shopee_ams_affiliate_sample: shopeeEscrows.reduce((s, r) => s + (r.ams_affiliate_fee || 0), 0),
+      shopee_commission_sample: shopeeEscrows.reduce((s, r) => s + (r.commission_fee || 0), 0),
+    };
+
+    return {
+      ok: true,
+      days,
+      selected_statement_id: selectedStatementId,
+      tiktok_statements: tiktokStatements,
+      tiktok_transactions: tiktokTransactions,
+      shopee_escrows: shopeeEscrows,
+      summary,
+      diagnostics,
+    };
+  });
+
+  return NextResponse.json(data);
+}

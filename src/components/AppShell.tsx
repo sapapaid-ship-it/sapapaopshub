@@ -28,6 +28,12 @@ import {
   Sparkles,
   Menu,
   X,
+  RotateCcw,
+  Wallet,
+  Tag,
+  MessageSquare,
+  Activity,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import {
@@ -64,6 +70,14 @@ const NAV_ITEMS: NavItem[] = [
     icon: LayoutDashboard,
   },
   {
+    permKey: 'dashboard',
+    href: '/performa-toko',
+    label: 'Kesehatan Toko (SLA)',
+    shortLabel: 'SLA',
+    section: 'Utama',
+    icon: Activity,
+  },
+  {
     permKey: 'resi',
     href: '/pesanan',
     label: 'Daftar Pesanan',
@@ -86,6 +100,14 @@ const NAV_ITEMS: NavItem[] = [
     shortLabel: 'WMS',
     section: 'Pesanan & Pengiriman',
     icon: PackageCheck,
+  },
+  {
+    permKey: 'resi',
+    href: '/retur',
+    label: 'Retur & Komplain',
+    shortLabel: 'Retur',
+    section: 'Pesanan & Pengiriman',
+    icon: RotateCcw,
   },
   {
     permKey: 'resi',
@@ -120,6 +142,22 @@ const NAV_ITEMS: NavItem[] = [
     icon: Calculator,
   },
   {
+    permKey: 'produk',
+    href: '/produk-bulk',
+    label: 'Bulk Push Harga & Stok',
+    shortLabel: 'Bulk MP',
+    section: 'Katalog & Gudang',
+    icon: SlidersHorizontal,
+  },
+  {
+    permKey: 'produk',
+    href: '/promo',
+    label: 'Promo & Voucher',
+    shortLabel: 'Promo',
+    section: 'Katalog & Gudang',
+    icon: Tag,
+  },
+  {
     permKey: 'stok',
     href: '/stok',
     label: 'Stok & Harga',
@@ -145,6 +183,14 @@ const NAV_ITEMS: NavItem[] = [
   },
   {
     permKey: 'crm',
+    href: '/chat-ulasan',
+    label: 'Chat & Ulasan Pembeli',
+    shortLabel: 'Chat/CS',
+    section: 'Tim & CS',
+    icon: MessageSquare,
+  },
+  {
+    permKey: 'crm',
     href: '/crm',
     label: 'CRM & Pusat CS',
     shortLabel: 'CRM/CS',
@@ -158,6 +204,14 @@ const NAV_ITEMS: NavItem[] = [
     shortLabel: 'Absen',
     section: 'Operasional & Tim',
     icon: Camera,
+  },
+  {
+    permKey: 'rekonsiliasi',
+    href: '/settlement',
+    label: 'Auto-Settlement & Escrow',
+    shortLabel: 'Escrow',
+    section: 'Keuangan & Admin',
+    icon: Wallet,
   },
   {
     permKey: 'rekonsiliasi',
