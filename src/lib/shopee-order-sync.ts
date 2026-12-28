@@ -2220,6 +2220,9 @@ export async function syncShopeeReturnsAndFailedPackages(
   const newReturnPayloads: Array<Record<string, unknown>> = [];
   const updateTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
   const shipmentToMarkReturnedIds = new Set<string>();
+  const shipmentToRestoreDeliveredIds = new Set<string>();
+  const staleUnscannedReturnIdsToDelete: string[] = [];
+  const nonPhysicalOrderNos = new Set<string>();
 
   for (const r of rawReturns) {
     const returnSn = String(r.return_sn || '').trim();
@@ -2277,13 +2280,24 @@ export async function syncShopeeReturnsAndFailedPackages(
             .slice(0, 220)
         : `${qty}x ${sku}`;
     const returnKind = r.needs_logistics === false ? 'refund_tanpa_kembali' : 'retur_pembeli';
+    const rawReasonUp = String(r.reason || '').toUpperCase();
     const isNonPhysicalBuyerReturn =
       returnKind === 'refund_tanpa_kembali' ||
       returnStatus === 'CANCELLED' ||
-      returnStatus.includes('REJECT');
+      returnStatus === 'CLOSED' ||
+      returnStatus.includes('REJECT') ||
+      ((rawReasonUp === 'NOT_RECEIPT' || rawReasonUp === 'NON_RECEIPT') && !canonicalRetTracking);
 
     if (shipInfo?.id && !isNonPhysicalBuyerReturn) shipmentToMarkReturnedIds.add(shipInfo.id);
-    if (isNonPhysicalBuyerReturn) continue;
+    if (isNonPhysicalBuyerReturn) {
+      if (orderSn) nonPhysicalOrderNos.add(orderSn);
+      const staleEx = existingByReturnNo.get(returnNo) || (orderSn ? existingByOrderNo.get(orderSn) : undefined);
+      if (staleEx && staleEx.id !== 'new') {
+        staleUnscannedReturnIdsToDelete.push(staleEx.id);
+      }
+      if (shipInfo?.id) shipmentToRestoreDeliveredIds.add(shipInfo.id);
+      continue;
+    }
 
     const existing = existingByReturnNo.get(returnNo) || (orderSn ? existingByOrderNo.get(orderSn) : undefined);
     if (existing) {
@@ -2365,20 +2379,25 @@ export async function syncShopeeReturnsAndFailedPackages(
     if (!orderNo || !tracking || tracking.startsWith('ORD-') || tracking.startsWith('SHP-')) continue;
     const delSt = String(s.delivery_status || '').toLowerCase();
     const curSt = String(s.courier_last_status || '').toUpperCase();
+    const issueLow = String(s.issue_tag || '').toLowerCase();
+    if (nonPhysicalOrderNos.has(orderNo)) continue;
+    // JANGAN ubah `delivery_status === 'returned'` bekas retur dibatalkan menjadi `pengiriman_gagal`!
+    if (delSt === 'returned' && curSt !== 'TO_RETURN') continue;
+    if (/parcel\s*lost|hilang.*kompensasi|lost\s*in\s*transit/i.test(`${curSt} ${issueLow}`)) continue;
     const isFailedDelivery =
-      delSt === 'returned' ||
+      curSt === 'TO_RETURN' ||
       curSt.includes('FAILED') ||
-      curSt.includes('RETURN') ||
-      curSt.includes('RTS') ||
+      curSt.includes('GAGAL KIRIM') ||
       curSt.includes('REJECT') ||
       curSt.includes('TOLAK') ||
-      curSt.includes('GAGAL');
+      issueLow.includes('gagal kirim') ||
+      issueLow.includes('failed delivery');
     const isBatalAfterLeavingWarehouse =
       isStaffScanVal(s.scanned_by) ||
-      String(s.issue_tag || '').toLowerCase().includes('late_cancel') ||
+      issueLow.includes('late_cancel') ||
+      issueLow.includes('batal telat') ||
       curSt.includes('IN_TRANSIT') ||
-      curSt.includes('PICKED_UP') ||
-      curSt.includes('DELIVERED');
+      curSt.includes('PICKED_UP');
     if (!isFailedDelivery && !isBatalAfterLeavingWarehouse) continue;
 
     if (existingByOrderNo.has(orderNo)) continue;
@@ -2457,6 +2476,28 @@ export async function syncShopeeReturnsAndFailedPackages(
       .update({ delivery_status: 'returned' })
       .in('id', shipReturnIds.slice(i, i + 100))
       .neq('delivery_status', 'returned');
+  }
+
+  // Bersihkan antrian merah lama bila retur dibatalkan/ditolak/refund-only & pulihkan shipments ke 'delivered'
+  if (staleUnscannedReturnIdsToDelete.length > 0) {
+    for (let i = 0; i < staleUnscannedReturnIdsToDelete.length; i += 100) {
+      await supabase
+        .from('returns')
+        .delete()
+        .in('id', staleUnscannedReturnIdsToDelete.slice(i, i + 100))
+        .eq('office_scanned', false)
+        .neq('arrival_status', 'sudah_datang');
+    }
+  }
+  const restoreIds = Array.from(shipmentToRestoreDeliveredIds).filter(
+    (id) => !shipmentToMarkReturnedIds.has(id)
+  );
+  for (let i = 0; i < restoreIds.length; i += 100) {
+    await supabase
+      .from('shipments')
+      .update({ delivery_status: 'delivered' })
+      .in('id', restoreIds.slice(i, i + 100))
+      .eq('delivery_status', 'returned');
   }
 
   const { count: pendingPhysical } = await supabase

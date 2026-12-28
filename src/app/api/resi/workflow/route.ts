@@ -1834,18 +1834,25 @@ export async function POST(req: NextRequest) {
               })
               .eq('id', job.s.id),
           ]);
-          // HANYA masukkan ke antrian Validasi Fisik Merah jika paket memang sudah discan keluar / sudah RTS!
-          if (job.staffScanned || job.s.delivery_status === 'shipped') {
+          // HANYA masukkan ke antrian Validasi Fisik Merah jika paket memang sudah discan keluar / sudah RTS
+          // dan bukan paket hilang yg sudah dikompensasi!
+          const isLostComp = /parcel\s*lost|lost\s*in\s*transit|hilang/i.test(job.live.cancelReason || '');
+          const isFailDel = /pengiriman.*gagal|failed\s*delivery|delivery\s*failed|ditolak|undeliver/i.test(
+            job.live.cancelReason || ''
+          );
+          if (!isLostComp && (job.staffScanned || job.s.delivery_status === 'shipped' || isFailDel)) {
             const ins = await ensureRedReturnRecord({
               orderNo: job.oid,
               trackingNo: job.s.tracking_no,
               channel: job.live.channel,
               courier: job.s.courier || detectCourier(stripTrackingSuffix(job.s.tracking_no)),
-              reason: job.staffScanned
-                ? `Batal Telat Setelah Scan Gudang — Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`
-                : `Resi Batal Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`,
+              reason: isFailDel
+                ? `Pengiriman Gagal / Ditolak Pembeli (${job.live.cancelReason || `Failed ${job.chLabel}`})`
+                : job.staffScanned
+                  ? `Batal Telat Setelah Scan Gudang — Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`
+                  : `Resi Batal Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`,
               itemSummary: job.s.item_summary,
-              returnKind: 'batal_gagal_kirim',
+              returnKind: isFailDel ? 'pengiriman_gagal' : 'batal_gagal_kirim',
             });
             if (ins.inserted) addedToValidationRed += 1;
           }

@@ -2267,6 +2267,9 @@ export async function syncTikTokReturnsAndFailedPackages(
   const newReturnPayloads: Array<Record<string, unknown>> = [];
   const updateTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
   const shipmentToMarkReturnedIds = new Set<string>();
+  const shipmentToRestoreDeliveredIds = new Set<string>();
+  const staleUnscannedReturnIdsToDelete: string[] = [];
+  const nonPhysicalOrderNos = new Set<string>();
 
   for (const r of rawReturns) {
     const returnId = String(r.return_id || '').trim();
@@ -2326,16 +2329,30 @@ export async function syncTikTokReturnsAndFailedPackages(
       : `${qty}x ${sku}`;
     const returnKind =
       returnType === 'REFUND' ? 'refund_tanpa_kembali' : 'retur_pembeli';
+    const arbitrationStatus = String(r.arbitration_status || '').toUpperCase();
     const isNonPhysicalBuyerReturn =
       returnKind === 'refund_tanpa_kembali' ||
+      returnType === 'REFUND_ONLY' ||
+      returnType === 'CANCEL' ||
       returnStatus.includes('CANCEL') ||
-      returnStatus.includes('REJECT');
+      returnStatus.includes('REJECT') ||
+      returnStatus.includes('CLOSED') ||
+      arbitrationStatus === 'SUPPORT_SELLER';
 
     if (shipInfo?.id && !isNonPhysicalBuyerReturn) {
       shipmentToMarkReturnedIds.add(shipInfo.id);
     }
     if (isNonPhysicalBuyerReturn) {
-      // Tidak ada barang fisik yang kembali ke gudang (refund dana saja / retur dibatalkan pembeli / ditolak)
+      // Tidak ada barang fisik kembali (refund dana saja / retur dibatalkan / seller menang arbitrase):
+      // hapus antrian merah lama bila belum discan kantor & pulihkan shipments.delivery_status ke 'delivered'!
+      nonPhysicalOrderNos.add(orderId);
+      const staleEx = existingByReturnNo.get(returnNo) || existingByOrderNo.get(orderId);
+      if (staleEx && staleEx.id !== 'new' && !staleEx.office_scanned && staleEx.arrival_status !== 'sudah_datang') {
+        staleUnscannedReturnIdsToDelete.push(staleEx.id);
+      }
+      if (shipInfo?.id) {
+        shipmentToRestoreDeliveredIds.add(shipInfo.id);
+      }
       continue;
     }
 
@@ -2434,20 +2451,26 @@ export async function syncTikTokReturnsAndFailedPackages(
     }
     const delSt = String(s.delivery_status || '').toLowerCase();
     const curSt = String(s.courier_last_status || '').toUpperCase();
+    const issueLow = String(s.issue_tag || '').toLowerCase();
+    if (nonPhysicalOrderNos.has(orderNo)) continue;
+    // JANGAN pernah mengubah `delivery_status === 'returned'` bekas retur pembeli yang sudah dibatalkan/diterima customer menjadi `pengiriman_gagal`!
+    // Pengiriman Gagal HANYA sah jika status resi `cancelled` dengan indikasi gagal kirim / ditolak kurir, bukan order COMPLETED/DELIVERED!
+    if (delSt === 'returned') continue;
+    if (/parcel\s*lost|hilang.*kompensasi|lost\s*in\s*transit/i.test(`${curSt} ${issueLow}`)) continue;
     const isFailedDelivery =
-      delSt === 'returned' ||
       curSt.includes('FAILED') ||
-      curSt.includes('RETURN') ||
-      curSt.includes('RTS') ||
+      curSt.includes('PENGIRIMAN PAKET GAGAL') ||
+      curSt.includes('GAGAL KIRIM') ||
       curSt.includes('REJECT') ||
       curSt.includes('TOLAK') ||
-      curSt.includes('GAGAL');
+      issueLow.includes('gagal kirim') ||
+      issueLow.includes('ditolak');
     const isBatalAfterLeavingWarehouse =
       isStaffScanVal(s.scanned_by) ||
-      String(s.issue_tag || '').toLowerCase().includes('late_cancel') ||
+      issueLow.includes('late_cancel') ||
+      issueLow.includes('batal telat') ||
       curSt.includes('IN_TRANSIT') ||
-      curSt.includes('PICKED_UP') ||
-      curSt.includes('DELIVERED');
+      curSt.includes('PICKED_UP');
 
     if (!isFailedDelivery && !isBatalAfterLeavingWarehouse) {
       // Batal sebelum kirim (barang masih di gudang, tidak pernah keluar) -> lewati!
@@ -2535,6 +2558,28 @@ export async function syncTikTokReturnsAndFailedPackages(
       .update({ delivery_status: 'returned' })
       .in('id', shipReturnIds.slice(i, i + 100))
       .neq('delivery_status', 'returned');
+  }
+
+  // Bersihkan antrian merah lama untuk retur yg dibatalkan/ditolak/refund-only & pulihkan shipments ke 'delivered'
+  if (staleUnscannedReturnIdsToDelete.length > 0) {
+    for (let i = 0; i < staleUnscannedReturnIdsToDelete.length; i += 100) {
+      await supabase
+        .from('returns')
+        .delete()
+        .in('id', staleUnscannedReturnIdsToDelete.slice(i, i + 100))
+        .eq('office_scanned', false)
+        .neq('arrival_status', 'sudah_datang');
+    }
+  }
+  const restoreIds = Array.from(shipmentToRestoreDeliveredIds).filter(
+    (id) => !shipmentToMarkReturnedIds.has(id)
+  );
+  for (let i = 0; i < restoreIds.length; i += 100) {
+    await supabase
+      .from('shipments')
+      .update({ delivery_status: 'delivered' })
+      .in('id', restoreIds.slice(i, i + 100))
+      .eq('delivery_status', 'returned');
   }
 
   const { count: pendingPhysical } = await supabase
