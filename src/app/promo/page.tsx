@@ -1,7 +1,18 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Tag, RefreshCw, Plus, StopCircle, Percent, Ticket, Info, CheckCircle2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  RefreshCw,
+  Plus,
+  StopCircle,
+  Info,
+  Copy,
+  Check,
+  Search,
+  X,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 
 interface ShopeeVoucher {
@@ -70,6 +81,9 @@ export default function PromoPage() {
   const [data, setData] = useState<PromoPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'vouchers' | 'discounts' | 'tiktok'>('vouchers');
+  const [vStatus, setVStatus] = useState<'all' | 'ongoing' | 'upcoming' | 'expired'>('ongoing');
+  const [search, setSearch] = useState('');
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -89,7 +103,11 @@ export default function PromoPage() {
     try {
       const res = await fetch(`/api/promo${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
       const json = (await res.json()) as PromoPayload;
-      setData(json);
+      if (!res.ok || !json.ok) {
+        setToast({ type: 'err', text: json.error || 'Gagal menarik data promo live.' });
+      } else {
+        setData(json);
+      }
     } finally {
       setLoading(false);
     }
@@ -98,6 +116,12 @@ export default function PromoPage() {
   useEffect(() => {
     void load(false);
   }, []);
+
+  function copyCode(code: string) {
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedCode(code);
+    setTimeout(() => setCopiedCode((p) => (p === code ? null : p)), 1400);
+  }
 
   async function handleCreateVoucher() {
     if (!data?.shopee_store_id) return;
@@ -161,24 +185,32 @@ export default function PromoPage() {
     }
   }
 
+  const filteredVouchers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (data?.vouchers ?? []).filter((v) => {
+      if (vStatus !== 'all' && v.status !== vStatus) return false;
+      if (!q) return true;
+      return v.voucher_name.toLowerCase().includes(q) || v.voucher_code.toLowerCase().includes(q);
+    });
+  }, [data, vStatus, search]);
+
   const activeVouchers = (data?.vouchers ?? []).filter((v) => v.status === 'ongoing').length;
   const totalVoucherUsage = (data?.vouchers ?? []).reduce((s, v) => s + v.current_usage, 0);
   const activeDiscounts = (data?.discounts ?? []).filter((d) => d.status === 'ongoing').length;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-orange-500/15 text-orange-500">
-              <Tag className="h-5 w-5" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Manajemen Promo &amp; Voucher
-            </h1>
-          </div>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Pantau &amp; kelola Voucher Toko, Diskon Produk, dan Promo Marketplace secara live langsung dari Ops Hub.
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#706B61]">
+            Kampanye &amp; Insentif Konversi
+          </p>
+          <h1 className="mt-0.5 text-2xl font-bold tracking-tight text-[#171615]">
+            Manajemen Promo &amp; Voucher
+          </h1>
+          <p className="mt-1 text-sm text-[#706B61]">
+            Kelola kuota voucher toko, pantau promo diskon berjalan, dan publikasikan kampanye baru langsung ke marketplace.
           </p>
         </div>
 
@@ -186,7 +218,7 @@ export default function PromoPage() {
           <button
             onClick={() => load(true)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#171615] hover:bg-[#F8F6F2] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh Live
@@ -194,7 +226,7 @@ export default function PromoPage() {
           {data?.can_act && data.shopee_store_id && (
             <button
               onClick={() => setShowCreate(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-orange-600"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-4 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#2F2D29]"
             >
               <Plus className="h-3.5 w-3.5" />
               Buat Voucher Shopee
@@ -205,194 +237,241 @@ export default function PromoPage() {
 
       {toast && (
         <div
-          className={`flex items-center justify-between rounded-xl border px-4 py-3 text-sm font-medium ${
+          className={`flex items-center justify-between rounded-xl border px-4 py-3 text-xs font-medium ${
             toast.type === 'ok'
-              ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-300'
-              : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300'
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+              : 'border-rose-200 bg-rose-50/70 text-rose-900'
           }`}
         >
-          <span>{toast.text}</span>
-          <button onClick={() => setToast(null)} className="text-xs underline">
-            Tutup
-          </button>
+          <div className="flex items-center gap-2">
+            {toast.type === 'ok' ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : <AlertCircle className="h-4 w-4 text-rose-600" />}
+            <span>{toast.text}</span>
+          </div>
+          <button onClick={() => setToast(null)} className="text-[#706B61]"><X className="h-4 w-4" /></button>
         </div>
       )}
 
-      {/* KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Voucher Shopee Aktif</span>
-            <Ticket className="h-4 w-4 text-orange-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">{activeVouchers}</div>
-          <div className="mt-1 text-xs text-slate-500">Total daftar: {data?.vouchers.length ?? 0}</div>
+      {/* Architectural Metric Strip */}
+      <div className="grid grid-cols-2 divide-y divide-[#EAE6DD] overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+        <div className="p-4 sm:p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">Voucher Berjalan</div>
+          <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[#171615]">{loading ? '—' : activeVouchers}</div>
+          <div className="mt-1 text-xs text-[#706B61]">Dari {data?.vouchers.length ?? 0} total voucher</div>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Total Klaim Terpakai</span>
-            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+        <div className="p-4 sm:p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">Akumulasi Klaim</div>
+          <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-emerald-700">
+            {loading ? '—' : `${totalVoucherUsage.toLocaleString('id-ID')}x`}
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-            {totalVoucherUsage.toLocaleString('id-ID')}x
-          </div>
-          <div className="mt-1 text-xs text-slate-500">Akumulasi pemakaian voucher</div>
+          <div className="mt-1 text-xs text-[#706B61]">Voucher dipakai pembeli</div>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Promo Diskon Aktif</span>
-            <Percent className="h-4 w-4 text-indigo-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-indigo-600 dark:text-indigo-400">{activeDiscounts}</div>
-          <div className="mt-1 text-xs text-slate-500">Total campaign: {data?.discounts.length ?? 0}</div>
+        <div className="p-4 sm:p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">Diskon Toko Aktif</div>
+          <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[#171615]">{loading ? '—' : activeDiscounts}</div>
+          <div className="mt-1 text-xs text-[#706B61]">Total {data?.discounts.length ?? 0} kampanye</div>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Promo TikTok Shop</span>
-            <Tag className="h-4 w-4 text-slate-500" />
+        <div className="p-4 sm:p-5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">TikTok Promotion</div>
+          <div className="mt-1.5 font-mono text-2xl font-bold text-[#171615]">
+            {loading ? '—' : data?.tiktok_scope_missing ? 'Siap' : data?.tiktok_activities.length ?? 0}
           </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">
-            {data?.tiktok_scope_missing ? 'Scope Off' : data?.tiktok_activities.length ?? 0}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {data?.tiktok_scope_missing ? 'Menunggu scope Partner Center' : 'Aktivitas promo live'}
+          <div className="mt-1 text-xs text-[#706B61]">
+            {data?.tiktok_scope_missing ? 'Menunggu scope Partner Center' : 'Aktivitas promo aktif'}
           </div>
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">
-        <button
-          onClick={() => setTab('vouchers')}
-          className={`rounded-lg px-4 py-2 text-xs font-bold ${
-            tab === 'vouchers' ? 'bg-orange-500 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          Voucher Shopee ({data?.vouchers.length ?? 0})
-        </button>
-        <button
-          onClick={() => setTab('discounts')}
-          className={`rounded-lg px-4 py-2 text-xs font-bold ${
-            tab === 'discounts' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          Diskon Toko Shopee ({data?.discounts.length ?? 0})
-        </button>
-        <button
-          onClick={() => setTab('tiktok')}
-          className={`rounded-lg px-4 py-2 text-xs font-bold ${
-            tab === 'tiktok' ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          Promo TikTok Shop ({data?.tiktok_activities.length ?? 0})
-        </button>
+      {/* Tabs & Filter Bar */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="inline-flex rounded-xl border border-[#E5E1D8] bg-white p-1 shadow-xs">
+          <button
+            onClick={() => setTab('vouchers')}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              tab === 'vouchers' ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'text-[#524F48] hover:text-[#171615]'
+            }`}
+          >
+            Voucher Shopee ({data?.vouchers.length ?? 0})
+          </button>
+          <button
+            onClick={() => setTab('discounts')}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              tab === 'discounts' ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'text-[#524F48] hover:text-[#171615]'
+            }`}
+          >
+            Diskon Toko ({data?.discounts.length ?? 0})
+          </button>
+          <button
+            onClick={() => setTab('tiktok')}
+            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+              tab === 'tiktok' ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'text-[#524F48] hover:text-[#171615]'
+            }`}
+          >
+            TikTok Promo ({data?.tiktok_activities.length ?? 0})
+          </button>
+        </div>
+
+        {tab === 'vouchers' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl border border-[#E5E1D8] bg-[#F3F0EA] p-0.5">
+              {(
+                [
+                  ['ongoing', 'Berjalan'],
+                  ['upcoming', 'Akan Datang'],
+                  ['expired', 'Berakhir'],
+                  ['all', 'Semua'],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  onClick={() => setVStatus(k)}
+                  className={`rounded-[10px] px-2.5 py-1 text-[11px] font-semibold transition ${
+                    vStatus === k ? 'bg-white text-[#171615] shadow-xs' : 'text-[#706B61] hover:text-[#171615]'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+            <div className="relative w-52">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari kode / nama..."
+                className="w-full rounded-xl border border-[#E5E1D8] bg-white py-1.5 pl-8 pr-3 text-xs text-[#171615] focus:border-[#1C1B19] focus:outline-none"
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {loading ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
-          Menarik data promo &amp; voucher live...
+        <div className="grid gap-3 md:grid-cols-2">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="h-36 animate-pulse rounded-2xl border border-[#E5E1D8] bg-white p-5" />
+          ))}
         </div>
       ) : tab === 'vouchers' ? (
-        <div className="grid gap-3 md:grid-cols-2">
-          {(data?.vouchers ?? []).map((v) => {
-            const pctUsed = v.usage_quantity > 0 ? Math.min(100, Math.round((v.current_usage / v.usage_quantity) * 100)) : 0;
-            return (
-              <div
-                key={v.voucher_id}
-                className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="rounded bg-orange-100 px-2 py-0.5 font-mono text-xs font-bold text-orange-700 dark:bg-orange-950/60 dark:text-orange-300">
-                        {v.voucher_code}
-                      </span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
-                          v.status === 'ongoing'
-                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : v.status === 'upcoming'
-                              ? 'bg-blue-100 text-blue-700'
-                              : 'bg-slate-100 text-slate-500'
-                        }`}
+        filteredVouchers.length === 0 ? (
+          <div className="rounded-2xl border border-[#E5E1D8] bg-white py-12 text-center text-xs text-[#706B61]">
+            Tidak ada voucher pada filter status ini.
+          </div>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2">
+            {filteredVouchers.map((v) => {
+              const pctUsed = v.usage_quantity > 0 ? Math.min(100, Math.round((v.current_usage / v.usage_quantity) * 100)) : 0;
+              return (
+                <div
+                  key={v.voucher_id}
+                  className="flex flex-col justify-between rounded-2xl border border-[#E5E1D8] bg-white p-5 shadow-xs transition hover:border-[#D4CFC4]"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => copyCode(v.voucher_code)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E1D8] bg-[#FAF9F6] px-2.5 py-1 font-mono text-xs font-bold tracking-wide text-[#171615] hover:bg-[#F1EEE8]"
+                          title="Salin Kode Voucher"
+                        >
+                          {v.voucher_code}
+                          {copiedCode === v.voucher_code ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3 text-[#918B80]" />}
+                        </button>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                            v.status === 'ongoing'
+                              ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                              : v.status === 'upcoming'
+                                ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-200'
+                                : 'bg-[#F3F0EA] text-[#706B61]'
+                          }`}
+                        >
+                          {v.status === 'ongoing' ? 'Aktif' : v.status === 'upcoming' ? 'Terjadwal' : 'Selesai'}
+                        </span>
+                      </div>
+                      <h3 className="mt-2 truncate text-sm font-bold text-[#171615]">{v.voucher_name}</h3>
+                      <p className="mt-0.5 text-xs text-[#524F48]">
+                        Diskon{' '}
+                        <strong className="font-mono text-[#171615]">
+                          {v.reward_type === 2
+                            ? `${v.percentage}%${v.max_price ? ` · maks ${formatRupiah(v.max_price)}` : ''}`
+                            : formatRupiah(v.discount_amount || 0)}
+                        </strong>{' '}
+                        · Min. belanja <span className="font-mono">{formatRupiah(v.min_basket_price)}</span>
+                      </p>
+                    </div>
+                    {data?.can_act && v.status === 'ongoing' && (
+                      <button
+                        onClick={() => handleEnd('end_shopee_voucher', v.store_id, v.voucher_id, `Voucher ${v.voucher_code}`)}
+                        disabled={busy}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-rose-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
                       >
-                        {v.status}
-                      </span>
-                    </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-slate-900 dark:text-white">{v.voucher_name}</h3>
-                    <div className="mt-1 text-xs text-slate-500">
-                      Potongan:{' '}
-                      <strong className="text-slate-800 dark:text-slate-200">
-                        {v.reward_type === 2
-                          ? `${v.percentage}%${v.max_price ? ` (maks ${formatRupiah(v.max_price)})` : ''}`
-                          : formatRupiah(v.discount_amount || 0)}
-                      </strong>{' '}
-                      · Min. Belanja {formatRupiah(v.min_basket_price)}
-                    </div>
+                        <StopCircle className="h-3.5 w-3.5" /> Akhiri
+                      </button>
+                    )}
                   </div>
-                  {data?.can_act && v.status === 'ongoing' && (
-                    <button
-                      onClick={() => handleEnd('end_shopee_voucher', v.store_id, v.voucher_id, `Voucher ${v.voucher_code}`)}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 hover:bg-rose-100 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300"
-                    >
-                      <StopCircle className="h-3.5 w-3.5" /> Akhiri
-                    </button>
-                  )}
-                </div>
 
-                <div className="mt-3">
-                  <div className="flex justify-between text-[11px] text-slate-500">
-                    <span>Terpakai: {v.current_usage.toLocaleString('id-ID')} / {v.usage_quantity.toLocaleString('id-ID')}</span>
-                    <span>{pctUsed}%</span>
-                  </div>
-                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                    <div className="h-full rounded-full bg-orange-500" style={{ width: `${pctUsed}%` }} />
-                  </div>
-                  <div className="mt-2 text-[11px] text-slate-400">
-                    {fmtDate(v.start_time)} — {fmtDate(v.end_time)} WIB
+                  <div className="mt-4 border-t border-dashed border-[#E5E1D8] pt-3">
+                    <div className="flex items-center justify-between text-[11px] text-[#706B61]">
+                      <span>
+                        Terpakai{' '}
+                        <strong className="font-mono text-[#171615]">{v.current_usage.toLocaleString('id-ID')}</strong> /{' '}
+                        <span className="font-mono">{v.usage_quantity.toLocaleString('id-ID')}</span>
+                      </span>
+                      <span className="font-mono font-semibold text-[#171615]">{pctUsed}%</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[#EFECE6]">
+                      <div className="h-full rounded-full bg-[#1C1B19] transition-all" style={{ width: `${pctUsed}%` }} />
+                    </div>
+                    <div className="mt-2 text-[11px] text-[#918B80]">
+                      {fmtDate(v.start_time)} — {fmtDate(v.end_time)} WIB
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )
       ) : tab === 'discounts' ? (
-        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+        <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs">
           <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+            <thead className="border-b border-[#EFECE6] bg-[#FAF9F6] text-[10px] font-semibold uppercase tracking-wider text-[#706B61]">
               <tr>
-                <th className="px-4 py-2.5">Nama Promo Diskon</th>
-                <th className="px-4 py-2.5">ID</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5">Periode</th>
-                <th className="px-4 py-2.5 text-right">Aksi</th>
+                <th className="px-5 py-3">Nama Kampanye Diskon</th>
+                <th className="px-4 py-3">ID</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Periode Berlaku</th>
+                <th className="px-5 py-3 text-right">Aksi</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-[#F3F0EA]">
               {(data?.discounts ?? []).map((d) => (
-                <tr key={d.discount_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-2.5 font-semibold text-slate-800 dark:text-slate-100">{d.discount_name}</td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">{d.discount_id}</td>
-                  <td className="px-4 py-2.5">
-                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                <tr key={d.discount_id} className="hover:bg-[#FAF9F6]">
+                  <td className="px-5 py-3 font-semibold text-[#171615]">{d.discount_name}</td>
+                  <td className="px-4 py-3 font-mono text-[11px] text-[#706B61]">{d.discount_id}</td>
+                  <td className="px-4 py-3">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
+                        d.status === 'ongoing' ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200' : 'bg-[#F3F0EA] text-[#706B61]'
+                      }`}
+                    >
                       {d.status}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 text-slate-500">
+                  <td className="px-4 py-3 text-[#524F48]">
                     {fmtDate(d.start_time)} — {fmtDate(d.end_time)}
                   </td>
-                  <td className="px-4 py-2.5 text-right">
+                  <td className="px-5 py-3 text-right">
                     {data?.can_act && d.status === 'ongoing' ? (
                       <button
                         onClick={() => handleEnd('end_shopee_discount', d.store_id, d.discount_id, d.discount_name)}
                         disabled={busy}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-600 hover:bg-rose-100"
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
                       >
                         <StopCircle className="h-3 w-3" /> Akhiri
                       </button>
                     ) : (
-                      <span className="text-[11px] text-slate-400">-</span>
+                      <span className="text-[#918B80]">—</span>
                     )}
                   </td>
                 </tr>
@@ -401,28 +480,29 @@ export default function PromoPage() {
           </table>
         </div>
       ) : (
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="rounded-2xl border border-[#E5E1D8] bg-white p-6 shadow-xs">
           {data?.tiktok_scope_missing ? (
-            <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-              <Info className="mt-0.5 h-4 w-4 shrink-0" />
+            <div className="flex items-start gap-3 rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] p-4 text-xs text-[#524F48]">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#706B61]" />
               <div>
-                <div className="font-bold">Endpoint Promotion TikTok Shop sudah terpasang — menunggu Scope API</div>
-                <p className="mt-1">
-                  Aplikasi TikTok Shop saat ini belum diberi scope <code>Seller Promotion</code> di TikTok Shop Partner Center (kode <code>105005</code>). Begitu scope ditambahkan dan toko di-otorisasi ulang di menu Integrasi, daftar promo &amp; flash sale TikTok Shop otomatis tampil di sini.
+                <div className="font-bold text-[#171615]">Konektor Promotion TikTok Shop Siap Pakai</div>
+                <p className="mt-1 leading-relaxed">
+                  Endpoint resmi sudah terpasang. Untuk mengaktifkan tarikan promo &amp; flash sale TikTok Shop, tambahkan scope{' '}
+                  <code className="rounded bg-[#EFECE6] px-1.5 py-0.5 font-mono text-[11px] text-[#171615]">Seller Promotion</code> di TikTok Shop Partner Center lalu re-otorisasi di menu Integrasi.
                 </p>
               </div>
             </div>
           ) : (data?.tiktok_activities.length ?? 0) === 0 ? (
-            <div className="text-center text-sm text-slate-500">Belum ada aktivitas promo TikTok Shop.</div>
+            <div className="py-8 text-center text-xs text-[#706B61]">Belum ada aktivitas promo TikTok Shop aktif.</div>
           ) : (
-            <div className="space-y-2">
+            <div className="divide-y divide-[#F3F0EA]">
               {data?.tiktok_activities.map((a) => (
-                <div key={a.id} className="flex items-center justify-between rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-800">
+                <div key={a.id} className="flex items-center justify-between py-3 text-xs">
                   <div>
-                    <div className="font-bold text-slate-900 dark:text-white">{a.title}</div>
-                    <div className="text-slate-500">{a.activity_type} · {fmtDate(a.begin_time)} — {fmtDate(a.end_time)}</div>
+                    <div className="font-semibold text-[#171615]">{a.title}</div>
+                    <div className="text-[#706B61]">{a.activity_type} · {fmtDate(a.begin_time)} — {fmtDate(a.end_time)}</div>
                   </div>
-                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700">{a.status}</span>
+                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">{a.status}</span>
                 </div>
               ))}
             </div>
@@ -432,22 +512,30 @@ export default function PromoPage() {
 
       {/* Create Voucher Modal */}
       {showCreate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">Buat Voucher Toko Shopee Baru</h3>
-            <div className="mt-3 space-y-3 text-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#131211]/55 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-[#E5E1D8] bg-white p-6 shadow-2xl">
+            <div className="flex items-start justify-between">
               <div>
-                <label className="mb-1 block font-semibold">Nama Voucher</label>
-                <input value={vName} onChange={(e) => setVName(e.target.value)} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">Shopee Voucher</p>
+                <h3 className="mt-0.5 text-base font-bold text-[#171615]">Buat Voucher Toko Baru</h3>
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => setShowCreate(false)} className="text-[#918B80] hover:text-[#171615]">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-semibold text-[#171615]">Nama Voucher</label>
+                <input value={vName} onChange={(e) => setVName(e.target.value)} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none" />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="mb-1 block font-semibold">Kode Suffix (maks 5 huruf)</label>
-                  <input value={vCode} maxLength={5} onChange={(e) => setVCode(e.target.value.toUpperCase())} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono uppercase dark:border-slate-700 dark:bg-slate-800" />
+                  <label className="mb-1 block font-semibold text-[#171615]">Kode Suffix (maks 5)</label>
+                  <input value={vCode} maxLength={5} onChange={(e) => setVCode(e.target.value.toUpperCase())} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono uppercase text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none" />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Tipe Diskon</label>
-                  <select value={vType} onChange={(e) => setVType(Number(e.target.value) as 1 | 2)} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
+                  <label className="mb-1 block font-semibold text-[#171615]">Tipe Potongan</label>
+                  <select value={vType} onChange={(e) => setVType(Number(e.target.value) as 1 | 2)} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none">
                     <option value={1}>Nominal (Rp)</option>
                     <option value={2}>Persentase (%)</option>
                   </select>
@@ -455,42 +543,42 @@ export default function PromoPage() {
               </div>
               {vType === 1 ? (
                 <div>
-                  <label className="mb-1 block font-semibold">Nominal Diskon (Rp)</label>
-                  <input type="number" value={vAmount} onChange={(e) => setVAmount(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                  <label className="mb-1 block font-semibold text-[#171615]">Nominal Diskon (Rp)</label>
+                  <input type="number" value={vAmount} onChange={(e) => setVAmount(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none" />
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2">
+                <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="mb-1 block font-semibold">Diskon (%)</label>
-                    <input type="number" value={vPct} onChange={(e) => setVPct(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                    <label className="mb-1 block font-semibold text-[#171615]">Diskon (%)</label>
+                    <input type="number" value={vPct} onChange={(e) => setVPct(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615]" />
                   </div>
                   <div>
-                    <label className="mb-1 block font-semibold">Maks Diskon (Rp)</label>
-                    <input type="number" value={vMax} onChange={(e) => setVMax(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                    <label className="mb-1 block font-semibold text-[#171615]">Maks Diskon (Rp)</label>
+                    <input type="number" value={vMax} onChange={(e) => setVMax(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615]" />
                   </div>
                 </div>
               )}
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-3 gap-2.5">
                 <div>
-                  <label className="mb-1 block font-semibold">Min. Belanja</label>
-                  <input type="number" value={vMin} onChange={(e) => setVMin(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                  <label className="mb-1 block font-semibold text-[#171615]">Min. Belanja</label>
+                  <input type="number" value={vMin} onChange={(e) => setVMin(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615]" />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Kuota</label>
-                  <input type="number" value={vQty} onChange={(e) => setVQty(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                  <label className="mb-1 block font-semibold text-[#171615]">Kuota</label>
+                  <input type="number" value={vQty} onChange={(e) => setVQty(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615]" />
                 </div>
                 <div>
-                  <label className="mb-1 block font-semibold">Durasi (Hari)</label>
-                  <input type="number" value={vDays} onChange={(e) => setVDays(Number(e.target.value))} className="w-full rounded-lg border border-slate-200 px-3 py-2 dark:border-slate-700 dark:bg-slate-800" />
+                  <label className="mb-1 block font-semibold text-[#171615]">Durasi (Hari)</label>
+                  <input type="number" value={vDays} onChange={(e) => setVDays(Number(e.target.value))} className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3 py-2 font-mono text-[#171615]" />
                 </div>
               </div>
             </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button onClick={() => setShowCreate(false)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300">
+            <div className="mt-5 flex justify-end gap-2">
+              <button onClick={() => setShowCreate(false)} className="rounded-xl border border-[#E5E1D8] bg-white px-4 py-2 text-xs font-semibold text-[#524F48] hover:bg-[#F8F6F2]">
                 Batal
               </button>
-              <button onClick={handleCreateVoucher} disabled={busy} className="rounded-lg bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50">
-                {busy ? 'Membuat...' : 'Publikasikan ke Shopee'}
+              <button onClick={handleCreateVoucher} disabled={busy} className="rounded-xl bg-[#1C1B19] px-4 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#2F2D29] disabled:opacity-50">
+                {busy ? 'Mempublikasikan...' : 'Publikasikan ke Shopee'}
               </button>
             </div>
           </div>

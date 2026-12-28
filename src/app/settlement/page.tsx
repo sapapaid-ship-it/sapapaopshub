@@ -1,17 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  Wallet,
   RefreshCw,
   Download,
   Search,
   CheckCircle2,
   Clock,
-  Receipt,
-  Users,
-  TrendingDown,
-  ArrowUpRight,
+  ChevronLeft,
+  ChevronRight,
+  X,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 
@@ -94,10 +92,14 @@ function fmtDate(iso: string | null): string {
   });
 }
 
+const PAGE_SIZE = 30;
+
 export default function SettlementPage() {
   const [days, setDays] = useState(14);
   const [tab, setTab] = useState<'tiktok' | 'shopee'>('tiktok');
   const [selectedStatementId, setSelectedStatementId] = useState<string>('');
+  const [txSearch, setTxSearch] = useState('');
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<SettlementPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -133,6 +135,7 @@ export default function SettlementPage() {
 
   useEffect(() => {
     void load(days, '', false);
+    setPage(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days]);
 
@@ -167,15 +170,7 @@ export default function SettlementPage() {
     if (tab === 'tiktok') {
       const header = ['Order ID', 'Tipe', 'Revenue', 'Fee & Pajak', 'Komisi Affiliate', 'GMV Max Ads', 'Fee Platform', 'Cashback/Xtra', 'Dana Cair'];
       const rows = data.tiktok_transactions.map((t) => [
-        t.order_id,
-        t.type,
-        t.revenue_amount,
-        t.fee_tax_amount,
-        t.affiliate_commission,
-        t.gmv_max_ad_fee,
-        t.platform_dynamic_fee,
-        t.cashback_xtra_fee,
-        t.settlement_amount,
+        t.order_id, t.type, t.revenue_amount, t.fee_tax_amount, t.affiliate_commission, t.gmv_max_ad_fee, t.platform_dynamic_fee, t.cashback_xtra_fee, t.settlement_amount,
       ]);
       const csv = [header, ...rows].map((r) => r.map(safeCell).join(',')).join('\n');
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
@@ -186,14 +181,7 @@ export default function SettlementPage() {
     } else {
       const header = ['Order SN', 'Waktu Cair', 'Total Pembeli', 'Komisi Admin', 'Biaya Layanan', 'Afiliasi AMS', 'Voucher Toko', 'Dana Cair'];
       const rows = data.shopee_escrows.map((e) => [
-        e.order_sn,
-        fmtDate(e.release_time),
-        e.buyer_total_amount ?? '',
-        e.commission_fee ?? '',
-        e.service_transaction_fee ?? '',
-        e.ams_affiliate_fee ?? '',
-        e.seller_voucher ?? '',
-        e.payout_amount,
+        e.order_sn, fmtDate(e.release_time), e.buyer_total_amount ?? '', e.commission_fee ?? '', e.service_transaction_fee ?? '', e.ams_affiliate_fee ?? '', e.seller_voucher ?? '', e.payout_amount,
       ]);
       const csv = [header, ...rows].map((r) => r.map(safeCell).join(',')).join('\n');
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
@@ -204,43 +192,66 @@ export default function SettlementPage() {
     }
   }
 
+  const filteredTx = useMemo(() => {
+    const q = txSearch.trim().toLowerCase();
+    return (data?.tiktok_transactions ?? []).filter((t) => !q || t.order_id.toLowerCase().includes(q));
+  }, [data, txSearch]);
+
+  const filteredEscrows = useMemo(() => {
+    const q = txSearch.trim().toLowerCase();
+    return (data?.shopee_escrows ?? []).filter(
+      (e) => !q || e.order_sn.toLowerCase().includes(q) || (e.payment_method || '').toLowerCase().includes(q)
+    );
+  }, [data, txSearch]);
+
+  const activeListLen = tab === 'tiktok' ? filteredTx.length : filteredEscrows.length;
+  const totalPages = Math.max(1, Math.ceil(activeListLen / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
   const s = data?.summary;
+  const ttTakeHomePct =
+    s && s.tiktok_revenue_total > 0
+      ? Math.max(0, Math.min(100, Math.round((s.tiktok_settlement_total / s.tiktok_revenue_total) * 100)))
+      : 0;
+  const ttFeePct =
+    s && s.tiktok_revenue_total > 0
+      ? Math.max(0, Math.min(100, Math.round((s.tiktok_fee_total / s.tiktok_revenue_total) * 100)))
+      : 0;
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <div className="flex items-center gap-2">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600">
-              <Wallet className="h-5 w-5" />
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Auto-Settlement, Escrow &amp; Komisi Affiliate
-            </h1>
-          </div>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Tarikan langsung API Finance TikTok Shop &amp; Escrow Shopee — rincian dana cair, potongan admin, GMV Max Ads, &amp; komisi kreator/AMS tanpa upload CSV manual.
+          <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#706B61]">
+            Buku Besar Pencairan Live
+          </p>
+          <h1 className="mt-0.5 text-2xl font-bold tracking-tight text-[#171615]">
+            Auto-Settlement, Escrow &amp; Komisi Affiliate
+          </h1>
+          <p className="mt-1 text-sm text-[#706B61]">
+            Rekonsiliasi dana cair langsung dari API Finance TikTok Shop &amp; Escrow Shopee — tanpa perlu upload CSV manual.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
+          <div className="inline-flex rounded-xl border border-[#E5E1D8] bg-[#F3F0EA] p-0.5">
             {[7, 14, 30].map((d) => (
               <button
                 key={d}
                 onClick={() => setDays(d)}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-                  days === d ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                className={`rounded-[10px] px-3 py-1.5 text-xs font-semibold transition ${
+                  days === d ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-xs' : 'text-[#524F48] hover:text-[#171615]'
                 }`}
               >
-                {d} Hari
+                {d}H
               </button>
             ))}
           </div>
           <button
             onClick={() => load(days, selectedStatementId, true)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#171615] hover:bg-[#F8F6F2] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Tarik Live
@@ -248,7 +259,7 @@ export default function SettlementPage() {
           <button
             onClick={exportCsv}
             disabled={!data}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-3.5 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#2F2D29] disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
             Export CSV
@@ -257,203 +268,221 @@ export default function SettlementPage() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+        <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-xs font-medium text-rose-900">
           {error}
         </div>
       )}
 
-      {/* KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 dark:border-emerald-900/40 dark:bg-emerald-950/20">
-          <div className="flex items-center justify-between text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            <span>Settlement TikTok ({days}H)</span>
-            <Wallet className="h-4 w-4" />
+      {/* Executive Cashflow Ledger Strip */}
+      <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs">
+        <div className="grid grid-cols-2 divide-y divide-[#EAE6DD] lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+          <div className="p-4 sm:p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+              Dana Cair TikTok ({days}H)
+            </div>
+            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-emerald-700 sm:text-2xl">
+              {loading ? '—' : formatRupiah(s?.tiktok_settlement_total ?? 0)}
+            </div>
+            <div className="mt-1 text-xs text-[#706B61]">
+              Dari omzet <span className="font-mono text-[#171615]">{formatRupiah(s?.tiktok_revenue_total ?? 0)}</span>
+            </div>
           </div>
-          <div className="mt-2 text-xl font-bold text-emerald-800 dark:text-emerald-300">
-            {formatRupiah(s?.tiktok_settlement_total ?? 0)}
+
+          <div className="p-4 sm:p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+              Escrow Cair Shopee ({days}H)
+            </div>
+            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-[#171615] sm:text-2xl">
+              {loading ? '—' : formatRupiah(s?.shopee_payout_total ?? 0)}
+            </div>
+            <div className="mt-1 text-xs text-[#706B61]">
+              <span className="font-mono font-semibold text-[#171615]">{(s?.shopee_order_count ?? 0).toLocaleString('id-ID')}</span> pesanan dirilis
+            </div>
           </div>
-          <div className="mt-1 text-xs text-emerald-700/80 dark:text-emerald-400/80">
-            Revenue: {formatRupiah(s?.tiktok_revenue_total ?? 0)}
+
+          <div className="p-4 sm:p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+              Potongan Fee TikTok
+            </div>
+            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-rose-700 sm:text-2xl">
+              {loading ? '—' : `-${formatRupiah(s?.tiktok_fee_total ?? 0)}`}
+            </div>
+            <div className="mt-1 text-xs text-[#706B61]">
+              Rasio potongan <span className="font-mono font-semibold text-[#171615]">{ttFeePct}%</span> dari revenue
+            </div>
+          </div>
+
+          <div className="p-4 sm:p-5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+              Affiliate &amp; GMV Ads (Detail)
+            </div>
+            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-[#171615] sm:text-2xl">
+              {loading ? '—' : formatRupiah((s?.tiktok_affiliate_sample ?? 0) + (s?.shopee_ams_affiliate_sample ?? 0))}
+            </div>
+            <div className="mt-1 text-xs text-[#706B61]">
+              GMV Max: <span className="font-mono text-[#171615]">{formatRupiah(s?.tiktok_gmv_ads_sample ?? 0)}</span>
+            </div>
           </div>
         </div>
 
-        <div className="rounded-2xl border border-orange-200 bg-orange-50/50 p-4 dark:border-orange-900/40 dark:bg-orange-950/20">
-          <div className="flex items-center justify-between text-xs font-medium text-orange-700 dark:text-orange-400">
-            <span>Escrow Cair Shopee ({days}H)</span>
-            <ArrowUpRight className="h-4 w-4" />
+        {/* Take-home ratio architectural bar */}
+        {!loading && s && s.tiktok_revenue_total > 0 && (
+          <div className="border-t border-[#EFECE6] bg-[#FAF9F6] px-5 py-3">
+            <div className="flex items-center justify-between text-[11px] text-[#524F48]">
+              <span>
+                Komposisi Pencairan TikTok: <strong className="font-mono text-emerald-700">{ttTakeHomePct}% Dana Bersih</strong> vs{' '}
+                <strong className="font-mono text-rose-700">{ttFeePct}% Potongan Platform &amp; Ads</strong>
+              </span>
+              <span className="font-mono text-[#706B61]">
+                Net Take-Home {formatRupiah(s.tiktok_settlement_total)}
+              </span>
+            </div>
+            <div className="mt-1.5 flex h-1.5 overflow-hidden rounded-full bg-[#E5E1D8]">
+              <div className="bg-emerald-600 transition-all" style={{ width: `${ttTakeHomePct}%` }} />
+              <div className="bg-rose-500/80 transition-all" style={{ width: `${ttFeePct}%` }} />
+            </div>
           </div>
-          <div className="mt-2 text-xl font-bold text-orange-800 dark:text-orange-300">
-            {formatRupiah(s?.shopee_payout_total ?? 0)}
-          </div>
-          <div className="mt-1 text-xs text-orange-700/80 dark:text-orange-400/80">
-            {s?.shopee_order_count ?? 0} pesanan dirilis
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Total Potongan Fee TikTok</span>
-            <TrendingDown className="h-4 w-4 text-rose-500" />
-          </div>
-          <div className="mt-2 text-xl font-bold text-rose-600 dark:text-rose-400">
-            -{formatRupiah(s?.tiktok_fee_total ?? 0)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Termasuk komisi, layanan, GMV Max &amp; affiliate
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Komisi Affiliate (Sample Live)</span>
-            <Users className="h-4 w-4 text-indigo-500" />
-          </div>
-          <div className="mt-2 text-xl font-bold text-indigo-600 dark:text-indigo-400">
-            {formatRupiah((s?.tiktok_affiliate_sample ?? 0) + (s?.shopee_ams_affiliate_sample ?? 0))}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">
-            TikTok {formatRupiah(s?.tiktok_affiliate_sample ?? 0)} · Shopee AMS {formatRupiah(s?.shopee_ams_affiliate_sample ?? 0)}
-          </div>
-        </div>
+        )}
       </div>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">
-        <button
-          onClick={() => setTab('tiktok')}
-          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
-            tab === 'tiktok'
-              ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
-              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          TikTok Statements &amp; Rincian Order ({data?.tiktok_statements.length ?? 0})
-        </button>
-        <button
-          onClick={() => setTab('shopee')}
-          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
-            tab === 'shopee'
-              ? 'bg-orange-500 text-white'
-              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          Shopee Escrow &amp; Rincian Order ({data?.shopee_escrows.length ?? 0})
-        </button>
+      {/* Tabs + Search Bar */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="inline-flex rounded-xl border border-[#E5E1D8] bg-white p-1 shadow-xs">
+          <button
+            onClick={() => {
+              setTab('tiktok');
+              setPage(1);
+            }}
+            className={`rounded-lg px-4 py-1.5 text-xs font-semibold transition ${
+              tab === 'tiktok' ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'text-[#524F48] hover:text-[#171615]'
+            }`}
+          >
+            TikTok Statements ({data?.tiktok_statements.length ?? 0})
+          </button>
+          <button
+            onClick={() => {
+              setTab('shopee');
+              setPage(1);
+            }}
+            className={`rounded-lg px-4 py-1.5 text-xs font-semibold transition ${
+              tab === 'shopee' ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'text-[#524F48] hover:text-[#171615]'
+            }`}
+          >
+            Shopee Escrow ({data?.shopee_escrows.length ?? 0})
+          </button>
+        </div>
+
+        <div className="relative w-full sm:w-72">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+          <input
+            value={txSearch}
+            onChange={(e) => {
+              setTxSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder={tab === 'tiktok' ? 'Filter Order ID TikTok...' : 'Filter Order SN / COD...'}
+            className="w-full rounded-xl border border-[#E5E1D8] bg-white py-2 pl-9 pr-3 text-xs text-[#171615] placeholder:text-[#918B80] focus:border-[#1C1B19] focus:outline-none"
+          />
+        </div>
       </div>
 
       {loading ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
-          Menarik data Settlement &amp; Escrow live dari TikTok Shop &amp; Shopee...
+        <div className="animate-pulse rounded-2xl border border-[#E5E1D8] bg-white p-6">
+          <div className="h-4 w-48 rounded bg-[#F1EEE8]" />
+          <div className="mt-4 space-y-2.5">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="h-9 rounded-lg bg-[#F8F6F2]" />
+            ))}
+          </div>
         </div>
       ) : tab === 'tiktok' ? (
-        <div className="space-y-6">
-          {/* Statements Table */}
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
-            <div className="border-b border-slate-100 px-4 py-3 text-xs font-bold text-slate-700 dark:border-slate-800 dark:text-slate-200">
-              Daftar Statement Pencairan TikTok Shop (Klik baris untuk lihat rincian order &amp; komisi affiliate)
+        <div className="grid gap-4 lg:grid-cols-12">
+          {/* Statement Rail */}
+          <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs lg:col-span-4">
+            <div className="border-b border-[#EFECE6] bg-[#FAF9F6] px-4 py-3 text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+              Daftar Statement ({data?.tiktok_statements.length ?? 0})
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
-                  <tr>
-                    <th className="px-4 py-2.5">Tanggal Statement</th>
-                    <th className="px-4 py-2.5">ID Statement</th>
-                    <th className="px-4 py-2.5">Status</th>
-                    <th className="px-4 py-2.5 text-right">Revenue</th>
-                    <th className="px-4 py-2.5 text-right">Potongan Fee</th>
-                    <th className="px-4 py-2.5 text-right">Ongkir</th>
-                    <th className="px-4 py-2.5 text-right">Dana Cair</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {(data?.tiktok_statements ?? []).map((st) => {
-                    const active = st.id === (data?.selected_statement_id || selectedStatementId);
-                    return (
-                      <tr
-                        key={st.id}
-                        onClick={() => {
-                          setSelectedStatementId(st.id);
-                          void load(days, st.id, false);
-                        }}
-                        className={`cursor-pointer transition ${
-                          active
-                            ? 'bg-indigo-50/70 dark:bg-indigo-950/30'
-                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+            <div className="max-h-[560px] divide-y divide-[#EFECE6] overflow-y-auto">
+              {(data?.tiktok_statements ?? []).map((st) => {
+                const active = st.id === (data?.selected_statement_id || selectedStatementId);
+                return (
+                  <button
+                    key={st.id}
+                    onClick={() => {
+                      setSelectedStatementId(st.id);
+                      setPage(1);
+                      void load(days, st.id, false);
+                    }}
+                    className={`w-full px-4 py-3.5 text-left transition ${
+                      active ? 'bg-[#F3F0EA] border-l-[3px] border-l-[#1C1B19]' : 'hover:bg-[#FAF9F6]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#171615]">{fmtDate(st.statement_time)}</span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          st.payment_status === 'PAID'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-amber-50 text-amber-800'
                         }`}
                       >
-                        <td className="px-4 py-2.5 font-medium text-slate-800 dark:text-slate-200">
-                          {fmtDate(st.statement_time)}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">{st.id}</td>
-                        <td className="px-4 py-2.5">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                              st.payment_status === 'PAID'
-                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
-                            }`}
-                          >
-                            {st.payment_status === 'PAID' ? <CheckCircle2 className="h-3 w-3" /> : <Clock className="h-3 w-3" />}
-                            {st.payment_status}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-medium">{formatRupiah(st.revenue_amount)}</td>
-                        <td className="px-4 py-2.5 text-right font-medium text-rose-600">{formatRupiah(st.fee_amount)}</td>
-                        <td className="px-4 py-2.5 text-right text-slate-500">{formatRupiah(st.shipping_cost_amount)}</td>
-                        <td className="px-4 py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                          {formatRupiah(st.settlement_amount)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                        {st.payment_status === 'PAID' ? <CheckCircle2 className="h-2.5 w-2.5" /> : <Clock className="h-2.5 w-2.5" />}
+                        {st.payment_status}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-baseline justify-between">
+                      <span className="font-mono text-[10px] text-[#706B61]">#{st.id.slice(-8)}</span>
+                      <span className="font-mono text-sm font-bold tabular-nums text-emerald-700">
+                        {formatRupiah(st.settlement_amount)}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex justify-between text-[11px] text-[#706B61]">
+                      <span>Rev {formatRupiah(st.revenue_amount)}</span>
+                      <span className="text-rose-700">Fee {formatRupiah(st.fee_amount)}</span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Statement Transactions Breakdown */}
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 dark:border-slate-800">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                <Receipt className="h-4 w-4 text-indigo-500" />
-                Rincian Per Pesanan · Statement #{data?.selected_statement_id || '-'} ({data?.tiktok_transactions.length ?? 0} transaksi)
-              </div>
+          {/* Transaction Ledger */}
+          <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs lg:col-span-8">
+            <div className="flex items-center justify-between border-b border-[#EFECE6] bg-[#FAF9F6] px-4 py-3">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+                Rincian Transaksi · #{(data?.selected_statement_id || '-').slice(-10)}
+              </span>
+              <span className="font-mono text-[11px] text-[#524F48]">{filteredTx.length} order</span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                <thead className="border-b border-[#EFECE6] bg-white text-[10px] font-semibold uppercase tracking-wider text-[#706B61]">
                   <tr>
-                    <th className="px-4 py-2.5">No Pesanan</th>
-                    <th className="px-4 py-2.5 text-right">Revenue</th>
-                    <th className="px-4 py-2.5 text-right">Fee Platform</th>
-                    <th className="px-4 py-2.5 text-right">Cashback/Xtra</th>
-                    <th className="px-4 py-2.5 text-right">Komisi Affiliate</th>
-                    <th className="px-4 py-2.5 text-right">GMV Max Ads</th>
-                    <th className="px-4 py-2.5 text-right">Total Fee</th>
+                    <th className="px-4 py-2.5">Order ID</th>
+                    <th className="px-3 py-2.5 text-right">Revenue</th>
+                    <th className="px-3 py-2.5 text-right">Platform</th>
+                    <th className="px-3 py-2.5 text-right">Affiliate</th>
+                    <th className="px-3 py-2.5 text-right">GMV Ads</th>
+                    <th className="px-3 py-2.5 text-right">Total Fee</th>
                     <th className="px-4 py-2.5 text-right">Dana Cair</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {(data?.tiktok_transactions ?? []).map((tx) => (
-                    <tr key={tx.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-4 py-2 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                        {tx.order_id}
+                <tbody className="divide-y divide-[#F3F0EA] font-mono tabular-nums">
+                  {filteredTx.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((tx) => (
+                    <tr key={tx.id} className="hover:bg-[#FAF9F6]">
+                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">{tx.order_id}</td>
+                      <td className="px-3 py-2.5 text-right text-[#171615]">{formatRupiah(tx.revenue_amount)}</td>
+                      <td className="px-3 py-2.5 text-right text-[#706B61]">
+                        {tx.platform_dynamic_fee > 0 ? `-${formatRupiah(tx.platform_dynamic_fee)}` : '—'}
                       </td>
-                      <td className="px-4 py-2 text-right">{formatRupiah(tx.revenue_amount)}</td>
-                      <td className="px-4 py-2 text-right text-slate-600 dark:text-slate-300">
-                        -{formatRupiah(tx.platform_dynamic_fee)}
+                      <td className="px-3 py-2.5 text-right text-[#524F48]">
+                        {tx.affiliate_commission > 0 ? `-${formatRupiah(tx.affiliate_commission)}` : '—'}
                       </td>
-                      <td className="px-4 py-2 text-right text-slate-600 dark:text-slate-300">
-                        -{formatRupiah(tx.cashback_xtra_fee)}
+                      <td className="px-3 py-2.5 text-right text-amber-700">
+                        {tx.gmv_max_ad_fee > 0 ? `-${formatRupiah(tx.gmv_max_ad_fee)}` : '—'}
                       </td>
-                      <td className="px-4 py-2 text-right font-semibold text-indigo-600 dark:text-indigo-400">
-                        {tx.affiliate_commission > 0 ? `-${formatRupiah(tx.affiliate_commission)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right font-semibold text-amber-600 dark:text-amber-400">
-                        {tx.gmv_max_ad_fee > 0 ? `-${formatRupiah(tx.gmv_max_ad_fee)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right text-rose-600">{formatRupiah(tx.fee_tax_amount)}</td>
-                      <td className="px-4 py-2 text-right font-bold text-emerald-600 dark:text-emerald-400">
+                      <td className="px-3 py-2.5 text-right text-rose-700">{formatRupiah(tx.fee_tax_amount)}</td>
+                      <td className="px-4 py-2.5 text-right font-bold text-emerald-700">
                         {formatRupiah(tx.settlement_amount)}
                       </td>
                     </tr>
@@ -461,103 +490,112 @@ export default function SettlementPage() {
                 </tbody>
               </table>
             </div>
+            {filteredTx.length > PAGE_SIZE && (
+              <div className="flex items-center justify-between border-t border-[#EFECE6] bg-[#FAF9F6] px-4 py-2.5 text-xs text-[#524F48]">
+                <span className="font-mono text-[11px]">Hal {safePage} / {totalPages}</span>
+                <div className="flex gap-1.5">
+                  <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={safePage <= 1} className="rounded-lg border border-[#E5E1D8] bg-white p-1.5 disabled:opacity-40"><ChevronLeft className="h-3.5 w-3.5" /></button>
+                  <button onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={safePage >= totalPages} className="rounded-lg border border-[#E5E1D8] bg-white p-1.5 disabled:opacity-40"><ChevronRight className="h-3.5 w-3.5" /></button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Instant single order escrow lookup */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          {/* Structured Single Order Escrow Inspector */}
+          <div className="rounded-2xl border border-[#E5E1D8] bg-white p-4 shadow-xs">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <div className="relative flex-1">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
                 <input
                   value={lookupSn}
                   onChange={(e) => setLookupSn(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && void lookupShopeeOrder()}
-                  placeholder="Cek detail Escrow Live 1 nomor pesanan Shopee (mis. 261224PGF0RWQR)..."
-                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs focus:border-orange-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  placeholder="Inspeksi Escrow Live per 1 Order SN Shopee (contoh: 261224PGF0RWQR)..."
+                  className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] py-2 pl-9 pr-3 text-xs text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none"
                 />
               </div>
               <button
                 onClick={lookupShopeeOrder}
                 disabled={lookupBusy || !lookupSn.trim()}
-                className="rounded-lg bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                className="rounded-xl bg-[#1C1B19] px-4 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#312F2B] disabled:opacity-40"
               >
                 {lookupBusy ? 'Mengecek...' : 'Cek Escrow Order'}
               </button>
             </div>
-            {lookupErr && <div className="mt-2 text-xs text-rose-600">{lookupErr}</div>}
+            {lookupErr && <div className="mt-2 text-xs text-rose-700">{lookupErr}</div>}
             {lookupResult && (
-              <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-orange-50/60 p-3 text-xs dark:bg-orange-950/30 sm:grid-cols-5">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] p-3.5 text-xs">
                 <div>
-                  <div className="text-[11px] text-slate-500">Order SN</div>
-                  <div className="font-mono font-bold">{lookupResult.order_sn}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#706B61]">Order SN</div>
+                  <div className="font-mono font-bold text-[#171615]">{lookupResult.order_sn}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Bayar Pembeli</div>
-                  <div className="font-bold">{formatRupiah(Number(lookupResult.order_income.buyer_total_amount || 0))}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#706B61]">Total Pembeli</div>
+                  <div className="font-mono font-bold">{formatRupiah(Number(lookupResult.order_income.buyer_total_amount || 0))}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Komisi Admin</div>
-                  <div className="font-bold text-rose-600">-{formatRupiah(Number(lookupResult.order_income.commission_fee || 0))}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#706B61]">Komisi Admin</div>
+                  <div className="font-mono font-bold text-rose-700">-{formatRupiah(Number(lookupResult.order_income.commission_fee || 0))}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Metode Bayar</div>
-                  <div className="font-semibold">{String(lookupResult.order_income.buyer_payment_method || '-')}</div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#706B61]">Pembayaran</div>
+                  <div className="font-semibold text-[#171615]">{String(lookupResult.order_income.buyer_payment_method || '-')}</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">Dana Cair Bersih</div>
-                  <div className="font-bold text-emerald-600">
+                  <div className="text-[10px] uppercase tracking-wider text-[#706B61]">Dana Cair Bersih</div>
+                  <div className="font-mono text-sm font-bold text-emerald-700">
                     {formatRupiah(Number(lookupResult.order_income.escrow_amount_after_adjustment || lookupResult.order_income.escrow_amount || 0))}
                   </div>
                 </div>
+                <button onClick={() => setLookupResult(null)} className="text-[#918B80] hover:text-[#171615]">
+                  <X className="h-4 w-4" />
+                </button>
               </div>
             )}
           </div>
 
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+          <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                <thead className="border-b border-[#EFECE6] bg-[#FAF9F6] text-[10px] font-semibold uppercase tracking-wider text-[#706B61]">
                   <tr>
-                    <th className="px-4 py-2.5">Order SN</th>
-                    <th className="px-4 py-2.5">Waktu Cair</th>
-                    <th className="px-4 py-2.5">Pembayaran</th>
-                    <th className="px-4 py-2.5 text-right">Total Pembeli</th>
-                    <th className="px-4 py-2.5 text-right">Komisi Admin</th>
-                    <th className="px-4 py-2.5 text-right">Layanan / Trx</th>
-                    <th className="px-4 py-2.5 text-right">Afiliasi AMS</th>
-                    <th className="px-4 py-2.5 text-right">Dana Cair</th>
+                    <th className="px-4 py-3">Order SN</th>
+                    <th className="px-3 py-3">Waktu Cair</th>
+                    <th className="px-3 py-3">Metode</th>
+                    <th className="px-3 py-3 text-right">Pembeli</th>
+                    <th className="px-3 py-3 text-right">Komisi</th>
+                    <th className="px-3 py-3 text-right">Layanan</th>
+                    <th className="px-3 py-3 text-right">AMS</th>
+                    <th className="px-4 py-3 text-right">Dana Cair</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {(data?.shopee_escrows ?? []).map((e) => (
-                    <tr key={e.order_sn} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-4 py-2 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
-                        {e.order_sn}
-                      </td>
-                      <td className="px-4 py-2 text-slate-500">{fmtDate(e.release_time)}</td>
-                      <td className="px-4 py-2 text-slate-600 dark:text-slate-300">{e.payment_method || '-'}</td>
-                      <td className="px-4 py-2 text-right">
-                        {e.buyer_total_amount !== null ? formatRupiah(e.buyer_total_amount) : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right text-rose-600">
-                        {e.commission_fee !== null ? `-${formatRupiah(e.commission_fee)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right text-slate-600 dark:text-slate-300">
-                        {e.service_transaction_fee !== null ? `-${formatRupiah(e.service_transaction_fee)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right font-semibold text-indigo-600 dark:text-indigo-400">
-                        {e.ams_affiliate_fee && e.ams_affiliate_fee > 0 ? `-${formatRupiah(e.ams_affiliate_fee)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                        {formatRupiah(e.payout_amount)}
-                      </td>
+                <tbody className="divide-y divide-[#F3F0EA] font-mono tabular-nums">
+                  {filteredEscrows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((e) => (
+                    <tr key={e.order_sn} className="hover:bg-[#FAF9F6]">
+                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">{e.order_sn}</td>
+                      <td className="px-3 py-2.5 font-sans text-[#706B61]">{fmtDate(e.release_time)}</td>
+                      <td className="px-3 py-2.5 font-sans text-[#524F48]">{e.payment_method || '—'}</td>
+                      <td className="px-3 py-2.5 text-right">{e.buyer_total_amount !== null ? formatRupiah(e.buyer_total_amount) : '—'}</td>
+                      <td className="px-3 py-2.5 text-right text-rose-700">{e.commission_fee !== null ? `-${formatRupiah(e.commission_fee)}` : '—'}</td>
+                      <td className="px-3 py-2.5 text-right text-[#706B61]">{e.service_transaction_fee !== null ? `-${formatRupiah(e.service_transaction_fee)}` : '—'}</td>
+                      <td className="px-3 py-2.5 text-right text-[#524F48]">{e.ams_affiliate_fee && e.ams_affiliate_fee > 0 ? `-${formatRupiah(e.ams_affiliate_fee)}` : '—'}</td>
+                      <td className="px-4 py-2.5 text-right font-bold text-emerald-700">{formatRupiah(e.payout_amount)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+            {filteredEscrows.length > PAGE_SIZE && (
+              <div className="flex items-center justify-between border-t border-[#EFECE6] bg-[#FAF9F6] px-4 py-2.5 text-xs text-[#524F48]">
+                <span className="font-mono text-[11px]">Hal {safePage} / {totalPages} ({filteredEscrows.length} pesanan)</span>
+                <div className="flex gap-1.5">
+                  <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={safePage <= 1} className="rounded-lg border border-[#E5E1D8] bg-white p-1.5 disabled:opacity-40"><ChevronLeft className="h-3.5 w-3.5" /></button>
+                  <button onClick={() => setPage((p) => Math.min(totalPages, p + 1))} disabled={safePage >= totalPages} className="rounded-lg border border-[#E5E1D8] bg-white p-1.5 disabled:opacity-40"><ChevronRight className="h-3.5 w-3.5" /></button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
