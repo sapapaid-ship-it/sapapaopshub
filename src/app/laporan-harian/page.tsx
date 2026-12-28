@@ -22,6 +22,7 @@ import type {
   DailyShippedHistoryEntry,
   DailyShippedReportSnapshot,
 } from '@/lib/daily-shipped-report';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 function formatDateId(ymd: string): string {
   if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd || '-';
@@ -186,7 +187,7 @@ export default function LaporanHarianPage() {
     const wsPkgs = XLSX.utils.json_to_sheet(pkgSheetRows);
     XLSX.utils.book_append_sheet(wb, wsItems, 'Rekap Barang & Variasi');
     XLSX.utils.book_append_sheet(wb, wsPkgs, 'Detail per Nomor Resi');
-    XLSX.writeFile(wb, `SAPAPA-Daily-Report-Pengiriman-${report.report_date}.xlsx`);
+    XLSX.writeFile(wb, `${TENANT_CONFIG.filePrefix}-Daily-Report-Pengiriman-${report.report_date}.xlsx`);
   }
 
   function handleCopyText(key: string, text: string) {

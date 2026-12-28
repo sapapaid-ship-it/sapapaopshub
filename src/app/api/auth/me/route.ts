@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getSessionUser } from '@/lib/auth';
 import { getRoleInfo } from '@/lib/permissions';
 import { isSupabaseConfigured } from '@/lib/supabase';
+import { getSubscriptionStatus } from '@/lib/tenant-config';
 
 export async function GET() {
   const user = await getSessionUser();
@@ -13,6 +14,7 @@ export async function GET() {
   }
 
   const roleInfo = await getRoleInfo(user.role);
+  const subscription = getSubscriptionStatus();
 
   return NextResponse.json({
     ok: true,
@@ -21,6 +23,7 @@ export async function GET() {
       ...user,
       role_label: roleInfo.label,
       permissions: roleInfo.permissions,
+      subscription,
     },
   });
 }

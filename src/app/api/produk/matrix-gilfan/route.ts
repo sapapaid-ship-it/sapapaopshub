@@ -4,10 +4,17 @@ import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
+  if (!TENANT_CONFIG.enableMatrixGilfan) {
+    return NextResponse.json(
+      { ok: false, error: 'Modul Matrix Gilfan tidak aktif pada workspace ini.' },
+      { status: 403 }
+    );
+  }
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 

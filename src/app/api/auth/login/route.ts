@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { hashPassword, verifyPassword } from '@/lib/auth';
 import { SESSION_COOKIE_NAME, signSessionToken } from '@/lib/session-edge';
 import { UserRole } from '@/lib/types';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 // Anti brute-force sliding window per IP + username (maks 8 gagal / 10 menit)
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
@@ -177,7 +178,7 @@ export async function POST(req: NextRequest) {
     }
     await supabase.from('app_users').insert({
       username: 'owner',
-      full_name: 'Owner Sapapa',
+      full_name: TENANT_CONFIG.ownerDisplayName,
       password_hash: hashPassword(initPwd || 'sapapa123'),
       role: 'owner',
       is_active: true,

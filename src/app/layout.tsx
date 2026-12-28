@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 import AppShell from '@/components/AppShell';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 const plusJakartaSans = Plus_Jakarta_Sans({
   subsets: ['latin'],
@@ -25,14 +26,13 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: 'SAPAOPSHUB — Omnichannel & Operasional Toko Fashion',
-  description:
-    'Pusat operasional omnichannel SAPAPA.ID (Shopee, TikTok Shop, Lazada, Reseller), gudang WMS, resi, stok & keuangan.',
+  title: `${TENANT_CONFIG.appName} — Omnichannel & Operasional Toko`,
+  description: `Pusat operasional omnichannel ${TENANT_CONFIG.tenantName} (Shopee, TikTok Shop, Lazada, Reseller), gudang WMS, resi, stok & keuangan.`,
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
-    title: 'SAPAOPSHUB',
+    title: TENANT_CONFIG.appName,
   },
   icons: {
     icon: [

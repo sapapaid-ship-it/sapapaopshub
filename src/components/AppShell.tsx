@@ -47,6 +47,7 @@ import {
   getClientCache,
   prefetchRouteData,
 } from '@/lib/client-cache';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 const AssistantChatbox = dynamic(() => import('./AssistantChatbox'), { ssr: false });
 const GlobalSearchModal = dynamic(() => import('./GlobalSearchModal'), { ssr: false });
@@ -395,7 +396,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (isPublicStandalonePage) return;
     const matched = NAV_ITEMS.find((item) => item.href === pathname);
-    document.title = matched ? `${matched.label} — SAPAOPSHUB` : 'SAPAOPSHUB';
+    document.title = matched
+      ? `${matched.label} — ${TENANT_CONFIG.appName}`
+      : TENANT_CONFIG.appName;
   }, [pathname, isPublicStandalonePage]);
 
   async function handleLogout() {
@@ -420,28 +423,35 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     }
     return userPerms.includes(perm);
   };
+  const enabledNavItems = NAV_ITEMS.filter(
+    (item) => TENANT_CONFIG.enableKonveksi || item.href !== '/konveksi'
+  );
   const visibleNav = user
     ? user.role === 'owner'
-      ? NAV_ITEMS
-      : NAV_ITEMS.filter(
+      ? enabledNavItems
+      : enabledNavItems.filter(
           (item) =>
             !(isViewer && item.href === '/produk-bulk') &&
             canUsePerm(item.permKey)
         )
-    : NAV_ITEMS.filter((item) => item.href === '/' || item.href === pathname);
+    : enabledNavItems.filter((item) => item.href === '/' || item.href === pathname);
 
   const MOBILE_PRIMARY_HREFS = ['/', '/pesanan', '/resi', '/stok', '/operasional', '/absensi'];
   const mobilePrimaryNav = visibleNav
     .filter((item) => MOBILE_PRIMARY_HREFS.includes(item.href))
     .slice(0, 4);
 
+  const isDisabledModulePath =
+    !TENANT_CONFIG.enableKonveksi && pathname.startsWith('/konveksi');
   const requiredPerm = getPermissionKeyForPath(pathname);
   const isAccessDenied = Boolean(
-    user &&
-      user.role !== 'owner' &&
-      requiredPerm &&
-      !canUsePerm(requiredPerm)
+    isDisabledModulePath ||
+      (user &&
+        user.role !== 'owner' &&
+        requiredPerm &&
+        !canUsePerm(requiredPerm))
   );
+  const subscription = user?.subscription;
 
   const activeItem =
     visibleNav.find((item) => item.href === pathname) ?? visibleNav[0];
@@ -471,18 +481,18 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="px-5 py-4 border-b border-white/[0.07] flex items-center gap-3">
           <img
             src="/icon.svg"
-            alt="SAPAOPSHUB"
+            alt={TENANT_CONFIG.appName}
             width={36}
             height={36}
             className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-white/15 shadow-sm"
           />
           <div className="min-w-0">
             <div className="text-[15px] tracking-tight truncate leading-tight" translate="no">
-              <span className="font-extrabold text-white">SAPA</span>
-              <span className="font-semibold text-emerald-400">OPSHUB</span>
+              <span className="font-extrabold text-white">{TENANT_CONFIG.brandPrefix}</span>
+              <span className="font-semibold text-emerald-400">{TENANT_CONFIG.brandSuffix}</span>
             </div>
             <p className="text-[11px] text-stone-400 truncate">
-              Omnichannel Seller Center
+              {TENANT_CONFIG.isCommercial ? TENANT_CONFIG.tenantName : 'Omnichannel Seller Center'}
             </p>
           </div>
         </div>
@@ -576,15 +586,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/icon.svg"
-            alt="SAPAOPSHUB"
+            alt={TENANT_CONFIG.appName}
             width={32}
             height={32}
             className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-white/15"
           />
           <div className="min-w-0">
             <span className="text-sm block leading-tight tracking-tight truncate" translate="no">
-              <span className="font-extrabold text-white">SAPA</span>
-              <span className="font-semibold text-emerald-400">OPSHUB</span>
+              <span className="font-extrabold text-white">{TENANT_CONFIG.brandPrefix}</span>
+              <span className="font-semibold text-emerald-400">{TENANT_CONFIG.brandSuffix}</span>
             </span>
             <span className="text-[11px] text-stone-400 block leading-tight truncate">
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}
@@ -658,7 +668,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={openAssistant}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-b from-[#292724] to-[#161514] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs transition-colors duration-150"
-              title="Buka Asisten AI SAPAPA"
+              title={`Buka Asisten AI ${TENANT_CONFIG.appName}`}
             >
               <Sparkles className="w-3.5 h-3.5 text-stone-300" aria-hidden="true" />
               <span>Asisten AI</span>
@@ -684,16 +694,57 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
         <main id="main-content" className="flex-1 pb-24 md:pb-10 print:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+            {subscription?.enforced && subscription.status !== 'active' && (
+              <div
+                role="alert"
+                className={`mb-4 rounded-2xl border px-4 py-3 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3 print:hidden ${
+                  subscription.status === 'expired'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : subscription.status === 'grace_period'
+                      ? 'bg-orange-50 border-orange-200 text-orange-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="min-w-0">
+                  <strong className="font-bold">
+                    {subscription.status === 'expired'
+                      ? 'Masa Aktif Langganan Berakhir (Mode Baca/Export): '
+                      : subscription.status === 'grace_period'
+                        ? 'Masa Tenggang Langganan: '
+                        : `Pengingat Perpanjangan (${subscription.days_left} hari lagi): `}
+                  </strong>
+                  <span>
+                    {subscription.status === 'expired'
+                      ? `Berakhir pada ${subscription.expires_at}. Seluruh data Anda tetap aman & dapat diexport. Perpanjang untuk mengaktifkan kembali input/sync.`
+                      : `Paket ${subscription.plan_name || TENANT_CONFIG.appName} aktif hingga ${subscription.expires_at}.`}
+                  </span>
+                </div>
+                {TENANT_CONFIG.supportWhatsapp && (
+                  <a
+                    href={`https://wa.me/${TENANT_CONFIG.supportWhatsapp}?text=${encodeURIComponent(`Halo admin ${TENANT_CONFIG.appName}, saya ingin perpanjang langganan untuk ${TENANT_CONFIG.tenantName}.`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 inline-flex items-center px-3 py-1.5 rounded-xl bg-[#1C1B19] text-white text-xs font-semibold hover:bg-[#33312D] transition-colors"
+                  >
+                    Perpanjang via WhatsApp
+                  </a>
+                )}
+              </div>
+            )}
             {isAccessDenied ? (
               <div className="max-w-md mx-auto mt-12 rounded-2xl border border-rose-200 bg-white p-6 text-center space-y-3">
                 <div className="mx-auto w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
                   <ShieldAlert className="w-6 h-6" aria-hidden="true" />
                 </div>
                 <h2 className="text-lg font-bold text-slate-900">
-                  Akses Halaman Dibatasi
+                  {isDisabledModulePath ? 'Modul Tidak Aktif pada Paket Ini' : 'Akses Halaman Dibatasi'}
                 </h2>
                 <p className="text-sm text-slate-500">
-                  Role <strong>{badge?.label || user?.role}</strong> tidak memiliki izin untuk membuka halaman ini. Hubungi Owner jika membutuhkan akses.
+                  {isDisabledModulePath ? (
+                    <>Modul ini khusus add-on internal dan tidak diaktifkan pada workspace <strong>{TENANT_CONFIG.tenantName}</strong>.</>
+                  ) : (
+                    <>Role <strong>{badge?.label || user?.role}</strong> tidak memiliki izin untuk membuka halaman ini. Hubungi Owner jika membutuhkan akses.</>
+                  )}
                 </p>
                 {visibleNav[0] && (
                   <Link
@@ -769,7 +820,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-              <span className="text-sm font-bold text-slate-900">Semua Menu SAPAPA</span>
+              <span className="text-sm font-bold text-slate-900">Semua Menu {TENANT_CONFIG.appName}</span>
               <button
                 type="button"
                 aria-label="Tutup menu"

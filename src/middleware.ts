@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/session-edge';
+import { getSubscriptionStatus, TENANT_CONFIG } from '@/lib/tenant-config';
 
 const PUBLIC_PATHS = [
   '/login',
@@ -44,7 +45,7 @@ export async function middleware(req: NextRequest) {
         { status: 401 }
       );
     }
-    if (pathname === '/') {
+    if (pathname === '/' && TENANT_CONFIG.showCompanyLanding) {
       const companyUrl = req.nextUrl.clone();
       companyUrl.pathname = '/company';
       return NextResponse.redirect(companyUrl);
@@ -52,6 +53,27 @@ export async function middleware(req: NextRequest) {
     const loginUrl = req.nextUrl.clone();
     loginUrl.pathname = '/login';
     return NextResponse.redirect(loginUrl);
+  }
+
+  // Subscription Expiry Guard (aktif hanya bila SUBSCRIPTION_EXPIRES_AT diatur dan melewati masa tenggang):
+  // Pengguna tetap bebas melihat & export seluruh data sendiri (GET), namun aksi tulis (POST/PUT/PATCH/DELETE) dikunci.
+  if (
+    pathname.startsWith('/api/') &&
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS'
+  ) {
+    const sub = getSubscriptionStatus();
+    if (sub.is_write_locked) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: 'SUBSCRIPTION_EXPIRED',
+          error: `Masa aktif langganan berakhir pada ${sub.expires_at}. Data Anda tetap aman & dapat dilihat/diexport. Hubungi admin untuk perpanjangan akses penuh.`,
+        },
+        { status: 402 }
+      );
+    }
   }
 
   // Akun khusus Viewer (Read-Only AI Agent): BLOKIR TOTAL semua method write/mutate (POST/PUT/PATCH/DELETE)!

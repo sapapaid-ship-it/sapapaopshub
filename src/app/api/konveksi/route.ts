@@ -6,6 +6,14 @@ import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
+
+function konveksiDisabledResponse() {
+  return NextResponse.json(
+    { ok: false, error: 'Modul Pembelian Konveksi tidak aktif pada workspace ini.' },
+    { status: 403 }
+  );
+}
 
 interface KonveksiItemInput {
   variant_id?: string | null;
@@ -18,6 +26,7 @@ interface KonveksiItemInput {
 }
 
 export async function GET(req: NextRequest) {
+  if (!TENANT_CONFIG.enableKonveksi) return konveksiDisabledResponse();
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
   const isOwner = auth.user.role === 'owner';
@@ -255,6 +264,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  if (!TENANT_CONFIG.enableKonveksi) return konveksiDisabledResponse();
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -513,6 +523,7 @@ export async function POST(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  if (!TENANT_CONFIG.enableKonveksi) return konveksiDisabledResponse();
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
@@ -747,6 +758,7 @@ export async function PATCH(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  if (!TENANT_CONFIG.enableKonveksi) return konveksiDisabledResponse();
   const auth = await requireRole(['owner']);
   if (auth.errorResponse) return auth.errorResponse;
 

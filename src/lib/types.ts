@@ -18,6 +18,16 @@ export type DeliveryStatus =
 export type AdPlatform = 'shopee_ads' | 'tiktok_ads' | 'meta_ads' | 'lainnya';
 export type UserRole = string;
 
+export interface SessionSubscriptionInfo {
+  enforced: boolean;
+  status: 'active' | 'expiring_soon' | 'grace_period' | 'expired';
+  expires_at: string | null;
+  days_left: number | null;
+  grace_days: number;
+  plan_name: string | null;
+  is_write_locked: boolean;
+}
+
 export interface SessionUser {
   id: number;
   username: string;
@@ -25,6 +35,7 @@ export interface SessionUser {
   role: UserRole;
   role_label?: string;
   permissions?: string[];
+  subscription?: SessionSubscriptionInfo;
   exp: number;
 }
 

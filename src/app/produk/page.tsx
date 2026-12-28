@@ -34,6 +34,7 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 import {
   calculateChannelMargin,
   DEFAULT_MARKETPLACE_FEES,
@@ -1154,21 +1155,23 @@ export default function ProdukMarginPage() {
               <BarChart3 className="w-4 h-4" />
               Data Penjualan Berdasarkan Produk
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('matrix_gilfan');
-                setFeedback(null);
-              }}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
-                activeTab === 'matrix_gilfan'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <Table2 className="w-4 h-4" />
-              Matriks M1–M4, Harga Fix &amp; DATA Gilfan
-            </button>
+            {TENANT_CONFIG.enableMatrixGilfan && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('matrix_gilfan');
+                  setFeedback(null);
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+                  activeTab === 'matrix_gilfan'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <Table2 className="w-4 h-4" />
+                Matriks M1–M4, Harga Fix &amp; DATA Gilfan
+              </button>
+            )}
           </>
         )}
       </div>
@@ -1179,7 +1182,7 @@ export default function ProdukMarginPage() {
         <SkuProfitAnalyticsPanel />
       ) : canSeeFinance && activeTab === 'sales' ? (
         <ProductSalesTab />
-      ) : canSeeFinance && activeTab === 'matrix_gilfan' ? (
+      ) : TENANT_CONFIG.enableMatrixGilfan && canSeeFinance && activeTab === 'matrix_gilfan' ? (
         <SalesMatrixGilfanPanel />
       ) : (
         <div className="space-y-5">

@@ -4,6 +4,7 @@ import { requireRole } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getTodayDateWIB } from '@/lib/format';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -166,6 +167,12 @@ function normalizeMatch(s: string): string {
 }
 
 export async function POST(req: NextRequest) {
+  if (!TENANT_CONFIG.enableKonveksi) {
+    return NextResponse.json(
+      { ok: false, error: 'Modul Pembelian Konveksi tidak aktif pada workspace ini.' },
+      { status: 403 }
+    );
+  }
   const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
 
