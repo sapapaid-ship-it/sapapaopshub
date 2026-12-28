@@ -5,6 +5,7 @@ import {
   fetchShopeeAdsDailyPerformance,
   fetchShopeeAdsTotalBalance,
   fetchShopeeEscrowDetail,
+  fetchShopeeEscrowList,
   fetchShopeeItemBaseInfo,
   fetchShopeeItemListPage,
   fetchShopeeModelList,
@@ -1545,19 +1546,54 @@ export async function syncShopeeFinanceSettlements(
     if (s.order_no) deliveredOrderNos.add(String(s.order_no).trim());
   }
 
+  // Cek juga daftar escrow 14 hari terakhir yang memiliki payout_amount < 0 (pesanan minus / ongkir retur ditanggung toko)
+  const negativeEscrowOrderNos = new Set<string>();
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const escRes = await fetchShopeeEscrowList({
+      store: ready.store,
+      releaseTimeFrom: nowSec - 14 * 86400,
+      releaseTimeTo: nowSec,
+      pageNo: 1,
+      pageSize: 100,
+    });
+    if (escRes.ok) {
+      for (const item of escRes.escrow_list) {
+        if (item.order_sn && Number(item.payout_amount || 0) < 0) {
+          negativeEscrowOrderNos.add(String(item.order_sn).trim());
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   const candidates = (recentOrders ?? [])
     .map((o) => ({
       id: String(o.id),
       order_no: String(o.order_no || '').trim(),
+      status: String(o.status || ''),
+      net_amount: Number(o.net_amount || 0),
       notes: o.notes ? String(o.notes) : null,
-      decoded: decodeOrderNotesWithFees(o.notes ? String(o.notes) : null),
+      decoded: decodeOrderNotesWithFees(o.notes ? String(o.notes) : null, 'shopee'),
     }))
     .filter((o) => Boolean(o.order_no));
 
-  // Prioritaskan order yang belum punya actual_settlement, lalu refresh order terbaru
+  // Prioritaskan pesanan minus/retur yang belum punya angka minus, lalu order yang belum punya actual_settlement
+  const priorityNegOrRet = candidates.filter(
+    (c) =>
+      (negativeEscrowOrderNos.has(c.order_no) || c.status === 'returned') &&
+      c.net_amount >= 0
+  );
+  const prioritySet = new Set(priorityNegOrRet.map((c) => c.id));
   const unsettledFirst = [
-    ...candidates.filter((c) => c.decoded.breakdown?.source !== 'actual_settlement'),
-    ...candidates.filter((c) => c.decoded.breakdown?.source === 'actual_settlement'),
+    ...priorityNegOrRet,
+    ...candidates.filter(
+      (c) => !prioritySet.has(c.id) && c.decoded.breakdown?.source !== 'actual_settlement'
+    ),
+    ...candidates.filter(
+      (c) => !prioritySet.has(c.id) && c.decoded.breakdown?.source === 'actual_settlement'
+    ),
   ].slice(0, maxOrders);
 
   let updated = 0;
@@ -1585,6 +1621,10 @@ export async function syncShopeeFinanceSettlements(
       totalFees += parsed.total_fees;
       totalAff += parsed.affiliate_commission;
       updated += 1;
+      const shouldMarkSettled =
+        deliveredOrderNos.has(ord.order_no) ||
+        ord.status === 'returned' ||
+        parsed.net_settlement < 0;
       dbTasks.push(
         supabase
           .from('orders')
@@ -1593,7 +1633,7 @@ export async function syncShopeeFinanceSettlements(
             admin_fee: parsed.total_fees,
             net_amount: parsed.net_settlement,
             notes: encodeOrderNotesWithFees(ord.decoded.cleanNote, parsed),
-            ...(deliveredOrderNos.has(ord.order_no)
+            ...(shouldMarkSettled
               ? { settlement_status: 'settled', settled_amount: parsed.net_settlement }
               : {}),
           })

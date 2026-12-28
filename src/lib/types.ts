@@ -124,6 +124,9 @@ export interface DailyProfitSummary {
   omzet_kotor: number;
   biaya_marketplace: number;
   biaya_afiliasi?: number;
+  beban_pesanan_minus?: number;
+  beban_ongkir_pengembalian?: number;
+  pesanan_minus_count?: number;
   total_hpp: number;
   biaya_ops_packing?: number;
   total_pcs?: number;
@@ -289,6 +292,9 @@ export interface IncomeStatementData {
   omzet_reseller: number;
   pendapatan_kotor: number;
   potongan_retur: number;
+  beban_pesanan_minus?: number;
+  beban_ongkir_pengembalian?: number;
+  pesanan_minus_count?: number;
   biaya_marketplace: number;
   pendapatan_bersih: number;
   total_hpp: number;

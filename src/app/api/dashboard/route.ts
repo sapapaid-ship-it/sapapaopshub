@@ -162,12 +162,12 @@ export async function GET(req: NextRequest) {
         `dashboard:month-agg:${monthPrefix}:${storeFilter}`,
         300_000,
         async () => {
-          const [mOrd, mAds, mHost] = await Promise.all([
+          const [mOrd, mNegOrd, mAds, mHost] = await Promise.all([
             fetchAllRows<Record<string, unknown>>(
               (from, to) => {
                 let q = supabase
                   .from('orders')
-                  .select('id, channel, store_name, gross_amount, admin_fee, total_hpp, notes, order_items(qty)')
+                  .select('id, channel, store_name, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(qty)')
                   .not('status', 'in', '("cancelled","returned")')
                   .gte('order_date', monthStartDate)
                   .lte('order_date', monthEndDate)
@@ -178,6 +178,22 @@ export async function GET(req: NextRequest) {
                 return q;
               },
               { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+            ),
+            fetchAllRows<{ channel?: string; net_amount?: number; notes?: string | null }>(
+              (from, to) => {
+                let q = supabase
+                  .from('orders')
+                  .select('id, channel, net_amount, notes')
+                  .in('status', ['cancelled', 'returned'])
+                  .lt('net_amount', 0)
+                  .gte('order_date', monthStartDate)
+                  .lte('order_date', monthEndDate)
+                  .order('id', { ascending: false })
+                  .range(from, to);
+                if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+                return q;
+              },
+              { pageSize: 1000, maxRows: 10000, concurrency: 2 }
             ),
             fetchAllRows<{ spend_amount?: number; store_name?: string }>(
               (from, to) => {
@@ -210,12 +226,16 @@ export async function GET(req: NextRequest) {
           let omzet = 0;
           let adminFee = 0;
           let affiliateFee = 0;
+          let activeNegLoss = 0;
+          let activeNegShip = 0;
+          let activeNegCnt = 0;
           let hpp = 0;
           let opsPacking = 0;
           let totalPcs = 0;
           for (const ord of (mOrd.data ?? []) as Array<Record<string, unknown>>) {
             const ch = String(ord.channel || 'shopee').toLowerCase();
             const gross = Number(ord.gross_amount || 0);
+            const netNum = Number(ord.net_amount || 0);
             const fb = decodeOrderNotesWithFees(typeof ord.notes === 'string' ? ord.notes : null, ch).breakdown;
             const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
             const aff = Number(fb?.affiliate_commission || 0);
@@ -227,7 +247,14 @@ export async function GET(req: NextRequest) {
               items.reduce((s, it) => s + Math.max(0, Number(it.qty || 0)), 0)
             );
             omzet += gross;
-            adminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
+            if (gross === 0 && netNum < 0) {
+              const loss = Math.abs(netNum);
+              activeNegLoss += loss;
+              activeNegShip += Math.min(loss, Number(fb?.shipping_program_fee || loss));
+              activeNegCnt += 1;
+            } else {
+              adminFee += Math.max(0, Number(ord.admin_fee || 0) - gmvMax - aff);
+            }
             affiliateFee += aff;
             hpp += Number(ord.total_hpp || 0);
             totalPcs += orderPcs;
@@ -241,19 +268,31 @@ export async function GET(req: NextRequest) {
             (s, a) => s + applyAdsPpn(Number(a.spend_amount || 0)),
             0
           );
+          let bebanMinus = activeNegLoss;
+          let ongkirRetur = activeNegShip;
+          let minusCount = activeNegCnt;
+          for (const no of (mNegOrd.data ?? []) as Array<{ channel?: string; net_amount?: number; notes?: string | null }>) {
+            const loss = Math.abs(Math.min(0, Number(no.net_amount || 0)));
+            if (loss <= 0) continue;
+            minusCount += 1;
+            bebanMinus += loss;
+            const fb = decodeOrderNotesWithFees(no.notes, String(no.channel || '')).breakdown;
+            ongkirRetur += Math.min(loss, Number(fb?.shipping_program_fee || fb?.return_shipping_fee || 0));
+          }
           const host = hasStoreFilter
             ? 0
             : ((mHost.data ?? []) as Array<{ base_fee?: number; commission_amount?: number }>).reduce(
                 (s, h) => s + Number(h.base_fee || 0) + Number(h.commission_amount || 0),
                 0
               );
-          return { omzet, adminFee, affiliateFee, hpp, opsPacking, totalPcs, ads, adsBeforePpn, host };
+          return { omzet, adminFee, affiliateFee, bebanMinus, ongkirRetur, minusCount, hpp, opsPacking, totalPcs, ads, adsBeforePpn, host };
         }
       )
-    : { omzet: 0, adminFee: 0, affiliateFee: 0, hpp: 0, opsPacking: 0, totalPcs: 0, ads: 0, adsBeforePpn: 0, host: 0 };
+    : { omzet: 0, adminFee: 0, affiliateFee: 0, bebanMinus: 0, ongkirRetur: 0, minusCount: 0, hpp: 0, opsPacking: 0, totalPcs: 0, ads: 0, adsBeforePpn: 0, host: 0 };
 
   const {
     ordersPeriodRes,
+    negOrdersPeriodRes,
     lowStockRes,
     returnsRes,
     cashflowRes,
@@ -323,8 +362,28 @@ export async function GET(req: NextRequest) {
           )
         : Promise.resolve({ data: [] as Array<{ spend_amount?: number; store_name?: string }>, error: null });
 
+      const negOrdersPeriodPromise = canSeeFinance
+        ? fetchAllRows<{ channel?: string; net_amount?: number; notes?: string | null }>(
+            (from, to) => {
+              let q = supabase
+                .from('orders')
+                .select('id, channel, net_amount, notes')
+                .in('status', ['cancelled', 'returned'])
+                .lt('net_amount', 0)
+                .gte('order_date', startDate)
+                .lte('order_date', endDate)
+                .order('id', { ascending: false })
+                .range(from, to);
+              if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+              return q;
+            },
+            { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+          )
+        : Promise.resolve({ data: [] as Array<{ channel?: string; net_amount?: number; notes?: string | null }>, error: null });
+
       const [
         oPer,
+        negOPer,
         lowS,
         retR,
         cfR,
@@ -336,6 +395,7 @@ export async function GET(req: NextRequest) {
         tSet,
       ] = await Promise.all([
         ordersPeriodPromise,
+        negOrdersPeriodPromise,
         supabase.from('v_low_stock_alerts').select('*').limit(20),
         supabase
           .from('returns')
@@ -371,6 +431,7 @@ export async function GET(req: NextRequest) {
       ]);
       return {
         ordersPeriodRes: oPer,
+        negOrdersPeriodRes: negOPer,
         lowStockRes: lowS,
         returnsRes: retR,
         cashflowRes: cfR,
@@ -406,6 +467,9 @@ export async function GET(req: NextRequest) {
   let periodOmzetKotor = 0;
   let periodAdminFee = 0;
   let periodAffiliateFee = 0;
+  let periodActiveNegLoss = 0;
+  let periodActiveNegShip = 0;
+  let periodActiveNegCnt = 0;
   let periodTotalHpp = 0;
   let periodOpsPacking = 0;
   let periodTotalPcs = 0;
@@ -454,7 +518,14 @@ export async function GET(req: NextRequest) {
     channelMap.set(ch, prev);
 
     periodOmzetKotor += gross;
-    periodAdminFee += adminExAdsAndAff;
+    if (gross === 0 && net < 0) {
+      const loss = Math.abs(net);
+      periodActiveNegLoss += loss;
+      periodActiveNegShip += Math.min(loss, Number(fb?.shipping_program_fee || loss));
+      periodActiveNegCnt += 1;
+    } else {
+      periodAdminFee += adminExAdsAndAff;
+    }
     periodAffiliateFee += affInOrder;
     periodTotalHpp += hpp;
     periodOpsPacking += opsPackingOrder;
@@ -478,11 +549,26 @@ export async function GET(req: NextRequest) {
         0
       );
 
+  let periodBebanMinus = periodActiveNegLoss;
+  let periodOngkirRetur = periodActiveNegShip;
+  let periodMinusCount = periodActiveNegCnt;
+  for (const no of (negOrdersPeriodRes.data ?? []) as Array<{ channel?: string; net_amount?: number; notes?: string | null }>) {
+    const loss = Math.abs(Math.min(0, Number(no.net_amount || 0)));
+    if (loss <= 0) continue;
+    periodMinusCount += 1;
+    periodBebanMinus += loss;
+    const fb = decodeOrderNotesWithFees(no.notes, String(no.channel || '')).breakdown;
+    periodOngkirRetur += Math.min(loss, Number(fb?.shipping_program_fee || fb?.return_shipping_fee || 0));
+  }
+
   const profitPeriod: DailyProfitSummary = {
     report_date: startDate === endDate ? startDate : `${startDate} s/d ${endDate}`,
     omzet_kotor: periodOmzetKotor,
     biaya_marketplace: periodAdminFee,
     biaya_afiliasi: periodAffiliateFee,
+    beban_pesanan_minus: Math.round(periodBebanMinus),
+    beban_ongkir_pengembalian: Math.round(periodOngkirRetur),
+    pesanan_minus_count: periodMinusCount,
     total_hpp: periodTotalHpp,
     biaya_ops_packing: periodOpsPacking,
     total_pcs: periodTotalPcs,
@@ -494,6 +580,7 @@ export async function GET(req: NextRequest) {
       periodOmzetKotor -
       periodAdminFee -
       periodAffiliateFee -
+      periodBebanMinus -
       periodTotalHpp -
       periodOpsPacking -
       totalAdsPeriod -
@@ -507,6 +594,9 @@ export async function GET(req: NextRequest) {
   const monthOmzet = monthSummaryAgg.omzet;
   const monthAdminFee = monthSummaryAgg.adminFee;
   const monthAffiliateFee = monthSummaryAgg.affiliateFee;
+  const monthBebanMinus = monthSummaryAgg.bebanMinus;
+  const monthOngkirRetur = monthSummaryAgg.ongkirRetur;
+  const monthMinusCount = monthSummaryAgg.minusCount;
   const monthHpp = monthSummaryAgg.hpp;
   const monthOpsPacking = monthSummaryAgg.opsPacking;
   const monthTotalPcs = monthSummaryAgg.totalPcs;
@@ -519,6 +609,9 @@ export async function GET(req: NextRequest) {
     omzet_kotor: monthOmzet,
     biaya_marketplace: monthAdminFee,
     biaya_afiliasi: monthAffiliateFee,
+    beban_pesanan_minus: Math.round(monthBebanMinus),
+    beban_ongkir_pengembalian: Math.round(monthOngkirRetur),
+    pesanan_minus_count: monthMinusCount,
     total_hpp: monthHpp,
     biaya_ops_packing: monthOpsPacking,
     total_pcs: monthTotalPcs,
@@ -530,6 +623,7 @@ export async function GET(req: NextRequest) {
       monthOmzet -
       monthAdminFee -
       monthAffiliateFee -
+      monthBebanMinus -
       monthHpp -
       monthOpsPacking -
       monthAdsTotal -

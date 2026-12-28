@@ -524,6 +524,11 @@ export default function DashboardPage() {
                   <span className="font-semibold text-rose-600 text-sm">
                     -{formatRupiah(p?.biaya_marketplace ?? 0)}
                   </span>
+                  {(p?.beban_pesanan_minus ?? 0) > 0 && (
+                    <span className="text-[10px] text-rose-700 font-medium block">
+                      + Minus/Ongkir Retur -{formatRupiah(p?.beban_pesanan_minus ?? 0)} ({p?.pesanan_minus_count ?? 0})
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-slate-500 block">Komisi Afiliasi</span>

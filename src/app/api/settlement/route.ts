@@ -53,6 +53,7 @@ export interface TikTokTxRow {
   settlement_amount: number;
   fee_tax_amount: number;
   shipping_cost_amount: number;
+  return_shipping_fee: number;
   affiliate_commission: number;
   gmv_max_ad_fee: number;
   platform_dynamic_fee: number;
@@ -66,6 +67,7 @@ export interface ShopeeEscrowRow {
   buyer_total_amount: number | null;
   commission_fee: number | null;
   service_transaction_fee: number | null;
+  return_shipping_fee: number | null;
   ams_affiliate_fee: number | null;
   ads_fee: number | null;
   seller_voucher: number | null;
@@ -93,8 +95,14 @@ export async function GET(req: NextRequest) {
         tiktok_fee_total: 0,
         tiktok_affiliate_sample: 0,
         tiktok_gmv_ads_sample: 0,
+        tiktok_negative_count: 0,
+        tiktok_negative_total: 0,
+        tiktok_return_shipping_total: 0,
         shopee_payout_total: 0,
         shopee_order_count: 0,
+        shopee_negative_count: 0,
+        shopee_negative_total: 0,
+        shopee_return_shipping_total: 0,
         shopee_ams_affiliate_sample: 0,
         shopee_commission_sample: 0,
       },
@@ -218,6 +226,7 @@ export async function GET(req: NextRequest) {
                     settlement_amount: parsed?.net_settlement ?? num(t.settlement_amount),
                     fee_tax_amount: parsed ? -parsed.total_fees : num(t.fee_tax_amount),
                     shipping_cost_amount: num(t.shipping_cost_amount),
+                    return_shipping_fee: parsed?.return_shipping_fee ?? 0,
                     affiliate_commission: aff,
                     gmv_max_ad_fee: gmvAds,
                     platform_dynamic_fee: dynFee,
@@ -285,9 +294,14 @@ export async function GET(req: NextRequest) {
 
             rawList.sort((a, b) => b.escrow_release_time - a.escrow_release_time);
 
-            // Enrich top 18 latest Shopee escrows in parallel batches of 6 for real fee & AMS affiliate breakdown
+            // Enrich seluruh pesanan minus (payout < 0) + 18 escrow terbaru secara paralel agar beban ongkir retur Shopee tampil presisi
             const detailMap = new Map<string, Record<string, unknown>>();
-            const toDetail = rawList.slice(0, 18);
+            const negEntries = rawList.filter((e) => Number(e.payout_amount || 0) < 0).slice(0, 24);
+            const negSnSet = new Set(negEntries.map((e) => e.order_sn));
+            const toDetail = [
+              ...negEntries,
+              ...rawList.filter((e) => !negSnSet.has(e.order_sn)).slice(0, 18),
+            ];
             for (let i = 0; i < toDetail.length; i += 6) {
               const slice = toDetail.slice(i, i + 6);
               await Promise.all(
@@ -328,6 +342,7 @@ export async function GET(req: NextRequest) {
                   buyer_total_amount: parsedSh?.buyer_paid ?? num(inc.buyer_total_amount),
                   commission_fee: parsedSh?.platform_commission ?? num(inc.commission_fee),
                   service_transaction_fee: serviceFee,
+                  return_shipping_fee: parsedSh?.return_shipping_fee ?? num(inc.reverse_shipping_fee),
                   ams_affiliate_fee: amsFee,
                   ads_fee: parsedSh?.gmv_max_ads_fee ?? num(inc.ads_escrow_top_up_fee_or_technical_support_fee),
                   seller_voucher: sellerVoucher,
@@ -342,6 +357,7 @@ export async function GET(req: NextRequest) {
                   buyer_total_amount: null,
                   commission_fee: null,
                   service_transaction_fee: null,
+                  return_shipping_fee: null,
                   ams_affiliate_fee: null,
                   ads_fee: null,
                   seller_voucher: null,
@@ -370,14 +386,22 @@ export async function GET(req: NextRequest) {
       })
     );
 
+    const negTtTxs = tiktokTransactions.filter((t) => t.settlement_amount < 0);
+    const negShpEscs = shopeeEscrows.filter((r) => r.payout_amount < 0);
     const summary = {
       tiktok_settlement_total: tiktokStatements.reduce((s, r) => s + r.settlement_amount, 0),
       tiktok_revenue_total: tiktokStatements.reduce((s, r) => s + r.revenue_amount, 0),
       tiktok_fee_total: tiktokStatements.reduce((s, r) => s + Math.abs(r.fee_amount), 0),
       tiktok_affiliate_sample: tiktokTransactions.reduce((s, t) => s + t.affiliate_commission, 0),
       tiktok_gmv_ads_sample: tiktokTransactions.reduce((s, t) => s + t.gmv_max_ad_fee, 0),
+      tiktok_negative_count: negTtTxs.length,
+      tiktok_negative_total: negTtTxs.reduce((s, t) => s + t.settlement_amount, 0),
+      tiktok_return_shipping_total: tiktokTransactions.reduce((s, t) => s + (t.return_shipping_fee || 0), 0),
       shopee_payout_total: shopeeEscrows.reduce((s, r) => s + r.payout_amount, 0),
       shopee_order_count: shopeeEscrows.length,
+      shopee_negative_count: negShpEscs.length,
+      shopee_negative_total: negShpEscs.reduce((s, r) => s + r.payout_amount, 0),
+      shopee_return_shipping_total: shopeeEscrows.reduce((s, r) => s + (r.return_shipping_fee || 0), 0),
       shopee_ams_affiliate_sample: shopeeEscrows.reduce((s, r) => s + (r.ams_affiliate_fee || 0), 0),
       shopee_commission_sample: shopeeEscrows.reduce((s, r) => s + (r.commission_fee || 0), 0),
     };

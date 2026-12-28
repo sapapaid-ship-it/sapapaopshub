@@ -36,6 +36,7 @@ interface TikTokTxRow {
   settlement_amount: number;
   fee_tax_amount: number;
   shipping_cost_amount: number;
+  return_shipping_fee?: number;
   affiliate_commission: number;
   gmv_max_ad_fee: number;
   platform_dynamic_fee: number;
@@ -49,6 +50,7 @@ interface ShopeeEscrowRow {
   buyer_total_amount: number | null;
   commission_fee: number | null;
   service_transaction_fee: number | null;
+  return_shipping_fee?: number | null;
   ams_affiliate_fee: number | null;
   ads_fee: number | null;
   seller_voucher: number | null;
@@ -69,8 +71,14 @@ interface SettlementPayload {
     tiktok_fee_total: number;
     tiktok_affiliate_sample: number;
     tiktok_gmv_ads_sample: number;
+    tiktok_negative_count?: number;
+    tiktok_negative_total?: number;
+    tiktok_return_shipping_total?: number;
     shopee_payout_total: number;
     shopee_order_count: number;
+    shopee_negative_count?: number;
+    shopee_negative_total?: number;
+    shopee_return_shipping_total?: number;
     shopee_ams_affiliate_sample: number;
     shopee_commission_sample: number;
   };
@@ -99,6 +107,7 @@ export default function SettlementPage() {
   const [tab, setTab] = useState<'tiktok' | 'shopee'>('tiktok');
   const [selectedStatementId, setSelectedStatementId] = useState<string>('');
   const [txSearch, setTxSearch] = useState('');
+  const [onlyNegative, setOnlyNegative] = useState(false);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<SettlementPayload | null>(null);
@@ -194,15 +203,21 @@ export default function SettlementPage() {
 
   const filteredTx = useMemo(() => {
     const q = txSearch.trim().toLowerCase();
-    return (data?.tiktok_transactions ?? []).filter((t) => !q || t.order_id.toLowerCase().includes(q));
-  }, [data, txSearch]);
+    return (data?.tiktok_transactions ?? []).filter(
+      (t) =>
+        (!onlyNegative || t.settlement_amount < 0) &&
+        (!q || t.order_id.toLowerCase().includes(q) || t.type.toLowerCase().includes(q))
+    );
+  }, [data, txSearch, onlyNegative]);
 
   const filteredEscrows = useMemo(() => {
     const q = txSearch.trim().toLowerCase();
     return (data?.shopee_escrows ?? []).filter(
-      (e) => !q || e.order_sn.toLowerCase().includes(q) || (e.payment_method || '').toLowerCase().includes(q)
+      (e) =>
+        (!onlyNegative || e.payout_amount < 0) &&
+        (!q || e.order_sn.toLowerCase().includes(q) || (e.payment_method || '').toLowerCase().includes(q))
     );
-  }, [data, txSearch]);
+  }, [data, txSearch, onlyNegative]);
 
   const activeListLen = tab === 'tiktok' ? filteredTx.length : filteredEscrows.length;
   const totalPages = Math.max(1, Math.ceil(activeListLen / PAGE_SIZE));
@@ -314,13 +329,21 @@ export default function SettlementPage() {
 
           <div className="p-4 sm:p-5">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
-              Affiliate &amp; GMV Ads (Detail)
+              Pesanan Minus &amp; Ongkir Retur
             </div>
-            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-[#171615] sm:text-2xl">
-              {loading ? '—' : formatRupiah((s?.tiktok_affiliate_sample ?? 0) + (s?.shopee_ams_affiliate_sample ?? 0))}
+            <div className="mt-1.5 font-mono text-xl font-bold tabular-nums text-rose-700 sm:text-2xl">
+              {loading
+                ? '—'
+                : formatRupiah((s?.tiktok_negative_total ?? 0) + (s?.shopee_negative_total ?? 0))}
             </div>
             <div className="mt-1 text-xs text-[#706B61]">
-              GMV Max: <span className="font-mono text-[#171615]">{formatRupiah(s?.tiktok_gmv_ads_sample ?? 0)}</span>
+              <span className="font-mono font-semibold text-rose-700">
+                {(s?.tiktok_negative_count ?? 0) + (s?.shopee_negative_count ?? 0)}
+              </span>{' '}
+              transaksi minus · Ongkir Retur{' '}
+              <span className="font-mono text-[#171615]">
+                {formatRupiah((s?.tiktok_return_shipping_total ?? 0) + (s?.shopee_return_shipping_total ?? 0))}
+              </span>
             </div>
           </div>
         </div>
@@ -372,17 +395,37 @@ export default function SettlementPage() {
           </button>
         </div>
 
-        <div className="relative w-full sm:w-72">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
-          <input
-            value={txSearch}
-            onChange={(e) => {
-              setTxSearch(e.target.value);
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setOnlyNegative((v) => !v);
               setPage(1);
             }}
-            placeholder={tab === 'tiktok' ? 'Filter Order ID TikTok...' : 'Filter Order SN / COD...'}
-            className="w-full rounded-xl border border-[#E5E1D8] bg-white py-2 pl-9 pr-3 text-xs text-[#171615] placeholder:text-[#918B80] focus:border-[#1C1B19] focus:outline-none"
-          />
+            className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              onlyNegative
+                ? 'border-rose-700 bg-rose-700 text-white'
+                : 'border-rose-200 bg-rose-50/70 text-rose-800 hover:bg-rose-100/70'
+            }`}
+          >
+            Pesanan Minus Saja (
+            {tab === 'tiktok'
+              ? s?.tiktok_negative_count ?? 0
+              : s?.shopee_negative_count ?? 0}
+            )
+          </button>
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+            <input
+              value={txSearch}
+              onChange={(e) => {
+                setTxSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder={tab === 'tiktok' ? 'Filter Order ID TikTok...' : 'Filter Order SN / COD...'}
+              className="w-full rounded-xl border border-[#E5E1D8] bg-white py-2 pl-9 pr-3 text-xs text-[#171615] placeholder:text-[#918B80] focus:border-[#1C1B19] focus:outline-none"
+            />
+          </div>
         </div>
       </div>
 
@@ -463,14 +506,24 @@ export default function SettlementPage() {
                     <th className="px-3 py-2.5 text-right">Platform</th>
                     <th className="px-3 py-2.5 text-right">Affiliate</th>
                     <th className="px-3 py-2.5 text-right">GMV Ads</th>
+                    <th className="px-3 py-2.5 text-right">Ongkir / Retur</th>
                     <th className="px-3 py-2.5 text-right">Total Fee</th>
                     <th className="px-4 py-2.5 text-right">Dana Cair</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F3F0EA] font-mono tabular-nums">
-                  {filteredTx.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((tx) => (
-                    <tr key={tx.id} className="hover:bg-[#FAF9F6]">
-                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">{tx.order_id}</td>
+                  {filteredTx.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((tx) => {
+                    const isNeg = tx.settlement_amount < 0;
+                    return (
+                    <tr key={tx.id} className={isNeg ? 'bg-rose-50/60 hover:bg-rose-50' : 'hover:bg-[#FAF9F6]'}>
+                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">
+                        <span>{tx.order_id}</span>
+                        {isNeg && (
+                          <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 font-sans text-[9.5px] font-bold text-rose-800">
+                            MINUS
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-2.5 text-right text-[#171615]">{formatRupiah(tx.revenue_amount)}</td>
                       <td className="px-3 py-2.5 text-right text-[#706B61]">
                         {tx.platform_dynamic_fee > 0 ? `-${formatRupiah(tx.platform_dynamic_fee)}` : '—'}
@@ -481,12 +534,16 @@ export default function SettlementPage() {
                       <td className="px-3 py-2.5 text-right text-amber-700">
                         {tx.gmv_max_ad_fee > 0 ? `-${formatRupiah(tx.gmv_max_ad_fee)}` : '—'}
                       </td>
+                      <td className="px-3 py-2.5 text-right text-rose-700">
+                        {tx.shipping_cost_amount < 0 ? formatRupiah(tx.shipping_cost_amount) : '—'}
+                      </td>
                       <td className="px-3 py-2.5 text-right text-rose-700">{formatRupiah(tx.fee_tax_amount)}</td>
-                      <td className="px-4 py-2.5 text-right font-bold text-emerald-700">
+                      <td className={`px-4 py-2.5 text-right font-bold ${isNeg ? 'text-rose-700' : 'text-emerald-700'}`}>
                         {formatRupiah(tx.settlement_amount)}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -567,23 +624,37 @@ export default function SettlementPage() {
                     <th className="px-3 py-3 text-right">Pembeli</th>
                     <th className="px-3 py-3 text-right">Komisi</th>
                     <th className="px-3 py-3 text-right">Layanan</th>
+                    <th className="px-3 py-3 text-right">Ongkir Retur</th>
                     <th className="px-3 py-3 text-right">AMS</th>
                     <th className="px-4 py-3 text-right">Dana Cair</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F3F0EA] font-mono tabular-nums">
-                  {filteredEscrows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((e) => (
-                    <tr key={e.order_sn} className="hover:bg-[#FAF9F6]">
-                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">{e.order_sn}</td>
+                  {filteredEscrows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE).map((e) => {
+                    const isNeg = e.payout_amount < 0;
+                    return (
+                    <tr key={e.order_sn} className={isNeg ? 'bg-rose-50/60 hover:bg-rose-50' : 'hover:bg-[#FAF9F6]'}>
+                      <td className="px-4 py-2.5 text-[11px] font-semibold text-[#171615]">
+                        <span>{e.order_sn}</span>
+                        {isNeg && (
+                          <span className="ml-1.5 rounded bg-rose-100 px-1.5 py-0.5 font-sans text-[9.5px] font-bold text-rose-800">
+                            MINUS
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-2.5 font-sans text-[#706B61]">{fmtDate(e.release_time)}</td>
                       <td className="px-3 py-2.5 font-sans text-[#524F48]">{e.payment_method || '—'}</td>
                       <td className="px-3 py-2.5 text-right">{e.buyer_total_amount !== null ? formatRupiah(e.buyer_total_amount) : '—'}</td>
                       <td className="px-3 py-2.5 text-right text-rose-700">{e.commission_fee !== null ? `-${formatRupiah(e.commission_fee)}` : '—'}</td>
                       <td className="px-3 py-2.5 text-right text-[#706B61]">{e.service_transaction_fee !== null ? `-${formatRupiah(e.service_transaction_fee)}` : '—'}</td>
+                      <td className="px-3 py-2.5 text-right text-rose-700">
+                        {e.return_shipping_fee && e.return_shipping_fee > 0 ? `-${formatRupiah(e.return_shipping_fee)}` : '—'}
+                      </td>
                       <td className="px-3 py-2.5 text-right text-[#524F48]">{e.ams_affiliate_fee && e.ams_affiliate_fee > 0 ? `-${formatRupiah(e.ams_affiliate_fee)}` : '—'}</td>
-                      <td className="px-4 py-2.5 text-right font-bold text-emerald-700">{formatRupiah(e.payout_amount)}</td>
+                      <td className={`px-4 py-2.5 text-right font-bold ${isNeg ? 'text-rose-700' : 'text-emerald-700'}`}>{formatRupiah(e.payout_amount)}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

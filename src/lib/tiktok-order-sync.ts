@@ -25,6 +25,7 @@ import {
   resolveMarketplaceLineItem,
 } from './omnichannel-sku-resolver';
 import {
+  aggregateTikTokOrderTransactions,
   buildEstimatedOrderFeeBreakdown,
   ChannelFeeSettingRow,
   decodeOrderNotesWithFees,
@@ -414,16 +415,32 @@ export async function upsertTikTokOrdersIntoOpsHub(
       }
     }
 
-    const finalItems = Array.from(groupedItems.values());
     const payment = (raw.payment ?? {}) as Record<string, unknown>;
     const catalogPrice = Number(payment.original_total_product_price || 0);
     const sellerDiscount = Number(payment.seller_discount || 0);
     const platformDiscount = Number(payment.platform_discount || 0);
     const buyerPaidProducts = Number(payment.sub_total || 0);
+    const paymentTotalAmt = Number(payment.total_amount || 0);
+    // Deteksi Sample Gratis Kreator Affiliate (is_sample_order atau seluruh nilai pembayaran & harga item = 0)
+    // DILARANG keras memakai fallback_price agar sample gratis tidak berubah menjadi omzet fiktif!
+    const isSampleOrder =
+      Boolean(raw.is_sample_order) ||
+      (catalogPrice === 0 &&
+        buyerPaidProducts === 0 &&
+        paymentTotalAmt === 0 &&
+        rawLineItems.length > 0 &&
+        rawLineItems.every(
+          (li) => Number(li.sale_price || 0) === 0 && Number(li.original_price || 0) === 0
+        ));
+
+    const finalItems = Array.from(groupedItems.values()).map((it) =>
+      isSampleOrder ? { ...it, unit_price: 0 } : it
+    );
     const grossFromItems = finalItems.reduce((s, it) => s + it.unit_price * it.qty, 0);
     // Pendapatan Kotor Seller aktual per pesanan = harga dibayar pembeli + subsidi voucher platform (setara catalog - seller_discount)
-    const sellerRevenue =
-      buyerPaidProducts > 0
+    const sellerRevenue = isSampleOrder
+      ? 0
+      : buyerPaidProducts > 0
         ? Math.round(buyerPaidProducts + platformDiscount)
         : catalogPrice > 0
           ? Math.max(0, Math.round(catalogPrice - sellerDiscount))
@@ -431,18 +448,25 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const grossAmount = sellerRevenue;
     const totalHpp = finalItems.reduce((s, it) => s + it.unit_hpp * it.qty, 0);
 
+    const effectiveOrderNote = isSampleOrder
+      ? [orderNote, '[SAMPLE GRATIS KREATOR]'].filter(Boolean).join(' | ')
+      : orderNote;
+
     const estBreakdown = buildEstimatedOrderFeeBreakdown({
       channel: 'tiktok',
       sellerRevenue: grossAmount,
-      catalogPrice: catalogPrice || grossAmount,
-      sellerDiscount,
-      platformDiscount,
-      buyerPaid: buyerPaidProducts || grossAmount,
+      catalogPrice: isSampleOrder ? 0 : catalogPrice || grossAmount,
+      sellerDiscount: isSampleOrder ? 0 : sellerDiscount,
+      platformDiscount: isSampleOrder ? 0 : platformDiscount,
+      buyerPaid: isSampleOrder ? 0 : buyerPaidProducts || grossAmount,
       feeSetting: tiktokFeeSetting,
     });
-    const adminFee = isCancelled ? 0 : estBreakdown.total_fees;
-    const netAmount = isCancelled ? 0 : estBreakdown.net_settlement;
-    const encodedNoteWithFees = encodeOrderNotesWithFees(orderNote, estBreakdown);
+    if (isSampleOrder) {
+      estBreakdown.is_sample_order = true;
+    }
+    const adminFee = isCancelled || isSampleOrder ? 0 : estBreakdown.total_fees;
+    const netAmount = isCancelled || isSampleOrder ? 0 : estBreakdown.net_settlement;
+    const encodedNoteWithFees = encodeOrderNotesWithFees(effectiveOrderNote, estBreakdown);
 
     const itemSummary = finalItems
       .map((it) => `${it.qty}x ${it.sku}`)
@@ -459,7 +483,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
       hasRealShipTimestamp,
       customerName,
       customerPhone,
-      orderNote,
+      orderNote: effectiveOrderNote,
       encodedNoteWithFees,
       canonicalTracking,
       courier,
@@ -1810,7 +1834,8 @@ export async function syncTikTokFinanceSettlements(
   let totalActualRevenue = 0;
   let totalGmvMaxAds = 0;
   let adSpendUpserted = 0;
-  const breakdownByOrderNo = new Map<string, OrderFeeBreakdown>();
+  // Kumpulkan SEMUA transaksi per `order_id` (karena 1 order bisa punya >1 baris: order utama + ongkir -Rp 990 susulan, atau order + clawback retur!)
+  const txsByOrderNo = new Map<string, Array<Record<string, unknown>>>();
 
   const targetStatements = stRes.statements.slice(
     Math.max(0, statementOffset),
@@ -1834,14 +1859,17 @@ export async function syncTikTokFinanceSettlements(
       if (!txRes.ok) break;
       for (const tx of txRes.transactions) {
         transactionsScanned += 1;
+        const txType = String(tx.type || 'ORDER').toUpperCase();
+        if (txType !== 'ORDER') continue;
         const oid = String(tx.order_id || '').trim();
-        const parsed = parseTikTokFinanceTransaction(tx);
-        if (!parsed) continue;
-        totalActualRevenue += parsed.seller_revenue;
-        totalActualFees += parsed.total_fees;
-        stmtGmvAds += parsed.gmv_max_ads_fee;
+        const singleParsed = parseTikTokFinanceTransaction(tx);
+        if (singleParsed) {
+          stmtGmvAds += singleParsed.gmv_max_ads_fee;
+        }
         if (oid) {
-          breakdownByOrderNo.set(oid, parsed);
+          const list = txsByOrderNo.get(oid) ?? [];
+          list.push(tx);
+          txsByOrderNo.set(oid, list);
         }
       }
       if (!txRes.nextPageToken || txRes.transactions.length === 0) break;
@@ -1881,29 +1909,43 @@ export async function syncTikTokFinanceSettlements(
     }
   }
 
-  // Perbarui seluruh order yang ada di database `orders` dengan angka settlement 100% aktual
+  const breakdownByOrderNo = new Map<string, OrderFeeBreakdown>();
+  for (const [oid, txList] of txsByOrderNo.entries()) {
+    const agg = aggregateTikTokOrderTransactions(txList);
+    if (!agg) continue;
+    totalActualRevenue += agg.seller_revenue;
+    totalActualFees += agg.total_fees;
+    breakdownByOrderNo.set(oid, agg);
+  }
+
+  // Perbarui seluruh order yang ada di database `orders` dengan angka settlement 100% aktual (termasuk pesanan minus, ongkir retur, & sample kreator!)
   const matchedOrderNos = Array.from(breakdownByOrderNo.keys());
   let ordersUpdated = 0;
   for (let i = 0; i < matchedOrderNos.length; i += 200) {
     const slice = matchedOrderNos.slice(i, i + 200);
     const { data: existingOrders } = await supabase
       .from('orders')
-      .select('id, order_no, notes')
+      .select('id, order_no, status, notes')
       .in('order_no', slice);
 
     const patches = (existingOrders ?? []).map((ord) => {
       const b = breakdownByOrderNo.get(String(ord.order_no))!;
-      const prev = decodeOrderNotesWithFees(ord.notes);
+      const prev = decodeOrderNotesWithFees(ord.notes, 'tiktok');
+      const isSample =
+        Boolean(prev.breakdown?.is_sample_order) ||
+        prev.cleanNote.includes('[SAMPLE GRATIS KREATOR]');
       const merged: OrderFeeBreakdown = {
         ...b,
-        platform_discount: prev.breakdown?.platform_discount || b.platform_discount,
-        buyer_paid: prev.breakdown?.buyer_paid || b.buyer_paid,
+        is_sample_order: isSample,
+        platform_discount: b.seller_revenue > 0 ? prev.breakdown?.platform_discount || b.platform_discount : 0,
+        buyer_paid: b.seller_revenue > 0 ? prev.breakdown?.buyer_paid || b.buyer_paid : 0,
       };
       return {
         id: String(ord.id),
         gross_amount: merged.seller_revenue,
         admin_fee: merged.total_fees,
         net_amount: merged.net_settlement,
+        settled_amount: merged.net_settlement,
         notes: encodeOrderNotesWithFees(prev.cleanNote || 'API TikTok Shop', merged),
       };
     });
@@ -1918,6 +1960,7 @@ export async function syncTikTokFinanceSettlements(
               gross_amount: p.gross_amount,
               admin_fee: p.admin_fee,
               net_amount: p.net_amount,
+              settled_amount: p.settled_amount,
               settlement_status: 'settled',
               notes: p.notes,
             })

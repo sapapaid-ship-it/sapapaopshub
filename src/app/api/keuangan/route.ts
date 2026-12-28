@@ -151,12 +151,13 @@ export async function GET(req: NextRequest) {
       `keuangan:pnl:${pStart}:${pEnd}`,
       120_000,
       async () => {
-        const [ordersRes, retRes, adsRes, hostRes, cfRes, feeRes] = await Promise.all([
+        const [ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes] = await Promise.all([
           fetchAllRows<{
             order_no?: string;
             channel: string;
             gross_amount: number;
             admin_fee: number;
+            net_amount?: number;
             total_hpp: number;
             notes?: string | null;
             order_items?: Array<{ qty?: number }> | null;
@@ -164,7 +165,7 @@ export async function GET(req: NextRequest) {
             (from, to) =>
               supabase
                 .from('orders')
-                .select('id, order_no, channel, gross_amount, admin_fee, total_hpp, notes, order_items(qty)')
+                .select('id, order_no, channel, gross_amount, admin_fee, net_amount, total_hpp, notes, order_items(qty)')
                 .not('status', 'in', '("cancelled","returned")')
                 .gte('order_date', pStart)
                 .lte('order_date', pEnd)
@@ -172,6 +173,26 @@ export async function GET(req: NextRequest) {
                 .order('id', { ascending: false })
                 .range(from, to),
             { pageSize: 1000, maxRows: 50000, initialParallel: true }
+          ),
+          // Pesanan retur / batal yang tetap memotong saldo toko (pesanan minus: ongkir pengembalian, ongkir kirim awal, fee non-refund)
+          fetchAllRows<{
+            order_no?: string;
+            channel: string;
+            net_amount: number;
+            admin_fee: number;
+            notes?: string | null;
+          }>(
+            (from, to) =>
+              supabase
+                .from('orders')
+                .select('id, order_no, channel, net_amount, admin_fee, notes')
+                .in('status', ['cancelled', 'returned'])
+                .lt('net_amount', 0)
+                .gte('order_date', pStart)
+                .lte('order_date', pEnd)
+                .order('id', { ascending: false })
+                .range(from, to),
+            { pageSize: 1000, maxRows: 10000 }
           ),
           fetchAllRows<{
             order_no?: string | null;
@@ -223,13 +244,13 @@ export async function GET(req: NextRequest) {
           ),
           supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
         ]);
-        return { ordersRes, retRes, adsRes, hostRes, cfRes, feeRes };
+        return { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes };
       }
     );
 
-    const { ordersRes, retRes, adsRes, hostRes, cfRes, feeRes } = calcRes;
+    const { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes } = calcRes;
     const dbErr =
-      ordersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error;
+      ordersRes.error || negOrdersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error;
     if (dbErr) {
       return { error: `Gagal memuat data keuangan: ${dbErr.message}`, statement: null };
     }
@@ -259,9 +280,14 @@ export async function GET(req: NextRequest) {
     let totalAffiliateFromOrders = 0;
     let biayaOpsPacking = 0;
     let totalPcsSold = 0;
+    let activeNegOrderLoss = 0;
+    let activeNegOrderShip = 0;
+    let activeNegOrderCount = 0;
     for (const o of orders as Array<{
       channel: string;
+      gross_amount: number;
       admin_fee: number;
+      net_amount?: number;
       notes?: string | null;
       order_items?: Array<{ qty?: number }> | null;
     }>) {
@@ -270,7 +296,17 @@ export async function GET(req: NextRequest) {
       const gmvMax = ch === 'tiktok' ? Number(fb?.gmv_max_ads_fee || 0) : 0;
       const aff = Number(fb?.affiliate_commission || 0);
       totalAffiliateFromOrders += aff;
-      biayaMarketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMax - aff);
+      const grossNum = Number(o.gross_amount || 0);
+      const netNum = Number(o.net_amount || 0);
+      if (grossNum === 0 && netNum < 0) {
+        // Sample gratis kreator / order 0-omzet yang menanggung ongkir: tampilkan transparan di Beban Pesanan Minus (tanpa double-count!)
+        const loss = Math.abs(netNum);
+        activeNegOrderLoss += loss;
+        activeNegOrderShip += Math.min(loss, Number(fb?.shipping_program_fee || loss));
+        activeNegOrderCount += 1;
+      } else {
+        biayaMarketplace += Math.max(0, Number(o.admin_fee || 0) - gmvMax - aff);
+      }
       const items = Array.isArray(o.order_items) ? o.order_items : [];
       const orderPcs = Math.max(
         1,
@@ -318,7 +354,25 @@ export async function GET(req: NextRequest) {
       return s + Number(c.amount || 0);
     }, 0);
 
-    const pendapatanBersih = pendapatanKotor - potonganRetur - biayaMarketplace;
+    // Hitung beban pesanan minus (retur/batal yang net_amount < 0: ongkir pengembalian + ongkir kirim + fee non-refund)
+    // 100% disjoint dari `potonganRetur` (yang hanya mencakup order aktif), sehingga mustahil double-count!
+    let bebanPesananMinus = activeNegOrderLoss;
+    let bebanOngkirPengembalian = activeNegOrderShip;
+    let pesananMinusCount = activeNegOrderCount;
+    for (const no of negOrdersRes.data ?? []) {
+      const loss = Math.abs(Math.min(0, Number(no.net_amount || 0)));
+      if (loss <= 0) continue;
+      pesananMinusCount += 1;
+      bebanPesananMinus += loss;
+      const fb = decodeOrderNotesWithFees(no.notes, String(no.channel || '')).breakdown;
+      const shipPart =
+        (fb?.shipping_program_fee || 0) > 0
+          ? Math.min(loss, Number(fb?.shipping_program_fee || 0))
+          : Math.min(loss, Number(fb?.return_shipping_fee || 0));
+      bebanOngkirPengembalian += shipPart;
+    }
+
+    const pendapatanBersih = pendapatanKotor - potonganRetur - bebanPesananMinus - biayaMarketplace;
     const labaKotor = pendapatanBersih - totalHpp;
     const labaBersih = labaKotor - biayaOpsPacking - biayaAds - komisiHost - biayaOperasional;
 
@@ -332,6 +386,9 @@ export async function GET(req: NextRequest) {
         omzet_reseller: omzetReseller,
         pendapatan_kotor: pendapatanKotor,
         potongan_retur: potonganRetur,
+        beban_pesanan_minus: Math.round(bebanPesananMinus),
+        beban_ongkir_pengembalian: Math.round(bebanOngkirPengembalian),
+        pesanan_minus_count: pesananMinusCount,
         biaya_marketplace: biayaMarketplace,
         pendapatan_bersih: pendapatanBersih,
         total_hpp: totalHpp,

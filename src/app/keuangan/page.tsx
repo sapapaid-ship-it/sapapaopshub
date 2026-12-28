@@ -239,6 +239,10 @@ export default function KeuanganPage() {
         ['Omzet Reseller', income.omzet_reseller],
         ['Total Pendapatan Kotor', income.pendapatan_kotor],
         ['(-) Potongan Retur Valid', -income.potongan_retur],
+        [
+          `(-) Beban Pesanan Minus & Ongkir Pengembalian (${income.pesanan_minus_count ?? 0} order)`,
+          -(income.beban_pesanan_minus ?? 0),
+        ],
         ['(-) Biaya Marketplace', -income.biaya_marketplace],
         ['PENDAPATAN BERSIH', income.pendapatan_bersih],
         ['(-) Total HPP', -income.total_hpp],
@@ -526,6 +530,21 @@ export default function KeuanganPage() {
                   <span>(-) Potongan Retur Valid</span>
                   <span>-{formatRupiah(income.potongan_retur)}</span>
                 </div>
+                {(income.beban_pesanan_minus ?? 0) > 0 && (
+                  <div className="flex justify-between pl-4 text-rose-600">
+                    <span>
+                      (-) Beban Pesanan Minus &amp; Ongkir Pengembalian{' '}
+                      <span className="text-xs text-slate-400">
+                        ({(income.pesanan_minus_count ?? 0).toLocaleString('id-ID')} order retur/batal minus
+                        {(income.beban_ongkir_pengembalian ?? 0) > 0
+                          ? ` · Ongkir Retur/Kirim ${formatRupiah(income.beban_ongkir_pengembalian ?? 0)}`
+                          : ''}
+                        )
+                      </span>
+                    </span>
+                    <span>-{formatRupiah(income.beban_pesanan_minus ?? 0)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between pl-4 text-rose-600">
                   <span>(-) Biaya Admin &amp; Layanan Marketplace</span>
                   <span>-{formatRupiah(income.biaya_marketplace)}</span>
