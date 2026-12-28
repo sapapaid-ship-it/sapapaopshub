@@ -3039,10 +3039,13 @@ export async function fetchTikTokPromotions(params: {
 
 /**
  * GET /api/v2/sellerchat/get_conversation_list — daftar inbox chat pembeli Shopee.
+ * PENTING Shopee API v2: `direction='older'` (tanpa next_timestamp_nano) mengembalikan percakapan TERBARU
+ * mulai dari sekarang mundur ke belakang; sedangkan `direction='latest'` tanpa cursor malah mengambil chat terlama (tahun 2024)!
  */
 export async function fetchShopeeConversations(params: {
   store: MarketplaceStoreRecord;
   type?: 'all' | 'unread' | 'pinned';
+  direction?: 'older' | 'latest';
   pageSize?: number;
 }): Promise<{ ok: boolean; conversations: Array<Record<string, unknown>>; error?: string }> {
   const { store } = params;
@@ -3066,7 +3069,7 @@ export async function fetchShopeeConversations(params: {
     access_token: store.access_token,
     shop_id: store.shop_id,
     sign,
-    direction: 'latest',
+    direction: params.direction || 'older',
     type: params.type || 'all',
     page_size: String(Math.min(50, Math.max(1, params.pageSize || 25))),
   });
@@ -3171,9 +3174,63 @@ export async function sendShopeeChatMessage(params: {
     response?: { message_id?: string };
   };
   if (!res.ok || payload.error) {
-    return { ok: false, error: String(payload.message || payload.error || `HTTP ${res.status}`) };
+    const rawErr = String(payload.message || payload.error || `HTTP ${res.status}`);
+    const errLower = `${payload.error || ''} ${rawErr}`.toLowerCase();
+    if (errLower.includes('shop_bound_subaccount') || errLower.includes('distribution')) {
+      return {
+        ok: false,
+        error: `Shopee menolak balasan via API karena fitur "Distribusi Chat / Sub-Account" sedang aktif di Seller Centre. Matikan Distribusi Chat di Sub-Account Platform Shopee agar bisa balas langsung dari sini. (${rawErr})`,
+      };
+    }
+    return { ok: false, error: rawErr };
   }
   return { ok: true, message_id: payload.response?.message_id };
+}
+
+/**
+ * POST /api/v2/sellerchat/read_conversation — tandai percakapan Shopee sudah dibaca agar badge unread bersih.
+ * Catatan: conversation_id Shopee adalah 64-bit integer (19 digit), WAJIB dikirim sebagai string agar tidak rusak oleh presisi JS Number.
+ */
+export async function markShopeeConversationRead(params: {
+  store: MarketplaceStoreRecord;
+  conversationId: string;
+  lastReadMessageId: string;
+}): Promise<{ ok: boolean }> {
+  const { store, conversationId, lastReadMessageId } = params;
+  if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id || !conversationId || !lastReadMessageId) {
+    return { ok: false };
+  }
+  try {
+    const host = getShopeeApiHost(store.mode);
+    const apiPath = '/api/v2/sellerchat/read_conversation';
+    const timestamp = Math.floor(Date.now() / 1000);
+    const sign = signShopeeRequest({
+      partnerId: store.partner_id,
+      partnerKey: store.app_secret,
+      apiPath,
+      timestamp,
+      accessToken: store.access_token,
+      shopId: store.shop_id,
+    });
+    const qs = new URLSearchParams({
+      partner_id: store.partner_id,
+      timestamp: String(timestamp),
+      access_token: store.access_token,
+      shop_id: store.shop_id,
+      sign,
+    });
+    const res = await fetch(`${host}${apiPath}?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        conversation_id: String(conversationId),
+        last_read_message_id: String(lastReadMessageId),
+      }),
+    });
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
@@ -3314,6 +3371,93 @@ export async function fetchTikTokConversations(params: {
     };
   }
   return { ok: true, conversations: payload.data?.conversations ?? [] };
+}
+
+/**
+ * GET /customer_service/202309/conversations/{conversation_id}/messages — tarik isi pesan chat TikTok Shop.
+ */
+export async function fetchTikTokMessages(params: {
+  store: MarketplaceStoreRecord;
+  conversationId: string;
+  pageSize?: number;
+}): Promise<{ ok: boolean; messages: Array<Record<string, unknown>>; scope_missing?: boolean; error?: string }> {
+  const { store, conversationId } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, messages: [], error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/customer_service/202309/conversations/${encodeURIComponent(conversationId)}/messages`;
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    page_size: String(Math.min(20, Math.max(1, params.pageSize || 20))),
+    shop_cipher: store.shop_id,
+    sort_field: 'create_time',
+    sort_order: 'DESC',
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+    method: 'GET',
+    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { messages?: Array<Record<string, unknown>> };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      messages: [],
+      scope_missing: payload.code === 105005,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, messages: payload.data?.messages ?? [] };
+}
+
+/**
+ * POST /customer_service/202309/conversations/{conversation_id}/messages — kirim balasan chat teks ke pembeli TikTok Shop.
+ */
+export async function sendTikTokChatMessage(params: {
+  store: MarketplaceStoreRecord;
+  conversationId: string;
+  text: string;
+}): Promise<{ ok: boolean; message_id?: string; scope_missing?: boolean; error?: string }> {
+  const { store, conversationId, text } = params;
+  if (!store.app_key || !store.app_secret || !store.access_token || !store.shop_id) {
+    return { ok: false, error: 'Kredensial / shop_cipher TikTok belum lengkap.' };
+  }
+  const host = getTikTokApiHost(store.mode);
+  const apiPath = `/customer_service/202309/conversations/${encodeURIComponent(conversationId)}/messages`;
+  const queryParams: Record<string, string> = {
+    app_key: store.app_key,
+    shop_cipher: store.shop_id,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const rawBody = JSON.stringify({
+    type: 'TEXT',
+    content: JSON.stringify({ content: text }),
+  });
+  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams, rawBody });
+  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+    body: rawBody,
+  });
+  const payload = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: { message_id?: string };
+  };
+  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+    return {
+      ok: false,
+      scope_missing: payload.code === 105005,
+      error: String(payload.message || `HTTP ${res.status}`),
+    };
+  }
+  return { ok: true, message_id: payload.data?.message_id };
 }
 
 /**

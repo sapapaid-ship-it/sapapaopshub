@@ -6,9 +6,12 @@ import {
   fetchShopeeConversations,
   fetchShopeeMessages,
   fetchTikTokConversations,
+  fetchTikTokMessages,
+  markShopeeConversationRead,
   MarketplaceStoreRecord,
   replyShopeeComment,
   sendShopeeChatMessage,
+  sendTikTokChatMessage,
 } from '@/lib/marketplace-connectors';
 import { ensureFreshShopeeStore } from '@/lib/shopee-order-sync';
 import { ensureFreshTikTokStore } from '@/lib/tiktok-order-sync';
@@ -25,6 +28,54 @@ function toIso(secOrNano: unknown): string {
   return new Date(n * 1000).toISOString();
 }
 
+function canReplyChat(role: string): boolean {
+  if (role === 'owner' || role === 'admin_toko' || role === 'admin_cs') return true;
+  // Role custom buatan owner yang sudah lolos requirePermission('crm') tetap boleh balas chat,
+  // sedangkan role bawaan non-CS (viewer, admin_gudang, admin_keuangan, staff_packing) tetap Read-Only.
+  return !['viewer', 'admin_gudang', 'admin_keuangan', 'staff_packing'].includes(role);
+}
+
+function formatShopeePreviewLabel(messageType: string, contentObj: Record<string, unknown>): string {
+  if (typeof contentObj.text === 'string' && contentObj.text.trim()) {
+    return contentObj.text.trim();
+  }
+  const t = (messageType || '').toLowerCase();
+  if (t === 'image' || t === 'image_with_text') return '📷 [Foto / Gambar]';
+  if (t === 'video') return '🎬 [Video]';
+  if (t === 'sticker') return '😊 [Stiker]';
+  if (t === 'product' || t === 'item') {
+    return contentObj.item_id ? `📦 [Tanya Produk #${String(contentObj.item_id)}]` : '📦 [Tanya Produk]';
+  }
+  if (t === 'order') {
+    return contentObj.order_sn ? `🧾 [Pesanan #${String(contentObj.order_sn)}]` : '🧾 [Info Pesanan]';
+  }
+  if (t === 'voucher') {
+    return contentObj.voucher_code ? `🎟️ [Voucher ${String(contentObj.voucher_code)}]` : '🎟️ [Voucher Toko]';
+  }
+  if (t === 'extended_markdown' || t === 'notification') return '🔔 [Notifikasi / Pesan Otomatis]';
+  if (t === 'faq_liveagent_prompt') return '🤖 [FAQ / Minta Hubungkan CS]';
+  if (t === 'bundle_message') return '💬 [Rangkaian Pesan]';
+  if (t === 'offer') return '🏷️ [Penawaran Harga]';
+  return t ? `[${t}]` : '(Pesan)';
+}
+
+function parseTikTokMessageContent(rawContent: unknown, fallbackType?: unknown): { text: string; imageUrl: string | null } {
+  const raw = String(rawContent || '');
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const img =
+      typeof parsed.url === 'string' && String(fallbackType || '').toUpperCase().includes('IMAGE')
+        ? parsed.url
+        : typeof parsed.image_url === 'string'
+          ? parsed.image_url
+          : null;
+    const text = String(parsed.content || parsed.text || parsed.url || raw || `[${String(fallbackType || 'pesan')}]`);
+    return { text, imageUrl: img };
+  } catch {
+    return { text: raw || `[${String(fallbackType || 'pesan')}]`, imageUrl: null };
+  }
+}
+
 export async function GET(req: NextRequest) {
   const auth = await requirePermission('crm');
   if (auth.errorResponse) return auth.errorResponse;
@@ -33,10 +84,11 @@ export async function GET(req: NextRequest) {
   if (!supabase) {
     return NextResponse.json({
       ok: true,
-      can_act: auth.user.role === 'owner' || auth.user.role === 'admin_toko' || auth.user.role === 'admin_cs',
+      can_act: canReplyChat(auth.user.role),
       shopee_store_id: null,
       conversations: [],
       reviews: [],
+      warnings: [],
       tiktok_cs_scope_missing: false,
     });
   }
@@ -45,35 +97,80 @@ export async function GET(req: NextRequest) {
   const conversationId = sp.get('conversation_id')?.trim() || '';
   const storeIdParam = sp.get('store_id')?.trim() || '';
 
-  // Load messages for a single Shopee conversation
+  // Load messages for a single conversation (Shopee or TikTok)
   if (conversationId && storeIdParam) {
     const { data: rawStore } = await supabase
       .from('marketplace_stores')
       .select('*')
       .eq('id', storeIdParam)
-      .eq('channel', 'shopee')
+      .in('channel', ['shopee', 'tiktok'])
       .maybeSingle();
     if (!rawStore) return NextResponse.json({ ok: false, error: 'Toko tidak ditemukan.' }, { status: 404 });
-    const fresh = await ensureFreshShopeeStore(supabase, rawStore as MarketplaceStoreRecord);
+
+    const storeRec = rawStore as MarketplaceStoreRecord;
+    if (storeRec.channel === 'tiktok') {
+      const fresh = await ensureFreshTikTokStore(supabase, storeRec);
+      if (!fresh.ok || !fresh.store) return NextResponse.json({ ok: false, error: fresh.error || 'Token TikTok gagal refresh.' }, { status: 400 });
+      const mRes = await fetchTikTokMessages({ store: fresh.store, conversationId, pageSize: 20 });
+      if (!mRes.ok) return NextResponse.json({ ok: false, error: mRes.error }, { status: 400 });
+      const messages = mRes.messages
+        .map((m) => {
+          const sender = (m.sender as Record<string, unknown> | undefined) || {};
+          const roleUp = String(sender.role || '').toUpperCase();
+          const parsed = parseTikTokMessageContent(m.content, m.type);
+          return {
+            message_id: String(m.id || ''),
+            from_shop_id: 0,
+            from_id: 0,
+            is_seller: roleUp === 'SHOP' || roleUp === 'SELLER' || roleUp === 'CUSTOMER_SERVICE',
+            message_type: String(m.type || 'text').toLowerCase(),
+            text: parsed.text,
+            image_url: parsed.imageUrl,
+            link_url: null as string | null,
+            created_at: toIso(m.create_time),
+          };
+        })
+        .reverse();
+      return NextResponse.json({ ok: true, conversation_id: conversationId, messages });
+    }
+
+    const fresh = await ensureFreshShopeeStore(supabase, storeRec);
     if (!fresh.ok || !fresh.store) return NextResponse.json({ ok: false, error: fresh.error || 'Token gagal refresh.' }, { status: 400 });
     const mRes = await fetchShopeeMessages({ store: fresh.store, conversationId, pageSize: 30 });
     if (!mRes.ok) return NextResponse.json({ ok: false, error: mRes.error }, { status: 400 });
     const messages = mRes.messages
       .map((m) => {
         const contentObj = (m.content as Record<string, unknown> | undefined) || {};
-        const text =
-          typeof contentObj.text === 'string'
-            ? contentObj.text
-            : typeof contentObj.url === 'string'
-              ? `[Media] ${contentObj.url}`
-              : `[${String(m.message_type || 'pesan')}]`;
+        const msgType = String(m.message_type || 'text').toLowerCase();
+        const isImageType = msgType === 'image' || msgType === 'image_with_text' || msgType === 'sticker';
+        const rawUrl =
+          typeof contentObj.image_url === 'string' && contentObj.image_url.trim()
+            ? contentObj.image_url.trim()
+            : typeof contentObj.url === 'string' && contentObj.url.trim()
+              ? contentObj.url.trim()
+              : typeof contentObj.thumb_url === 'string' && contentObj.thumb_url.trim()
+                ? contentObj.thumb_url.trim()
+                : null;
+        const imgUrl =
+          rawUrl && (isImageType || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(rawUrl))
+            ? rawUrl
+            : null;
+        const linkUrl =
+          (msgType === 'item' || msgType === 'product') && contentObj.item_id
+            ? `https://shopee.co.id/product/${String(contentObj.shop_id || fresh.store!.shop_id)}/${String(contentObj.item_id)}`
+            : !imgUrl && rawUrl && /^https?:\/\//i.test(rawUrl)
+              ? rawUrl
+              : null;
+        const text = formatShopeePreviewLabel(msgType, contentObj);
         return {
           message_id: String(m.message_id || ''),
           from_shop_id: Number(m.from_shop_id || 0),
           from_id: Number(m.from_id || 0),
           is_seller: String(m.from_shop_id || '') === String(fresh.store!.shop_id),
-          message_type: String(m.message_type || 'text'),
+          message_type: msgType,
           text,
+          image_url: imgUrl,
+          link_url: linkUrl,
           created_at: toIso(m.created_timestamp),
         };
       })
@@ -117,34 +214,45 @@ export async function GET(req: NextRequest) {
   }> = [];
 
   let tiktokCsScopeMissing = false;
+  const warnings: string[] = [];
 
   await Promise.all(
     stores.map(async (rawStore) => {
       try {
         if (rawStore.channel === 'shopee') {
           const fresh = await ensureFreshShopeeStore(supabase, rawStore);
-          if (!fresh.ok || !fresh.store) return;
+          if (!fresh.ok || !fresh.store) {
+            warnings.push(`Shopee (${rawStore.store_name}): ${fresh.error || 'Token gagal di-refresh.'}`);
+            return;
+          }
           const store = fresh.store;
           if (!shopeeStoreId) shopeeStoreId = store.id;
-          const [convRes, revRes] = await Promise.all([
-            fetchShopeeConversations({ store, type: 'all', pageSize: 50 }),
+          // Tarik "all" + "unread" (direction='older' = terbaru!) lalu gabung unik agar 100% chat belum dibaca selalu muncul
+          const [convAllRes, convUnreadRes, revRes] = await Promise.all([
+            fetchShopeeConversations({ store, type: 'all', direction: 'older', pageSize: 50 }),
+            fetchShopeeConversations({ store, type: 'unread', direction: 'older', pageSize: 50 }),
             fetchShopeeComments({ store, pageSize: 100 }),
           ]);
-          for (const c of convRes.conversations) {
+          if (!convAllRes.ok && !convUnreadRes.ok) {
+            warnings.push(`Chat Shopee (${store.store_name}): ${convAllRes.error || convUnreadRes.error || 'Gagal memuat inbox.'}`);
+          }
+          const seenConvIds = new Set<string>();
+          const mergedShopeeConvs = [...convUnreadRes.conversations, ...convAllRes.conversations];
+          for (const c of mergedShopeeConvs) {
+            const cid = String(c.conversation_id || '');
+            if (!cid || seenConvIds.has(cid)) continue;
+            seenConvIds.add(cid);
             const latestContent = (c.latest_message_content as Record<string, unknown> | undefined) || {};
             conversations.push({
               channel: 'shopee',
               store_id: store.id,
               store_name: store.store_name,
-              conversation_id: String(c.conversation_id || ''),
+              conversation_id: cid,
               to_id: Number(c.to_id || 0),
               buyer_name: String(c.to_name || 'Pembeli Shopee'),
               buyer_avatar: c.to_avatar ? String(c.to_avatar) : null,
               unread_count: Number(c.unread_count || 0),
-              last_message_text: String(
-                latestContent.text ||
-                  (c.latest_message_type ? `[${String(c.latest_message_type)}]` : '(Pesan)')
-              ),
+              last_message_text: formatShopeePreviewLabel(String(c.latest_message_type || ''), latestContent),
               last_message_at: toIso(c.last_message_timestamp),
             });
           }
@@ -172,6 +280,8 @@ export async function GET(req: NextRequest) {
             tiktokCsScopeMissing = true;
           } else if (ttConv.ok) {
             for (const tc of ttConv.conversations) {
+              const latestMsg = tc.latest_message as { content?: string; type?: string; create_time?: number } | undefined;
+              const parsedLatest = parseTikTokMessageContent(latestMsg?.content, latestMsg?.type);
               conversations.push({
                 channel: 'tiktok',
                 store_id: rawStore.id,
@@ -181,10 +291,12 @@ export async function GET(req: NextRequest) {
                 buyer_name: String((tc.participants as Array<{ nickname?: string }> | undefined)?.[0]?.nickname || 'Pembeli TikTok'),
                 buyer_avatar: null,
                 unread_count: Number(tc.unread_count || 0),
-                last_message_text: String((tc.latest_message as { content?: string } | undefined)?.content || '(Pesan TikTok)'),
-                last_message_at: toIso((tc.latest_message as { create_time?: number } | undefined)?.create_time),
+                last_message_text: parsedLatest.text || '(Pesan TikTok)',
+                last_message_at: toIso(latestMsg?.create_time),
               });
             }
+          } else if (ttConv.error) {
+            warnings.push(`Chat TikTok (${rawStore.store_name}): ${ttConv.error}`);
           }
         }
       } catch {
@@ -206,7 +318,7 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json({
     ok: true,
-    can_act: auth.user.role === 'owner' || auth.user.role === 'admin_toko',
+    can_act: canReplyChat(auth.user.role),
     shopee_store_id: shopeeStoreId,
     summary: {
       total_conversations: conversations.length,
@@ -218,6 +330,7 @@ export async function GET(req: NextRequest) {
     },
     conversations,
     reviews,
+    warnings,
     tiktok_cs_scope_missing: tiktokCsScopeMissing,
   });
 }
@@ -232,6 +345,8 @@ export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => ({}))) as {
     action?: 'send_chat' | 'reply_review';
     store_id?: string;
+    channel?: 'shopee' | 'tiktok';
+    conversation_id?: string;
     to_id?: number;
     comment_id?: number;
     text?: string;
@@ -245,11 +360,36 @@ export async function POST(req: NextRequest) {
     .from('marketplace_stores')
     .select('*')
     .eq('id', body.store_id)
-    .eq('channel', 'shopee')
+    .in('channel', ['shopee', 'tiktok'])
     .maybeSingle();
   if (!rawStore) return NextResponse.json({ ok: false, error: 'Toko tidak ditemukan.' }, { status: 404 });
 
-  const fresh = await ensureFreshShopeeStore(supabase, rawStore as MarketplaceStoreRecord);
+  const storeRec = rawStore as MarketplaceStoreRecord;
+
+  if (body.action === 'send_chat' && storeRec.channel === 'tiktok') {
+    if (!body.conversation_id) {
+      return NextResponse.json({ ok: false, error: 'Parameter conversation_id TikTok wajib diisi.' }, { status: 400 });
+    }
+    const freshTt = await ensureFreshTikTokStore(supabase, storeRec);
+    if (!freshTt.ok || !freshTt.store) {
+      return NextResponse.json({ ok: false, error: freshTt.error || 'Token TikTok gagal di-refresh.' }, { status: 400 });
+    }
+    const res = await sendTikTokChatMessage({
+      store: freshTt.store,
+      conversationId: body.conversation_id,
+      text: body.text.trim(),
+    });
+    if (!res.ok) return NextResponse.json({ ok: false, error: res.error }, { status: 400 });
+    await logActivity(auth.user, {
+      module: 'crm',
+      action: 'SEND_TIKTOK_CHAT',
+      target_id: body.conversation_id,
+      summary: `Kirim balasan chat TikTok pada percakapan #${body.conversation_id}`,
+    });
+    return NextResponse.json({ ok: true, message_id: res.message_id, message: 'Pesan berhasil terkirim ke pembeli TikTok Shop!' });
+  }
+
+  const fresh = await ensureFreshShopeeStore(supabase, storeRec);
   if (!fresh.ok || !fresh.store) {
     return NextResponse.json({ ok: false, error: fresh.error || 'Token Shopee gagal di-refresh.' }, { status: 400 });
   }
@@ -257,6 +397,13 @@ export async function POST(req: NextRequest) {
   if (body.action === 'send_chat' && body.to_id) {
     const res = await sendShopeeChatMessage({ store: fresh.store, toId: Number(body.to_id), text: body.text.trim() });
     if (!res.ok) return NextResponse.json({ ok: false, error: res.error }, { status: 400 });
+    if (body.conversation_id && res.message_id) {
+      await markShopeeConversationRead({
+        store: fresh.store,
+        conversationId: body.conversation_id,
+        lastReadMessageId: res.message_id,
+      });
+    }
     await logActivity(auth.user, {
       module: 'crm',
       action: 'SEND_SHOPEE_CHAT',

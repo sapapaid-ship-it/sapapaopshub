@@ -13,6 +13,7 @@ import {
   AlertCircle,
   MessageSquare,
 } from 'lucide-react';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 interface ConversationItem {
   channel: 'shopee' | 'tiktok';
@@ -32,6 +33,8 @@ interface ChatMessage {
   is_seller: boolean;
   message_type: string;
   text: string;
+  image_url?: string | null;
+  link_url?: string | null;
   created_at: string;
 }
 
@@ -62,19 +65,20 @@ interface CsPayload {
   };
   conversations: ConversationItem[];
   reviews: ReviewItem[];
+  warnings?: string[];
   tiktok_cs_scope_missing: boolean;
   error?: string;
 }
 
 const QUICK_REPLIES = [
-  { label: 'Sapa Pembeli', text: 'Halo Kak! Terima kasih sudah menghubungi SAPAPA. Ada yang bisa kami bantu?' },
+  { label: 'Sapa Pembeli', text: `Halo Kak! Terima kasih sudah menghubungi ${TENANT_CONFIG.tenantName}. Ada yang bisa kami bantu?` },
   { label: 'Stok Ready', text: 'Halo Kak, stok masih ready ya! Silakan langsung diorder sebelum kehabisan.' },
   { label: 'Info Pengemasan', text: 'Halo Kak, pesanan sedang kami proses pengemasan hari ini ya. Mohon ditunggu update resinya.' },
   { label: 'Minta Unboxing', text: 'Mohon maaf atas ketidaknyamanannya ya Kak. Boleh kirimkan video unboxing agar segera kami bantu proses?' },
 ];
 
 const QUICK_REVIEW_REPLIES = [
-  { label: 'Apresiasi 5★', text: 'Terima kasih banyak atas ulasan positifnya Kak! Semoga produknya awet dan nyaman dipakai. Ditunggu orderan berikutnya di SAPAPA ya!' },
+  { label: 'Apresiasi 5★', text: `Terima kasih banyak atas ulasan positifnya Kak! Semoga produknya awet dan nyaman dipakai. Ditunggu orderan berikutnya di ${TENANT_CONFIG.tenantName} ya!` },
   { label: 'Solusi Komplain', text: 'Mohon maaf atas kendala yang dialami Kak. Silakan hubungi kami via chat agar segera kami bantu solusinya dengan maksimal.' },
 ];
 
@@ -105,6 +109,7 @@ export default function ChatUlasanPage() {
   const [chatText, setChatText] = useState('');
   const [sending, setSending] = useState(false);
   const convReqSeqRef = useRef(0);
+  const msgEndRef = useRef<HTMLDivElement | null>(null);
 
   const [replyDrafts, setReplyDrafts] = useState<Record<number, string>>({});
   const [replyBusyId, setReplyBusyId] = useState<number | null>(null);
@@ -119,7 +124,8 @@ export default function ChatUlasanPage() {
       } else {
         setData(json);
         if (!selectedConv && json.conversations?.length > 0) {
-          void openConversation(json.conversations[0]);
+          const firstUnread = json.conversations.find((c) => c.unread_count > 0) || json.conversations[0];
+          void openConversation(firstUnread);
         }
       }
     } finally {
@@ -137,8 +143,11 @@ export default function ChatUlasanPage() {
         `/api/chat-ulasan?conversation_id=${encodeURIComponent(conv.conversation_id)}&store_id=${encodeURIComponent(conv.store_id)}`,
         { cache: 'no-store' }
       );
-      const json = (await res.json()) as { ok: boolean; messages?: ChatMessage[] };
+      const json = (await res.json()) as { ok: boolean; messages?: ChatMessage[]; error?: string };
       if (convReqSeqRef.current === reqId) {
+        if (!res.ok || !json.ok) {
+          setToast({ type: 'err', text: json.error || 'Gagal memuat riwayat pesan.' });
+        }
         setMessages(json.messages ?? []);
       }
     } finally {
@@ -149,12 +158,16 @@ export default function ChatUlasanPage() {
   }
 
   useEffect(() => {
+    msgEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  useEffect(() => {
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function handleSendChat() {
-    if (!selectedConv || !chatText.trim()) return;
+    if (sending || !selectedConv || !chatText.trim()) return;
     setSending(true);
     setToast(null);
     try {
@@ -164,6 +177,8 @@ export default function ChatUlasanPage() {
         body: JSON.stringify({
           action: 'send_chat',
           store_id: selectedConv.store_id,
+          channel: selectedConv.channel,
+          conversation_id: selectedConv.conversation_id,
           to_id: selectedConv.to_id,
           text: chatText.trim(),
         }),
@@ -337,6 +352,17 @@ export default function ChatUlasanPage() {
         </div>
       </div>
 
+      {data?.warnings && data.warnings.length > 0 && (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-900">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+          <div className="space-y-0.5">
+            {data.warnings.map((w, idx) => (
+              <div key={idx}>{w}</div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {data?.tiktok_cs_scope_missing && (
         <div className="flex items-center gap-2.5 rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-4 py-2.5 text-xs text-[#524F48]">
           <Info className="h-4 w-4 shrink-0 text-[#706B61]" />
@@ -368,7 +394,7 @@ export default function ChatUlasanPage() {
                   onlyUnread ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'border border-[#E5E1D8] bg-white text-[#524F48]'
                 }`}
               >
-                Unread
+                Unread{s?.unread_chats ? ` (${s.unread_chats})` : ''}
               </button>
             </div>
 
@@ -436,7 +462,10 @@ export default function ChatUlasanPage() {
                     <div>
                       <div className="text-sm font-bold text-[#171615]">{selectedConv.buyer_name}</div>
                       <div className="text-[11px] text-[#706B61]">
-                        Shopee · {selectedConv.store_name} · <span className="font-mono">#{selectedConv.to_id}</span>
+                        {selectedConv.channel === 'tiktok' ? 'TikTok Shop' : 'Shopee'} · {selectedConv.store_name} ·{' '}
+                        <span className="font-mono">
+                          #{selectedConv.channel === 'tiktok' ? selectedConv.conversation_id : selectedConv.to_id}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -457,7 +486,27 @@ export default function ChatUlasanPage() {
                               : 'rounded-bl-sm border border-[#E5E1D8] bg-white text-[#171615]'
                           }`}
                         >
-                          <div className="whitespace-pre-wrap break-words">{m.text}</div>
+                          {m.image_url ? (
+                            <a href={m.image_url} target="_blank" rel="noreferrer" className="block">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={m.image_url}
+                                alt={m.text}
+                                className="mb-1 max-h-48 rounded-lg object-contain"
+                              />
+                            </a>
+                          ) : m.link_url ? (
+                            <a
+                              href={m.link_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className={`underline underline-offset-2 ${m.is_seller ? 'text-amber-200' : 'text-blue-700'}`}
+                            >
+                              {m.text}
+                            </a>
+                          ) : (
+                            <div className="whitespace-pre-wrap break-words">{m.text}</div>
+                          )}
                           <div className={`mt-1 text-[10px] ${m.is_seller ? 'text-[#918B80]' : 'text-[#918B80]'}`}>
                             {fmtTime(m.created_at)}
                           </div>
@@ -465,6 +514,7 @@ export default function ChatUlasanPage() {
                       </div>
                     ))
                   )}
+                  <div ref={msgEndRef} />
                 </div>
 
                 {data?.can_act ? (
@@ -486,7 +536,7 @@ export default function ChatUlasanPage() {
                         value={chatText}
                         onChange={(e) => setChatText(e.target.value)}
                         onKeyDown={(e) => e.key === 'Enter' && void handleSendChat()}
-                        placeholder="Ketik balasan ke pembeli Shopee..."
+                        placeholder={`Ketik balasan ke pembeli ${selectedConv.channel === 'tiktok' ? 'TikTok Shop' : 'Shopee'}...`}
                         className="flex-1 rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] px-3.5 py-2 text-xs text-[#171615] focus:border-[#1C1B19] focus:bg-white focus:outline-none"
                       />
                       <button
