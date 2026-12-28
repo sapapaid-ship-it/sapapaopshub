@@ -127,6 +127,8 @@ export interface DailyProfitSummary {
   beban_pesanan_minus?: number;
   beban_ongkir_pengembalian?: number;
   pesanan_minus_count?: number;
+  kompensasi_marketplace?: number;
+  kompensasi_marketplace_count?: number;
   total_hpp: number;
   biaya_ops_packing?: number;
   total_pcs?: number;
@@ -295,6 +297,8 @@ export interface IncomeStatementData {
   beban_pesanan_minus?: number;
   beban_ongkir_pengembalian?: number;
   pesanan_minus_count?: number;
+  kompensasi_marketplace?: number;
+  kompensasi_marketplace_count?: number;
   biaya_marketplace: number;
   pendapatan_bersih: number;
   total_hpp: number;

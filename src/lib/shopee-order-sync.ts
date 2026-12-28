@@ -1609,14 +1609,17 @@ export async function syncShopeeFinanceSettlements(
         if (!res.ok || !res.order_income) return null;
         const parsed = parseShopeeEscrowDetail(res.order_income, ord.decoded.breakdown);
         if (!parsed) return null;
-        return { ord, parsed };
+        const inc = res.order_income as Record<string, unknown>;
+        const lostComp = Math.max(0, Math.round(Number(inc.seller_lost_compensation || 0)));
+        const rsfClaim = Math.max(0, Math.round(Number(inc.rsf_seller_protection_fee_claim_amount || 0)));
+        return { ord, parsed, compAmount: lostComp + rsfClaim };
       })
     );
 
     const dbTasks: Array<PromiseLike<unknown>> = [];
     for (const hit of results) {
       if (!hit) continue;
-      const { ord, parsed } = hit;
+      const { ord, parsed, compAmount } = hit;
       totalRev += parsed.seller_revenue;
       totalFees += parsed.total_fees;
       totalAff += parsed.affiliate_commission;
@@ -1639,6 +1642,33 @@ export async function syncShopeeFinanceSettlements(
           })
           .eq('id', ord.id)
       );
+      if (compAmount > 0) {
+        const refId = `shopee_reimb_${ord.order_no}`;
+        dbTasks.push(
+          (async () => {
+            const { data: ex } = await supabase
+              .from('cashflow')
+              .select('id, amount')
+              .eq('reference_id', refId)
+              .maybeSingle();
+            if (ex) {
+              if (Number(ex.amount || 0) !== compAmount) {
+                await supabase.from('cashflow').update({ amount: compAmount }).eq('id', ex.id);
+              }
+            } else {
+              await supabase.from('cashflow').insert({
+                flow_date: getTodayDateWIB(),
+                flow_type: 'in',
+                category: 'kompensasi_marketplace',
+                channel: 'shopee',
+                amount: compAmount,
+                description: `Kompensasi Kurir/Proteksi Shopee (Order #${ord.order_no})`,
+                reference_id: refId,
+              });
+            }
+          })()
+        );
+      }
     }
     if (dbTasks.length > 0) await Promise.all(dbTasks);
   }

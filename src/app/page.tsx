@@ -529,6 +529,11 @@ export default function DashboardPage() {
                       + Minus/Ongkir Retur -{formatRupiah(p?.beban_pesanan_minus ?? 0)} ({p?.pesanan_minus_count ?? 0})
                     </span>
                   )}
+                  {(p?.kompensasi_marketplace ?? 0) > 0 && (
+                    <span className="text-[10px] text-emerald-700 font-medium block">
+                      Kompensasi Kurir/MP +{formatRupiah(p?.kompensasi_marketplace ?? 0)}
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-slate-500 block">Komisi Afiliasi</span>

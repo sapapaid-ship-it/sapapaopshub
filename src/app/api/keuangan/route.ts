@@ -151,7 +151,7 @@ export async function GET(req: NextRequest) {
       `keuangan:pnl:${pStart}:${pEnd}`,
       120_000,
       async () => {
-        const [ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes] = await Promise.all([
+        const [ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes] = await Promise.all([
           fetchAllRows<{
             order_no?: string;
             channel: string;
@@ -242,15 +242,28 @@ export async function GET(req: NextRequest) {
                 .order('id', { ascending: true })
                 .range(from, to)
           ),
+          // Kompensasi Kurir & Platform (LOGISTICS_REIMBURSEMENT / PLATFORM_REIMBURSEMENT TikTok & klaim proteksi Shopee)
+          fetchAllRows<{ amount: number }>(
+            (from, to) =>
+              supabase
+                .from('cashflow')
+                .select('id, amount')
+                .eq('flow_type', 'in')
+                .eq('category', 'kompensasi_marketplace')
+                .gte('flow_date', pStart)
+                .lte('flow_date', pEnd)
+                .order('id', { ascending: true })
+                .range(from, to)
+          ),
           supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
         ]);
-        return { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes };
+        return { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes };
       }
     );
 
-    const { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, feeRes } = calcRes;
+    const { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes } = calcRes;
     const dbErr =
-      ordersRes.error || negOrdersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error;
+      ordersRes.error || negOrdersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error || compInRes.error;
     if (dbErr) {
       return { error: `Gagal memuat data keuangan: ${dbErr.message}`, statement: null };
     }
@@ -372,7 +385,14 @@ export async function GET(req: NextRequest) {
       bebanOngkirPengembalian += shipPart;
     }
 
-    const pendapatanBersih = pendapatanKotor - potonganRetur - bebanPesananMinus - biayaMarketplace;
+    const kompensasiRows = compInRes.data ?? [];
+    const kompensasiMarketplace = Math.round(
+      kompensasiRows.reduce((s, r) => s + Math.max(0, Number(r.amount || 0)), 0)
+    );
+    const kompensasiMarketplaceCount = kompensasiRows.length;
+
+    const pendapatanBersih =
+      pendapatanKotor - potonganRetur - bebanPesananMinus + kompensasiMarketplace - biayaMarketplace;
     const labaKotor = pendapatanBersih - totalHpp;
     const labaBersih = labaKotor - biayaOpsPacking - biayaAds - komisiHost - biayaOperasional;
 
@@ -389,6 +409,8 @@ export async function GET(req: NextRequest) {
         beban_pesanan_minus: Math.round(bebanPesananMinus),
         beban_ongkir_pengembalian: Math.round(bebanOngkirPengembalian),
         pesanan_minus_count: pesananMinusCount,
+        kompensasi_marketplace: kompensasiMarketplace,
+        kompensasi_marketplace_count: kompensasiMarketplaceCount,
         biaya_marketplace: biayaMarketplace,
         pendapatan_bersih: pendapatanBersih,
         total_hpp: totalHpp,

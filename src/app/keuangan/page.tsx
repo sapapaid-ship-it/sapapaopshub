@@ -243,6 +243,10 @@ export default function KeuanganPage() {
           `(-) Beban Pesanan Minus & Ongkir Pengembalian (${income.pesanan_minus_count ?? 0} order)`,
           -(income.beban_pesanan_minus ?? 0),
         ],
+        [
+          `(+) Kompensasi Kurir & Platform (${income.kompensasi_marketplace_count ?? 0} klaim)`,
+          income.kompensasi_marketplace ?? 0,
+        ],
         ['(-) Biaya Marketplace', -income.biaya_marketplace],
         ['PENDAPATAN BERSIH', income.pendapatan_bersih],
         ['(-) Total HPP', -income.total_hpp],
@@ -543,6 +547,17 @@ export default function KeuanganPage() {
                       </span>
                     </span>
                     <span>-{formatRupiah(income.beban_pesanan_minus ?? 0)}</span>
+                  </div>
+                )}
+                {(income.kompensasi_marketplace ?? 0) > 0 && (
+                  <div className="flex justify-between pl-4 text-emerald-700">
+                    <span>
+                      (+) Kompensasi Kurir &amp; Platform{' '}
+                      <span className="text-xs text-slate-400">
+                        ({(income.kompensasi_marketplace_count ?? 0).toLocaleString('id-ID')} pencairan klaim logistik/platform)
+                      </span>
+                    </span>
+                    <span>+{formatRupiah(income.kompensasi_marketplace ?? 0)}</span>
                   </div>
                 )}
                 <div className="flex justify-between pl-4 text-rose-600">

@@ -1847,6 +1847,8 @@ export async function syncTikTokFinanceSettlements(
     if (!stmtId) continue;
     const stmtDate = toWibDate(stmt.statement_time || stmt.payment_time);
     let stmtGmvAds = 0;
+    let stmtLogReimb = 0;
+    let stmtPlatReimb = 0;
 
     let pageToken: string | undefined;
     for (let page = 0; page < 20; page++) {
@@ -1860,6 +1862,16 @@ export async function syncTikTokFinanceSettlements(
       for (const tx of txRes.transactions) {
         transactionsScanned += 1;
         const txType = String(tx.type || 'ORDER').toUpperCase();
+        if (txType === 'LOGISTICS_REIMBURSEMENT') {
+          const amt = Math.round(Number(tx.settlement_amount || 0));
+          if (amt > 0) stmtLogReimb += amt;
+          continue;
+        }
+        if (txType === 'PLATFORM_REIMBURSEMENT') {
+          const amt = Math.round(Number(tx.settlement_amount || 0));
+          if (amt > 0) stmtPlatReimb += amt;
+          continue;
+        }
         if (txType !== 'ORDER') continue;
         const oid = String(tx.order_id || '').trim();
         const singleParsed = parseTikTokFinanceTransaction(tx);
@@ -1874,6 +1886,36 @@ export async function syncTikTokFinanceSettlements(
       }
       if (!txRes.nextPageToken || txRes.transactions.length === 0) break;
       pageToken = txRes.nextPageToken;
+    }
+
+    // Otomatis catat Kompensasi Kurir & Platform TikTok (`LOGISTICS_REIMBURSEMENT` + `PLATFORM_REIMBURSEMENT`) secara idempoten ke `cashflow`
+    const stmtTotalReimb = stmtLogReimb + stmtPlatReimb;
+    if (stmtTotalReimb > 0) {
+      const refId = `tiktok_reimb_${stmtId}`;
+      const desc = `Kompensasi Kurir & Platform TikTok (Stmt ${stmtDate}${stmtLogReimb > 0 ? ` · Logistik Rp ${stmtLogReimb.toLocaleString('id-ID')}` : ''}${stmtPlatReimb > 0 ? ` · Platform Rp ${stmtPlatReimb.toLocaleString('id-ID')}` : ''})`;
+      const { data: exReimb } = await supabase
+        .from('cashflow')
+        .select('id, amount')
+        .eq('reference_id', refId)
+        .maybeSingle();
+      if (exReimb) {
+        if (Number(exReimb.amount || 0) !== stmtTotalReimb) {
+          await supabase
+            .from('cashflow')
+            .update({ amount: stmtTotalReimb, description: desc })
+            .eq('id', exReimb.id);
+        }
+      } else {
+        await supabase.from('cashflow').insert({
+          flow_date: stmtDate,
+          flow_type: 'in',
+          category: 'kompensasi_marketplace',
+          channel: 'tiktok',
+          amount: stmtTotalReimb,
+          description: desc,
+          reference_id: refId,
+        });
+      }
     }
 
     // Otomatis catat Biaya Ads GMV Max statement harian ke `ad_spends` secara idempoten

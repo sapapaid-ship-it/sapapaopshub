@@ -31,6 +31,7 @@ import {
   Radio,
   Store,
   MapPin,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
 import {
@@ -65,6 +66,17 @@ const SkuProfitAnalyticsPanel = dynamic(
     loading: () => (
       <div className="py-10 text-center text-xs text-slate-400">
         Memuat Analisa Profit SKU…
+      </div>
+    ),
+  }
+);
+const ManualProductMatcherPanel = dynamic(
+  () => import('@/components/produk/ManualProductMatcherPanel'),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="py-10 text-center text-xs text-slate-400">
+        Memuat Studio Pencocokan Produk Manual…
       </div>
     ),
   }
@@ -167,7 +179,7 @@ function formatSyncTimeWib(iso: string): string {
 
 export default function ProdukMarginPage() {
   const [activeTab, setActiveTab] = useState<
-    'master' | 'sku_profit' | 'sales' | 'matrix_gilfan'
+    'master' | 'manual_match' | 'sku_profit' | 'sales' | 'matrix_gilfan'
   >('master');
   const [mpFilter, setMpFilter] = useState<'all' | 'tiktok' | 'shopee'>('all');
   const [catalogView, setCatalogView] = useState<'live' | 'archived'>('live');
@@ -1095,6 +1107,21 @@ export default function ProdukMarginPage() {
             </span>
           )}
         </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('manual_match');
+            setFeedback(null);
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${
+            activeTab === 'manual_match'
+              ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-xs'
+              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <ArrowLeftRight className="w-4 h-4" />
+          Cocokkan Produk Manual (TT ↔ Shopee)
+        </button>
         {canSeeFinance && (
           <>
             <button
@@ -1146,7 +1173,9 @@ export default function ProdukMarginPage() {
         )}
       </div>
 
-      {canSeeFinance && activeTab === 'sku_profit' ? (
+      {activeTab === 'manual_match' ? (
+        <ManualProductMatcherPanel />
+      ) : canSeeFinance && activeTab === 'sku_profit' ? (
         <SkuProfitAnalyticsPanel />
       ) : canSeeFinance && activeTab === 'sales' ? (
         <ProductSalesTab />
