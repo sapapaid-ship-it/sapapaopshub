@@ -33,7 +33,7 @@ export async function GET(req: NextRequest) {
   if (!supabase) {
     return NextResponse.json({
       ok: true,
-      can_act: auth.user.role === 'owner' || auth.user.role === 'admin_toko',
+      can_act: auth.user.role === 'owner' || auth.user.role === 'admin_toko' || auth.user.role === 'admin_cs',
       shopee_store_id: null,
       conversations: [],
       reviews: [],
@@ -51,6 +51,7 @@ export async function GET(req: NextRequest) {
       .from('marketplace_stores')
       .select('*')
       .eq('id', storeIdParam)
+      .eq('channel', 'shopee')
       .maybeSingle();
     if (!rawStore) return NextResponse.json({ ok: false, error: 'Toko tidak ditemukan.' }, { status: 404 });
     const fresh = await ensureFreshShopeeStore(supabase, rawStore as MarketplaceStoreRecord);
@@ -119,59 +120,81 @@ export async function GET(req: NextRequest) {
 
   await Promise.all(
     stores.map(async (rawStore) => {
-      if (rawStore.channel === 'shopee') {
-        const fresh = await ensureFreshShopeeStore(supabase, rawStore);
-        if (!fresh.ok || !fresh.store) return;
-        const store = fresh.store;
-        if (!shopeeStoreId) shopeeStoreId = store.id;
-        const [convRes, revRes] = await Promise.all([
-          fetchShopeeConversations({ store, type: 'all', pageSize: 25 }),
-          fetchShopeeComments({ store, pageSize: 50 }),
-        ]);
-        for (const c of convRes.conversations) {
-          const latestContent = (c.latest_message_content as Record<string, unknown> | undefined) || {};
-          conversations.push({
-            channel: 'shopee',
-            store_id: store.id,
-            store_name: store.store_name,
-            conversation_id: String(c.conversation_id || ''),
-            to_id: Number(c.to_id || 0),
-            buyer_name: String(c.to_name || 'Pembeli Shopee'),
-            buyer_avatar: c.to_avatar ? String(c.to_avatar) : null,
-            unread_count: Number(c.unread_count || 0),
-            last_message_text: String(
-              latestContent.text ||
-                (c.latest_message_type ? `[${String(c.latest_message_type)}]` : '(Pesan)')
-            ),
-            last_message_at: toIso(c.last_message_timestamp),
-          });
+      try {
+        if (rawStore.channel === 'shopee') {
+          const fresh = await ensureFreshShopeeStore(supabase, rawStore);
+          if (!fresh.ok || !fresh.store) return;
+          const store = fresh.store;
+          if (!shopeeStoreId) shopeeStoreId = store.id;
+          const [convRes, revRes] = await Promise.all([
+            fetchShopeeConversations({ store, type: 'all', pageSize: 50 }),
+            fetchShopeeComments({ store, pageSize: 100 }),
+          ]);
+          for (const c of convRes.conversations) {
+            const latestContent = (c.latest_message_content as Record<string, unknown> | undefined) || {};
+            conversations.push({
+              channel: 'shopee',
+              store_id: store.id,
+              store_name: store.store_name,
+              conversation_id: String(c.conversation_id || ''),
+              to_id: Number(c.to_id || 0),
+              buyer_name: String(c.to_name || 'Pembeli Shopee'),
+              buyer_avatar: c.to_avatar ? String(c.to_avatar) : null,
+              unread_count: Number(c.unread_count || 0),
+              last_message_text: String(
+                latestContent.text ||
+                  (c.latest_message_type ? `[${String(c.latest_message_type)}]` : '(Pesan)')
+              ),
+              last_message_at: toIso(c.last_message_timestamp),
+            });
+          }
+          for (const r of revRes.comments) {
+            const replyObj = (r.comment_reply as Record<string, unknown> | undefined) || null;
+            reviews.push({
+              channel: 'shopee',
+              store_id: store.id,
+              store_name: store.store_name,
+              comment_id: Number(r.comment_id || 0),
+              order_sn: String(r.order_sn || '-'),
+              item_id: Number(r.item_id || 0),
+              buyer_username: String(r.buyer_username || 'Pembeli'),
+              rating_star: Number(r.rating_star || 5),
+              comment: String(r.comment || ''),
+              reply_text: replyObj?.reply ? String(replyObj.reply) : null,
+              create_time: toIso(r.create_time),
+            });
+          }
+        } else if (rawStore.channel === 'tiktok') {
+          const fresh = await ensureFreshTikTokStore(supabase, rawStore);
+          if (!fresh.ok || !fresh.store) return;
+          const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 20 });
+          if (ttConv.scope_missing) {
+            tiktokCsScopeMissing = true;
+          } else if (ttConv.ok) {
+            for (const tc of ttConv.conversations) {
+              conversations.push({
+                channel: 'tiktok',
+                store_id: rawStore.id,
+                store_name: rawStore.store_name,
+                conversation_id: String(tc.id || ''),
+                to_id: 0,
+                buyer_name: String((tc.participants as Array<{ nickname?: string }> | undefined)?.[0]?.nickname || 'Pembeli TikTok'),
+                buyer_avatar: null,
+                unread_count: Number(tc.unread_count || 0),
+                last_message_text: String((tc.latest_message as { content?: string } | undefined)?.content || '(Pesan TikTok)'),
+                last_message_at: toIso((tc.latest_message as { create_time?: number } | undefined)?.create_time),
+              });
+            }
+          }
         }
-        for (const r of revRes.comments) {
-          const replyObj = (r.comment_reply as Record<string, unknown> | undefined) || null;
-          reviews.push({
-            channel: 'shopee',
-            store_id: store.id,
-            store_name: store.store_name,
-            comment_id: Number(r.comment_id || 0),
-            order_sn: String(r.order_sn || '-'),
-            item_id: Number(r.item_id || 0),
-            buyer_username: String(r.buyer_username || 'Pembeli'),
-            rating_star: Number(r.rating_star || 5),
-            comment: String(r.comment || ''),
-            reply_text: replyObj?.reply ? String(replyObj.reply) : null,
-            create_time: toIso(r.create_time),
-          });
-        }
-      } else if (rawStore.channel === 'tiktok') {
-        const fresh = await ensureFreshTikTokStore(supabase, rawStore);
-        if (!fresh.ok || !fresh.store) return;
-        const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 10 });
-        if (ttConv.scope_missing) {
-          tiktokCsScopeMissing = true;
-        }
+      } catch {
+        // Isolasi error per toko agar toko lain tetap tampil normal
       }
     })
   );
+
+  conversations.sort((a, b) => Date.parse(b.last_message_at) - Date.parse(a.last_message_at));
+  reviews.sort((a, b) => Date.parse(b.create_time) - Date.parse(a.create_time));
 
   const lowStarCount = reviews.filter((r) => r.rating_star <= 3).length;
   const unrepliedCount = reviews.filter((r) => !r.reply_text).length;
@@ -200,7 +223,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_toko']);
+  const auth = await requireRole(['owner', 'admin_toko', 'admin_cs'], 'crm');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -222,6 +245,7 @@ export async function POST(req: NextRequest) {
     .from('marketplace_stores')
     .select('*')
     .eq('id', body.store_id)
+    .eq('channel', 'shopee')
     .maybeSingle();
   if (!rawStore) return NextResponse.json({ ok: false, error: 'Toko tidak ditemukan.' }, { status: 404 });
 

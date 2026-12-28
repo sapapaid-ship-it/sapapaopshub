@@ -103,7 +103,8 @@ export function invalidateRolesCache() {
 
 export function sanitizePermissions(
   raw: unknown,
-  allowOwnerOnly = false
+  allowOwnerOnly = false,
+  allowViewerFinance = false
 ): PermissionKey[] {
   if (!Array.isArray(raw)) return [];
   const validSet = new Set<string>(ALL_PERMISSIONS);
@@ -113,7 +114,11 @@ export function sanitizePermissions(
         .map((x) => String(x || '').trim())
         .filter((x): x is PermissionKey => {
           if (!validSet.has(x)) return false;
+          if (x === 'users' && !allowOwnerOnly) return false;
           if (!allowOwnerOnly && OWNER_ONLY_PERMISSION_SET.has(x as PermissionKey)) {
+            if (allowViewerFinance && (x === 'biaya' || x === 'keuangan')) {
+              return true;
+            }
             return false;
           }
           return true;
@@ -150,7 +155,7 @@ export async function getAllRoles(): Promise<RoleDefinition[]> {
       permissions:
         r.slug === 'owner'
           ? [...ALL_PERMISSIONS]
-          : sanitizePermissions(r.permissions),
+          : sanitizePermissions(r.permissions, false, r.slug === 'viewer'),
       is_system: Boolean(r.is_system),
     }));
 

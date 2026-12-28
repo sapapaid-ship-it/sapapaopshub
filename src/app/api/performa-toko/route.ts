@@ -11,7 +11,6 @@ import {
 } from '@/lib/marketplace-connectors';
 import { ensureFreshShopeeStore } from '@/lib/shopee-order-sync';
 import { ensureFreshTikTokStore } from '@/lib/tiktok-order-sync';
-import { fetchAllRows } from '@/lib/supabase-paginate';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -82,122 +81,153 @@ export async function GET(req: NextRequest) {
     const [shopeeData, tiktokData] = await Promise.all([
       (async () => {
         if (!shopeeRaw) return null;
-        const fresh = await ensureFreshShopeeStore(supabase, shopeeRaw);
-        if (!fresh.ok || !fresh.store) {
-          return { store_name: shopeeRaw.store_name, ok: false, error: fresh.error || 'Token expired' };
-        }
-        const [perf, info, prof] = await Promise.all([
-          fetchShopeeShopPerformance({ store: fresh.store }),
-          fetchShopeeShopInfo({
-            partnerId: String(fresh.store.partner_id || ''),
-            partnerKey: String(fresh.store.app_secret || ''),
-            accessToken: String(fresh.store.access_token || ''),
-            shopId: String(fresh.store.shop_id || ''),
-            mode: fresh.store.mode,
-          }),
-          fetchShopeeShopProfile({ store: fresh.store }),
-        ]);
-        const metrics = perf.metric_list.map((m) => {
-          const name = String(m.metric_name || 'metric');
-          const cur = m.current_period != null ? Number(m.current_period) : null;
-          const prev = m.last_period != null ? Number(m.last_period) : null;
-          const unit = Number(m.unit || 1);
-          const tgtObj = (m.target as { value?: number; comparator?: string } | undefined) || {};
-          const tgtVal = tgtObj.value != null ? Number(tgtObj.value) : null;
-          const comp = String(tgtObj.comparator || '');
-          const passing = isMetricPassing(cur, tgtVal, comp);
+        try {
+          const fresh = await ensureFreshShopeeStore(supabase, shopeeRaw);
+          if (!fresh.ok || !fresh.store) {
+            return { store_name: shopeeRaw.store_name, ok: false, error: fresh.error || 'Token expired' };
+          }
+          const [perf, info, prof] = await Promise.all([
+            fetchShopeeShopPerformance({ store: fresh.store }),
+            fetchShopeeShopInfo({
+              partnerId: String(fresh.store.partner_id || ''),
+              partnerKey: String(fresh.store.app_secret || ''),
+              accessToken: String(fresh.store.access_token || ''),
+              shopId: String(fresh.store.shop_id || ''),
+              mode: fresh.store.mode,
+            }),
+            fetchShopeeShopProfile({ store: fresh.store }),
+          ]);
+          const metrics = perf.metric_list.map((m) => {
+            const name = String(m.metric_name || 'metric');
+            const cur = m.current_period != null ? Number(m.current_period) : null;
+            const prev = m.last_period != null ? Number(m.last_period) : null;
+            const unit = Number(m.unit || 1);
+            const tgtObj = (m.target as { value?: number; comparator?: string } | undefined) || {};
+            const tgtVal = tgtObj.value != null ? Number(tgtObj.value) : null;
+            const comp = String(tgtObj.comparator || '');
+            const passing = isMetricPassing(cur, tgtVal, comp);
+            return {
+              metric_id: Number(m.metric_id || 0),
+              metric_name: name,
+              label: METRIC_LABELS[name] || name.replace(/_/g, ' '),
+              category: metricCategory(Number(m.metric_type || 1)),
+              current_display: formatMetricUnit(cur, unit),
+              last_display: formatMetricUnit(prev, unit),
+              target_display: tgtVal !== null ? `${comp} ${formatMetricUnit(tgtVal, unit)}` : '-',
+              passing,
+            };
+          });
           return {
-            metric_id: Number(m.metric_id || 0),
-            metric_name: name,
-            label: METRIC_LABELS[name] || name.replace(/_/g, ' '),
-            category: metricCategory(Number(m.metric_type || 1)),
-            current_display: formatMetricUnit(cur, unit),
-            last_display: formatMetricUnit(prev, unit),
-            target_display: tgtVal !== null ? `${comp} ${formatMetricUnit(tgtVal, unit)}` : '-',
-            passing,
+            ok: perf.ok,
+            store_name: prof.shop_name || info.shop_name || fresh.store.store_name,
+            shop_logo: prof.shop_logo || null,
+            shop_status: info.status || 'NORMAL',
+            overall: perf.overall_performance || null,
+            metrics,
+            error: perf.error || null,
           };
-        });
-        return {
-          ok: perf.ok,
-          store_name: prof.shop_name || info.shop_name || fresh.store.store_name,
-          shop_logo: prof.shop_logo || null,
-          shop_status: info.status || 'NORMAL',
-          overall: perf.overall_performance || null,
-          metrics,
-          error: perf.error || null,
-        };
+        } catch (e) {
+          return { store_name: shopeeRaw.store_name, ok: false, error: e instanceof Error ? e.message : 'Shopee health error' };
+        }
       })(),
       (async () => {
         if (!tiktokRaw) return null;
-        const fresh = await ensureFreshTikTokStore(supabase, tiktokRaw);
-        const [ttOrdersRes, ttRet] = await Promise.all([
-          fetchAllRows<{ status: string; order_date: string }>(
-            (from, to) =>
-              supabase
-                .from('orders')
-                .select('status, order_date')
-                .eq('channel', 'tiktok')
-                .gte('order_date', d30Iso)
-                .range(from, to),
-            { pageSize: 1000, maxRows: 15000, concurrency: 2 }
-          ),
-          fresh.ok && fresh.store
-            ? fetchTikTokReturnsPage({ store: fresh.store, createTimeGe: nowSec - 30 * 86400, pageSize: 50 })
-            : Promise.resolve({ ok: false, returns: [], totalCount: 0, error: fresh.error }),
-        ]);
+        try {
+          const fresh = await ensureFreshTikTokStore(supabase, tiktokRaw);
+          // Hitung EXACT count di PostgreSQL (tidak terpotong 15.000 baris & 100% akurat untuk antrean shipments)
+          const [totalOrdRes, cancelledOrdRes, pendingShipRes, shippedRes, ttRet] = await Promise.all([
+            supabase
+              .from('orders')
+              .select('id', { count: 'exact', head: true })
+              .eq('channel', 'tiktok')
+              .gte('order_date', d30Iso),
+            supabase
+              .from('orders')
+              .select('id', { count: 'exact', head: true })
+              .eq('channel', 'tiktok')
+              .eq('status', 'cancelled')
+              .gte('order_date', d30Iso),
+            supabase
+              .from('shipments')
+              .select('id', { count: 'exact', head: true })
+              .eq('channel', 'tiktok')
+              .in('delivery_status', ['pending_scan', 'pending', 'ready_to_ship']),
+            supabase
+              .from('shipments')
+              .select('id', { count: 'exact', head: true })
+              .eq('channel', 'tiktok')
+              .in('delivery_status', ['shipped', 'delivered'])
+              .gte('created_at', `${d30Iso}T00:00:00Z`),
+            fresh.ok && fresh.store
+              ? fetchTikTokReturnsPage({ store: fresh.store, createTimeGe: nowSec - 30 * 86400, pageSize: 50 })
+              : Promise.resolve({ ok: false, returns: [], totalCount: 0, error: fresh.error }),
+          ]);
 
-        const ttOrders = ttOrdersRes.data ?? [];
-        const totalOrders = ttOrders.length;
-        const cancelled = ttOrders.filter((o) => String(o.status || '').toLowerCase() === 'cancelled').length;
-        const returned = ttRet.ok ? Math.max(ttRet.totalCount, ttRet.returns.length) : 0;
-        const completed = ttOrders.filter((o) => ['completed', 'delivered', 'shipped'].includes(String(o.status || '').toLowerCase())).length;
-        const pending = ttOrders.filter((o) => ['pending', 'processing', 'ready_to_ship'].includes(String(o.status || '').toLowerCase())).length;
+          const totalOrders = Number(totalOrdRes.count ?? 0);
+          const cancelled = Number(cancelledOrdRes.count ?? 0);
+          const pending = Number(pendingShipRes.count ?? 0);
+          const completed = Number(shippedRes.count ?? Math.max(0, totalOrders - cancelled));
+          const returned = ttRet.ok ? Math.max(ttRet.totalCount, ttRet.returns.length) : 0;
 
-        const cancelRate = totalOrders > 0 ? Number(((cancelled / totalOrders) * 100).toFixed(2)) : 0;
-        const returnRate = totalOrders > 0 ? Number(((returned / totalOrders) * 100).toFixed(2)) : 0;
-        const fulfillmentRate = totalOrders > 0 ? Number((((totalOrders - cancelled) / totalOrders) * 100).toFixed(2)) : 100;
+          const cancelRate = totalOrders > 0 ? Number(((cancelled / totalOrders) * 100).toFixed(2)) : 0;
+          const returnRate = totalOrders > 0 ? Number(((returned / totalOrders) * 100).toFixed(2)) : 0;
+          const fulfillmentRate = totalOrders > 0 ? Number((((totalOrders - cancelled) / totalOrders) * 100).toFixed(2)) : 100;
 
-        return {
-          ok: Boolean(fresh.ok),
-          store_name: tiktokRaw.store_name,
-          token_expires_at: tiktokRaw.token_expires_at,
-          period_days: 30,
-          total_orders: totalOrders,
-          completed_shipped: completed,
-          pending_active: pending,
-          cancelled_count: cancelled,
-          return_count: returned,
-          metrics: [
-            {
-              label: 'Tingkat Pembatalan (Cancel Rate 30H)',
-              current_display: `${cancelRate}%`,
-              target_display: '< 5%',
-              passing: cancelRate < 5,
-              category: 'Fulfillment',
-            },
-            {
-              label: 'Tingkat Retur & Refund (30H Live API)',
-              current_display: `${returnRate}%`,
-              target_display: '< 3%',
-              passing: returnRate < 3,
-              category: 'Fulfillment',
-            },
-            {
-              label: 'Fulfillment Success Rate (30H)',
-              current_display: `${fulfillmentRate}%`,
-              target_display: '>= 95%',
-              passing: fulfillmentRate >= 95,
-              category: 'Fulfillment',
-            },
-            {
-              label: 'Antrean Belum Dikirim Saat Ini',
-              current_display: `${pending} pesanan`,
-              target_display: 'Terkendali',
-              passing: pending < 500,
-              category: 'Fulfillment',
-            },
-          ],
-        };
+          return {
+            ok: Boolean(fresh.ok),
+            store_name: tiktokRaw.store_name,
+            token_expires_at: tiktokRaw.token_expires_at,
+            period_days: 30,
+            total_orders: totalOrders,
+            completed_shipped: completed,
+            pending_active: pending,
+            cancelled_count: cancelled,
+            return_count: returned,
+            metrics: [
+              {
+                label: 'Tingkat Pembatalan (Cancel Rate 30H — Termasuk Belum Bayar)',
+                current_display: `${cancelRate}%`,
+                target_display: '< 5%',
+                passing: cancelRate < 5,
+                category: 'Fulfillment',
+              },
+              {
+                label: 'Tingkat Retur & Refund (30H Live API)',
+                current_display: `${returnRate}%`,
+                target_display: '< 3%',
+                passing: returnRate < 3,
+                category: 'Fulfillment',
+              },
+              {
+                label: 'Fulfillment Success Rate (30H)',
+                current_display: `${fulfillmentRate}%`,
+                target_display: '>= 95%',
+                passing: fulfillmentRate >= 95,
+                category: 'Fulfillment',
+              },
+              {
+                label: 'Antrean Belum Dikirim Saat Ini (Live Shipments)',
+                current_display: `${pending.toLocaleString('id-ID')} pesanan`,
+                target_display: 'Terkendali',
+                passing: pending < 500,
+                category: 'Fulfillment',
+              },
+            ],
+          };
+        } catch (e) {
+          return {
+            ok: false,
+            store_name: tiktokRaw.store_name,
+            period_days: 30,
+            total_orders: 0,
+            completed_shipped: 0,
+            pending_active: 0,
+            cancelled_count: 0,
+            return_count: 0,
+            metrics: [],
+            error: e instanceof Error ? e.message : 'TikTok health error',
+          };
+        }
       })(),
     ]);
 

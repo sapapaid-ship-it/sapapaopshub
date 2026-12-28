@@ -186,7 +186,7 @@ const NAV_ITEMS: NavItem[] = [
     href: '/chat-ulasan',
     label: 'Chat & Ulasan Pembeli',
     shortLabel: 'Chat/CS',
-    section: 'Tim & CS',
+    section: 'Operasional & Tim',
     icon: MessageSquare,
   },
   {
@@ -206,7 +206,7 @@ const NAV_ITEMS: NavItem[] = [
     icon: Camera,
   },
   {
-    permKey: 'rekonsiliasi',
+    permKey: 'keuangan',
     href: '/settlement',
     label: 'Auto-Settlement & Escrow',
     shortLabel: 'Escrow',
@@ -411,13 +411,22 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   const userPerms = user?.permissions ?? [];
+  const isViewer = user?.role === 'viewer';
+  const canUsePerm = (perm: PermissionKey) => {
+    if (user?.role === 'owner') return true;
+    if (perm === 'users') return false;
+    if (OWNER_ONLY_PERMISSION_SET.has(perm)) {
+      return isViewer && userPerms.includes(perm);
+    }
+    return userPerms.includes(perm);
+  };
   const visibleNav = user
     ? user.role === 'owner'
       ? NAV_ITEMS
       : NAV_ITEMS.filter(
           (item) =>
-            !OWNER_ONLY_PERMISSION_SET.has(item.permKey) &&
-            userPerms.includes(item.permKey)
+            !(isViewer && item.href === '/produk-bulk') &&
+            canUsePerm(item.permKey)
         )
     : NAV_ITEMS.filter((item) => item.href === '/' || item.href === pathname);
 
@@ -431,8 +440,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     user &&
       user.role !== 'owner' &&
       requiredPerm &&
-      (OWNER_ONLY_PERMISSION_SET.has(requiredPerm) ||
-        !userPerms.includes(requiredPerm))
+      !canUsePerm(requiredPerm)
   );
 
   const activeItem =

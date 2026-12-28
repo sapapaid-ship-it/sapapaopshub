@@ -99,32 +99,37 @@ export async function GET(req: NextRequest) {
   }
 
   const sp = req.nextUrl.searchParams;
-  const days = Math.min(30, Math.max(1, Number(sp.get('days') || 14)));
+  const rawDays = Number(sp.get('days'));
+  const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(30, Math.floor(rawDays)) : 14;
   const requestedStatementId = sp.get('statement_id')?.trim() || '';
   const lookupOrderSn = sp.get('order_sn')?.trim() || '';
   const force = sp.get('refresh') === '1';
 
-  // On-demand single Shopee order escrow lookup
+  // On-demand single Shopee order escrow lookup (cek lintas semua toko Shopee yang terhubung)
   if (lookupOrderSn) {
     const { data: shopeeStores } = await supabase
       .from('marketplace_stores')
       .select('*')
       .eq('status', 'connected')
-      .eq('channel', 'shopee')
-      .limit(1);
-    const raw = (shopeeStores ?? [])[0] as MarketplaceStoreRecord | undefined;
-    if (!raw) {
+      .eq('channel', 'shopee');
+    const list = (shopeeStores ?? []) as MarketplaceStoreRecord[];
+    if (list.length === 0) {
       return NextResponse.json({ ok: false, error: 'Toko Shopee belum terhubung.' }, { status: 404 });
     }
-    const fresh = await ensureFreshShopeeStore(supabase, raw);
-    if (!fresh.ok || !fresh.store) {
-      return NextResponse.json({ ok: false, error: fresh.error || 'Token Shopee gagal di-refresh.' }, { status: 400 });
+    let lastErr = 'Escrow pesanan tidak ditemukan.';
+    for (const raw of list) {
+      const fresh = await ensureFreshShopeeStore(supabase, raw);
+      if (!fresh.ok || !fresh.store) {
+        lastErr = fresh.error || lastErr;
+        continue;
+      }
+      const det = await fetchShopeeEscrowDetail({ store: fresh.store, orderSn: lookupOrderSn });
+      if (det.ok && det.order_income) {
+        return NextResponse.json({ ok: true, order_sn: lookupOrderSn, store_name: raw.store_name, order_income: det.order_income });
+      }
+      if (det.error) lastErr = det.error;
     }
-    const det = await fetchShopeeEscrowDetail({ store: fresh.store, orderSn: lookupOrderSn });
-    if (!det.ok || !det.order_income) {
-      return NextResponse.json({ ok: false, error: det.error || 'Escrow pesanan tidak ditemukan.' }, { status: 404 });
-    }
-    return NextResponse.json({ ok: true, order_sn: lookupOrderSn, order_income: det.order_income });
+    return NextResponse.json({ ok: false, error: lastErr }, { status: 404 });
   }
 
   if (force) invalidateServerCache('settlement:live:');
@@ -162,7 +167,7 @@ export async function GET(req: NextRequest) {
             }
             for (const s of stRes.statements) {
               const stIso = toIso(s.statement_time);
-              if (Date.parse(stIso) < cutoffMs && tiktokStatements.length >= 10) continue;
+              if (Date.parse(stIso) < cutoffMs) continue;
               tiktokStatements.push({
                 id: String(s.id || ''),
                 payment_id: String(s.payment_id || '-'),
@@ -178,14 +183,19 @@ export async function GET(req: NextRequest) {
               });
             }
 
-            selectedStatementId = requestedStatementId || tiktokStatements[0]?.id || null;
+            if (!selectedStatementId) {
+              selectedStatementId = requestedStatementId || tiktokStatements[0]?.id || null;
+            }
             if (selectedStatementId) {
-              const txRes = await fetchTikTokStatementTransactions({
-                store: fresh.store,
-                statementId: selectedStatementId,
-                pageSize: 60,
-              });
-              if (txRes.ok) {
+              let txToken: string | undefined;
+              for (let txPage = 0; txPage < 3; txPage += 1) {
+                const txRes = await fetchTikTokStatementTransactions({
+                  store: fresh.store,
+                  statementId: selectedStatementId,
+                  pageSize: 100,
+                  pageToken: txToken,
+                });
+                if (!txRes.ok) break;
                 for (const t of txRes.transactions) {
                   const breakdown = (t.fee_tax_breakdown as Record<string, unknown> | undefined) || {};
                   const fee = (breakdown.fee as Record<string, unknown> | undefined) || {};
@@ -217,6 +227,8 @@ export async function GET(req: NextRequest) {
                     cashback_xtra_fee: cashbackFee,
                   });
                 }
+                if (!txRes.nextPageToken) break;
+                txToken = txRes.nextPageToken;
               }
             }
             diagnostics.push({
@@ -251,13 +263,13 @@ export async function GET(req: NextRequest) {
             while (rem > 0) {
               const span = Math.min(14, rem);
               const startSec = endSec - span * 86400;
-              for (let pageNo = 1; pageNo <= 3; pageNo += 1) {
+              for (let pageNo = 1; pageNo <= 6; pageNo += 1) {
                 const res = await fetchShopeeEscrowList({
                   store,
                   releaseTimeFrom: startSec,
                   releaseTimeTo: endSec,
                   pageNo,
-                  pageSize: 50,
+                  pageSize: 100,
                 });
                 if (!res.ok) {
                   lastErr = res.error;
@@ -295,7 +307,9 @@ export async function GET(req: NextRequest) {
               const inc = detailMap.get(entry.order_sn);
               if (inc) {
                 const itemsArr = Array.isArray(inc.items) ? (inc.items as Array<Record<string, unknown>>) : [];
-                const amsFee = itemsArr.reduce((s, it) => s + num(it.ams_commission_fee), 0);
+                const amsFee =
+                  num(inc.order_ams_commission_fee) ||
+                  itemsArr.reduce((s, it) => s + num(it.ams_commission_fee), 0);
                 const sellerVoucher =
                   num(inc.voucher_from_seller) ||
                   itemsArr.reduce((s, it) => s + num(it.discount_from_voucher_seller), 0);

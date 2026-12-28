@@ -89,12 +89,12 @@ export async function POST(req: NextRequest) {
   const password = body.password || '';
   const role = String(body.role || '').trim().toLowerCase();
 
-  if (!username || !fullName || password.length < 4 || !role) {
+  if (!username || !fullName || password.length < 8 || !role) {
     return NextResponse.json(
       {
         ok: false,
         error:
-          'Username, nama lengkap, role, dan password (min 4 karakter) wajib diisi.',
+          'Username, nama lengkap, role, dan password (min 8 karakter) wajib diisi.',
       },
       { status: 400 }
     );
@@ -243,9 +243,9 @@ export async function PATCH(req: NextRequest) {
     updates.is_active = body.is_active;
   }
   if (body.new_password !== undefined && body.new_password !== '') {
-    if (body.new_password.length < 4) {
+    if (body.new_password.length < 8) {
       return NextResponse.json(
-        { ok: false, error: 'Password baru minimal 4 karakter.' },
+        { ok: false, error: 'Password baru minimal 8 karakter.' },
         { status: 400 }
       );
     }

@@ -86,8 +86,14 @@ export async function POST(req: NextRequest) {
 
   const supabase = getSupabaseAdmin();
 
-  // Mode Demo (Supabase belum dikonfigurasi)
+  // Mode Demo (Supabase belum dikonfigurasi — hanya diizinkan di non-production!)
   if (!supabase) {
+    if (process.env.NODE_ENV === 'production') {
+      return NextResponse.json(
+        { ok: false, error: 'Database belum terkonfigurasi. Hubungi administrator.' },
+        { status: 503 }
+      );
+    }
     let matchedUser: {
       id: number;
       username: string;
@@ -129,7 +135,7 @@ export async function POST(req: NextRequest) {
       sameSite: 'lax',
       path: '/',
       maxAge: 7 * 24 * 60 * 60,
-      secure: process.env.NODE_ENV === 'production',
+      secure: false,
     });
     return res;
   }
@@ -162,11 +168,17 @@ export async function POST(req: NextRequest) {
     .select('id', { count: 'exact', head: true });
 
   if (count === 0) {
-    const initPwd = process.env.INITIAL_OWNER_PASSWORD || 'sapapa123';
+    const initPwd = (process.env.INITIAL_OWNER_PASSWORD || '').trim();
+    if (!initPwd && process.env.NODE_ENV === 'production') {
+      return NextResponse.json(
+        { ok: false, error: 'Setup awal diperlukan: INITIAL_OWNER_PASSWORD belum diatur.' },
+        { status: 503 }
+      );
+    }
     await supabase.from('app_users').insert({
       username: 'owner',
       full_name: 'Owner Sapapa',
-      password_hash: hashPassword(initPwd),
+      password_hash: hashPassword(initPwd || 'sapapa123'),
       role: 'owner',
       is_active: true,
     });
@@ -203,18 +215,18 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  if (!user.is_active) {
-    return NextResponse.json(
-      { ok: false, error: 'Akun Anda dinonaktifkan. Hubungi Owner.' },
-      { status: 403 }
-    );
-  }
-
   if (!verifyPassword(password, user.password_hash)) {
     recordFailedLogin(rateKey);
     return NextResponse.json(
       { ok: false, error: 'Username atau password salah.' },
       { status: 401 }
+    );
+  }
+
+  if (!user.is_active) {
+    return NextResponse.json(
+      { ok: false, error: 'Akun Anda dinonaktifkan. Hubungi Owner.' },
+      { status: 403 }
     );
   }
 

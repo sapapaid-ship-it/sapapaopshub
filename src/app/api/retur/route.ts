@@ -71,8 +71,11 @@ function classifyShopeeReturn(rawStatus: string): {
   canReject: boolean;
 } {
   const s = rawStatus.toUpperCase();
-  if (s === 'REQUESTED' || s === 'SELLER_DISPUTE') {
-    return { bucket: 'action_needed', label: s === 'REQUESTED' ? 'Perlu Respon Seller' : 'Sengketa Seller', canApprove: true, canReject: true };
+  if (s === 'REQUESTED') {
+    return { bucket: 'action_needed', label: 'Perlu Respon Seller', canApprove: true, canReject: true };
+  }
+  if (s === 'SELLER_DISPUTE') {
+    return { bucket: 'disputed_rejected', label: 'Sengketa Seller (Diajukan)', canApprove: false, canReject: false };
   }
   if (s === 'PROCESSING' || s === 'ACCEPTED') {
     return { bucket: 'in_transit', label: s === 'ACCEPTED' ? 'Disetujui / Proses Retur' : 'Diproses', canApprove: false, canReject: false };
@@ -153,7 +156,9 @@ export async function GET(req: NextRequest) {
   }
 
   const sp = req.nextUrl.searchParams;
-  const days = Math.min(30, Math.max(1, Number(sp.get('days') || 14)));
+  const rawDays = Number(sp.get('days'));
+  const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(30, Math.floor(rawDays)) : 14;
+  const canSeeFinance = auth.user.role === 'owner' || auth.user.role === 'viewer';
   const forceRefresh = sp.get('refresh') === '1';
   const cacheKey = `retur:live:days:${days}`;
   if (forceRefresh) invalidateServerCache('retur:live:');
@@ -292,6 +297,7 @@ export async function GET(req: NextRequest) {
             const store = fresh.store;
             const createTimeGe = nowSec - days * 86400;
             let pageToken: string | undefined;
+            const seenTikTok = new Set<string>();
             let ttCount = 0;
             let lastErr: string | undefined;
             for (let page = 0; page < 6; page += 1) {
@@ -307,7 +313,8 @@ export async function GET(req: NextRequest) {
               }
               for (const r of res.returns) {
                 const rid = String(r.return_id || '').trim();
-                if (!rid) continue;
+                if (!rid || seenTikTok.has(rid)) continue;
+                seenTikTok.add(rid);
                 ttCount += 1;
                 const rawStatus = String(r.return_status || r.status || 'UNKNOWN');
                 const rType = String(r.return_type || 'RETURN_AND_REFUND');
@@ -344,7 +351,10 @@ export async function GET(req: NextRequest) {
                   can_reject: cls.canReject,
                   suggested_tiktok_approve: cls.approveDec,
                   suggested_tiktok_reject: cls.rejectDec,
-                  buyer_username: String(r.role || 'Buyer TikTok'),
+                  buyer_username:
+                    String(r.role || '').toUpperCase() === 'SELLER'
+                      ? 'Diajukan Seller (TikTok)'
+                      : 'Pembeli TikTok',
                   reason: String(r.return_reason_text || r.return_reason || '-').replace(/_/g, ' '),
                   text_reason: String(r.return_reason_text || ''),
                   refund_amount: refundTotal,
@@ -408,8 +418,23 @@ export async function GET(req: NextRequest) {
     };
   });
 
+  // Masking finansial ketat untuk role non-Owner/non-Viewer (Admin Gudang, Packing, CS, Admin Toko)
+  const safeItems = canSeeFinance
+    ? payload.items
+    : payload.items.map((it) => ({
+        ...it,
+        refund_amount: 0,
+        items: it.items.map((p) => ({ ...p, refund_amount: 0 })),
+      }));
+  const safeSummary = canSeeFinance
+    ? payload.summary
+    : { ...payload.summary, total_refund_amount: 0 };
+
   return NextResponse.json({
     ...payload,
+    summary: safeSummary,
+    items: safeItems,
+    can_see_finance: canSeeFinance,
     can_act: auth.user.role === 'owner' || auth.user.role === 'admin_toko',
   });
 }
@@ -442,10 +467,11 @@ export async function POST(req: NextRequest) {
     .from('marketplace_stores')
     .select('*')
     .eq('id', body.store_id)
+    .eq('channel', body.channel)
     .maybeSingle();
 
   if (!rawStore) {
-    return NextResponse.json({ ok: false, error: 'Toko marketplace tidak ditemukan.' }, { status: 404 });
+    return NextResponse.json({ ok: false, error: `Toko ${body.channel.toUpperCase()} tidak ditemukan.` }, { status: 404 });
   }
 
   const storeRec = rawStore as MarketplaceStoreRecord;
@@ -492,6 +518,19 @@ export async function POST(req: NextRequest) {
   }
 
   invalidateServerCache('retur:live:');
+  invalidateServerCache('orders:seller-center:');
+  // Sinkronkan status aksi retur ke tabel lokal `returns` jika record sudah tersimpan
+  try {
+    await supabase
+      .from('returns')
+      .update({
+        status: body.action === 'approve' ? 'accepted' : 'rejected',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('return_no', body.return_id);
+  } catch {
+    // non-fatal jika kolom/baris belum ada di DB lokal
+  }
   await logActivity(auth.user, {
     module: 'retur',
     action: body.action === 'approve' ? 'APPROVE_RETURN' : 'REJECT_RETURN',

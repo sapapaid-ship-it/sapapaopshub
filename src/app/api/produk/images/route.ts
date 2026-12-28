@@ -43,7 +43,8 @@ function isSafeExternalImageUrl(rawUrl: string): boolean {
       /^10\./.test(host) ||
       /^192\.168\./.test(host) ||
       /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)
     ) {
       return false;
     }
@@ -60,11 +61,23 @@ async function fetchAndFingerprintToStorage(
 ): Promise<ProductMediaRef | null> {
   if (!rawUrl || !isSafeExternalImageUrl(rawUrl)) return null;
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10_000);
-    const res = await fetch(rawUrl, { signal: ctrl.signal, redirect: 'follow' });
-    clearTimeout(timer);
-    if (!res.ok) return null;
+    let currentUrl = rawUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 4; hop += 1) {
+      if (!isSafeExternalImageUrl(currentUrl)) return null;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
+      res = await fetch(currentUrl, { signal: ctrl.signal, redirect: 'manual' });
+      clearTimeout(timer);
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) return null;
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) return null;
     if (res.url && !isSafeExternalImageUrl(res.url)) return null;
     const cType = String(res.headers.get('content-type') || '').toLowerCase();
     if (cType && !cType.startsWith('image/') && !cType.includes('octet-stream')) return null;

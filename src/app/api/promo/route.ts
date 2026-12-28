@@ -96,93 +96,102 @@ export async function GET(req: NextRequest) {
 
     await Promise.all(
       stores.map(async (rawStore) => {
-        if (rawStore.channel === 'shopee') {
-          const fresh = await ensureFreshShopeeStore(supabase, rawStore);
-          if (!fresh.ok || !fresh.store) {
-            diagnostics.push({ channel: 'shopee', store_name: rawStore.store_name, ok: false, note: fresh.error || 'Token gagal refresh' });
-            return;
-          }
-          const store = fresh.store;
-          if (!shopeeStoreId) shopeeStoreId = store.id;
-          const [vRes, dRes] = await Promise.all([
-            fetchShopeeVouchers({ store, status: 'all', pageSize: 50 }),
-            fetchShopeeDiscounts({ store, status: 'all', pageSize: 50 }),
-          ]);
-          for (const v of vRes.vouchers) {
-            const st = Number(v.start_time || 0);
-            const en = Number(v.end_time || 0);
-            const derivedStatus: 'ongoing' | 'upcoming' | 'expired' =
-              en < nowSec ? 'expired' : st > nowSec ? 'upcoming' : 'ongoing';
-            vouchers.push({
-              voucher_id: Number(v.voucher_id || 0),
-              store_id: store.id,
-              store_name: store.store_name,
-              voucher_name: String(v.voucher_name || '-'),
-              voucher_code: String(v.voucher_code || '-'),
-              reward_type: Number(v.reward_type || 1),
-              percentage: v.percentage != null ? Number(v.percentage) : null,
-              discount_amount: v.discount_amount != null ? Number(v.discount_amount) : null,
-              max_price: v.max_price != null ? Number(v.max_price) : null,
-              min_basket_price: Number(v.min_basket_price || 0),
-              usage_quantity: Number(v.usage_quantity || 0),
-              current_usage: Number(v.current_usage || 0),
-              start_time: toIso(st),
-              end_time: toIso(en),
-              status: derivedStatus,
-            });
-          }
-          for (const d of dRes.discounts) {
-            discounts.push({
-              discount_id: Number(d.discount_id || 0),
-              store_id: store.id,
-              store_name: store.store_name,
-              discount_name: String(d.discount_name || '-'),
-              start_time: toIso(d.start_time),
-              end_time: toIso(d.end_time),
-              status: String(d.status || 'ongoing'),
-            });
-          }
-          diagnostics.push({
-            channel: 'shopee',
-            store_name: store.store_name,
-            ok: vRes.ok || dRes.ok,
-            note: `${vRes.vouchers.length} voucher · ${dRes.discounts.length} promo diskon`,
-          });
-        } else if (rawStore.channel === 'tiktok') {
-          const fresh = await ensureFreshTikTokStore(supabase, rawStore);
-          if (!fresh.ok || !fresh.store) {
-            diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, note: fresh.error || 'Token gagal refresh' });
-            return;
-          }
-          const ttRes = await fetchTikTokPromotions({ store: fresh.store, pageSize: 30 });
-          if (ttRes.scope_missing) {
-            tiktokScopeMissing = true;
-            diagnostics.push({
-              channel: 'tiktok',
-              store_name: rawStore.store_name,
-              ok: false,
-              note: 'Scope Promotion TikTok belum diaktifkan di Partner Center (siap otomatis aktif begitu scope ditambahkan)',
-            });
-          } else if (ttRes.ok) {
-            for (const a of ttRes.activities) {
-              tiktokActivities.push({
-                id: String(a.id || ''),
-                title: String(a.title || '-'),
-                activity_type: String(a.activity_type || 'PROMO'),
-                status: String(a.status || 'ONGOING'),
-                begin_time: toIso(a.begin_time),
-                end_time: toIso(a.end_time),
+        try {
+          if (rawStore.channel === 'shopee') {
+            const fresh = await ensureFreshShopeeStore(supabase, rawStore);
+            if (!fresh.ok || !fresh.store) {
+              diagnostics.push({ channel: 'shopee', store_name: rawStore.store_name, ok: false, note: fresh.error || 'Token gagal refresh' });
+              return;
+            }
+            const store = fresh.store;
+            if (!shopeeStoreId) shopeeStoreId = store.id;
+            const [vRes, dRes] = await Promise.all([
+              fetchShopeeVouchers({ store, status: 'all', pageSize: 100 }),
+              fetchShopeeDiscounts({ store, status: 'all', pageSize: 100 }),
+            ]);
+            for (const v of vRes.vouchers) {
+              const st = Number(v.start_time || 0);
+              const en = Number(v.end_time || 0);
+              const derivedStatus: 'ongoing' | 'upcoming' | 'expired' =
+                en < nowSec ? 'expired' : st > nowSec ? 'upcoming' : 'ongoing';
+              vouchers.push({
+                voucher_id: Number(v.voucher_id || 0),
+                store_id: store.id,
+                store_name: store.store_name,
+                voucher_name: String(v.voucher_name || '-'),
+                voucher_code: String(v.voucher_code || '-'),
+                reward_type: Number(v.reward_type || 1),
+                percentage: v.percentage != null ? Number(v.percentage) : null,
+                discount_amount: v.discount_amount != null ? Number(v.discount_amount) : null,
+                max_price: v.max_price != null ? Number(v.max_price) : null,
+                min_basket_price: Number(v.min_basket_price || 0),
+                usage_quantity: Number(v.usage_quantity || 0),
+                current_usage: Number(v.current_usage || 0),
+                start_time: toIso(st),
+                end_time: toIso(en),
+                status: derivedStatus,
+              });
+            }
+            for (const d of dRes.discounts) {
+              discounts.push({
+                discount_id: Number(d.discount_id || 0),
+                store_id: store.id,
+                store_name: store.store_name,
+                discount_name: String(d.discount_name || '-'),
+                start_time: toIso(d.start_time),
+                end_time: toIso(d.end_time),
+                status: String(d.status || 'ongoing').toLowerCase(),
               });
             }
             diagnostics.push({
-              channel: 'tiktok',
-              store_name: rawStore.store_name,
-              ok: true,
-              note: `${ttRes.activities.length} aktivitas promo`,
+              channel: 'shopee',
+              store_name: store.store_name,
+              ok: vRes.ok || dRes.ok,
+              note: `${vRes.vouchers.length} voucher · ${dRes.discounts.length} promo diskon`,
             });
-          } else {
-            diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, note: ttRes.error || 'Gagal tarik promo TikTok' });
+          } else if (rawStore.channel === 'tiktok') {
+            const fresh = await ensureFreshTikTokStore(supabase, rawStore);
+            if (!fresh.ok || !fresh.store) {
+              diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, note: fresh.error || 'Token gagal refresh' });
+              return;
+            }
+            const ttRes = await fetchTikTokPromotions({ store: fresh.store, pageSize: 50 });
+            if (ttRes.scope_missing) {
+              tiktokScopeMissing = true;
+              diagnostics.push({
+                channel: 'tiktok',
+                store_name: rawStore.store_name,
+                ok: false,
+                note: 'Scope Promotion TikTok belum diaktifkan di Partner Center (siap otomatis aktif begitu scope ditambahkan)',
+              });
+            } else if (ttRes.ok) {
+              for (const a of ttRes.activities) {
+                tiktokActivities.push({
+                  id: String(a.id || ''),
+                  title: String(a.title || '-'),
+                  activity_type: String(a.activity_type || 'PROMO'),
+                  status: String(a.status || 'ONGOING'),
+                  begin_time: toIso(a.begin_time),
+                  end_time: toIso(a.end_time),
+                });
+              }
+              diagnostics.push({
+                channel: 'tiktok',
+                store_name: rawStore.store_name,
+                ok: true,
+                note: `${ttRes.activities.length} aktivitas promo`,
+              });
+            } else {
+              diagnostics.push({ channel: 'tiktok', store_name: rawStore.store_name, ok: false, note: ttRes.error || 'Gagal tarik promo TikTok' });
+            }
           }
+        } catch (e) {
+          diagnostics.push({
+            channel: rawStore.channel,
+            store_name: rawStore.store_name,
+            ok: false,
+            note: e instanceof Error ? e.message : 'Promo sync error',
+          });
         }
       })
     );
@@ -235,6 +244,7 @@ export async function POST(req: NextRequest) {
     .from('marketplace_stores')
     .select('*')
     .eq('id', body.store_id)
+    .eq('channel', 'shopee')
     .maybeSingle();
   if (!rawStore) return NextResponse.json({ ok: false, error: 'Toko Shopee tidak ditemukan.' }, { status: 404 });
 
@@ -254,11 +264,11 @@ export async function POST(req: NextRequest) {
       startTime: startSec,
       endTime: endSec,
       rewardType: body.reward_type === 2 ? 2 : 1,
-      discountAmount: Number(body.discount_amount || 5000),
-      percentage: Number(body.percentage || 10),
-      maxPrice: Number(body.max_price || 15000),
-      minBasketPrice: Number(body.min_basket_price || 50000),
-      usageQuantity: Number(body.usage_quantity || 200),
+      discountAmount: body.discount_amount != null && Number.isFinite(Number(body.discount_amount)) ? Number(body.discount_amount) : 5000,
+      percentage: body.percentage != null && Number.isFinite(Number(body.percentage)) ? Number(body.percentage) : 10,
+      maxPrice: body.max_price != null && Number.isFinite(Number(body.max_price)) ? Number(body.max_price) : 0,
+      minBasketPrice: body.min_basket_price != null && Number.isFinite(Number(body.min_basket_price)) ? Number(body.min_basket_price) : 0,
+      usageQuantity: body.usage_quantity != null && Number.isFinite(Number(body.usage_quantity)) ? Number(body.usage_quantity) : 200,
     });
     if (!res.ok) return NextResponse.json({ ok: false, error: res.error }, { status: 400 });
     invalidateServerCache('promo:live:');

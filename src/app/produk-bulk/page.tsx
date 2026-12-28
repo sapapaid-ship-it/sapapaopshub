@@ -37,6 +37,7 @@ export default function ProdukBulkPage() {
   const [channel, setChannel] = useState<'all' | 'tiktok' | 'shopee'>('all');
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [canAct, setCanAct] = useState(false);
 
   // Bulk values
   const [bulkMode, setBulkMode] = useState<'price_pct' | 'price_fixed' | 'stock_fixed'>('price_pct');
@@ -64,6 +65,13 @@ export default function ProdukBulkPage() {
 
   useEffect(() => {
     void loadCatalog();
+    fetch('/api/auth/me', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((j: { ok?: boolean; user?: { role?: string } }) => {
+        const role = j?.user?.role || '';
+        setCanAct(role === 'owner' || role === 'admin_toko');
+      })
+      .catch(() => setCanAct(false));
   }, []);
 
   const filtered = useMemo(() => {
@@ -102,11 +110,23 @@ export default function ProdukBulkPage() {
   }
 
   async function runBulkPush(mode: 'price' | 'stock' | 'status', setActive?: boolean) {
-    const targets = items.filter((i) => selectedIds.has(i.id));
-    if (targets.length === 0) return;
+    // Hanya push item yang sedang terlihat di filter agar tidak sengaja mengubah produk tersembunyi
+    const targets = filtered.filter((i) => selectedIds.has(i.id));
+    if (targets.length === 0) {
+      setToast({ type: 'err', text: 'Pilih minimal 1 variasi dari daftar yang sedang tampil.' });
+      return;
+    }
     const val = Number(bulkVal);
     if (mode !== 'status' && (!Number.isFinite(val) || (mode === 'stock' && val < 0))) {
       setToast({ type: 'err', text: 'Masukkan angka yang valid terlebih dahulu.' });
+      return;
+    }
+    if (mode === 'price' && bulkMode === 'price_pct' && (val < -50 || val > 300)) {
+      setToast({ type: 'err', text: 'Pengaman harga: perubahan persen dibatasi antara -50% s/d +300% per batch.' });
+      return;
+    }
+    if (mode === 'price' && bulkMode === 'price_fixed' && (val < 100 || val > 50_000_000)) {
+      setToast({ type: 'err', text: 'Harga tetap harus antara Rp 100 – Rp 50.000.000.' });
       return;
     }
     if (
@@ -151,15 +171,23 @@ export default function ProdukBulkPage() {
         error?: string;
         results?: Array<{ ok: boolean; error?: string }>;
       };
+      const firstErr = json.results?.find((r) => !r.ok)?.error;
       if (!res.ok || !json.ok) {
-        const firstErr = json.results?.find((r) => !r.ok)?.error;
         setToast({ type: 'err', text: json.error || firstErr || 'Gagal push ke marketplace.' });
+      } else if ((json.failed ?? 0) > 0) {
+        setToast({
+          type: 'err',
+          text: `Sebagian berhasil (${json.succeeded ?? 0} sukses, ${json.failed ?? 0} gagal). Contoh error: ${firstErr || '-'}`,
+        });
+        setSelectedIds(new Set());
+        void loadCatalog();
       } else {
         setToast({
           type: 'ok',
-          text: `Push ${mode.toUpperCase()} selesai: ${json.succeeded ?? 0} berhasil, ${json.failed ?? 0} gagal.`,
+          text: `Push ${mode.toUpperCase()} sukses 100% (${json.succeeded ?? 0} item) & katalog langsung tersinkron!`,
         });
         setSelectedIds(new Set());
+        void loadCatalog();
       }
     } finally {
       setPushing(false);
@@ -268,6 +296,7 @@ export default function ProdukBulkPage() {
       </div>
 
       {/* Bulk Action Bar */}
+      {canAct ? (
       <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4 dark:border-indigo-900/50 dark:bg-indigo-950/20">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="text-xs font-bold text-indigo-900 dark:text-indigo-200">
@@ -316,6 +345,11 @@ export default function ProdukBulkPage() {
           </div>
         </div>
       </div>
+      ) : (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+          Mode Baca Saja — aksi Bulk Push Harga, Stok &amp; Status ke Marketplace hanya tersedia untuk <strong>Owner</strong> dan <strong>Admin Marketplace</strong>.
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

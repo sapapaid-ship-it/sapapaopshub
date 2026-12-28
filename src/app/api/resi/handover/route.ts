@@ -795,15 +795,22 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    if (!signatureDataUrl.startsWith('data:image/')) {
+    const RASTER_IMG_RE = /^data:image\/(jpeg|jpg|png|webp);base64,/i;
+    if (!RASTER_IMG_RE.test(signatureDataUrl)) {
       return NextResponse.json(
-        { ok: false, error: 'Tanda tangan digital kurir wajib diisi sebelum menyimpan Berita Acara.' },
+        { ok: false, error: 'Tanda tangan digital kurir wajib berupa gambar PNG/JPEG/WEBP.' },
         { status: 400 }
       );
     }
     if (signatureDataUrl.length > 250_000) {
       return NextResponse.json(
         { ok: false, error: 'Ukuran gambar tanda tangan terlalu besar.' },
+        { status: 400 }
+      );
+    }
+    if (photoDataUrl && !RASTER_IMG_RE.test(photoDataUrl)) {
+      return NextResponse.json(
+        { ok: false, error: 'Format foto bukti wajib berupa gambar PNG/JPEG/WEBP.' },
         { status: 400 }
       );
     }

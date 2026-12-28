@@ -69,9 +69,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Payload tidak valid.' }, { status: 400 });
   }
 
-  if (!body.selfie_data_url) {
+  const rawSelfie = String(body.selfie_data_url || '').trim();
+  if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(rawSelfie) || rawSelfie.length > 1_500_000) {
     return NextResponse.json(
-      { ok: false, error: 'Foto selfie wajib diambil / diupload untuk absensi.' },
+      { ok: false, error: 'Foto selfie wajib berupa gambar JPEG/PNG/WEBP valid (maks 1,5 MB).' },
       { status: 400 }
     );
   }

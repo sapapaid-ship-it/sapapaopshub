@@ -652,10 +652,12 @@ export async function pushShopeeStockUpdate(params: {
     res = retry.res;
     data = retry.data;
   }
-  if (!res.ok || data.error) {
+  const failList = (data.response as { failure_list?: Array<{ failed_reason?: string }> } | undefined)?.failure_list;
+  const firstFail = Array.isArray(failList) && failList.length > 0 ? failList[0] : null;
+  if (!res.ok || data.error || firstFail) {
     return {
       ok: false,
-      message: String(data.message || data.error || `HTTP ${res.status}`),
+      message: String(firstFail?.failed_reason || data.message || data.error || `HTTP ${res.status}`),
     };
   }
   return { ok: true, message: `Shopee item ${itemId} updated -> ${stock} pcs` };
@@ -2557,10 +2559,11 @@ export async function disputeShopeeReturn(params: {
   store: MarketplaceStoreRecord;
   returnSn: string;
   email: string;
-  disputeReason: string;
+  disputeReason?: string;
+  disputeReasonId?: number;
   disputeTextReason: string;
 }): Promise<{ ok: boolean; return_sn?: string; error?: string }> {
-  const { store, returnSn, email, disputeReason, disputeTextReason } = params;
+  const { store, returnSn, email, disputeReasonId, disputeTextReason } = params;
   if (!store.partner_id || !store.app_secret || !store.access_token || !store.shop_id) {
     return { ok: false, error: 'Kredensial OAuth Shopee belum lengkap.' };
   }
@@ -2588,7 +2591,7 @@ export async function disputeShopeeReturn(params: {
     body: JSON.stringify({
       return_sn: returnSn,
       email: email || 'sapapa.id@gmail.com',
-      dispute_reason: disputeReason || 'OTHER',
+      dispute_reason_id: Number.isFinite(Number(disputeReasonId)) && Number(disputeReasonId) > 0 ? Number(disputeReasonId) : 1,
       dispute_text_reason: disputeTextReason,
     }),
   });
@@ -2831,9 +2834,10 @@ export async function createShopeeVoucher(params: {
     shop_id: store.shop_id,
     sign,
   });
+  const cleanCode = params.voucherCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5) || 'SP01';
   const bodyObj: Record<string, unknown> = {
     voucher_name: params.voucherName,
-    voucher_code: params.voucherCode.toUpperCase().slice(0, 5),
+    voucher_code: cleanCode,
     start_time: Math.floor(params.startTime),
     end_time: Math.floor(params.endTime),
     voucher_type: 1, // Shop voucher

@@ -99,7 +99,7 @@ export async function requirePermission(
     return { user, permissions: roleInfo.permissions, errorResponse: null };
   }
   if (OWNER_ONLY_PERMISSION_SET.has(permission)) {
-    if (user.role === 'viewer' && permission !== 'users') {
+    if (user.role === 'viewer' && permission !== 'users' && roleInfo.permissions.includes(permission)) {
       return { user, permissions: roleInfo.permissions, errorResponse: null };
     }
     return {
@@ -137,6 +137,7 @@ const BUILTIN_NON_OWNER_ROLES = new Set<string>([
   'admin_keuangan',
   'staff_packing',
   'admin_toko',
+  'viewer',
 ]);
 
 /**

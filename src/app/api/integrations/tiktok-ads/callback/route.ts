@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
@@ -38,17 +39,24 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Wajib validasi OAuth state agar anti-CSRF
+  // Wajib validasi OAuth state secara fail-closed + timing-safe agar anti-CSRF
   const { data: stRow } = await supabase
     .from('app_settings')
     .select('value')
     .eq('key', 'TIKTOK_ADS_OAUTH_STATE')
     .maybeSingle();
-  if (stRow?.value && (!state || stRow.value !== state)) {
+  const expectedState = String(stRow?.value || '').trim();
+  const stateValid =
+    expectedState.length >= 8 &&
+    state.length === expectedState.length &&
+    timingSafeEqual(Buffer.from(state, 'utf8'), Buffer.from(expectedState, 'utf8'));
+  if (!stateValid) {
     return NextResponse.redirect(
-      `${redirectBase}?oauth=error&channel=tiktok-ads&reason=${encodeURIComponent('OAuth state tidak valid atau kosong. Silakan ulangi klik Hubungkan TikTok Ads.')}`
+      `${redirectBase}?oauth=error&channel=tiktok-ads&reason=${encodeURIComponent('OAuth state tidak valid, kosong, atau sudah kedaluwarsa. Silakan ulangi klik Hubungkan TikTok Ads.')}`
     );
   }
+  // Hapus state sekali pakai agar tidak bisa di-replay
+  await supabase.from('app_settings').delete().eq('key', 'TIKTOK_ADS_OAUTH_STATE');
 
   const cfg = await getTikTokMarketingConfig(supabase);
   if (!cfg.app_id || !cfg.app_secret) {

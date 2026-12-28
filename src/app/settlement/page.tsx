@@ -159,6 +159,11 @@ export default function SettlementPage() {
 
   function exportCsv() {
     if (!data) return;
+    const safeCell = (v: unknown) => {
+      let s = String(v ?? '');
+      if (/^[\s]*[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     if (tab === 'tiktok') {
       const header = ['Order ID', 'Tipe', 'Revenue', 'Fee & Pajak', 'Komisi Affiliate', 'GMV Max Ads', 'Fee Platform', 'Cashback/Xtra', 'Dana Cair'];
       const rows = data.tiktok_transactions.map((t) => [
@@ -172,7 +177,7 @@ export default function SettlementPage() {
         t.cashback_xtra_fee,
         t.settlement_amount,
       ]);
-      const csv = [header, ...rows].map((r) => r.join(',')).join('\n');
+      const csv = [header, ...rows].map((r) => r.map(safeCell).join(',')).join('\n');
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -190,7 +195,7 @@ export default function SettlementPage() {
         e.seller_voucher ?? '',
         e.payout_amount,
       ]);
-      const csv = [header, ...rows].map((r) => r.join(',')).join('\n');
+      const csv = [header, ...rows].map((r) => r.map(safeCell).join(',')).join('\n');
       const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);

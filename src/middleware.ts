@@ -8,6 +8,7 @@ const PUBLIC_PATHS = [
   '/terms',
   '/api/auth',
   '/api/bot',
+  '/api/cron',
   '/api/webhooks',
   '/api/health',
   '/manifest.json',

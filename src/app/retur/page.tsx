@@ -180,6 +180,11 @@ export default function ReturPage() {
   }
 
   function exportCsv() {
+    const safeCell = (v: unknown) => {
+      let s = String(v ?? '');
+      if (/^[\s]*[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const header = ['Channel', 'Toko', 'Return ID', 'No Pesanan', 'Status', 'Pembeli', 'Alasan', 'Nominal Refund', 'Resi Retur', 'Tanggal', 'Produk'];
     const rows = filtered.map((it) => [
       it.channel.toUpperCase(),
@@ -188,13 +193,13 @@ export default function ReturPage() {
       it.order_no,
       it.status_label,
       it.buyer_username,
-      `${it.reason}${it.text_reason ? ` - ${it.text_reason}` : ''}`.replace(/"/g, '""'),
+      `${it.reason}${it.text_reason ? ` - ${it.text_reason}` : ''}`,
       String(it.refund_amount),
       it.tracking_number || '',
       fmtDateTime(it.create_time),
-      it.items.map((p) => `${p.qty}x ${p.name} (${p.sku})`).join(' | ').replace(/"/g, '""'),
+      it.items.map((p) => `${p.qty}x ${p.name} (${p.sku})`).join(' | '),
     ]);
-    const csv = [header, ...rows].map((r) => r.map((c) => `"${c}"`).join(',')).join('\n');
+    const csv = [header, ...rows].map((r) => r.map(safeCell).join(',')).join('\n');
     const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

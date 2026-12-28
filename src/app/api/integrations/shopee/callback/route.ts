@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import {
   exchangeShopeeAuthCode,
   fetchShopeeShopInfo,
@@ -9,7 +9,7 @@ import {
 } from '@/lib/marketplace-connectors';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { errorResponse } = await requireRole(['owner', 'admin_toko'], 'integrasi');
   if (errorResponse) return errorResponse;
 
   const storeId = req.nextUrl.searchParams.get('store_id')?.trim() || '';
@@ -38,6 +38,7 @@ export async function GET(req: NextRequest) {
       .from('marketplace_stores')
       .select('*')
       .eq('id', storeId)
+      .eq('channel', 'shopee')
       .maybeSingle();
     store = (data as MarketplaceStoreRecord | null) ?? null;
   } else {

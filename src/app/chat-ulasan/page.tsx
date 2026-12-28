@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   MessageSquare,
   Star,
@@ -100,6 +100,7 @@ export default function ChatUlasanPage() {
   const [msgLoading, setMsgLoading] = useState(false);
   const [chatText, setChatText] = useState('');
   const [sending, setSending] = useState(false);
+  const convReqSeqRef = useRef(0);
 
   // Review reply state
   const [replyDrafts, setReplyDrafts] = useState<Record<number, string>>({});
@@ -120,7 +121,9 @@ export default function ChatUlasanPage() {
   }
 
   async function openConversation(conv: ConversationItem) {
+    const reqId = ++convReqSeqRef.current;
     setSelectedConv(conv);
+    setMessages([]);
     setMsgLoading(true);
     try {
       const res = await fetch(
@@ -128,9 +131,13 @@ export default function ChatUlasanPage() {
         { cache: 'no-store' }
       );
       const json = (await res.json()) as { ok: boolean; messages?: ChatMessage[] };
-      setMessages(json.messages ?? []);
+      if (convReqSeqRef.current === reqId) {
+        setMessages(json.messages ?? []);
+      }
     } finally {
-      setMsgLoading(false);
+      if (convReqSeqRef.current === reqId) {
+        setMsgLoading(false);
+      }
     }
   }
 
@@ -161,6 +168,7 @@ export default function ChatUlasanPage() {
         setChatText('');
         setToast({ type: 'ok', text: json.message || 'Pesan terkirim!' });
         void openConversation(selectedConv);
+        void loadAll();
       }
     } finally {
       setSending(false);

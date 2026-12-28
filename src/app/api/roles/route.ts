@@ -217,7 +217,7 @@ export async function PATCH(req: NextRequest) {
     updates.description = String(body.description).trim();
   }
   if (body.permissions !== undefined) {
-    updates.permissions = sanitizePermissions(body.permissions);
+    updates.permissions = sanitizePermissions(body.permissions, false, slug === 'viewer');
   }
 
   const { error } = await supabase

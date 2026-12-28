@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { requirePermission } from '@/lib/auth';
+import { requireRole } from '@/lib/auth';
 import {
   exchangeTikTokAuthCode,
   fetchTikTokAuthorizedShops,
@@ -9,7 +9,7 @@ import {
 } from '@/lib/marketplace-connectors';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { errorResponse } = await requireRole(['owner', 'admin_toko'], 'integrasi');
   if (errorResponse) return errorResponse;
 
   const code = (
@@ -39,6 +39,7 @@ export async function GET(req: NextRequest) {
       .from('marketplace_stores')
       .select('*')
       .eq('id', stateStoreId)
+      .eq('channel', 'tiktok')
       .maybeSingle();
     store = (res.data as MarketplaceStoreRecord | null) ?? null;
   } else {

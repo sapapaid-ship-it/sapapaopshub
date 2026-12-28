@@ -15,7 +15,9 @@ export async function GET() {
   const isOwner = role === 'owner';
   const canSeeHpp = isOwner;
   const canEditStock =
-    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
+    isOwner ||
+    role === 'admin_gudang' ||
+    (role !== 'admin_cs' && role !== 'viewer' && auth.permissions.includes('stok'));
 
   const supabase = getSupabaseAdmin();
 
@@ -208,7 +210,9 @@ export async function POST(req: NextRequest) {
   const role = auth.user.role;
   const isOwner = role === 'owner';
   const canEditStock =
-    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
+    isOwner ||
+    role === 'admin_gudang' ||
+    (role !== 'admin_cs' && role !== 'viewer' && auth.permissions.includes('stok'));
   if (!canEditStock) {
     return NextResponse.json(
       { ok: false, error: 'Role ini hanya memiliki izin baca stok (tidak bisa ubah/tambah stok).' },
@@ -349,7 +353,7 @@ export async function POST(req: NextRequest) {
   const hargaFix = Number.isFinite(Number(body.harga_fix))
     ? Math.max(0, Number(body.harga_fix))
     : 0;
-  const hppVal = Number.isFinite(Number(body.hpp)) ? Math.max(0, Number(body.hpp)) : 0;
+  const hppVal = isOwner && Number.isFinite(Number(body.hpp)) ? Math.max(0, Number(body.hpp)) : 0;
   const hargaReseller = Number.isFinite(Number(body.harga_reseller))
     ? Math.max(0, Number(body.harga_reseller))
     : 0;
@@ -424,7 +428,9 @@ export async function PATCH(req: NextRequest) {
   const role = auth.user.role;
   const isOwner = role === 'owner';
   const canEditStock =
-    isOwner || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
+    isOwner ||
+    role === 'admin_gudang' ||
+    (role !== 'admin_cs' && role !== 'viewer' && auth.permissions.includes('stok'));
   if (!canEditStock) {
     return NextResponse.json(
       { ok: false, error: 'Role ini tidak memiliki izin mengubah lokasi rak.' },

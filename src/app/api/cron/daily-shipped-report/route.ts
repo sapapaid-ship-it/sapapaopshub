@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { getSessionUser } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import {
   generateAndSaveDailyShippedReport,
@@ -10,21 +12,32 @@ import {
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
 
+function safeEquals(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 /**
  * Vercel Cron — dijadwalkan otomatis setiap pukul 00:00 WIB (17:00 UTC) di vercel.json.
  * Menghasilkan & menyimpan permanen Daily Report untuk hari WIB yang baru saja berakhir (H-1).
+ * Wajib Bearer CRON_SECRET (timing-safe) atau sesi Owner terverifikasi.
  */
 export async function GET(req: NextRequest) {
-  const isVercelCron = req.headers.get('x-vercel-cron') === '1';
-  const authHeader = req.headers.get('authorization') || '';
+  const authHeader = (req.headers.get('authorization') || '').trim();
   const cronSecret = (process.env.CRON_SECRET || process.env.BOT_API_SECRET || '').trim();
-  const hasValidBearer = Boolean(cronSecret && authHeader === `Bearer ${cronSecret}`);
+  const hasValidBearer = Boolean(cronSecret && safeEquals(authHeader, `Bearer ${cronSecret}`));
 
-  if (!isVercelCron && !hasValidBearer) {
-    return NextResponse.json(
-      { ok: false, error: 'Unauthorized cron trigger.' },
-      { status: 401 }
-    );
+  if (!hasValidBearer) {
+    const user = await getSessionUser();
+    if (!user || user.role !== 'owner') {
+      return NextResponse.json(
+        { ok: false, error: 'Unauthorized cron trigger.' },
+        { status: 401 }
+      );
+    }
   }
 
   const supabase = getSupabaseAdmin();
