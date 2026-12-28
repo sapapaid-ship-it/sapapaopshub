@@ -788,8 +788,10 @@ export async function GET(req: NextRequest) {
           ? allocateOrderAdsCost({
               channel: ch,
               orderDate: o.order_date,
+              todayWib,
               grossAmount: gross,
               isDeadOrder,
+              isActualSettlement: feeBreakdown.source === 'actual_settlement',
               actualGmvMaxAds: ch === 'tiktok' ? Number(feeBreakdown.gmv_max_ads_fee || 0) : 0,
               dayTotalAds: adsTotalByChanDate.get(`${ch}|${o.order_date}`) || 0,
               dayExtraAds: adsExtraByChanDate.get(`${ch}|${o.order_date}`) || 0,

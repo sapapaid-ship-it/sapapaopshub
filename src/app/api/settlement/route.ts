@@ -11,6 +11,10 @@ import {
 } from '@/lib/marketplace-connectors';
 import { ensureFreshShopeeStore } from '@/lib/shopee-order-sync';
 import { ensureFreshTikTokStore } from '@/lib/tiktok-order-sync';
+import {
+  parseShopeeEscrowDetail,
+  parseTikTokFinanceTransaction,
+} from '@/lib/marketplace-fees';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -197,29 +201,22 @@ export async function GET(req: NextRequest) {
                 });
                 if (!txRes.ok) break;
                 for (const t of txRes.transactions) {
-                  const breakdown = (t.fee_tax_breakdown as Record<string, unknown> | undefined) || {};
-                  const fee = (breakdown.fee as Record<string, unknown> | undefined) || {};
-                  const aff =
-                    Math.abs(num(fee.affiliate_commission_amount)) +
-                    Math.abs(num(fee.affiliate_ads_commission_amount)) +
-                    Math.abs(num(fee.affiliate_partner_commission_amount));
-                  const gmvAds = Math.abs(num(fee.gmv_max_ad_fee_amount));
-                  const dynFee =
-                    Math.abs(num(fee.dynamic_commission_amount)) +
-                    Math.abs(num(fee.platform_commission_amount)) +
-                    Math.abs(num(fee.referral_fee_amount));
-                  const cashbackFee =
-                    Math.abs(num(fee.bonus_cashback_service_fee_amount)) +
-                    Math.abs(num(fee.voucher_xtra_service_fee_amount)) +
-                    Math.abs(num(fee.sfp_service_fee_amount));
+                  // Gunakan parser kanonik `parseTikTokFinanceTransaction` agar 100% identik dengan Daftar Pesanan & Laba Rugi!
+                  const parsed = parseTikTokFinanceTransaction(t);
+                  const aff = parsed?.affiliate_commission ?? 0;
+                  const gmvAds = parsed?.gmv_max_ads_fee ?? 0;
+                  const dynFee = parsed
+                    ? parsed.platform_commission + parsed.dynamic_commission
+                    : 0;
+                  const cashbackFee = parsed?.program_cashback_fee ?? 0;
                   tiktokTransactions.push({
                     id: String(t.id || t.order_id || Math.random()),
                     order_id: String(t.order_id || '-'),
                     type: String(t.type || 'ORDER'),
                     order_create_time: t.order_create_time ? toIso(t.order_create_time) : null,
-                    revenue_amount: num(t.revenue_amount),
-                    settlement_amount: num(t.settlement_amount),
-                    fee_tax_amount: num(t.fee_tax_amount),
+                    revenue_amount: parsed?.seller_revenue ?? num(t.revenue_amount),
+                    settlement_amount: parsed?.net_settlement ?? num(t.settlement_amount),
+                    fee_tax_amount: parsed ? -parsed.total_fees : num(t.fee_tax_amount),
                     shipping_cost_amount: num(t.shipping_cost_amount),
                     affiliate_commission: aff,
                     gmv_max_ad_fee: gmvAds,
@@ -306,27 +303,33 @@ export async function GET(req: NextRequest) {
             for (const entry of rawList) {
               const inc = detailMap.get(entry.order_sn);
               if (inc) {
+                // Gunakan parser kanonik `parseShopeeEscrowDetail` agar 100% identik dengan Daftar Pesanan & Laba Rugi!
+                const parsedSh = parseShopeeEscrowDetail(inc);
                 const itemsArr = Array.isArray(inc.items) ? (inc.items as Array<Record<string, unknown>>) : [];
-                const amsFee =
-                  num(inc.order_ams_commission_fee) ||
-                  itemsArr.reduce((s, it) => s + num(it.ams_commission_fee), 0);
+                const amsFee = parsedSh
+                  ? parsedSh.affiliate_commission
+                  : Math.max(
+                      num(inc.order_ams_commission_fee),
+                      itemsArr.reduce((s, it) => s + num(it.ams_commission_fee), 0)
+                    );
                 const sellerVoucher =
                   num(inc.voucher_from_seller) ||
                   itemsArr.reduce((s, it) => s + num(it.discount_from_voucher_seller), 0);
-                const serviceFee =
-                  num(inc.service_fee) +
-                  num(inc.seller_transaction_fee) +
-                  num(inc.credit_card_transaction_fee) +
-                  num(inc.delivery_seller_protection_fee_premium_amount);
+                const serviceFee = parsedSh
+                  ? parsedSh.program_cashback_fee + parsedSh.fixed_process_fee + parsedSh.other_fee
+                  : num(inc.service_fee) +
+                    num(inc.seller_transaction_fee) +
+                    num(inc.credit_card_transaction_fee) +
+                    num(inc.delivery_seller_protection_fee_premium_amount);
                 shopeeEscrows.push({
                   order_sn: entry.order_sn,
                   release_time: toIso(entry.escrow_release_time),
-                  payout_amount: num(inc.escrow_amount_after_adjustment ?? inc.escrow_amount ?? entry.payout_amount),
-                  buyer_total_amount: num(inc.buyer_total_amount),
-                  commission_fee: num(inc.commission_fee),
+                  payout_amount: parsedSh?.net_settlement ?? num(inc.escrow_amount_after_adjustment ?? inc.escrow_amount ?? entry.payout_amount),
+                  buyer_total_amount: parsedSh?.buyer_paid ?? num(inc.buyer_total_amount),
+                  commission_fee: parsedSh?.platform_commission ?? num(inc.commission_fee),
                   service_transaction_fee: serviceFee,
                   ams_affiliate_fee: amsFee,
-                  ads_fee: num(inc.ads_escrow_top_up_fee_or_technical_support_fee),
+                  ads_fee: parsedSh?.gmv_max_ads_fee ?? num(inc.ads_escrow_top_up_fee_or_technical_support_fee),
                   seller_voucher: sellerVoucher,
                   payment_method: inc.buyer_payment_method ? String(inc.buyer_payment_method) : null,
                   detailed: true,

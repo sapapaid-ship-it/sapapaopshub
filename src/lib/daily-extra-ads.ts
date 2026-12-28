@@ -257,8 +257,10 @@ export async function syncDailyExtraAdsSpend(
 export function allocateOrderAdsCost(params: {
   channel: string;
   orderDate: string;
+  todayWib?: string;
   grossAmount: number;
   isDeadOrder: boolean;
+  isActualSettlement?: boolean;
   actualGmvMaxAds: number;
   dayTotalAds: number;
   dayExtraAds: number;
@@ -277,10 +279,11 @@ export function allocateOrderAdsCost(params: {
     return { ads_cost: 0, extra_ads_deduct_from_net: 0, ads_source: 'none', ads_pct: 0 };
   }
 
-  // Gunakan rasio harian hanya jika hari itu sudah memiliki omzet representatif (Shopee >= Rp 3 jt, TikTok >= Rp 10 jt),
-  // bila masih pagi hari / parsial, gunakan rasio rolling hari penuh agar ACOS per pesanan akurat!
+  // Untuk hari berjalan (`orderDate >= todayWib`), omzet masih parsial sampai 23:59 WIB — wajib gunakan rasio rolling
+  // hari penuh agar ACOS per pesanan hari ini tidak melonjak palsu 2x lipat di pagi/siang hari!
+  const isClosedPastDay = !params.todayWib || !params.orderDate || params.orderDate < params.todayWib;
   const minFullDayOmzet = channel === 'shopee' ? 3_000_000 : 10_000_000;
-  const useDayRate = params.dayOmzet >= minFullDayOmzet && params.dayTotalAds > 0;
+  const useDayRate = isClosedPastDay && params.dayOmzet >= minFullDayOmzet && params.dayTotalAds > 0;
   const totalRate = useDayRate
     ? params.dayTotalAds / params.dayOmzet
     : params.rollingChannelOmzet > 0
@@ -300,16 +303,25 @@ export function allocateOrderAdsCost(params: {
   // dicatat terpisah di `ad_spends` (`shopee_ads_daily_*`), sehingga tidak boleh dianggap GMV Max TikTok.
   const effectiveGmvMax = channel === 'tiktok' ? actualGmvMaxAds : 0;
 
-  if (effectiveGmvMax > 0) {
-    // GMV Max dasar (100%) sudah terpotong di net_settlement; tambahkan PPN 11% GMV Max + biaya Ads luar settlement (sudah incl. PPN 11%)!
+  if (channel === 'tiktok' && (effectiveGmvMax > 0 || params.isActualSettlement)) {
+    // Jika pesanan TikTok sudah settled (`actual_settlement`), kita sudah tahu nominal GMV Max aktualnya (Rp X atau Rp 0).
+    // Hanya alokasikan extra/top-up ads (`clampedExtraRate`) agar GMV Max TIDAK pernah terhitung ganda di order organik!
     const gmvMaxWithPpn = applyAdsPpn(effectiveGmvMax);
     const gmvMaxPpnOnly = Math.max(0, gmvMaxWithPpn - effectiveGmvMax);
     const extraAds = Math.round(grossAmount * clampedExtraRate);
     const totalOrderAds = gmvMaxWithPpn + extraAds;
+    const adsSource: 'actual' | 'actual_plus_allocated' | 'allocated' | 'none' =
+      effectiveGmvMax > 0
+        ? extraAds > 0
+          ? 'actual_plus_allocated'
+          : 'actual'
+        : extraAds > 0
+          ? 'allocated'
+          : 'none';
     return {
       ads_cost: totalOrderAds,
       extra_ads_deduct_from_net: extraAds + gmvMaxPpnOnly,
-      ads_source: extraAds > 0 ? 'actual_plus_allocated' : 'actual',
+      ads_source: adsSource,
       ads_pct: Number(((totalOrderAds / grossAmount) * 100).toFixed(1)),
     };
   }
