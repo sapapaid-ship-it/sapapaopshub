@@ -175,6 +175,7 @@ export async function ensureFreshTikTokStore(
 
 interface PreparedTikTokOrder {
   orderNo: string;
+  ttStatus: string;
   isCancelled: boolean;
   targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
@@ -450,6 +451,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
 
     preparedByOrderNo.set(orderNo, {
       orderNo,
+      ttStatus,
       isCancelled,
       targetDeliveryStatus,
       orderDate,
@@ -629,6 +631,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     delivery_status: string;
     shipped_at: string | null;
     scanned_by: string | null;
+    courier_last_status: string | null;
     item_summary: string | null;
     store_name: string | null;
   };
@@ -639,7 +642,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allTrackVariants.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name')
       .in('tracking_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -650,6 +653,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
+        courier_last_status: r.courier_last_status ? String(r.courier_last_status) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
       };
@@ -662,7 +666,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const chunk = allOrderNosForShip.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -673,6 +677,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
+        courier_last_status: r.courier_last_status ? String(r.courier_last_status) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
       };
@@ -681,6 +686,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
   }
 
+  const nowSyncIso = new Date().toISOString();
+  const isCourierActiveOrDoneTt = (st: string) =>
+    st === 'IN_TRANSIT' || st === 'DELIVERED' || st === 'COMPLETED';
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
   const claimedTrackings = new Set<string>();
@@ -727,6 +735,13 @@ export async function upsertTikTokOrdersIntoOpsHub(
         shipped_at: p.shippedAtIso,
         scanned_by: 'api_tiktok',
         store_name: store.store_name,
+        courier_last_status: isCourierActiveOrDoneTt(p.ttStatus)
+          ? p.ttStatus
+          : p.isCancelled
+            ? 'CANCELLED'
+            : null,
+        courier_last_checked_at:
+          isCourierActiveOrDoneTt(p.ttStatus) || p.isCancelled ? nowSyncIso : null,
         item_summary: p.itemSummary || null,
         order_note: useCombinedKey
           ? `${p.orderNote} [GABUNG RESI ${p.canonicalTracking}]`
@@ -773,9 +788,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
       // Promosikan status pengiriman dari marketplace tanpa pernah menimpa `delivered` atau `returned`
       if (
         p.targetDeliveryStatus === 'cancelled' &&
-        existingShip.delivery_status === 'pending_scan'
+        (existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped')
       ) {
         shipPatch.delivery_status = 'cancelled';
+        if (existingShip.courier_last_status !== 'CANCELLED') {
+          shipPatch.courier_last_status = 'CANCELLED';
+          shipPatch.courier_last_checked_at = nowSyncIso;
+        }
       } else if (
         p.targetDeliveryStatus === 'delivered' &&
         (existingShip.delivery_status === 'pending_scan' ||
@@ -787,6 +807,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
         existingShip.delivery_status === 'pending_scan'
       ) {
         shipPatch.delivery_status = 'shipped';
+      }
+      // Selalu sinkronkan `courier_last_status` saat TikTok sudah IN_TRANSIT / DELIVERED / COMPLETED agar tidak nyangkut di "BELUM SCAN KURIR"!
+      if (
+        isCourierActiveOrDoneTt(p.ttStatus) &&
+        existingShip.courier_last_status !== p.ttStatus
+      ) {
+        shipPatch.courier_last_status = p.ttStatus;
+        shipPatch.courier_last_checked_at = nowSyncIso;
       }
       // Untuk resi yang berasal dari sync API (bukan scan scanner kantor), selaraskan `shipped_at` ke waktu pickup/kirim aktual TikTok
       if (
@@ -2021,12 +2049,16 @@ export async function syncTikTokReturnsAndFailedPackages(
       courier: string | null;
       item_summary: string | null;
       order_note: string | null;
+      delivery_status: string | null;
+      scanned_by: string | null;
+      courier_last_status: string | null;
+      issue_tag: string | null;
     }>((from, to) =>
       supabase
         .from('shipments')
-        .select('id, order_no, tracking_no, courier, item_summary, order_note')
+        .select('id, order_no, tracking_no, courier, item_summary, order_note, delivery_status, scanned_by, courier_last_status, issue_tag')
         .eq('channel', 'tiktok')
-        .eq('delivery_status', 'cancelled')
+        .in('delivery_status', ['cancelled', 'returned'])
         .range(from, to)
     ),
   ]);
@@ -2209,9 +2241,17 @@ export async function syncTikTokReturnsAndFailedPackages(
       : `${qty}x ${sku}`;
     const returnKind =
       returnType === 'REFUND' ? 'refund_tanpa_kembali' : 'retur_pembeli';
+    const isNonPhysicalBuyerReturn =
+      returnKind === 'refund_tanpa_kembali' ||
+      returnStatus.includes('CANCEL') ||
+      returnStatus.includes('REJECT');
 
-    if (shipInfo?.id) {
+    if (shipInfo?.id && !isNonPhysicalBuyerReturn) {
       shipmentToMarkReturnedIds.add(shipInfo.id);
+    }
+    if (isNonPhysicalBuyerReturn) {
+      // Tidak ada barang fisik yang kembali ke gudang (refund dana saja / retur dibatalkan pembeli / ditolak)
+      continue;
     }
 
     const existing = existingByReturnNo.get(returnNo) || existingByOrderNo.get(orderId);
@@ -2281,13 +2321,23 @@ export async function syncTikTokReturnsAndFailedPackages(
     }
   }
 
-  // 3. Sinkronkan juga paket Dibatalkan / Gagal Kirim yang SUDAH memiliki resi kurir (`RTS`) agar wajib dicek fisiknya!
+  // 3. Sinkronkan HANYA (a) Pengiriman Gagal / Ditolak Pembeli (RTS Kurir) dan (b) Resi Batal yang SUDAH keluar gudang/ter-scan!
+  // Pesanan batal sebelum kirim (belum pernah di-scan keluar & belum dibawa kurir) TIDAK boleh masuk antrean validasi fisik!
+  const isStaffScanVal = (sb: string | null | undefined) => {
+    const low = String(sb || '').trim().toLowerCase();
+    return Boolean(
+      low &&
+        !['api_tiktok', 'api_shopee', 'api_lazada', 'system', 'sync', 'tiktok_sync', 'shopee_sync', 'import_excel'].includes(low) &&
+        !low.startsWith('api_') &&
+        !low.startsWith('auto_') &&
+        !low.includes('menunggu scan')
+    );
+  };
   let rtsCancelledInserted = 0;
   const rtsPayloads: Array<Record<string, unknown>> = [];
   for (const s of cancelledShipRows) {
     const orderNo = String(s.order_no || '').trim();
     const tracking = String(s.tracking_no || '').trim();
-    // Lewati resi placeholder (belum pernah dicetak/terbit resi kurir — paritas dengan Shopee!)
     if (
       !orderNo ||
       !tracking ||
@@ -2297,14 +2347,34 @@ export async function syncTikTokReturnsAndFailedPackages(
     ) {
       continue;
     }
+    const delSt = String(s.delivery_status || '').toLowerCase();
+    const curSt = String(s.courier_last_status || '').toUpperCase();
+    const isFailedDelivery =
+      delSt === 'returned' ||
+      curSt.includes('FAILED') ||
+      curSt.includes('RETURN') ||
+      curSt.includes('RTS') ||
+      curSt.includes('REJECT') ||
+      curSt.includes('TOLAK') ||
+      curSt.includes('GAGAL');
+    const isBatalAfterLeavingWarehouse =
+      isStaffScanVal(s.scanned_by) ||
+      String(s.issue_tag || '').toLowerCase().includes('late_cancel') ||
+      curSt.includes('IN_TRANSIT') ||
+      curSt.includes('PICKED_UP') ||
+      curSt.includes('DELIVERED');
+
+    if (!isFailedDelivery && !isBatalAfterLeavingWarehouse) {
+      // Batal sebelum kirim (barang masih di gudang, tidak pernah keluar) -> lewati!
+      continue;
+    }
+
     if (existingByOrderNo.has(orderNo)) continue;
     const returnNo = `TT-RTS-${orderNo}`;
     if (existingByReturnNo.has(returnNo)) continue;
 
     const ordInfo = orderInfoMap.get(orderNo);
     const itInfo = itemByOrderMap.get(orderNo);
-    const isCod = String(s.order_note || '').toUpperCase().includes('COD') &&
-      !String(s.order_note || '').toUpperCase().includes('NON-COD');
 
     rtsPayloads.push({
       return_no: returnNo,
@@ -2314,9 +2384,9 @@ export async function syncTikTokReturnsAndFailedPackages(
       variant_id: itInfo?.variant_id || null,
       sku: itInfo?.sku || 'UNKNOWN',
       qty: itInfo?.qty || 1,
-      reason: isCod
-        ? 'Paket COD Dibatalkan / Gagal Kirim (RTS) — Cek Fisik Barang di Gudang'
-        : 'Pesanan Dibatalkan Setelah Resi Terbit — Cek Fisik Paket di Gudang',
+      reason: isFailedDelivery
+        ? 'Pengiriman Gagal / Ditolak Pembeli (RTS Kurir) — Wajib Validasi Fisik'
+        : 'Resi Batal Sudah RTS (Telanjur Keluar Gudang) — Wajib Validasi Fisik',
       status: 'pending',
       refund_amount: ordInfo?.gross_amount || 0,
       original_tracking_no: tracking,
@@ -2324,14 +2394,16 @@ export async function syncTikTokReturnsAndFailedPackages(
       courier: s.courier || detectCourier(tracking),
       arrival_status: 'belum_datang',
       office_scanned: false,
-      return_kind: 'batal_gagal_kirim',
+      return_kind: isFailedDelivery ? 'pengiriman_gagal' : 'batal_gagal_kirim',
       marketplace_return_no: orderNo,
-      marketplace_status: 'CANCELLED_WITH_TRACKING',
-      marketplace_sub_status: isCod ? 'COD_CANCELLED_RTS' : 'CANCELLED_AFTER_AWB',
+      marketplace_status: isFailedDelivery ? 'FAILED_DELIVERY_RTS' : 'BATAL_RTS',
+      marketplace_sub_status: isFailedDelivery ? 'FAILED_DELIVERY_RTS' : 'BATAL_AFTER_SHIP',
       item_summary: s.item_summary || `${itInfo?.qty || 1}x ${itInfo?.sku || 'Item'}`,
       buyer_username: ordInfo?.customer_name || null,
       source_format: 'api_tiktok_rts',
-      notes: 'Auto-sync paket batal/gagal kirim yang sudah terbit resi — wajib scan/cek fisik kantor.',
+      notes: isFailedDelivery
+        ? 'Auto-sync Pengiriman Gagal / Ditolak Pembeli TikTok — wajib scan fisik saat paket kembali.'
+        : 'Auto-sync Resi Batal Sudah RTS TikTok — wajib scan fisik saat paket kembali.',
     });
     existingByOrderNo.set(orderNo, {
       id: 'new_rts',

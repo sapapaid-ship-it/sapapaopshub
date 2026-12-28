@@ -124,7 +124,7 @@ export async function POST(req: NextRequest) {
       ) {
         const { data: existingShip } = await supabase
           .from('shipments')
-          .select('id, delivery_status, tracking_no')
+          .select('id, delivery_status, tracking_no, courier_last_status')
           .eq('order_no', orderId)
           .eq('channel', 'tiktok')
           .limit(1)
@@ -141,17 +141,23 @@ export async function POST(req: NextRequest) {
           } else {
             const targetDelivery =
               orderStatus === 'DELIVERED' || orderStatus === 'COMPLETED' ? 'delivered' : 'shipped';
-            if (
+            const nextCourierStatus = `TikTok ${orderStatus}`;
+            const statusChanged =
               existingShip.delivery_status !== targetDelivery &&
               existingShip.delivery_status !== 'delivered' &&
-              existingShip.delivery_status !== 'returned'
-            ) {
+              existingShip.delivery_status !== 'returned';
+            const courierStatusChanged =
+              String(existingShip.courier_last_status || '') !== nextCourierStatus;
+            if (statusChanged || courierStatusChanged) {
               const patch: Record<string, unknown> = {
-                delivery_status: targetDelivery,
-                courier_last_status: `TikTok ${orderStatus}`,
+                courier_last_status: nextCourierStatus,
+                courier_last_checked_at: new Date().toISOString(),
               };
-              if (existingShip.delivery_status === 'pending_scan' && targetDelivery === 'shipped') {
-                patch.shipped_at = new Date().toISOString();
+              if (statusChanged) {
+                patch.delivery_status = targetDelivery;
+                if (existingShip.delivery_status === 'pending_scan' && targetDelivery === 'shipped') {
+                  patch.shipped_at = new Date().toISOString();
+                }
               }
               await supabase.from('shipments').update(patch).eq('id', existingShip.id);
               invalidateServerCache('seller-center:');

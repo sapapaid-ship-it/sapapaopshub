@@ -717,6 +717,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
     delivery_status: string;
     shipped_at: string | null;
     scanned_by: string | null;
+    courier_last_status: string | null;
     item_summary: string | null;
     store_name: string | null;
     order_note: string | null;
@@ -727,7 +728,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allTrackVariants.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note')
       .in('tracking_no', allTrackVariants.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -738,6 +739,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
+        courier_last_status: r.courier_last_status ? String(r.courier_last_status) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
         order_note: r.order_note ? String(r.order_note) : null,
@@ -749,7 +751,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note')
       .in('order_no', allOrderNos.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -760,6 +762,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
         delivery_status: String(r.delivery_status),
         shipped_at: r.shipped_at ? String(r.shipped_at) : null,
         scanned_by: r.scanned_by ? String(r.scanned_by) : null,
+        courier_last_status: r.courier_last_status ? String(r.courier_last_status) : null,
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
         order_note: r.order_note ? String(r.order_note) : null,
@@ -769,6 +772,9 @@ export async function upsertShopeeOrdersIntoOpsHub(
     }
   }
 
+  const nowSyncIso = new Date().toISOString();
+  const isCourierActiveOrDoneShp = (st: string) =>
+    st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE' || st === 'COMPLETED' || st === 'TO_RETURN';
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
 
@@ -795,6 +801,13 @@ export async function upsertShopeeOrdersIntoOpsHub(
         shipped_at: norm.shippedAtIso,
         scanned_by: 'api_shopee',
         store_name: store.store_name,
+        courier_last_status: isCourierActiveOrDoneShp(norm.shopeeStatus)
+          ? norm.shopeeStatus
+          : norm.isCancelled
+            ? norm.shopeeStatus
+            : null,
+        courier_last_checked_at:
+          isCourierActiveOrDoneShp(norm.shopeeStatus) || norm.isCancelled ? nowSyncIso : null,
         item_summary: norm.itemSummary || null,
         order_note: norm.orderNote,
       });
@@ -835,9 +848,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
       }
       if (
         norm.targetDeliveryStatus === 'cancelled' &&
-        existingShip.delivery_status === 'pending_scan'
+        (existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped')
       ) {
         shipPatch.delivery_status = 'cancelled';
+        if (existingShip.courier_last_status !== norm.shopeeStatus) {
+          shipPatch.courier_last_status = norm.shopeeStatus;
+          shipPatch.courier_last_checked_at = nowSyncIso;
+        }
       } else if (
         norm.targetDeliveryStatus === 'returned' &&
         existingShip.delivery_status !== 'returned' &&
@@ -855,6 +873,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
         existingShip.delivery_status === 'pending_scan'
       ) {
         shipPatch.delivery_status = 'shipped';
+      }
+      // Selalu sinkronkan `courier_last_status` saat Shopee sudah SHIPPED / TO_CONFIRM_RECEIVE / COMPLETED / TO_RETURN agar tidak nyangkut di "BELUM SCAN KURIR"!
+      if (
+        isCourierActiveOrDoneShp(norm.shopeeStatus) &&
+        existingShip.courier_last_status !== norm.shopeeStatus
+      ) {
+        shipPatch.courier_last_status = norm.shopeeStatus;
+        shipPatch.courier_last_checked_at = nowSyncIso;
       }
       if (
         (!existingShip.scanned_by || existingShip.scanned_by === 'api_shopee') &&
@@ -2033,12 +2059,16 @@ export async function syncShopeeReturnsAndFailedPackages(
         courier: string | null;
         item_summary: string | null;
         order_note: string | null;
+        delivery_status: string | null;
+        scanned_by: string | null;
+        courier_last_status: string | null;
+        issue_tag: string | null;
       }>((from, to) =>
         supabase
           .from('shipments')
-          .select('id, order_no, tracking_no, courier, item_summary, order_note')
+          .select('id, order_no, tracking_no, courier, item_summary, order_note, delivery_status, scanned_by, courier_last_status, issue_tag')
           .eq('channel', 'shopee')
-          .eq('delivery_status', 'cancelled')
+          .in('delivery_status', ['cancelled', 'returned'])
           .not('tracking_no', 'is', null)
           .range(from, to)
       ),
@@ -2177,8 +2207,13 @@ export async function syncShopeeReturnsAndFailedPackages(
             .slice(0, 220)
         : `${qty}x ${sku}`;
     const returnKind = r.needs_logistics === false ? 'refund_tanpa_kembali' : 'retur_pembeli';
+    const isNonPhysicalBuyerReturn =
+      returnKind === 'refund_tanpa_kembali' ||
+      returnStatus === 'CANCELLED' ||
+      returnStatus.includes('REJECT');
 
-    if (shipInfo?.id) shipmentToMarkReturnedIds.add(shipInfo.id);
+    if (shipInfo?.id && !isNonPhysicalBuyerReturn) shipmentToMarkReturnedIds.add(shipInfo.id);
+    if (isNonPhysicalBuyerReturn) continue;
 
     const existing = existingByReturnNo.get(returnNo) || (orderSn ? existingByOrderNo.get(orderSn) : undefined);
     if (existing) {
@@ -2241,22 +2276,47 @@ export async function syncShopeeReturnsAndFailedPackages(
     }
   }
 
-  // Paket batal Shopee yang sudah terbit resi (RTS)
+  // Hanya tarik (a) Pengiriman Gagal / Ditolak Pembeli (RTS Kurir) dan (b) Resi Batal yang SUDAH keluar gudang/ter-scan!
+  const isStaffScanVal = (sb: string | null | undefined) => {
+    const low = String(sb || '').trim().toLowerCase();
+    return Boolean(
+      low &&
+        !['api_tiktok', 'api_shopee', 'api_lazada', 'system', 'sync', 'tiktok_sync', 'shopee_sync', 'import_excel'].includes(low) &&
+        !low.startsWith('api_') &&
+        !low.startsWith('auto_') &&
+        !low.includes('menunggu scan')
+    );
+  };
   let rtsCancelledInserted = 0;
   const rtsPayloads: Array<Record<string, unknown>> = [];
   for (const s of cancelledShipRows) {
     const orderNo = String(s.order_no || '').trim();
     const tracking = String(s.tracking_no || '').trim();
     if (!orderNo || !tracking || tracking.startsWith('ORD-') || tracking.startsWith('SHP-')) continue;
+    const delSt = String(s.delivery_status || '').toLowerCase();
+    const curSt = String(s.courier_last_status || '').toUpperCase();
+    const isFailedDelivery =
+      delSt === 'returned' ||
+      curSt.includes('FAILED') ||
+      curSt.includes('RETURN') ||
+      curSt.includes('RTS') ||
+      curSt.includes('REJECT') ||
+      curSt.includes('TOLAK') ||
+      curSt.includes('GAGAL');
+    const isBatalAfterLeavingWarehouse =
+      isStaffScanVal(s.scanned_by) ||
+      String(s.issue_tag || '').toLowerCase().includes('late_cancel') ||
+      curSt.includes('IN_TRANSIT') ||
+      curSt.includes('PICKED_UP') ||
+      curSt.includes('DELIVERED');
+    if (!isFailedDelivery && !isBatalAfterLeavingWarehouse) continue;
+
     if (existingByOrderNo.has(orderNo)) continue;
     const returnNo = `SHP-RTS-${orderNo}`;
     if (existingByReturnNo.has(returnNo)) continue;
 
     const ordInfo = orderInfoMap.get(orderNo);
     const itInfo = itemByOrderMap.get(orderNo);
-    const isCod =
-      String(s.order_note || '').toUpperCase().includes('COD') &&
-      !String(s.order_note || '').toUpperCase().includes('NON-COD');
 
     rtsPayloads.push({
       return_no: returnNo,
@@ -2266,9 +2326,9 @@ export async function syncShopeeReturnsAndFailedPackages(
       variant_id: itInfo?.variant_id || null,
       sku: itInfo?.sku || 'UNKNOWN',
       qty: itInfo?.qty || 1,
-      reason: isCod
-        ? 'Paket COD Shopee Dibatalkan / Gagal Kirim (RTS) — Cek Fisik Barang di Gudang'
-        : 'Pesanan Shopee Dibatalkan Setelah Resi Terbit — Cek Fisik Paket di Gudang',
+      reason: isFailedDelivery
+        ? 'Pengiriman Gagal / Ditolak Pembeli Shopee (RTS Kurir) — Wajib Validasi Fisik'
+        : 'Resi Batal Sudah RTS Shopee (Telanjur Keluar Gudang) — Wajib Validasi Fisik',
       status: 'pending',
       refund_amount: ordInfo?.gross_amount || 0,
       original_tracking_no: tracking,
@@ -2276,14 +2336,16 @@ export async function syncShopeeReturnsAndFailedPackages(
       courier: s.courier || detectCourier(tracking),
       arrival_status: 'belum_datang',
       office_scanned: false,
-      return_kind: 'batal_gagal_kirim',
+      return_kind: isFailedDelivery ? 'pengiriman_gagal' : 'batal_gagal_kirim',
       marketplace_return_no: orderNo,
-      marketplace_status: 'CANCELLED_WITH_TRACKING',
-      marketplace_sub_status: isCod ? 'COD_CANCELLED_RTS' : 'CANCELLED_AFTER_AWB',
+      marketplace_status: isFailedDelivery ? 'FAILED_DELIVERY_RTS' : 'BATAL_RTS',
+      marketplace_sub_status: isFailedDelivery ? 'FAILED_DELIVERY_RTS' : 'BATAL_AFTER_SHIP',
       item_summary: s.item_summary || `${itInfo?.qty || 1}x ${itInfo?.sku || 'Item'}`,
       buyer_username: ordInfo?.customer_name || null,
       source_format: 'api_shopee_rts',
-      notes: 'Auto-sync paket batal/gagal kirim Shopee yang sudah terbit resi — wajib scan/cek fisik kantor.',
+      notes: isFailedDelivery
+        ? 'Auto-sync Pengiriman Gagal / Ditolak Pembeli Shopee — wajib scan fisik saat paket kembali.'
+        : 'Auto-sync Resi Batal Sudah RTS Shopee — wajib scan fisik saat paket kembali.',
     });
     existingByOrderNo.set(orderNo, {
       id: 'new_rts',

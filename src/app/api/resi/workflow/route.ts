@@ -119,17 +119,64 @@ function classifyReturnCategory(row: {
   const reason = String(row.reason || '').toLowerCase();
   if (
     kind === 'batal_gagal_kirim' ||
+    kind === 'pengiriman_gagal' ||
     kind === 'failed_delivery' ||
     retNo.startsWith('TT-RTS-') ||
     retNo.startsWith('SHP-RTS-') ||
     retNo.startsWith('BATAL-') ||
     reason.includes('batal') ||
     reason.includes('gagal kirim') ||
+    reason.includes('pengiriman gagal') ||
     reason.includes('rts')
   ) {
     return 'batal_gagal';
   }
   return 'retur_pembeli';
+}
+
+function classifyValidationBucket(row: {
+  return_kind?: string | null;
+  return_no?: string | null;
+  marketplace_status?: string | null;
+  reason?: string | null;
+}): 'batal_rts' | 'pengiriman_gagal' | 'retur_pembeli' {
+  const kind = String(row.return_kind || '').toLowerCase();
+  const st = String(row.marketplace_status || '').toUpperCase();
+  const reason = String(row.reason || '').toLowerCase();
+  if (
+    kind === 'pengiriman_gagal' ||
+    kind === 'failed_delivery' ||
+    st === 'FAILED_DELIVERY_RTS' ||
+    reason.includes('pengiriman gagal') ||
+    reason.includes('ditolak pembeli')
+  ) {
+    return 'pengiriman_gagal';
+  }
+  if (classifyReturnCategory(row) === 'batal_gagal') {
+    return 'batal_rts';
+  }
+  return 'retur_pembeli';
+}
+
+function isNonPhysicalUnscannedReturn(row: {
+  return_kind?: string | null;
+  return_no?: string | null;
+  marketplace_status?: string | null;
+  arrival_status?: string | null;
+  office_scanned?: boolean | null;
+}): boolean {
+  if (isRowGreen(row)) return false;
+  const kind = String(row.return_kind || '').toLowerCase();
+  const st = String(row.marketplace_status || '').toUpperCase();
+  const retNo = String(row.return_no || '').toUpperCase();
+  if (kind === 'refund_tanpa_kembali') return true;
+  if (
+    (retNo.startsWith('TT-RET-') || retNo.startsWith('SHP-RET-')) &&
+    (st.includes('CANCEL') || st.includes('REJECT'))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isRowGreen(row: {
@@ -306,6 +353,7 @@ export async function GET(req: NextRequest) {
           arrival_status: string;
           arrived_at: string | null;
           return_kind: string | null;
+          marketplace_status: string | null;
           office_scanned: boolean | null;
           office_scanned_at: string | null;
           created_at: string;
@@ -314,7 +362,7 @@ export async function GET(req: NextRequest) {
             supabase
               .from('returns')
               .select(
-                'id, return_no, order_no, reason, refund_amount, original_tracking_no, return_tracking_no, arrival_status, arrived_at, return_kind, office_scanned, office_scanned_at, created_at'
+                'id, return_no, order_no, reason, refund_amount, original_tracking_no, return_tracking_no, arrival_status, arrived_at, return_kind, marketplace_status, office_scanned, office_scanned_at, created_at'
               )
               .order('id', { ascending: false })
               .range(from, to),
@@ -361,6 +409,8 @@ export async function GET(req: NextRequest) {
       const greenTrkSet = new Set<string>();
       let redCount = 0;
       let redBatal = 0;
+      let redBatalRts = 0;
+      let redGagalKirim = 0;
       let redRetur = 0;
       let redOverdue7d = 0;
       let greenCount = 0;
@@ -369,6 +419,7 @@ export async function GET(req: NextRequest) {
       const nowMs = Date.now();
 
       for (const r of retLite) {
+        if (isNonPhysicalUnscannedReturn(r)) continue;
         const green = isRowGreen(r);
         if (green) {
           greenCount += 1;
@@ -382,6 +433,9 @@ export async function GET(req: NextRequest) {
           redCount += 1;
           if (classifyReturnCategory(r) === 'batal_gagal') redBatal += 1;
           else redRetur += 1;
+          const bucket = classifyValidationBucket(r);
+          if (bucket === 'pengiriman_gagal') redGagalKirim += 1;
+          else if (bucket === 'batal_rts') redBatalRts += 1;
           const createdMs = r.created_at ? new Date(r.created_at).getTime() : nowMs;
           if (Math.floor((nowMs - createdMs) / 86400000) >= 7) redOverdue7d += 1;
           refundAtRisk += Number(r.refund_amount || 0);
@@ -450,6 +504,8 @@ export async function GET(req: NextRequest) {
         courier_unscanned_count: courierUnscanned,
         red_validation_count: redCount,
         red_batal_count: redBatal,
+        red_batal_rts_count: redBatalRts,
+        red_gagal_kirim_count: redGagalKirim,
         red_retur_count: redRetur,
         red_overdue_7d_count: redOverdue7d,
         green_validation_count: greenCount,
@@ -802,18 +858,22 @@ export async function GET(req: NextRequest) {
     return b.hours_since_scan - a.hours_since_scan;
   });
 
-  // 3) Hitung Validasi Fisik Retur, Pengembalian & Batal (MERAH vs HIJAU)
+  // 3) Hitung Validasi Fisik 3 Kategori Inti: (1) Batal Sudah RTS, (2) Pengiriman Gagal/Ditolak Pembeli, (3) Retur Pembeli
   let redCount = 0;
   let redBatalCount = 0;
+  let redBatalRtsCount = 0;
+  let redGagalKirimCount = 0;
   let redReturCount = 0;
   let redOverdue7d = 0;
   let greenCount = 0;
   let greenTodayCount = 0;
   let totalRefundAtRiskRed = 0;
 
-  const validationRows = allReturns.map((r) => {
+  const physicalReturns = allReturns.filter((r) => !isNonPhysicalUnscannedReturn(r));
+  const validationRows = physicalReturns.map((r) => {
     const green = isRowGreen(r);
     const category = classifyReturnCategory(r);
+    const validationBucket = classifyValidationBucket(r);
     const createdMs = r.created_at ? new Date(r.created_at).getTime() : nowMs;
     const daysWaiting = Math.max(0, Math.floor((nowMs - createdMs) / 86400000));
     const isOverdue7d = !green && daysWaiting >= 7;
@@ -827,6 +887,8 @@ export async function GET(req: NextRequest) {
       redCount += 1;
       if (category === 'batal_gagal') redBatalCount += 1;
       else redReturCount += 1;
+      if (validationBucket === 'pengiriman_gagal') redGagalKirimCount += 1;
+      else if (validationBucket === 'batal_rts') redBatalRtsCount += 1;
       if (isOverdue7d) redOverdue7d += 1;
       totalRefundAtRiskRed += Number(r.refund_amount || 0);
     }
@@ -836,6 +898,7 @@ export async function GET(req: NextRequest) {
       color_state: green ? ('green' as const) : ('red' as const),
       approved: r.status === 'valid_restock' || r.status === 'valid_damaged',
       category,
+      validation_bucket: validationBucket,
       days_waiting: daysWaiting,
       is_overdue_7d: isOverdue7d,
     };
@@ -854,6 +917,8 @@ export async function GET(req: NextRequest) {
       courier_unscanned_count: courierUnscannedCount,
       red_validation_count: redCount,
       red_batal_count: redBatalCount,
+      red_batal_rts_count: redBatalRtsCount,
+      red_gagal_kirim_count: redGagalKirimCount,
       red_retur_count: redReturCount,
       red_overdue_7d_count: redOverdue7d,
       green_validation_count: greenCount,
@@ -955,7 +1020,7 @@ export async function POST(req: NextRequest) {
     itemSummary?: string | null;
     customerName?: string | null;
     refundAmount?: number;
-    returnKind?: 'batal_gagal_kirim' | 'retur_pembeli';
+    returnKind?: 'batal_gagal_kirim' | 'pengiriman_gagal' | 'retur_pembeli';
   }): Promise<{ inserted: boolean; id: string | null }> {
     const cleanTrack = stripTrackingSuffix(opts.trackingNo);
     const { data: existingByOrd } = await supabase!
@@ -1018,9 +1083,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const resolvedKind = opts.returnKind === 'retur_pembeli' ? 'retur_pembeli' : 'batal_gagal_kirim';
+    const resolvedKind =
+      opts.returnKind === 'retur_pembeli'
+        ? 'retur_pembeli'
+        : opts.returnKind === 'pengiriman_gagal'
+          ? 'pengiriman_gagal'
+          : 'batal_gagal_kirim';
     const retNo =
-      resolvedKind === 'retur_pembeli' ? `RET-${opts.orderNo}` : `BATAL-${opts.orderNo}`;
+      resolvedKind === 'retur_pembeli'
+        ? `RET-${opts.orderNo}`
+        : resolvedKind === 'pengiriman_gagal'
+          ? `GAGAL-${opts.orderNo}`
+          : `BATAL-${opts.orderNo}`;
     const safeChannel = ['shopee', 'tiktok', 'lazada', 'reseller'].includes(opts.channel)
       ? opts.channel
       : 'tiktok';
@@ -1044,14 +1118,21 @@ export async function POST(req: NextRequest) {
         arrival_status: 'belum_datang',
         office_scanned: false,
         return_kind: resolvedKind,
-        marketplace_status: resolvedKind === 'retur_pembeli' ? 'RETURN' : 'CANCELLED',
+        marketplace_status:
+          resolvedKind === 'retur_pembeli'
+            ? 'RETURN'
+            : resolvedKind === 'pengiriman_gagal'
+              ? 'FAILED_DELIVERY'
+              : 'CANCELLED_RTS',
         item_summary: itemSummary || `${qty}x ${sku}`,
         buyer_username: customerName,
         source_format: 'workflow_cancel_guard',
         notes:
           resolvedKind === 'retur_pembeli'
             ? 'Masuk dari Daftar Retur Pembeli — Wajib scan fisik di kantor.'
-            : 'Masuk otomatis dari Sistem Deteksi Batal / Gagal Kirim — Wajib scan fisik di kantor.',
+            : resolvedKind === 'pengiriman_gagal'
+              ? 'Masuk otomatis dari Deteksi Pengiriman Gagal / Ditolak Pembeli — Wajib scan fisik di kantor.'
+              : 'Masuk otomatis dari Deteksi Resi Batal Sudah RTS — Wajib scan fisik di kantor.',
       })
       .select('id')
       .maybeSingle();
@@ -1479,7 +1560,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const fiveDaysAgo = new Date(Date.now() - 5 * 86400 * 1000).toISOString();
+    const tenDaysAgo = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
     const { data: recentShipments } = await fetchAllRows<{
       id: string;
       tracking_no: string;
@@ -1487,6 +1568,7 @@ export async function POST(req: NextRequest) {
       channel: string;
       courier: string | null;
       delivery_status: string;
+      courier_last_status: string | null;
       scanned_by: string | null;
       shipped_at: string | null;
       item_summary: string | null;
@@ -1494,10 +1576,10 @@ export async function POST(req: NextRequest) {
       (from, to) =>
         supabase
           .from('shipments')
-          .select('id, tracking_no, order_no, channel, courier, delivery_status, scanned_by, shipped_at, item_summary')
+          .select('id, tracking_no, order_no, channel, courier, delivery_status, courier_last_status, scanned_by, shipped_at, item_summary')
           .in('channel', ['tiktok', 'shopee'])
           .in('delivery_status', ['shipped', 'pending_scan'])
-          .gte('created_at', fiveDaysAgo)
+          .gte('created_at', tenDaysAgo)
           .order('shipped_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
@@ -1511,16 +1593,42 @@ export async function POST(req: NextRequest) {
       (s) => s.channel === 'shopee' && s.order_no && /^[A-Z0-9]{10,24}$/i.test(String(s.order_no))
     );
 
-    const sortStaffFirst = <T extends { scanned_by: string | null }>(arr: T[]) =>
-      arr.sort((a, b) => (isStaffScanned(a.scanned_by) ? 0 : 1) - (isStaffScanned(b.scanned_by) ? 0 : 1));
-    sortStaffFirst(ttCandidates);
-    sortStaffFirst(shpCandidates);
+    // Prioritaskan paket yang sudah scan gudang namun `courier_last_status` masih kosong/belum scan kurir (TERLAMA duluan!)
+    // agar paket 3-4 hari lalu yang belum terupdate status kurirnya selalu langsung terkejar!
+    const sortByPriority = <
+      T extends {
+        scanned_by: string | null;
+        delivery_status: string;
+        courier_last_status: string | null;
+        shipped_at: string | null;
+      },
+    >(
+      arr: T[]
+    ) =>
+      arr.sort((a, b) => {
+        const rank = (x: T) => {
+          const staff = isStaffScanned(x.scanned_by);
+          const unscanned = isCourierUnscannedStatus(x.courier_last_status);
+          if (staff && x.delivery_status === 'shipped' && unscanned) return 0;
+          if (staff) return 1;
+          return 2;
+        };
+        const ra = rank(a);
+        const rb = rank(b);
+        if (ra !== rb) return ra - rb;
+        const ta = a.shipped_at ? new Date(a.shipped_at).getTime() : 0;
+        const tb = b.shipped_at ? new Date(b.shipped_at).getTime() : 0;
+        // Untuk antrean unscanned: terlama dulu; untuk lainnya: terbaru dulu
+        return ra === 0 ? ta - tb : tb - ta;
+      });
+    sortByPriority(ttCandidates);
+    sortByPriority(shpCandidates);
 
     const ttOrderIds = ttStore
-      ? Array.from(new Set(ttCandidates.map((s) => String(s.order_no)))).slice(0, 250)
+      ? Array.from(new Set(ttCandidates.map((s) => String(s.order_no)))).slice(0, 500)
       : [];
     const shpOrderSns = shpStore
-      ? Array.from(new Set(shpCandidates.map((s) => String(s.order_no)))).slice(0, 250)
+      ? Array.from(new Set(shpCandidates.map((s) => String(s.order_no)))).slice(0, 500)
       : [];
 
     const liveStatusByOrder = new Map<
@@ -1597,9 +1705,16 @@ export async function POST(req: NextRequest) {
     const nowMs = Date.now();
     const allCandidates = [...ttCandidates, ...shpCandidates];
 
-    // Kelompokkan update status biasa secara batch (.in('id', ...)) agar tidak menjalankan 500 query satu-persatu!
+    // Kelompokkan update status biasa secara batch (.in('id', ...)) agar tidak menjalankan 1000 query satu-persatu!
     const inTransitByStatus = new Map<string, string[]>();
+    const deliveredByStatus = new Map<string, string[]>();
     const notPickedByStatus = new Map<string, string[]>();
+    const failedDeliveryJobs: Array<{
+      s: (typeof allCandidates)[number];
+      oid: string;
+      live: { channel: 'tiktok' | 'shopee'; status: string; cancelReason: string };
+      chLabel: string;
+    }> = [];
     const cancelledJobs: Array<{
       s: (typeof allCandidates)[number];
       oid: string;
@@ -1623,8 +1738,12 @@ export async function POST(req: NextRequest) {
         live.status === 'CANCEL_COMPLETED' ||
         live.status === 'IN_CANCEL'
       ) {
-        lateCancelsFound += 1;
+        if (staffScanned || s.delivery_status === 'shipped') {
+          lateCancelsFound += 1;
+        }
         cancelledJobs.push({ s, oid, live, staffScanned, chLabel });
+      } else if (live.status === 'TO_RETURN' || live.status === 'FAILED_DELIVERY') {
+        failedDeliveryJobs.push({ s, oid, live, chLabel });
       } else if (
         (live.status === 'AWAITING_COLLECTION' ||
           live.status === 'AWAITING_SHIPMENT' ||
@@ -1638,12 +1757,15 @@ export async function POST(req: NextRequest) {
         const list = notPickedByStatus.get(label) ?? [];
         list.push(s.id);
         notPickedByStatus.set(label, list);
+      } else if (live.status === 'DELIVERED' || live.status === 'COMPLETED') {
+        courierConfirmedInTransit += 1;
+        const list = deliveredByStatus.get(live.status) ?? [];
+        list.push(s.id);
+        deliveredByStatus.set(live.status, list);
       } else if (
         live.status === 'IN_TRANSIT' ||
         live.status === 'SHIPPED' ||
-        live.status === 'TO_CONFIRM_RECEIVE' ||
-        live.status === 'DELIVERED' ||
-        live.status === 'COMPLETED'
+        live.status === 'TO_CONFIRM_RECEIVE'
       ) {
         courierConfirmedInTransit += 1;
         const list = inTransitByStatus.get(live.status) ?? [];
@@ -1653,12 +1775,30 @@ export async function POST(req: NextRequest) {
     }
 
     const batchUpdatePromises: Array<PromiseLike<unknown>> = [];
+    for (const [statusLabel, ids] of deliveredByStatus.entries()) {
+      for (let i = 0; i < ids.length; i += 200) {
+        batchUpdatePromises.push(
+          supabase
+            .from('shipments')
+            .update({
+              delivery_status: 'delivered',
+              courier_last_status: statusLabel,
+              courier_last_checked_at: nowIso,
+            })
+            .in('id', ids.slice(i, i + 200))
+        );
+      }
+    }
     for (const [statusLabel, ids] of inTransitByStatus.entries()) {
       for (let i = 0; i < ids.length; i += 200) {
         batchUpdatePromises.push(
           supabase
             .from('shipments')
-            .update({ courier_last_status: statusLabel, courier_last_checked_at: nowIso })
+            .update({
+              delivery_status: 'shipped',
+              courier_last_status: statusLabel,
+              courier_last_checked_at: nowIso,
+            })
             .in('id', ids.slice(i, i + 200))
         );
       }
@@ -1674,8 +1814,8 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Proses paket batal + batch update status kurir + sync retur 5 hari terbaru (TikTok & Shopee) secara paralel
-    const [, , ttRetSync, shpRetSync] = await Promise.all([
+    // Proses paket batal + gagal kirim + batch update status kurir + sync retur 5 hari terbaru (TikTok & Shopee) secara paralel
+    const [, , , ttRetSync, shpRetSync] = await Promise.all([
       Promise.all(batchUpdatePromises),
       (async () => {
         for (const job of cancelledJobs) {
@@ -1685,11 +1825,43 @@ export async function POST(req: NextRequest) {
               .from('shipments')
               .update({
                 delivery_status: 'cancelled',
-                is_pinned: true,
+                is_pinned: job.staffScanned,
                 issue_tag: job.staffScanned
                   ? 'Batal Telat (Sudah Scan Gudang — Gagal Scan Kurir)'
                   : `Dibatalkan Live ${job.chLabel}`,
                 courier_last_status: `CANCELLED (${job.live.cancelReason || 'Batal'})`,
+                courier_last_checked_at: nowIso,
+              })
+              .eq('id', job.s.id),
+          ]);
+          // HANYA masukkan ke antrian Validasi Fisik Merah jika paket memang sudah discan keluar / sudah RTS!
+          if (job.staffScanned || job.s.delivery_status === 'shipped') {
+            const ins = await ensureRedReturnRecord({
+              orderNo: job.oid,
+              trackingNo: job.s.tracking_no,
+              channel: job.live.channel,
+              courier: job.s.courier || detectCourier(stripTrackingSuffix(job.s.tracking_no)),
+              reason: job.staffScanned
+                ? `Batal Telat Setelah Scan Gudang — Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`
+                : `Resi Batal Sudah RTS (${job.live.cancelReason || `Cancel ${job.chLabel}`})`,
+              itemSummary: job.s.item_summary,
+              returnKind: 'batal_gagal_kirim',
+            });
+            if (ins.inserted) addedToValidationRed += 1;
+          }
+        }
+      })(),
+      (async () => {
+        for (const job of failedDeliveryJobs) {
+          await Promise.all([
+            supabase.from('orders').update({ status: 'returned' }).eq('order_no', job.oid),
+            supabase
+              .from('shipments')
+              .update({
+                delivery_status: 'returned',
+                is_pinned: true,
+                issue_tag: `Pengiriman Gagal / Retur Kurir (${job.live.status})`,
+                courier_last_status: job.live.status,
                 courier_last_checked_at: nowIso,
               })
               .eq('id', job.s.id),
@@ -1699,10 +1871,9 @@ export async function POST(req: NextRequest) {
             trackingNo: job.s.tracking_no,
             channel: job.live.channel,
             courier: job.s.courier || detectCourier(stripTrackingSuffix(job.s.tracking_no)),
-            reason: job.staffScanned
-              ? `Batal Telat Setelah Scan Gudang — Gagal Scan Jasa Kirim (${job.live.cancelReason || `Cancel ${job.chLabel}`})`
-              : `Pesanan Dibatalkan Setelah Resi Terbit (${job.live.cancelReason || `Cancel ${job.chLabel}`})`,
+            reason: `Pengiriman Gagal / Ditolak Pembeli (${job.chLabel} ${job.live.status})`,
             itemSummary: job.s.item_summary,
+            returnKind: 'pengiriman_gagal',
           });
           if (ins.inserted) addedToValidationRed += 1;
         }
@@ -1710,6 +1881,7 @@ export async function POST(req: NextRequest) {
       ttStore ? syncTikTokReturnsAndFailedPackages(supabase, ttStore, 5) : Promise.resolve(null),
       shpStore ? syncShopeeReturnsAndFailedPackages(supabase, shpStore, 5) : Promise.resolve(null),
     ]);
+    invalidateServerCache('resi:workflow:');
     const totalChecked = ttOrderIds.length + shpOrderSns.length;
     const totalAddedRed =
       addedToValidationRed +

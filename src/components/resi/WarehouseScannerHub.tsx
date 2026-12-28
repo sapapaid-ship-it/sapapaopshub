@@ -43,6 +43,8 @@ interface WorkflowSummary {
   courier_unscanned_count: number;
   red_validation_count: number;
   red_batal_count: number;
+  red_batal_rts_count?: number;
+  red_gagal_kirim_count?: number;
   red_retur_count: number;
   red_overdue_7d_count: number;
   green_validation_count: number;
@@ -127,6 +129,7 @@ interface ValidationQueueRow {
   color_state: 'red' | 'green';
   approved: boolean;
   category: 'batal_gagal' | 'retur_pembeli';
+  validation_bucket?: 'batal_rts' | 'pengiriman_gagal' | 'retur_pembeli';
   days_waiting: number;
   is_overdue_7d: boolean;
 }
@@ -377,7 +380,7 @@ export default function WarehouseScannerHub({
 
   // Filter & pagination for Validation Table
   const [valColorFilter, setValColorFilter] = useState<
-    'all' | 'red' | 'green' | 'batal_red' | 'retur_red' | 'overdue_red'
+    'all' | 'red' | 'green' | 'batal_rts_red' | 'gagal_kirim_red' | 'batal_red' | 'retur_red' | 'overdue_red'
   >('all');
   const [valSearch, setValSearch] = useState('');
   const [valPage, setValPage] = useState(1);
@@ -1007,6 +1010,12 @@ export default function WarehouseScannerHub({
     return (data?.validation_queue ?? []).filter((r) => {
       if (valColorFilter === 'red' && r.color_state !== 'red') return false;
       if (valColorFilter === 'green' && r.color_state !== 'green') return false;
+      if (valColorFilter === 'batal_rts_red' && !(r.color_state === 'red' && r.validation_bucket === 'batal_rts')) {
+        return false;
+      }
+      if (valColorFilter === 'gagal_kirim_red' && !(r.color_state === 'red' && r.validation_bucket === 'pengiriman_gagal')) {
+        return false;
+      }
       if (valColorFilter === 'batal_red' && !(r.color_state === 'red' && r.category === 'batal_gagal')) {
         return false;
       }
@@ -1954,12 +1963,14 @@ export default function WarehouseScannerHub({
               }`}
             >
               <div className="flex items-center justify-between text-xs font-semibold opacity-80">
-                <span>Batal / Gagal Kirim (Merah)</span>
+                <span>Batal RTS &amp; Pengiriman Gagal</span>
                 <Package className="w-4 h-4 opacity-70" />
               </div>
               <p className="mt-1.5 text-3xl font-black tabular-nums">{summary.red_batal_count}</p>
               <p className="text-[11px] opacity-75 mt-0.5">
-                Retur Pembeli Merah: <strong>{summary.red_retur_count}</strong>
+                Batal RTS: <strong>{summary.red_batal_rts_count ?? 0}</strong> · Gagal Kirim:{' '}
+                <strong>{summary.red_gagal_kirim_count ?? 0}</strong> · Retur:{' '}
+                <strong>{summary.red_retur_count}</strong>
               </p>
             </button>
 
@@ -2258,14 +2269,19 @@ export default function WarehouseScannerHub({
                     cls: 'bg-emerald-600 text-white',
                   },
                   {
-                    key: 'batal_red' as const,
-                    label: `Batal/RTS Merah (${summary.red_batal_count})`,
+                    key: 'batal_rts_red' as const,
+                    label: `Batal Sudah RTS (${summary.red_batal_rts_count ?? 0})`,
                     cls: 'bg-rose-800 text-white',
                   },
                   {
+                    key: 'gagal_kirim_red' as const,
+                    label: `Pengiriman Gagal (${summary.red_gagal_kirim_count ?? 0})`,
+                    cls: 'bg-amber-700 text-white',
+                  },
+                  {
                     key: 'retur_red' as const,
-                    label: `Retur Pembeli Merah (${summary.red_retur_count})`,
-                    cls: 'bg-orange-600 text-white',
+                    label: `Retur Pembeli (${summary.red_retur_count})`,
+                    cls: 'bg-indigo-700 text-white',
                   },
                   {
                     key: 'overdue_red' as const,
@@ -2404,12 +2420,18 @@ export default function WarehouseScannerHub({
                               </span>
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                  row.category === 'batal_gagal'
-                                    ? 'bg-rose-200 text-rose-900'
-                                    : 'bg-indigo-100 text-indigo-800'
+                                  row.validation_bucket === 'pengiriman_gagal'
+                                    ? 'bg-amber-200 text-amber-950'
+                                    : row.validation_bucket === 'batal_rts' || row.category === 'batal_gagal'
+                                      ? 'bg-rose-200 text-rose-900'
+                                      : 'bg-indigo-100 text-indigo-800'
                                 }`}
                               >
-                                {row.category === 'batal_gagal' ? 'Batal / RTS' : 'Retur Pembeli'}
+                                {row.validation_bucket === 'pengiriman_gagal'
+                                  ? 'Pengiriman Gagal'
+                                  : row.validation_bucket === 'batal_rts' || row.category === 'batal_gagal'
+                                    ? 'Batal Sudah RTS'
+                                    : 'Retur Pembeli'}
                               </span>
                             </div>
                             <div className="text-[11px] font-semibold text-slate-700 mt-1">
