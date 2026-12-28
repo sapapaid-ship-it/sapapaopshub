@@ -1,0 +1,755 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { fetchAllRows } from './supabase-paginate';
+import { TENANT_CONFIG } from './tenant-config';
+
+export const GOOGLE_BACKUP_CONFIG_KEY = 'GOOGLE_BACKUP_CONFIG_V1';
+export const GOOGLE_BACKUP_HISTORY_KEY = 'GOOGLE_BACKUP_HISTORY_V1';
+
+export interface GoogleBackupConfig {
+  spreadsheet_url: string;
+  drive_folder_url: string;
+  apps_script_webhook_url: string;
+  auto_cron_enabled: boolean;
+  keep_days: number;
+  updated_at: string | null;
+  last_backup_at: string | null;
+  last_backup_status: 'success' | 'failed' | null;
+  last_backup_message: string | null;
+  last_drive_file_url: string | null;
+}
+
+export interface GoogleBackupHistoryEntry {
+  id: string;
+  ran_at: string;
+  trigger_source: 'manual' | 'cron_midnight';
+  triggered_by: string;
+  status: 'success' | 'failed';
+  message: string;
+  drive_file_url?: string | null;
+  counts?: {
+    products: number;
+    orders: number;
+    shipments: number;
+    returns: number;
+  };
+}
+
+export const DEFAULT_GOOGLE_BACKUP_CONFIG: GoogleBackupConfig = {
+  spreadsheet_url: '',
+  drive_folder_url: '',
+  apps_script_webhook_url: '',
+  auto_cron_enabled: false,
+  keep_days: 30,
+  updated_at: null,
+  last_backup_at: null,
+  last_backup_status: null,
+  last_backup_message: null,
+  last_drive_file_url: null,
+};
+
+/**
+ * SSRF Guard ketat: hanya mengizinkan URL Web App resmi Google Apps Script.
+ */
+export function isValidGoogleAppsScriptUrl(rawUrl: string): boolean {
+  const s = rawUrl.trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return false;
+    if (u.hostname !== 'script.google.com') return false;
+    return /^\/macros\/s\/[A-Za-z0-9_-]+\/exec$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidGoogleWorkspaceUrl(rawUrl: string): boolean {
+  const s = rawUrl.trim();
+  if (!s) return true; // opsional
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return false;
+    return u.hostname === 'docs.google.com' || u.hostname === 'drive.google.com';
+  } catch {
+    return false;
+  }
+}
+
+export function extractGoogleDriveId(rawUrl: string): string {
+  const s = rawUrl.trim();
+  if (!s) return '';
+  const m1 = s.match(/\/(?:d|folders)\/([A-Za-z0-9_-]{10,})/);
+  if (m1) return m1[1];
+  const m2 = s.match(/[?&]id=([A-Za-z0-9_-]{10,})/);
+  if (m2) return m2[1];
+  return '';
+}
+
+export async function loadGoogleBackupConfig(
+  supabase: SupabaseClient
+): Promise<GoogleBackupConfig> {
+  const { data } = await supabase
+    .from('app_settings')
+    .select('value')
+    .eq('key', GOOGLE_BACKUP_CONFIG_KEY)
+    .maybeSingle();
+  if (!data?.value) return { ...DEFAULT_GOOGLE_BACKUP_CONFIG };
+  try {
+    const parsed =
+      typeof data.value === 'string'
+        ? (JSON.parse(data.value) as Partial<GoogleBackupConfig>)
+        : (data.value as Partial<GoogleBackupConfig>);
+    return {
+      ...DEFAULT_GOOGLE_BACKUP_CONFIG,
+      ...parsed,
+      keep_days: Math.min(365, Math.max(7, Number(parsed.keep_days || 30))),
+    };
+  } catch {
+    return { ...DEFAULT_GOOGLE_BACKUP_CONFIG };
+  }
+}
+
+export async function saveGoogleBackupConfig(
+  supabase: SupabaseClient,
+  patch: Partial<GoogleBackupConfig>
+): Promise<GoogleBackupConfig> {
+  const current = await loadGoogleBackupConfig(supabase);
+  const nowIso = new Date().toISOString();
+  const next: GoogleBackupConfig = {
+    ...current,
+    ...patch,
+    keep_days: Math.min(365, Math.max(7, Number(patch.keep_days ?? current.keep_days ?? 30))),
+    updated_at: nowIso,
+  };
+  await supabase.from('app_settings').upsert(
+    {
+      key: GOOGLE_BACKUP_CONFIG_KEY,
+      value: JSON.stringify(next),
+      updated_at: nowIso,
+    },
+    { onConflict: 'key' }
+  );
+  return next;
+}
+
+export async function loadGoogleBackupHistory(
+  supabase: SupabaseClient
+): Promise<GoogleBackupHistoryEntry[]> {
+  const { data } = await supabase
+    .from('app_settings')
+    .select('value')
+    .eq('key', GOOGLE_BACKUP_HISTORY_KEY)
+    .maybeSingle();
+  if (!data?.value) return [];
+  try {
+    const parsed =
+      typeof data.value === 'string'
+        ? (JSON.parse(data.value) as GoogleBackupHistoryEntry[])
+        : (data.value as GoogleBackupHistoryEntry[]);
+    return Array.isArray(parsed) ? parsed.slice(0, 30) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendGoogleBackupHistory(
+  supabase: SupabaseClient,
+  entry: GoogleBackupHistoryEntry
+): Promise<GoogleBackupHistoryEntry[]> {
+  const prev = await loadGoogleBackupHistory(supabase);
+  const next = [entry, ...prev].slice(0, 30);
+  await supabase.from('app_settings').upsert(
+    {
+      key: GOOGLE_BACKUP_HISTORY_KEY,
+      value: JSON.stringify(next),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
+  );
+  return next;
+}
+
+export interface FullBackupSheetPayload {
+  ok: true;
+  synced_at: string;
+  app_name: string;
+  tenant_name: string;
+  source_origin: string;
+  counts: {
+    products: number;
+    orders: number;
+    shipments: number;
+    returns: number;
+    ads: number;
+    hosts: number;
+    cashflow: number;
+  };
+  sheets: Record<string, Array<Array<string | number>>>;
+}
+
+/**
+ * Bangun paket data lengkap 9 tab untuk Google Sheets / Excel / Google Drive backup.
+ * Membatalkan ekspor jika ada query tabel gagal agar backup lama tidak pernah tertimpa data kosong.
+ */
+export async function buildFullBackupPayload(
+  supabase: SupabaseClient,
+  sourceOrigin: string
+): Promise<{ ok: true; payload: FullBackupSheetPayload } | { ok: false; error: string }> {
+  const [
+    variantsRes,
+    ordRes,
+    shpRes,
+    retRes,
+    adsRes,
+    hostRes,
+    cfRes,
+    lrRes,
+    invRes,
+  ] = await Promise.all([
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('product_variants')
+          .select(
+            'id, sku, color, size, hpp, packing_cost, harga_jual_shopee, harga_jual_tiktok, harga_jual_lazada, harga_fix, harga_reseller, stock_qty, min_stock_alert, products(name, category)'
+          )
+          .order('sku', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('orders')
+          .select(
+            'id, order_date, order_no, channel, store_name, customer_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes'
+          )
+          .order('order_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 50000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('shipments')
+          .select(
+            'id, shipped_at, tracking_no, order_no, channel, store_name, courier, item_summary, order_note, is_pinned, issue_tag, delivery_status, courier_last_status, courier_last_location, scanned_by'
+          )
+          .order('is_pinned', { ascending: false })
+          .order('shipped_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 50000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('returns')
+          .select(
+            'id, created_at, return_no, order_no, channel, return_kind, return_tracking_no, original_tracking_no, courier, buyer_username, sku, qty, arrival_status, office_scanned, arrived_at, status, refund_amount, reason'
+          )
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 20000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('ad_spends')
+          .select('id, ad_date, platform, store_name, campaign_name, spend_amount, notes')
+          .order('ad_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('hosts_affiliates')
+          .select(
+            'id, session_date, name, handle, role, session_hours, base_fee, sales_generated, commission_rate, commission_amount, status'
+          )
+          .order('session_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('cashflow')
+          .select('id, flow_date, flow_type, category, channel, amount, description')
+          .order('flow_date', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 10000 }
+    ),
+    supabase
+      .from('v_monthly_income_statement')
+      .select('*')
+      .order('report_month', { ascending: false }),
+    supabase.from('v_inventory_valuation').select('*').maybeSingle(),
+  ]);
+
+  const queryErrors = [
+    variantsRes.error && `product_variants: ${variantsRes.error.message}`,
+    ordRes.error && `orders: ${ordRes.error.message}`,
+    shpRes.error && `shipments: ${shpRes.error.message}`,
+    retRes.error && `returns: ${retRes.error.message}`,
+    adsRes.error && `ad_spends: ${adsRes.error.message}`,
+    hostRes.error && `hosts_affiliates: ${hostRes.error.message}`,
+    cfRes.error && `cashflow: ${cfRes.error.message}`,
+    lrRes.error && `v_monthly_income_statement: ${lrRes.error.message}`,
+    invRes.error && `v_inventory_valuation: ${invRes.error.message}`,
+  ].filter(Boolean);
+
+  if (queryErrors.length > 0) {
+    return {
+      ok: false,
+      error: `Gagal mengekspor data lengkap dari database (${queryErrors.join('; ')}). Sync dibatalkan agar backup tidak tertimpa data kosong.`,
+    };
+  }
+
+  const variants = variantsRes.data;
+  const orders = ordRes.data;
+  const shipments = shpRes.data;
+  const returns = retRes.data;
+  const ads = adsRes.data;
+  const hosts = hostRes.data;
+  const cashflow = cfRes.data;
+  const labaRugi = lrRes.data ?? [];
+  const inv = invRes.data ?? {
+    total_inventory_value: 0,
+    total_stock_pcs: 0,
+    total_skus: 0,
+  };
+
+  const nowWib = new Date(Date.now() + 7 * 60 * 60 * 1000)
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19);
+
+  const pendingReturns = returns.filter((r) => String(r.status || '') === 'pending').length;
+
+  const payload: FullBackupSheetPayload = {
+    ok: true,
+    synced_at: `${nowWib} WIB`,
+    app_name: TENANT_CONFIG.appName,
+    tenant_name: TENANT_CONFIG.tenantName,
+    source_origin: sourceOrigin,
+    counts: {
+      products: variants.length,
+      orders: orders.length,
+      shipments: shipments.length,
+      returns: returns.length,
+      ads: ads.length,
+      hosts: hosts.length,
+      cashflow: cashflow.length,
+    },
+    sheets: {
+      Ringkasan: [
+        [`${TENANT_CONFIG.appName} — DATABASE BACKUP & SYNC (${TENANT_CONFIG.tenantName})`, '', ''],
+        ['Sinkronisasi Terakhir', `${nowWib} WIB`, ''],
+        ['Sumber Data', sourceOrigin, ''],
+        ['', '', ''],
+        ['Metrik', 'Nilai', 'Keterangan'],
+        ['Total SKU Aktif', Number(inv.total_skus || 0), 'Otomatis dari Supabase'],
+        ['Total Stok Gudang (pcs)', Number(inv.total_stock_pcs || 0), 'Otomatis dari Supabase'],
+        ['Nilai Persediaan Stok (Rp)', Number(inv.total_inventory_value || 0), 'Stok x (HPP + Packing)'],
+        ['Total Orders Tercatat', orders.length, 'Semua channel'],
+        ['Total Resi Terkirim', shipments.length, 'Semua ekspedisi'],
+        ['Total Retur & Gagal Kirim', returns.length, `${pendingReturns} menunggu validasi`],
+      ],
+      'Produk & Stok': [
+        [
+          'SKU',
+          'Nama Produk',
+          'Kategori',
+          'Warna',
+          'Ukuran',
+          'HPP',
+          'Biaya Packing',
+          'Harga Shopee',
+          'Harga TikTok',
+          'Harga Lazada',
+          'Harga Fix',
+          'Harga Reseller',
+          'Stok',
+          'Min Alert',
+          'Nilai Stok (HPP)',
+        ],
+        ...variants.map((v: Record<string, unknown>) => {
+          const prod = v.products as { name?: string; category?: string } | null;
+          const hpp = Number(v.hpp || 0);
+          const pack = Number(v.packing_cost || 0);
+          const qty = Number(v.stock_qty || 0);
+          return [
+            String(v.sku ?? ''),
+            String(prod?.name ?? '-'),
+            String(prod?.category ?? '-'),
+            String(v.color ?? '-'),
+            String(v.size ?? '-'),
+            hpp,
+            pack,
+            Number(v.harga_jual_shopee || 0),
+            Number(v.harga_jual_tiktok || 0),
+            Number(v.harga_jual_lazada || 0),
+            Number(v.harga_fix || 0),
+            Number(v.harga_reseller || 0),
+            qty,
+            Number(v.min_stock_alert || 0),
+            qty * (hpp + pack),
+          ];
+        }),
+      ],
+      Orders: [
+        [
+          'Tanggal',
+          'No. Order',
+          'Channel',
+          'Toko',
+          'Customer',
+          'Status',
+          'Omzet Kotor',
+          'Biaya Admin',
+          'Dana Bersih',
+          'Total HPP',
+          'Est. Profit',
+          'Catatan',
+        ],
+        ...orders.map((o: Record<string, unknown>) => [
+          String(o.order_date ?? ''),
+          String(o.order_no ?? ''),
+          String(o.channel ?? ''),
+          String(o.store_name ?? ''),
+          String(o.customer_name ?? '-'),
+          String(o.status ?? ''),
+          Number(o.gross_amount || 0),
+          Number(o.admin_fee || 0),
+          Number(o.net_amount || 0),
+          Number(o.total_hpp || 0),
+          Number(o.estimated_profit || 0),
+          String(o.notes ?? ''),
+        ]),
+      ],
+      'Resi Terkirim': [
+        [
+          'Waktu Scan',
+          'No. Resi',
+          'ID Pesanan',
+          'Channel',
+          'Toko',
+          'Ekspedisi',
+          'Nama Barang',
+          'Catatan Pesanan',
+          'Pin Bermasalah',
+          'Kategori Masalah',
+          'Status Kirim',
+          'Status Kurir Terakhir',
+          'Lokasi Terakhir',
+          'Admin Packing',
+        ],
+        ...shipments.map((s: Record<string, unknown>) => [
+          String(s.shipped_at ?? ''),
+          String(s.tracking_no ?? ''),
+          String(s.order_no ?? '-'),
+          String(s.channel ?? ''),
+          String(s.store_name ?? ''),
+          String(s.courier ?? ''),
+          String(s.item_summary ?? ''),
+          String(s.order_note ?? ''),
+          s.is_pinned ? 'DI-PIN' : '',
+          String(s.issue_tag ?? ''),
+          String(s.delivery_status ?? ''),
+          String(s.courier_last_status ?? ''),
+          String(s.courier_last_location ?? ''),
+          String(s.scanned_by ?? ''),
+        ]),
+      ],
+      Retur: [
+        [
+          'Tanggal',
+          'No. Retur',
+          'No. Order',
+          'Channel',
+          'Kategori',
+          'Pembeli',
+          'Resi Retur',
+          'Resi Awal',
+          'Ekspedisi',
+          'SKU',
+          'Qty',
+          'Kedatangan',
+          'Scan Kantor',
+          'Tgl Datang',
+          'Status Validasi',
+          'Refund',
+          'Alasan',
+        ],
+        ...returns.map((r: Record<string, unknown>) => [
+          String(r.created_at ?? ''),
+          String(r.return_no ?? ''),
+          String(r.order_no ?? ''),
+          String(r.channel ?? ''),
+          String(r.return_kind ?? 'retur_pembeli'),
+          String(r.buyer_username ?? ''),
+          String(r.return_tracking_no ?? ''),
+          String(r.original_tracking_no ?? ''),
+          String(r.courier ?? ''),
+          String(r.sku ?? ''),
+          Number(r.qty || 0),
+          String(r.arrival_status ?? ''),
+          r.office_scanned ? 'SUDAH SCAN' : 'BELUM',
+          String(r.arrived_at ?? ''),
+          String(r.status ?? ''),
+          Number(r.refund_amount || 0),
+          String(r.reason ?? ''),
+        ]),
+      ],
+      'Biaya Ads': [
+        ['Tanggal', 'Platform', 'Toko', 'Campaign', 'Nominal Spend', 'Catatan'],
+        ...ads.map((a: Record<string, unknown>) => [
+          String(a.ad_date ?? ''),
+          String(a.platform ?? ''),
+          String(a.store_name ?? ''),
+          String(a.campaign_name ?? ''),
+          Number(a.spend_amount || 0),
+          String(a.notes ?? ''),
+        ]),
+      ],
+      'Host & Affiliate': [
+        [
+          'Tanggal',
+          'Nama',
+          'Handle',
+          'Peran',
+          'Jam Live',
+          'Fee Pokok',
+          'Omzet Terjual',
+          'Komisi (%)',
+          'Total Komisi',
+          'Status',
+        ],
+        ...hosts.map((h: Record<string, unknown>) => [
+          String(h.session_date ?? ''),
+          String(h.name ?? ''),
+          String(h.handle ?? ''),
+          String(h.role ?? ''),
+          Number(h.session_hours || 0),
+          Number(h.base_fee || 0),
+          Number(h.sales_generated || 0),
+          Number(h.commission_rate || 0),
+          Number(h.commission_amount || 0),
+          String(h.status ?? ''),
+        ]),
+      ],
+      Kas: [
+        ['Tanggal', 'Tipe', 'Kategori', 'Channel', 'Nominal', 'Keterangan'],
+        ...cashflow.map((c: Record<string, unknown>) => [
+          String(c.flow_date ?? ''),
+          String(c.flow_type ?? ''),
+          String(c.category ?? ''),
+          String(c.channel ?? ''),
+          Number(c.amount || 0),
+          String(c.description ?? ''),
+        ]),
+      ],
+      'Laba Rugi & Neraca': [
+        [
+          'Bulan',
+          'Omzet Shopee',
+          'Omzet TikTok',
+          'Omzet Lazada',
+          'Omzet Reseller',
+          'Pendapatan Kotor',
+          'Potongan Retur',
+          'Biaya Marketplace',
+          'Pendapatan Bersih',
+          'Total HPP',
+          'Laba Kotor',
+          'Biaya Ads',
+          'Komisi Host',
+          'Biaya Operasional',
+          'Laba Bersih',
+          'Margin (%)',
+        ],
+        ...labaRugi.map((m: Record<string, unknown>) => [
+          String(m.report_month ?? ''),
+          Number(m.omzet_shopee || 0),
+          Number(m.omzet_tiktok || 0),
+          Number(m.omzet_lazada || 0),
+          Number(m.omzet_reseller || 0),
+          Number(m.pendapatan_kotor || 0),
+          Number(m.potongan_retur || 0),
+          Number(m.biaya_marketplace || 0),
+          Number(m.pendapatan_bersih || 0),
+          Number(m.total_hpp || 0),
+          Number(m.laba_kotor || 0),
+          Number(m.biaya_ads || 0),
+          Number(m.komisi_host || 0),
+          Number(m.biaya_operasional || 0),
+          Number(m.laba_bersih || 0),
+          Number(m.margin_bersih_pct || 0),
+        ]),
+      ],
+    },
+  };
+
+  return { ok: true, payload };
+}
+
+/**
+ * Dorong perintah backup ke Google Apps Script Web App milik seller:
+ * Apps Script akan menarik data lengkap via `/api/bot/sheets-export` (atau langsung memproses payload)
+ * lalu menyalin 9 tab ke Google Sheets & menyimpan arsip `.xlsx` + `.json` ke Google Drive seller!
+ */
+export async function pushBackupToGoogleAppsScript(
+  supabase: SupabaseClient,
+  params: {
+    origin: string;
+    triggerSource: 'manual' | 'cron_midnight';
+    triggeredBy: string;
+  }
+): Promise<{
+  ok: boolean;
+  message: string;
+  drive_file_url?: string | null;
+  config: GoogleBackupConfig;
+  history: GoogleBackupHistoryEntry[];
+}> {
+  const cfg = await loadGoogleBackupConfig(supabase);
+  const nowIso = new Date().toISOString();
+
+  if (!isValidGoogleAppsScriptUrl(cfg.apps_script_webhook_url)) {
+    return {
+      ok: false,
+      message:
+        'URL Google Apps Script Web App belum diisi atau format tidak valid (harus diawali https://script.google.com/macros/s/.../exec).',
+      config: cfg,
+      history: await loadGoogleBackupHistory(supabase),
+    };
+  }
+
+  const built = await buildFullBackupPayload(supabase, params.origin);
+  if (!built.ok) {
+    const nextCfg = await saveGoogleBackupConfig(supabase, {
+      last_backup_at: nowIso,
+      last_backup_status: 'failed',
+      last_backup_message: built.error,
+    });
+    const hist = await appendGoogleBackupHistory(supabase, {
+      id: `bk_${Date.now()}`,
+      ran_at: nowIso,
+      trigger_source: params.triggerSource,
+      triggered_by: params.triggeredBy,
+      status: 'failed',
+      message: built.error,
+    });
+    return { ok: false, message: built.error, config: nextCfg, history: hist };
+  }
+
+  const spreadsheetId = extractGoogleDriveId(cfg.spreadsheet_url);
+  const driveFolderId = extractGoogleDriveId(cfg.drive_folder_url);
+
+  // Google Apps Script Web App punya batas POST ~50MB; kita kirim payload terstruktur + metadata arsip Drive
+  const bodyObj = {
+    action: 'backup_sheets_and_drive',
+    app_name: built.payload.app_name,
+    tenant_name: built.payload.tenant_name,
+    synced_at: built.payload.synced_at,
+    source_origin: built.payload.source_origin,
+    spreadsheet_id: spreadsheetId || undefined,
+    drive_folder_id: driveFolderId || undefined,
+    keep_days: cfg.keep_days,
+    counts: built.payload.counts,
+    sheets: built.payload.sheets,
+  };
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 50_000);
+    const res = await fetch(cfg.apps_script_webhook_url.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    const rawText = await res.text();
+    let parsed: { ok?: boolean; message?: string; error?: string; drive_file_url?: string } = {};
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      // Beberapa Web App Apps Script mengembalikan HTML saat akses belum diset "Anyone"
+      if (rawText.includes('accounts.google.com') || rawText.includes('Sign in')) {
+        throw new Error(
+          'Apps Script Web App meminta login Google. Pastikan saat Deploy Apps Script pilih "Who has access: Anyone".'
+        );
+      }
+      if (!res.ok) {
+        throw new Error(`Apps Script merespons HTTP ${res.status}.`);
+      }
+    }
+
+    if (!res.ok || parsed.ok === false) {
+      throw new Error(parsed.error || parsed.message || `Apps Script gagal (HTTP ${res.status}).`);
+    }
+
+    const counts = built.payload.counts;
+    const okMsg =
+      parsed.message ||
+      `Backup sukses ke Google Sheets & Drive (${counts.products} SKU · ${counts.orders} order · ${counts.shipments} resi · ${counts.returns} retur).`;
+    const driveFileUrl = parsed.drive_file_url || cfg.drive_folder_url || null;
+
+    const nextCfg = await saveGoogleBackupConfig(supabase, {
+      last_backup_at: nowIso,
+      last_backup_status: 'success',
+      last_backup_message: okMsg,
+      last_drive_file_url: driveFileUrl,
+    });
+    const hist = await appendGoogleBackupHistory(supabase, {
+      id: `bk_${Date.now()}`,
+      ran_at: nowIso,
+      trigger_source: params.triggerSource,
+      triggered_by: params.triggeredBy,
+      status: 'success',
+      message: okMsg,
+      drive_file_url: driveFileUrl,
+      counts: {
+        products: counts.products,
+        orders: counts.orders,
+        shipments: counts.shipments,
+        returns: counts.returns,
+      },
+    });
+    return {
+      ok: true,
+      message: okMsg,
+      drive_file_url: driveFileUrl,
+      config: nextCfg,
+      history: hist,
+    };
+  } catch (err) {
+    const errMsg =
+      err instanceof Error ? err.message : 'Gagal menghubungi Google Apps Script Web App.';
+    const nextCfg = await saveGoogleBackupConfig(supabase, {
+      last_backup_at: nowIso,
+      last_backup_status: 'failed',
+      last_backup_message: errMsg,
+    });
+    const hist = await appendGoogleBackupHistory(supabase, {
+      id: `bk_${Date.now()}`,
+      ran_at: nowIso,
+      trigger_source: params.triggerSource,
+      triggered_by: params.triggeredBy,
+      status: 'failed',
+      message: errMsg,
+    });
+    return { ok: false, message: errMsg, config: nextCfg, history: hist };
+  }
+}

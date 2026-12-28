@@ -9,6 +9,11 @@ import {
   isValidYmd,
   shiftWibDateYmd,
 } from '@/lib/daily-shipped-report';
+import {
+  isValidGoogleAppsScriptUrl,
+  loadGoogleBackupConfig,
+  pushBackupToGoogleAppsScript,
+} from '@/lib/google-backup';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -65,11 +70,28 @@ export async function GET(req: NextRequest) {
   // Catch-up juga bila ada hari sebelumnya (maks 3 hari ke belakang) yang sempat terlewat
   const caughtUp = await ensureRecentMissingDailyShippedReports(supabase, 3).catch(() => []);
 
+  // Jalankan Auto-Backup ke Google Sheets & Google Drive bila diaktifkan Owner di /integrasi
+  let googleBackupResult: { ok: boolean; message: string } | null = null;
+  try {
+    const bkCfg = await loadGoogleBackupConfig(supabase);
+    if (bkCfg.auto_cron_enabled && isValidGoogleAppsScriptUrl(bkCfg.apps_script_webhook_url)) {
+      const bkRes = await pushBackupToGoogleAppsScript(supabase, {
+        origin: req.nextUrl.origin,
+        triggerSource: 'cron_midnight',
+        triggeredBy: 'Auto Cron 00:00 WIB',
+      });
+      googleBackupResult = { ok: bkRes.ok, message: bkRes.message };
+    }
+  } catch {
+    googleBackupResult = { ok: false, message: 'Auto-backup Google gagal dijalankan.' };
+  }
+
   return NextResponse.json({
     ok: true,
     report_date: snapshot.report_date,
     summary: snapshot.summary,
     caught_up_dates: caughtUp,
+    google_backup: googleBackupResult,
     generated_at: snapshot.generated_at,
   });
 }

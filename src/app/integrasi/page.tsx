@@ -21,6 +21,7 @@ import {
   Power,
   Zap,
   Camera,
+  HardDrive,
 } from 'lucide-react';
 import TablePagination from '@/components/TablePagination';
 import {
@@ -44,6 +45,10 @@ const AutoStockSyncPanel = dynamic(
 const VisualPhotoMatcherModal = dynamic(
   () => import('@/components/integrasi/VisualPhotoMatcherModal'),
   { ssr: false }
+);
+const GoogleBackupPanel = dynamic(
+  () => import('@/components/integrasi/GoogleBackupPanel'),
+  { ssr: false, loading: () => <div className="py-10 text-center text-xs text-[#6B675E]">Memuat Backup Google Sheets &amp; Drive…</div> }
 );
 
 interface StoreItem {
@@ -145,7 +150,7 @@ const CHANNEL_LABEL: Record<string, string> = {
 };
 
 export default function IntegrasiPage() {
-  const [tab, setTab] = useState<'stores' | 'autosync' | 'mappings' | 'matrix' | 'logs' | 'audit'>('stores');
+  const [tab, setTab] = useState<'stores' | 'autosync' | 'mappings' | 'matrix' | 'logs' | 'audit' | 'backup'>('stores');
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [migrationRequired, setMigrationRequired] = useState(false);
@@ -745,6 +750,7 @@ export default function IntegrasiPage() {
           { id: 'matrix', label: 'Matrix Alokasi Stok', icon: ShieldCheck },
           { id: 'audit', label: 'Audit Katalog & Lengkapi SKU', icon: Sparkles },
           { id: 'logs', label: `Log Sync & Webhook (${logs.length})`, icon: Activity },
+          ...(isOwner ? [{ id: 'backup', label: 'Backup Sheets & Drive', icon: HardDrive }] : []),
         ].map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
@@ -1895,6 +1901,8 @@ export default function IntegrasiPage() {
           </div>
         </div>
       )}
+
+      {tab === 'backup' && isOwner && <GoogleBackupPanel />}
 
       {showPhotoMatcher && (
         <VisualPhotoMatcherModal
