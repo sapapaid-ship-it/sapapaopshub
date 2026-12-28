@@ -60,11 +60,26 @@ export interface VariantLookupRow extends MasterVariantForResolver {
   products?: { name?: string } | Array<{ name?: string }> | null;
 }
 
+function isShopeeLostInTransitText(text: string): boolean {
+  return /parcel\s*lost|paket\s*hilang|lost\s*in\s*transit|hilang.*kompensasi/i.test(text);
+}
+
+function isShopeeFailedDeliveryText(text: string): boolean {
+  if (!text || isShopeeLostInTransitText(text)) return false;
+  return /failed\s*delivery|delivery\s*failed|logistics_delivery_failed|pengiriman\s*paket\s*gagal|gagal\s*kirim|ditolak\s*pembeli|undeliver/i.test(
+    text
+  );
+}
+
 export interface NormalizedShopeeOrder {
   orderNo: string;
   shopeeStatus: string;
   isCancelled: boolean;
   isReturnRequested: boolean;
+  cancelReason: string;
+  logisticsStatus: string;
+  hasPickupDone: boolean;
+  cancelledCourierStatus: string | null;
   targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled';
   orderDate: string;
   shippedAtIso: string;
@@ -186,6 +201,25 @@ export function normalizeShopeeOrderPayload(params: {
   const packages = Array.isArray(rawOrder.package_list)
     ? (rawOrder.package_list as Array<Record<string, unknown>>)
     : [];
+  const logisticsStatus = String(
+    packages.find((p) => p.logistics_status)?.logistics_status || ''
+  )
+    .trim()
+    .toUpperCase();
+  const hasPickupDone = Boolean(
+    rawOrder.pickup_done_time && Number(rawOrder.pickup_done_time) > 0
+  );
+  const cancelDetailParts = [
+    cancelReason,
+    logisticsStatus.includes('FAILED') ? logisticsStatus : '',
+  ].filter(Boolean);
+  const cancelledCourierStatus = isCancelled
+    ? cancelDetailParts.length > 0
+      ? `CANCELLED (${cancelDetailParts.join(' | ')})`
+      : hasPickupDone
+        ? 'CANCELLED (PICKED_UP)'
+        : shopeeStatus
+    : null;
   const rawItems = Array.isArray(rawOrder.item_list)
     ? (rawOrder.item_list as Array<Record<string, unknown>>)
     : [];
@@ -299,6 +333,10 @@ export function normalizeShopeeOrderPayload(params: {
     shopeeStatus,
     isCancelled,
     isReturnRequested,
+    cancelReason,
+    logisticsStatus,
+    hasPickupDone,
+    cancelledCourierStatus,
     targetDeliveryStatus,
     orderDate,
     shippedAtIso,
@@ -805,7 +843,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
         courier_last_status: isCourierActiveOrDoneShp(norm.shopeeStatus)
           ? norm.shopeeStatus
           : norm.isCancelled
-            ? norm.shopeeStatus
+            ? norm.cancelledCourierStatus || norm.shopeeStatus
             : null,
         courier_last_checked_at:
           isCourierActiveOrDoneShp(norm.shopeeStatus) || norm.isCancelled ? nowSyncIso : null,
@@ -847,14 +885,23 @@ export async function upsertShopeeOrdersIntoOpsHub(
       ) {
         shipPatch.order_note = norm.orderNote;
       }
-      if (
-        norm.targetDeliveryStatus === 'cancelled' &&
-        (existingShip.delivery_status === 'pending_scan' ||
-          existingShip.delivery_status === 'shipped')
-      ) {
-        shipPatch.delivery_status = 'cancelled';
-        if (existingShip.courier_last_status !== norm.shopeeStatus) {
-          shipPatch.courier_last_status = norm.shopeeStatus;
+      if (norm.targetDeliveryStatus === 'cancelled') {
+        if (
+          existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped'
+        ) {
+          shipPatch.delivery_status = 'cancelled';
+        }
+        const targetCancelStatus = norm.cancelledCourierStatus || norm.shopeeStatus;
+        const curLast = String(existingShip.courier_last_status || '').trim();
+        const curHasDetail = /^CANCELLED\s*\(.+\)$/i.test(curLast);
+        const targetHasDetail = /^CANCELLED\s*\(.+\)$/i.test(targetCancelStatus);
+        // Jangan pernah menimpa status gagal kirim spesifik (mis. "CANCELLED (Failed Delivery | LOGISTICS_DELIVERY_FAILED)") dengan "CANCELLED" polos!
+        if (
+          (targetHasDetail && curLast !== targetCancelStatus) ||
+          (!curHasDetail && curLast !== targetCancelStatus)
+        ) {
+          shipPatch.courier_last_status = targetCancelStatus;
           shipPatch.courier_last_checked_at = nowSyncIso;
         }
       } else if (
@@ -924,7 +971,11 @@ export async function upsertShopeeOrdersIntoOpsHub(
       (n.targetDeliveryStatus === 'pending_scan' ||
         n.targetDeliveryStatus === 'delivered' ||
         n.targetDeliveryStatus === 'shipped' ||
-        n.targetDeliveryStatus === 'returned')
+        n.targetDeliveryStatus === 'returned' ||
+        (n.isCancelled &&
+          (n.hasPickupDone ||
+            n.logisticsStatus.includes('FAILED') ||
+            isShopeeFailedDeliveryText(n.cancelReason))))
   );
   if (noTrackingOrders.length > 0) {
     const ntInserts: Array<Record<string, unknown>> = [];
@@ -947,12 +998,24 @@ export async function upsertShopeeOrdersIntoOpsHub(
           (ex.delivery_status === 'pending_scan' &&
             (n.targetDeliveryStatus === 'shipped' ||
               n.targetDeliveryStatus === 'delivered' ||
-              n.targetDeliveryStatus === 'returned')) ||
+              n.targetDeliveryStatus === 'returned' ||
+              n.targetDeliveryStatus === 'cancelled')) ||
           (ex.delivery_status === 'shipped' &&
-            (n.targetDeliveryStatus === 'delivered' || n.targetDeliveryStatus === 'returned')) ||
+            (n.targetDeliveryStatus === 'delivered' ||
+              n.targetDeliveryStatus === 'returned' ||
+              n.targetDeliveryStatus === 'cancelled')) ||
           (ex.delivery_status === 'delivered' && n.targetDeliveryStatus === 'returned')
         ) {
           patch.delivery_status = n.targetDeliveryStatus;
+        }
+        if (n.isCancelled && n.cancelledCourierStatus) {
+          const curLast = String(ex.courier_last_status || '').trim();
+          const curHasDetail = /^CANCELLED\s*\(.+\)$/i.test(curLast);
+          const targetHasDetail = /^CANCELLED\s*\(.+\)$/i.test(n.cancelledCourierStatus);
+          if ((targetHasDetail && curLast !== n.cancelledCourierStatus) || (!curHasDetail && curLast !== n.cancelledCourierStatus)) {
+            patch.courier_last_status = n.cancelledCourierStatus;
+            patch.courier_last_checked_at = nowSyncIso;
+          }
         }
         if (Object.keys(patch).length > 0) {
           ntUpdates.push({ id: ex.id, patch });
@@ -967,6 +1030,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
           shipped_at: n.shippedAtIso,
           scanned_by: 'api_shopee',
           store_name: store.store_name,
+          courier_last_status: n.isCancelled ? n.cancelledCourierStatus || n.shopeeStatus : null,
+          courier_last_checked_at: n.isCancelled ? nowSyncIso : null,
           item_summary: n.itemSummary || null,
           order_note: n.orderNote,
         });
@@ -1018,7 +1083,7 @@ async function resolveMissingTrackingNumbers(
   prefilledMap?: Map<string, string>
 ): Promise<Map<string, string>> {
   const result = new Map<string, string>(prefilledMap ? Array.from(prefilledMap.entries()) : []);
-  const candidates: Array<{ orderSn: string; packageNumber?: string | null }> = [];
+  const candidates: Array<{ orderSn: string; packageNumber?: string | null; priority: number }> = [];
 
   for (const ord of rawOrders) {
     const sn = String(ord.order_sn || '').trim();
@@ -1036,8 +1101,20 @@ async function resolveMissingTrackingNumbers(
       ? (ord.package_list as Array<Record<string, unknown>>)
       : [];
     const pkgNo = packages[0]?.package_number ? String(packages[0].package_number) : null;
-    candidates.push({ orderSn: sn, packageNumber: pkgNo });
+    const logSt = String(packages[0]?.logistics_status || '').toUpperCase();
+    const cr = String(ord.cancel_reason || '');
+    const hasPickup = Boolean(ord.pickup_done_time && Number(ord.pickup_done_time) > 0);
+    const isCancel = st === 'CANCELLED' || st === 'IN_CANCEL';
+    const isFailedOrPickedUpCancel =
+      isCancel && (hasPickup || logSt.includes('FAILED') || isShopeeFailedDeliveryText(cr));
+    // Lewati pesanan batal SEBELUM pickup agar kuota get_tracking_number tidak terbuang & seluruh Failed Delivery pasti kebagian resi asli!
+    if (isCancel && !isFailedOrPickedUpCancel) continue;
+
+    const priority = isFailedOrPickedUpCancel || st === 'TO_RETURN' ? 0 : st === 'PROCESSED' || st === 'SHIPPED' ? 1 : 2;
+    candidates.push({ orderSn: sn, packageNumber: pkgNo, priority });
   }
+
+  candidates.sort((a, b) => a.priority - b.priority);
 
   if (candidates.length === 0) return result;
 
@@ -2100,6 +2177,71 @@ export async function syncShopeeReturnsAndFailedPackages(
     }
   }
 
+  // 1b. Tarik order Shopee yang BARU SAJA berubah jadi CANCELLED (by update_time) agar paket order 1-2 minggu lalu
+  //     yang baru mengalami Failed Delivery (LOGISTICS_DELIVERY_FAILED) hari ini langsung ter-update + dapat resi asli!
+  try {
+    const recentCancelDays = Math.min(10, Math.max(2, Math.floor(lookbackDays || 5)));
+    const cancelFrom = timeTo - recentCancelDays * 86400;
+    const cancelSns: string[] = [];
+    let cancelCursor: string | undefined;
+    for (let page = 0; page < 3; page++) {
+      const cList = await fetchShopeeOrderListPage({
+        store: ready.store,
+        timeFrom: cancelFrom,
+        timeTo,
+        timeRangeField: 'update_time',
+        orderStatus: 'CANCELLED',
+        pageSize: 100,
+        cursor: cancelCursor,
+      });
+      if (!cList.ok || cList.orderSnList.length === 0) break;
+      cancelSns.push(...cList.orderSnList);
+      if (!cList.more || !cList.nextCursor) break;
+      cancelCursor = cList.nextCursor;
+    }
+    if (cancelSns.length > 0) {
+      const uniqueCancelSns = Array.from(new Set(cancelSns)).slice(0, 250);
+      const failedOrPickedUpOrders: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < uniqueCancelSns.length; i += 50) {
+        const det = await fetchShopeeOrderDetails({
+          store: ready.store,
+          orderSnList: uniqueCancelSns.slice(i, i + 50),
+        });
+        if (!det.ok) continue;
+        for (const ord of det.orders) {
+          const cr = String(ord.cancel_reason || '');
+          const pkgs = Array.isArray(ord.package_list)
+            ? (ord.package_list as Array<Record<string, unknown>>)
+            : [];
+          const logSt = String(pkgs[0]?.logistics_status || '').toUpperCase();
+          const hasPickup = Boolean(ord.pickup_done_time && Number(ord.pickup_done_time) > 0);
+          if (
+            !isShopeeLostInTransitText(`${cr} ${logSt}`) &&
+            (logSt.includes('FAILED') || isShopeeFailedDeliveryText(cr) || hasPickup)
+          ) {
+            failedOrPickedUpOrders.push(ord);
+          }
+        }
+      }
+      if (failedOrPickedUpOrders.length > 0) {
+        const trkMap = await resolveMissingTrackingNumbers(
+          supabase,
+          ready.store,
+          failedOrPickedUpOrders
+        );
+        await upsertShopeeOrdersIntoOpsHub(
+          supabase,
+          ready.store,
+          failedOrPickedUpOrders,
+          trkMap,
+          { skipAutoMarkSellerCenterPrint: true, skipEscrowFetch: true }
+        );
+      }
+    }
+  } catch {
+    // Non-fatal: lanjut proses retur & shipments yang sudah ada di DB
+  }
+
   const [{ data: existingRetRows }, { data: variantRows }, { data: mapRows }, { data: cancelledShipRows }] =
     await Promise.all([
       fetchAllRows<{
@@ -2107,11 +2249,12 @@ export async function syncShopeeReturnsAndFailedPackages(
         return_no: string;
         order_no: string | null;
         return_tracking_no: string | null;
+        return_kind: string | null;
         buyer_username: string | null;
       }>((from, to) =>
         supabase
           .from('returns')
-          .select('id, return_no, order_no, return_tracking_no, buyer_username')
+          .select('id, return_no, order_no, return_tracking_no, return_kind, buyer_username')
           .eq('channel', 'shopee')
           .range(from, to)
       ),
@@ -2165,7 +2308,10 @@ export async function syncShopeeReturnsAndFailedPackages(
     ])
   );
 
-  const orderInfoMap = new Map<string, { id: string; customer_name: string | null; gross_amount: number }>();
+  const orderInfoMap = new Map<
+    string,
+    { id: string; customer_name: string | null; gross_amount: number; notes: string | null; status: string | null }
+  >();
   const shipByOrderMap = new Map<string, { id: string; tracking_no: string | null; courier: string | null }>();
   const itemByOrderMap = new Map<string, { variant_id: string | null; sku: string; qty: number }>();
 
@@ -2174,7 +2320,7 @@ export async function syncShopeeReturnsAndFailedPackages(
     const [{ data: ordRows }, { data: shpRows }] = await Promise.all([
       supabase
         .from('orders')
-        .select('id, order_no, customer_name, gross_amount')
+        .select('id, order_no, customer_name, gross_amount, notes, status')
         .in('order_no', chunk),
       supabase
         .from('shipments')
@@ -2186,6 +2332,8 @@ export async function syncShopeeReturnsAndFailedPackages(
         id: String(o.id),
         customer_name: o.customer_name ? String(o.customer_name) : null,
         gross_amount: Number(o.gross_amount || 0),
+        notes: o.notes ? String(o.notes) : null,
+        status: o.status ? String(o.status) : null,
       });
     }
     for (const s of shpRows ?? []) {
@@ -2356,6 +2504,7 @@ export async function syncShopeeReturnsAndFailedPackages(
         return_no: returnNo,
         order_no: orderSn || returnSn,
         return_tracking_no: safeRetTracking,
+        return_kind: returnKind,
         buyer_username: buyerUsername,
       });
       if (orderSn) existingByOrderNo.set(orderSn, existingByReturnNo.get(returnNo)!);
@@ -2375,25 +2524,22 @@ export async function syncShopeeReturnsAndFailedPackages(
   };
   let rtsCancelledInserted = 0;
   const rtsPayloads: Array<Record<string, unknown>> = [];
+  let resolvedPlaceholderTrackingCount = 0;
   for (const s of cancelledShipRows) {
     const orderNo = String(s.order_no || '').trim();
-    const tracking = String(s.tracking_no || '').trim();
-    if (!orderNo || !tracking || tracking.startsWith('ORD-') || tracking.startsWith('SHP-')) continue;
+    let tracking = String(s.tracking_no || '').trim();
+    if (!orderNo) continue;
     const delSt = String(s.delivery_status || '').toLowerCase();
     const curSt = String(s.courier_last_status || '').toUpperCase();
     const issueLow = String(s.issue_tag || '').toLowerCase();
+    const ordInfo = orderInfoMap.get(orderNo);
+    const combinedFailText = `${curSt} ${issueLow} ${String(s.order_note || '')} ${String(ordInfo?.notes || '')}`;
     if (nonPhysicalOrderNos.has(orderNo)) continue;
     // JANGAN ubah `delivery_status === 'returned'` bekas retur dibatalkan menjadi `pengiriman_gagal`!
     if (delSt === 'returned' && curSt !== 'TO_RETURN') continue;
-    if (/parcel\s*lost|hilang.*kompensasi|lost\s*in\s*transit/i.test(`${curSt} ${issueLow}`)) continue;
+    if (isShopeeLostInTransitText(combinedFailText)) continue;
     const isFailedDelivery =
-      curSt === 'TO_RETURN' ||
-      curSt.includes('FAILED') ||
-      curSt.includes('GAGAL KIRIM') ||
-      curSt.includes('REJECT') ||
-      curSt.includes('TOLAK') ||
-      issueLow.includes('gagal kirim') ||
-      issueLow.includes('failed delivery');
+      curSt === 'TO_RETURN' || isShopeeFailedDeliveryText(combinedFailText);
     const isBatalAfterLeavingWarehouse =
       isStaffScanVal(s.scanned_by) ||
       issueLow.includes('late_cancel') ||
@@ -2402,11 +2548,55 @@ export async function syncShopeeReturnsAndFailedPackages(
       curSt.includes('PICKED_UP');
     if (!isFailedDelivery && !isBatalAfterLeavingWarehouse) continue;
 
-    if (existingByOrderNo.has(orderNo)) continue;
+    // Jika ini Failed Delivery tapi nomor resi di shipments masih placeholder SHP-/ORD-, ambil resi asli dari Shopee API!
+    const isPlaceholderTrk = !tracking || tracking.startsWith('ORD-') || tracking.startsWith('SHP-');
+    if (isPlaceholderTrk) {
+      if (isFailedDelivery && resolvedPlaceholderTrackingCount < 30) {
+        resolvedPlaceholderTrackingCount += 1;
+        const trkRes = await fetchShopeeTrackingNumber({ store: ready.store, orderSn: orderNo }).catch(() => ({
+          ok: false,
+          tracking_number: '',
+        }));
+        if (trkRes.ok && trkRes.tracking_number) {
+          tracking = canonicalizeTrackingForCourier(trkRes.tracking_number);
+          const detC = detectCourier(tracking);
+          await supabase
+            .from('shipments')
+            .update({
+              tracking_no: tracking,
+              ...(detC !== 'Lainnya' ? { courier: detC } : {}),
+            })
+            .eq('id', s.id);
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
+
+    const existingRet = existingByOrderNo.get(orderNo);
+    if (existingRet) {
+      if (
+        isFailedDelivery &&
+        existingRet.id !== 'new' &&
+        existingRet.id !== 'new_rts' &&
+        existingRet.return_kind === 'batal_gagal_kirim'
+      ) {
+        updateTasks.push({
+          id: existingRet.id,
+          patch: {
+            return_kind: 'pengiriman_gagal',
+            marketplace_status: 'FAILED_DELIVERY_RTS',
+            marketplace_sub_status: 'FAILED_DELIVERY_RTS',
+          },
+        });
+      }
+      continue;
+    }
     const returnNo = `SHP-RTS-${orderNo}`;
     if (existingByReturnNo.has(returnNo)) continue;
 
-    const ordInfo = orderInfoMap.get(orderNo);
     const itInfo = itemByOrderMap.get(orderNo);
 
     rtsPayloads.push({
@@ -2443,6 +2633,7 @@ export async function syncShopeeReturnsAndFailedPackages(
       return_no: returnNo,
       order_no: orderNo,
       return_tracking_no: null,
+      return_kind: isFailedDelivery ? 'pengiriman_gagal' : 'batal_gagal_kirim',
       buyer_username: ordInfo?.customer_name || null,
     });
   }

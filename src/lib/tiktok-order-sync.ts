@@ -174,10 +174,24 @@ export async function ensureFreshTikTokStore(
   return { ok: true, store: current };
 }
 
+function isLostInTransitReason(text: string): boolean {
+  return /parcel\s*lost|paket\s*hilang|lost\s*in\s*transit|hilang.*kompensasi/i.test(text);
+}
+
+function isFailedDeliveryReason(text: string): boolean {
+  if (!text || isLostInTransitReason(text)) return false;
+  return /pengiriman\s*paket\s*gagal|package\s*delivery\s*failed|penghantaran\s*bungkusan\s*gagal|failed\s*delivery|delivery\s*failed|gagal\s*kirim|ditolak\s*pembeli|undeliver|logistics_delivery_failed/i.test(
+    text
+  );
+}
+
 interface PreparedTikTokOrder {
   orderNo: string;
   ttStatus: string;
   isCancelled: boolean;
+  cancelReason: string;
+  hasCollectionTime: boolean;
+  cancelledCourierStatus: string | null;
   targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled';
   orderDate: string;
   shippedAtIso: string;
@@ -281,6 +295,15 @@ export async function upsertTikTokOrdersIntoOpsHub(
     }
 
     const isCancelled = ttStatus === 'CANCELLED';
+    const cancelReason = isCancelled ? String(raw.cancel_reason || '').trim() : '';
+    const hasCollectionTime = Boolean(raw.collection_time && Number(raw.collection_time) > 0);
+    const cancelledCourierStatus = isCancelled
+      ? cancelReason
+        ? `CANCELLED (${cancelReason})`
+        : hasCollectionTime
+          ? 'CANCELLED (PICKED_UP)'
+          : 'CANCELLED'
+      : null;
     const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'cancelled' =
       isCancelled
         ? 'cancelled'
@@ -312,6 +335,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
     const buyerMsg = String(raw.buyer_message || '').trim();
     const orderNote = [
       buyerMsg,
+      cancelReason ? `[Batal: ${cancelReason}]` : '',
       isCod ? 'COD (API TikTok Shop)' : 'Non-COD (API TikTok Shop)',
     ]
       .filter(Boolean)
@@ -477,6 +501,9 @@ export async function upsertTikTokOrdersIntoOpsHub(
       orderNo,
       ttStatus,
       isCancelled,
+      cancelReason,
+      hasCollectionTime,
+      cancelledCourierStatus,
       targetDeliveryStatus,
       orderDate,
       shippedAtIso,
@@ -762,7 +789,7 @@ export async function upsertTikTokOrdersIntoOpsHub(
         courier_last_status: isCourierActiveOrDoneTt(p.ttStatus)
           ? p.ttStatus
           : p.isCancelled
-            ? 'CANCELLED'
+            ? p.cancelledCourierStatus || 'CANCELLED'
             : null,
         courier_last_checked_at:
           isCourierActiveOrDoneTt(p.ttStatus) || p.isCancelled ? nowSyncIso : null,
@@ -810,14 +837,23 @@ export async function upsertTikTokOrdersIntoOpsHub(
         shipPatch.store_name = store.store_name;
       }
       // Promosikan status pengiriman dari marketplace tanpa pernah menimpa `delivered` atau `returned`
-      if (
-        p.targetDeliveryStatus === 'cancelled' &&
-        (existingShip.delivery_status === 'pending_scan' ||
-          existingShip.delivery_status === 'shipped')
-      ) {
-        shipPatch.delivery_status = 'cancelled';
-        if (existingShip.courier_last_status !== 'CANCELLED') {
-          shipPatch.courier_last_status = 'CANCELLED';
+      if (p.targetDeliveryStatus === 'cancelled') {
+        if (
+          existingShip.delivery_status === 'pending_scan' ||
+          existingShip.delivery_status === 'shipped'
+        ) {
+          shipPatch.delivery_status = 'cancelled';
+        }
+        const targetCancelStatus = p.cancelledCourierStatus || 'CANCELLED';
+        const curLast = String(existingShip.courier_last_status || '').trim();
+        const curHasDetail = /^CANCELLED\s*\(.+\)$/i.test(curLast);
+        const targetHasDetail = /^CANCELLED\s*\(.+\)$/i.test(targetCancelStatus);
+        // Jangan pernah menimpa status gagal kirim spesifik (mis. "CANCELLED (Pengiriman paket gagal)") dengan "CANCELLED" polos!
+        if (
+          (targetHasDetail && curLast !== targetCancelStatus) ||
+          (!curHasDetail && curLast !== targetCancelStatus)
+        ) {
+          shipPatch.courier_last_status = targetCancelStatus;
           shipPatch.courier_last_checked_at = nowSyncIso;
         }
       } else if (
@@ -2095,6 +2131,41 @@ export async function syncTikTokReturnsAndFailedPackages(
     pageToken = res.nextPageToken;
   }
 
+  // 1b. Tarik order TikTok yang BARU SAJA berubah jadi CANCELLED (by update_time, termasuk order 1-2 minggu lalu yang baru Gagal Kirim hari ini!)
+  //     sehingga status `orders`, `shipments.delivery_status`, dan `courier_last_status` selalu ikut ter-update tanpa terjebak di `shipped`!
+  try {
+    const recentCancelDays = Math.min(10, Math.max(2, Math.floor(lookbackDays || 5)));
+    const updateTimeGe = Math.floor((Date.now() - recentCancelDays * 86400 * 1000) / 1000);
+    const recentlyFailedOrders: Array<Record<string, unknown>> = [];
+    let cancelPageToken: string | undefined;
+    for (let page = 0; page < 3; page++) {
+      const cRes = await fetchTikTokOrdersPage({
+        store: ready.store,
+        updateTimeGe,
+        orderStatus: 'CANCELLED',
+        pageSize: 100,
+        pageToken: cancelPageToken,
+      });
+      if (!cRes.ok || cRes.orders.length === 0) break;
+      for (const ord of cRes.orders) {
+        const cr = String(ord.cancel_reason || '');
+        const hasCol = Boolean(ord.collection_time && Number(ord.collection_time) > 0);
+        if (!isLostInTransitReason(cr) && (isFailedDeliveryReason(cr) || hasCol)) {
+          recentlyFailedOrders.push(ord);
+        }
+      }
+      if (!cRes.nextPageToken) break;
+      cancelPageToken = cRes.nextPageToken;
+    }
+    if (recentlyFailedOrders.length > 0) {
+      await upsertTikTokOrdersIntoOpsHub(supabase, ready.store, recentlyFailedOrders, {
+        skipAutoMarkSellerCenterPrint: true,
+      });
+    }
+  } catch {
+    // Non-fatal: lanjut proses retur & shipments yang sudah ada di DB
+  }
+
   // 2. Muat master SKU, existing orders, shipments, & returns untuk pencocokan & anti-duplikat
   const [
     { data: variantRows },
@@ -2116,6 +2187,7 @@ export async function syncTikTokReturnsAndFailedPackages(
       return_no: string;
       order_no: string;
       return_tracking_no: string | null;
+      return_kind: string | null;
       status: string;
       arrival_status: string;
       office_scanned: boolean;
@@ -2123,7 +2195,7 @@ export async function syncTikTokReturnsAndFailedPackages(
     }>((from, to) =>
       supabase
         .from('returns')
-        .select('id, return_no, order_no, return_tracking_no, status, arrival_status, office_scanned, buyer_username')
+        .select('id, return_no, order_no, return_tracking_no, return_kind, status, arrival_status, office_scanned, buyer_username')
         .eq('channel', 'tiktok')
         .range(from, to)
     ),
@@ -2170,7 +2242,7 @@ export async function syncTikTokReturnsAndFailedPackages(
 
   const orderInfoMap = new Map<
     string,
-    { id: string; customer_name: string | null; gross_amount: number }
+    { id: string; customer_name: string | null; gross_amount: number; notes: string | null; status: string | null }
   >();
   const shipByOrderMap = new Map<string, { id: string; tracking_no: string; courier: string }>();
   const itemByOrderMap = new Map<
@@ -2183,7 +2255,7 @@ export async function syncTikTokReturnsAndFailedPackages(
     const [{ data: ordRows }, { data: shpRows }] = await Promise.all([
       supabase
         .from('orders')
-        .select('id, order_no, customer_name, gross_amount')
+        .select('id, order_no, customer_name, gross_amount, notes, status')
         .in('order_no', slice),
       supabase
         .from('shipments')
@@ -2196,6 +2268,8 @@ export async function syncTikTokReturnsAndFailedPackages(
         id: String(o.id),
         customer_name: o.customer_name ? String(o.customer_name) : null,
         gross_amount: Number(o.gross_amount || 0),
+        notes: o.notes ? String(o.notes) : null,
+        status: o.status ? String(o.status) : null,
       });
       foundOrdIds.push(String(o.id));
     }
@@ -2414,6 +2488,7 @@ export async function syncTikTokReturnsAndFailedPackages(
         return_no: returnNo,
         order_no: orderId,
         return_tracking_no: safeRetTracking,
+        return_kind: returnKind,
         status: 'pending',
         arrival_status: 'belum_datang',
         office_scanned: false,
@@ -2452,19 +2527,14 @@ export async function syncTikTokReturnsAndFailedPackages(
     const delSt = String(s.delivery_status || '').toLowerCase();
     const curSt = String(s.courier_last_status || '').toUpperCase();
     const issueLow = String(s.issue_tag || '').toLowerCase();
+    const ordInfo = orderInfoMap.get(orderNo);
+    const combinedFailText = `${curSt} ${issueLow} ${String(s.order_note || '')} ${String(ordInfo?.notes || '')}`;
     if (nonPhysicalOrderNos.has(orderNo)) continue;
     // JANGAN pernah mengubah `delivery_status === 'returned'` bekas retur pembeli yang sudah dibatalkan/diterima customer menjadi `pengiriman_gagal`!
     // Pengiriman Gagal HANYA sah jika status resi `cancelled` dengan indikasi gagal kirim / ditolak kurir, bukan order COMPLETED/DELIVERED!
     if (delSt === 'returned') continue;
-    if (/parcel\s*lost|hilang.*kompensasi|lost\s*in\s*transit/i.test(`${curSt} ${issueLow}`)) continue;
-    const isFailedDelivery =
-      curSt.includes('FAILED') ||
-      curSt.includes('PENGIRIMAN PAKET GAGAL') ||
-      curSt.includes('GAGAL KIRIM') ||
-      curSt.includes('REJECT') ||
-      curSt.includes('TOLAK') ||
-      issueLow.includes('gagal kirim') ||
-      issueLow.includes('ditolak');
+    if (isLostInTransitReason(combinedFailText)) continue;
+    const isFailedDelivery = isFailedDeliveryReason(combinedFailText);
     const isBatalAfterLeavingWarehouse =
       isStaffScanVal(s.scanned_by) ||
       issueLow.includes('late_cancel') ||
@@ -2477,11 +2547,29 @@ export async function syncTikTokReturnsAndFailedPackages(
       continue;
     }
 
-    if (existingByOrderNo.has(orderNo)) continue;
+    const existingRet = existingByOrderNo.get(orderNo);
+    if (existingRet) {
+      // Self-heal: jika dulu tercatat sebagai batal_gagal_kirim padahal sebenarnya Pengiriman Gagal, perbaiki kategorinya tanpa menyentuh status kedatangan/scan!
+      if (
+        isFailedDelivery &&
+        existingRet.id !== 'new' &&
+        existingRet.id !== 'new_rts' &&
+        existingRet.return_kind === 'batal_gagal_kirim'
+      ) {
+        updateTasks.push({
+          id: existingRet.id,
+          patch: {
+            return_kind: 'pengiriman_gagal',
+            marketplace_status: 'FAILED_DELIVERY_RTS',
+            marketplace_sub_status: 'FAILED_DELIVERY_RTS',
+          },
+        });
+      }
+      continue;
+    }
     const returnNo = `TT-RTS-${orderNo}`;
     if (existingByReturnNo.has(returnNo)) continue;
 
-    const ordInfo = orderInfoMap.get(orderNo);
     const itInfo = itemByOrderMap.get(orderNo);
 
     rtsPayloads.push({
@@ -2518,6 +2606,7 @@ export async function syncTikTokReturnsAndFailedPackages(
       return_no: returnNo,
       order_no: orderNo,
       return_tracking_no: null,
+      return_kind: isFailedDelivery ? 'pengiriman_gagal' : 'batal_gagal_kirim',
       status: 'pending',
       arrival_status: 'belum_datang',
       office_scanned: false,

@@ -147,7 +147,12 @@ function classifyValidationBucket(row: {
     kind === 'pengiriman_gagal' ||
     kind === 'failed_delivery' ||
     st === 'FAILED_DELIVERY_RTS' ||
+    st === 'FAILED_DELIVERY' ||
     reason.includes('pengiriman gagal') ||
+    reason.includes('pengiriman paket gagal') ||
+    reason.includes('package delivery failed') ||
+    reason.includes('penghantaran bungkusan gagal') ||
+    reason.includes('failed delivery') ||
     reason.includes('ditolak pembeli')
   ) {
     return 'pengiriman_gagal';
@@ -1780,10 +1785,18 @@ export async function POST(req: NextRequest) {
             const sn = String(o.order_sn || '').trim();
             const st = String(o.order_status || '').toUpperCase();
             if (sn) {
+              const pkgs = Array.isArray(o.package_list)
+                ? (o.package_list as Array<Record<string, unknown>>)
+                : [];
+              const logSt = String(pkgs[0]?.logistics_status || '').trim();
+              const baseReason = String(o.cancel_reason || o.cancel_by || '').trim();
+              const mergedReason = [baseReason, logSt.toUpperCase().includes('FAILED') ? logSt : '']
+                .filter(Boolean)
+                .join(' | ');
               liveStatusByOrder.set(sn, {
                 channel: 'shopee',
                 status: st,
-                cancelReason: String(o.cancel_reason || o.cancel_by || '').trim(),
+                cancelReason: mergedReason,
               });
             }
           }
@@ -1929,10 +1942,14 @@ export async function POST(req: NextRequest) {
           ]);
           // HANYA masukkan ke antrian Validasi Fisik Merah jika paket memang sudah discan keluar / sudah RTS
           // dan bukan paket hilang yg sudah dikompensasi!
-          const isLostComp = /parcel\s*lost|lost\s*in\s*transit|hilang/i.test(job.live.cancelReason || '');
-          const isFailDel = /pengiriman.*gagal|failed\s*delivery|delivery\s*failed|ditolak|undeliver/i.test(
+          const isLostComp = /parcel\s*lost|paket\s*hilang|lost\s*in\s*transit|hilang/i.test(
             job.live.cancelReason || ''
           );
+          const isFailDel =
+            !isLostComp &&
+            /pengiriman.*gagal|penghantaran.*gagal|failed\s*delivery|delivery\s*failed|logistics_delivery_failed|gagal\s*kirim|ditolak|undeliver/i.test(
+              job.live.cancelReason || ''
+            );
           if (!isLostComp && (job.staffScanned || job.s.delivery_status === 'shipped' || isFailDel)) {
             const ins = await ensureRedReturnRecord({
               orderNo: job.oid,

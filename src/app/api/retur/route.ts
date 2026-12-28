@@ -449,21 +449,42 @@ async function fetchUnifiedReturnsAndRts(
     })
   );
 
-  // 2. CROSS-CHECK PENGIRIMAN GAGAL / RTS KURIR dari tabel `shipments` (`delivery_status = 'returned'`)
+  // 2. CROSS-CHECK PENGIRIMAN GAGAL / RTS KURIR dari tabel `returns` (`return_kind = 'pengiriman_gagal'`)
+  //    + fallback `shipments` (`delivery_status = 'returned'`) agar halaman `/retur` 100% sinkron dengan `/resi`!
   const existingOrderNos = new Set(items.map((i) => i.order_no).filter((x) => x && x !== '-'));
-  const { data: rtsShips } = await supabase
-    .from('shipments')
-    .select('tracking_no, order_no, channel, courier, courier_last_status, shipped_at, created_at, notes')
-    .eq('delivery_status', 'returned')
-    .in('channel', ['tiktok', 'shopee'])
-    .gte('created_at', cutoffIso)
-    .order('created_at', { ascending: false })
-    .limit(500);
+  const [{ data: rtsShips }, { data: failedReturnRows }] = await Promise.all([
+    supabase
+      .from('shipments')
+      .select('tracking_no, order_no, channel, courier, courier_last_status, shipped_at, created_at, notes')
+      .eq('delivery_status', 'returned')
+      .in('channel', ['tiktok', 'shopee'])
+      .gte('created_at', cutoffIso)
+      .order('created_at', { ascending: false })
+      .limit(500),
+    supabase
+      .from('returns')
+      .select('return_no, order_no, channel, courier, original_tracking_no, return_tracking_no, reason, refund_amount, buyer_username, item_summary, sku, qty, arrival_status, created_at, arrived_at')
+      .eq('return_kind', 'pengiriman_gagal')
+      .in('channel', ['tiktok', 'shopee'])
+      .gte('created_at', cutoffIso)
+      .order('created_at', { ascending: false })
+      .limit(1000),
+  ]);
 
-  const extraRtsShips = (rtsShips ?? []).filter((s) => s.order_no && !existingOrderNos.has(String(s.order_no)));
+  const extraFailedReturns = (failedReturnRows ?? []).filter(
+    (r) => r.order_no && !existingOrderNos.has(String(r.order_no))
+  );
+  const failedReturnOrdSet = new Set(extraFailedReturns.map((r) => String(r.order_no)));
+  const extraRtsShips = (rtsShips ?? []).filter(
+    (s) =>
+      s.order_no &&
+      !existingOrderNos.has(String(s.order_no)) &&
+      !failedReturnOrdSet.has(String(s.order_no))
+  );
   const allRelevantOrderNos = Array.from(
     new Set([
       ...items.map((i) => i.order_no).filter((x) => x && x !== '-'),
+      ...extraFailedReturns.map((r) => String(r.order_no)),
       ...extraRtsShips.map((s) => String(s.order_no)),
     ])
   );
@@ -504,8 +525,67 @@ async function fetchUnifiedReturnsAndRts(
     }
   }
 
-  // Tambahkan paket Pengiriman Gagal / RTS kurir yang belum masuk daftar buyer return
+  // Tambahkan paket Pengiriman Gagal dari tabel `returns` (`return_kind = 'pengiriman_gagal'`)
   const seenRtsOrd = new Set<string>();
+  for (const r of extraFailedReturns) {
+    const ono = String(r.order_no || '').trim();
+    if (!ono || seenRtsOrd.has(ono)) continue;
+    seenRtsOrd.add(ono);
+    const ch = String(r.channel || 'tiktok').toLowerCase() === 'shopee' ? 'shopee' : 'tiktok';
+    const ord = orderMap.get(ono);
+    const storeName = stores.find((st) => st.channel === ch)?.store_name || ch.toUpperCase();
+    const arrived = String(r.arrival_status || '') === 'sudah_datang';
+    const trk = String(r.original_tracking_no || r.return_tracking_no || '').trim() || null;
+    items.push({
+      id: `rts:${ch}:${ono}`,
+      channel: ch,
+      store_id: stores.find((st) => st.channel === ch)?.id || '',
+      store_name: storeName,
+      return_id: String(r.return_no || `RTS-${ono.slice(-10)}`),
+      order_no: ono,
+      return_type: 'FAILED_DELIVERY_RTS',
+      return_category: 'failed_delivery',
+      raw_status: 'FAILED_DELIVERY_RTS',
+      raw_status_label: 'Pengiriman Gagal / RTS Kurir',
+      status_bucket: arrived ? 'completed' : 'in_transit',
+      status_label: arrived ? 'Sudah Diterima Gudang' : 'Pengiriman Gagal / RTS',
+      should_exclude_revenue: true,
+      can_approve: false,
+      can_reject: false,
+      buyer_username: String(r.buyer_username || ord?.customer_name || `Pembeli ${ch === 'shopee' ? 'Shopee' : 'TikTok'}`),
+      reason: 'Pengiriman Gagal / Retur Kurir (RTS)',
+      text_reason: String(r.reason || 'Paket gagal antar dan dikembalikan kurir ke pengirim'),
+      refund_amount: Number(r.refund_amount || ord?.gross_amount || 0),
+      tracking_number: trk,
+      courier: r.courier ? String(r.courier) : null,
+      create_time: String(r.created_at || new Date().toISOString()),
+      update_time: String(r.arrived_at || r.created_at || new Date().toISOString()),
+      due_date: null,
+      evidence_images: [],
+      evidence_videos: [],
+      dispute_notes: [],
+      items: [
+        {
+          name: String(r.item_summary || `Paket Pengiriman Gagal (${String(r.courier || 'Kurir')})`),
+          sku: String(r.sku || trk || '-'),
+          variant: ord?.status ? `Status DB: ${ord.status}` : '',
+          qty: Math.max(1, Number(r.qty || 1)),
+          image_url: null,
+          refund_amount: Number(r.refund_amount || ord?.gross_amount || 0),
+        },
+      ],
+      db_order_status: ord?.status || null,
+      db_synced: !ord || ord.status === 'cancelled' || ord.status === 'returned',
+      warehouse_arrival:
+        r.arrival_status === 'sudah_datang' ||
+        r.arrival_status === 'belum_datang' ||
+        r.arrival_status === 'tidak_datang_klaim'
+          ? r.arrival_status
+          : returnWhMap.get(ono) || null,
+    });
+  }
+
+  // Tambahkan fallback paket Pengiriman Gagal / RTS kurir dari `shipments` yang belum masuk daftar
   for (const s of extraRtsShips) {
     const ono = String(s.order_no || '').trim();
     if (!ono || seenRtsOrd.has(ono)) continue;
