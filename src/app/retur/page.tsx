@@ -18,8 +18,12 @@ import {
   ChevronLeft,
   ChevronRight,
   AlertCircle,
+  ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+
+type ReturnCategory = 'return_refund' | 'refund_only' | 'failed_delivery' | 'replacement';
 
 interface UnifiedReturnProduct {
   name: string;
@@ -38,9 +42,12 @@ interface UnifiedReturnItem {
   return_id: string;
   order_no: string;
   return_type: string;
+  return_category: ReturnCategory;
   raw_status: string;
+  raw_status_label: string;
   status_bucket: 'action_needed' | 'in_transit' | 'completed' | 'disputed_rejected';
   status_label: string;
+  should_exclude_revenue: boolean;
   can_approve: boolean;
   can_reject: boolean;
   suggested_tiktok_approve?: string;
@@ -58,6 +65,15 @@ interface UnifiedReturnItem {
   evidence_videos: Array<{ thumbnail_url?: string; video_url: string }>;
   dispute_notes: string[];
   items: UnifiedReturnProduct[];
+  db_order_status: string | null;
+  db_synced: boolean;
+  warehouse_arrival: 'belum_datang' | 'sudah_datang' | 'tidak_datang_klaim' | null;
+}
+
+interface StatusFacet {
+  code: string;
+  label: string;
+  count: number;
 }
 
 interface ReturResponse {
@@ -66,6 +82,10 @@ interface ReturResponse {
   can_see_finance?: boolean;
   days: number;
   stores: Array<{ store_id: string; store_name: string; channel: string; ok: boolean; count: number; error?: string }>;
+  status_facets?: {
+    tiktok: StatusFacet[];
+    shopee: StatusFacet[];
+  };
   summary: {
     total: number;
     action_needed: number;
@@ -75,6 +95,18 @@ interface ReturResponse {
     total_refund_amount: number;
     tiktok_count: number;
     shopee_count: number;
+    category_counts?: {
+      return_refund: number;
+      refund_only: number;
+      failed_delivery: number;
+      replacement: number;
+    };
+    cross_check?: {
+      unsynced_count: number;
+      unsynced_value: number;
+      warehouse_arrived: number;
+      warehouse_pending: number;
+    };
   };
   items: UnifiedReturnItem[];
   error?: string;
@@ -93,15 +125,25 @@ function fmtDateTime(iso: string | null): string {
   });
 }
 
+const CATEGORY_LABELS: Record<ReturnCategory, string> = {
+  return_refund: 'Barang & Dana',
+  refund_only: 'Dana Saja',
+  failed_delivery: 'Gagal Kirim / RTS',
+  replacement: 'Tukar Barang',
+};
+
 const PAGE_SIZE = 20;
 
 export default function ReturPage() {
-  const [days, setDays] = useState<number>(14);
+  const [days, setDays] = useState<number>(30);
   const [channelFilter, setChannelFilter] = useState<'all' | 'tiktok' | 'shopee'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ReturnCategory>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'action_needed' | 'in_transit' | 'completed' | 'disputed_rejected'>('all');
+  const [rawStatusFilter, setRawStatusFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [syncingDb, setSyncingDb] = useState(false);
   const [data, setData] = useState<ReturResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -138,11 +180,27 @@ export default function ReturPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days]);
 
+  // Status spesifik yang tersedia sesuai marketplace yang sedang dipilih
+  const activeMarketplaceFacets = useMemo<StatusFacet[]>(() => {
+    if (!data?.status_facets) return [];
+    if (channelFilter === 'tiktok') return data.status_facets.tiktok;
+    if (channelFilter === 'shopee') return data.status_facets.shopee;
+    const merged = new Map<string, StatusFacet>();
+    for (const f of [...data.status_facets.tiktok, ...data.status_facets.shopee]) {
+      const prev = merged.get(f.code);
+      if (prev) prev.count += f.count;
+      else merged.set(f.code, { ...f });
+    }
+    return Array.from(merged.values()).sort((a, b) => b.count - a.count);
+  }, [data, channelFilter]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (data?.items ?? []).filter((it) => {
       if (channelFilter !== 'all' && it.channel !== channelFilter) return false;
+      if (categoryFilter !== 'all' && it.return_category !== categoryFilter) return false;
       if (statusFilter !== 'all' && it.status_bucket !== statusFilter) return false;
+      if (rawStatusFilter !== 'all' && it.raw_status !== rawStatusFilter) return false;
       if (!q) return true;
       return (
         it.return_id.toLowerCase().includes(q) ||
@@ -150,10 +208,11 @@ export default function ReturPage() {
         it.buyer_username.toLowerCase().includes(q) ||
         (it.tracking_number || '').toLowerCase().includes(q) ||
         it.reason.toLowerCase().includes(q) ||
+        it.raw_status_label.toLowerCase().includes(q) ||
         it.items.some((p) => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q))
       );
     });
-  }, [data, channelFilter, statusFilter, search]);
+  }, [data, channelFilter, categoryFilter, statusFilter, rawStatusFilter, search]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -163,6 +222,27 @@ export default function ReturPage() {
     navigator.clipboard?.writeText(val).catch(() => {});
     setCopiedId(val);
     setTimeout(() => setCopiedId((prev) => (prev === val ? null : prev)), 1400);
+  }
+
+  async function handleSyncCrossCheck() {
+    setSyncingDb(true);
+    setToast(null);
+    try {
+      const res = await fetch('/api/retur', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync_to_db', days }),
+      });
+      const json = (await res.json()) as { ok: boolean; message?: string; error?: string };
+      if (!res.ok || !json.ok) {
+        setToast({ type: 'err', text: json.error || 'Gagal menyinkronkan database.' });
+      } else {
+        setToast({ type: 'ok', text: json.message || 'Sinkronisasi berhasil.' });
+        void loadData(days, true);
+      }
+    } finally {
+      setSyncingDb(false);
+    }
   }
 
   async function executeAction() {
@@ -204,13 +284,31 @@ export default function ReturPage() {
       if (/^[\s]*[=+\-@\t\r]/.test(s)) s = `'${s}`;
       return `"${s.replace(/"/g, '""')}"`;
     };
-    const header = ['Channel', 'Toko', 'Return ID', 'No Pesanan', 'Status', 'Pembeli', 'Alasan', 'Nominal Refund', 'Resi Retur', 'Tanggal', 'Produk'];
+    const header = [
+      'Channel',
+      'Toko',
+      'Jenis',
+      'Return ID',
+      'No Pesanan',
+      'Status Marketplace',
+      'Sinkron Laba/DB',
+      'Status Fisik Gudang',
+      'Pembeli',
+      'Alasan',
+      'Nominal',
+      'Resi Retur',
+      'Tanggal',
+      'Produk',
+    ];
     const rows = filtered.map((it) => [
       it.channel.toUpperCase(),
       it.store_name,
+      CATEGORY_LABELS[it.return_category],
       it.return_id,
       it.order_no,
-      it.status_label,
+      it.raw_status_label,
+      it.db_synced ? 'Sinkron' : 'Belum Sinkron',
+      it.warehouse_arrival || '-',
       it.buyer_username,
       `${it.reason}${it.text_reason ? ` - ${it.text_reason}` : ''}`,
       String(it.refund_amount),
@@ -223,13 +321,15 @@ export default function ReturPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `SAPAPA-Retur-Komplain-${days}Hari.csv`;
+    a.download = `SAPAPA-Retur-GagalKirim-${days}Hari.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
 
   const s = data?.summary;
   const showFinance = data?.can_see_finance !== false;
+  const cc = s?.cross_check;
+  const cats = s?.category_counts;
 
   return (
     <div className="space-y-5">
@@ -237,11 +337,11 @@ export default function ReturPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#706B61]">
-            Resolusi &amp; Pengembalian
+            Resolusi, Refund &amp; Pengiriman Gagal (RTS)
           </p>
           <div className="mt-0.5 flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-[#171615]">
-              Pusat Retur &amp; Komplain
+              Pusat Retur, Refund &amp; Gagal Kirim
             </h1>
             {data?.stores && data.stores.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -259,7 +359,7 @@ export default function ReturPage() {
             )}
           </div>
           <p className="mt-1 text-sm text-[#706B61]">
-            Tinjau bukti foto &amp; video pembeli, lacak resi pengembalian, lalu setujui atau ajukan banding langsung ke TikTok Shop &amp; Shopee.
+            Cross-check penuh Pengembalian Barang &amp; Dana, Refund Saja, Tukar Barang, dan Pengiriman Gagal (RTS) terhadap Keuangan &amp; Gudang.
           </p>
         </div>
 
@@ -270,9 +370,7 @@ export default function ReturPage() {
                 key={d}
                 onClick={() => setDays(d)}
                 className={`rounded-[10px] px-3 py-1.5 text-xs font-semibold transition ${
-                  days === d
-                    ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-xs'
-                    : 'text-[#524F48] hover:text-[#171615]'
+                  days === d ? 'bg-[#1C1B19] text-[#FAF9F6] shadow-xs' : 'text-[#524F48] hover:text-[#171615]'
                 }`}
               >
                 {d}H
@@ -282,7 +380,7 @@ export default function ReturPage() {
           <button
             onClick={() => loadData(days, true)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#171615] transition hover:bg-[#F8F6F2] disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E1D8] bg-white px-3.5 py-2 text-xs font-semibold text-[#171615] hover:bg-[#F8F6F2] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Tarik Live
@@ -290,13 +388,54 @@ export default function ReturPage() {
           <button
             onClick={exportCsv}
             disabled={filtered.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-3.5 py-2 text-xs font-semibold text-[#FAF9F6] transition hover:bg-[#2F2D29] disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-3.5 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#2F2D29] disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
             Export CSV
           </button>
         </div>
       </div>
+
+      {/* Cross-Check Integrity Banner */}
+      {!loading && cc && (
+        cc.unsynced_count > 0 ? (
+          <div className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3.5 text-xs sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div>
+                <div className="font-bold text-amber-950">
+                  Cross-Check Terdeteksi: {cc.unsynced_count} pesanan Retur / Refund / Gagal Kirim masih berstatus &ldquo;completed&rdquo; di DB Orders
+                  {showFinance ? ` (${formatRupiah(cc.unsynced_value)})` : ''}
+                </div>
+                <p className="mt-0.5 text-amber-900/80">
+                  Klik tombol di samping agar pesanan tersebut otomatis ditandai <code>returned</code> dan langsung dikeluarkan dari perhitungan Omzet &amp; Laba.
+                </p>
+              </div>
+            </div>
+            {data?.can_act && (
+              <button
+                onClick={handleSyncCrossCheck}
+                disabled={syncingDb}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#1C1B19] px-4 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#2F2D29] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingDb ? 'animate-spin' : ''}`} />
+                {syncingDb ? 'Menyinkronkan...' : 'Sinkronkan ke Orders & Laba'}
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/60 px-4 py-2.5 text-xs text-emerald-900">
+            <div className="flex items-center gap-2 font-semibold">
+              <ShieldCheck className="h-4 w-4 text-emerald-700" />
+              Cross-Check 100% Valid: Seluruh Retur, Refund &amp; Pengiriman Gagal ({days}H) sudah sinkron dan tidak masuk Omzet/Laba.
+            </div>
+            <div className="text-[11px] text-emerald-800">
+              Fisik Gudang: <strong className="font-mono">{cc.warehouse_arrived}</strong> sudah datang ·{' '}
+              <strong className="font-mono">{cc.warehouse_pending}</strong> belum datang
+            </div>
+          </div>
+        )
+      )}
 
       {/* Feedback & Errors */}
       {toast && (
@@ -311,9 +450,7 @@ export default function ReturPage() {
             {toast.type === 'ok' ? <CheckCircle2 className="h-4 w-4 text-emerald-600" /> : <AlertCircle className="h-4 w-4 text-rose-600" />}
             <span>{toast.text}</span>
           </div>
-          <button onClick={() => setToast(null)} className="text-[#706B61] hover:text-[#171615]">
-            <X className="h-4 w-4" />
-          </button>
+          <button onClick={() => setToast(null)} className="text-[#706B61] hover:text-[#171615]"><X className="h-4 w-4" /></button>
         </div>
       )}
       {error && (
@@ -326,7 +463,7 @@ export default function ReturPage() {
       <div className="grid grid-cols-2 divide-y divide-[#EAE6DD] overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs lg:grid-cols-4 lg:divide-x lg:divide-y-0">
         <div className="p-4 sm:p-5">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
-            Total Kasus ({days} Hari)
+            Total Kasus ({days}H)
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[#171615]">
             {loading ? '—' : (s?.total ?? 0).toLocaleString('id-ID')}
@@ -341,6 +478,7 @@ export default function ReturPage() {
           type="button"
           onClick={() => {
             setStatusFilter(statusFilter === 'action_needed' ? 'all' : 'action_needed');
+            setRawStatusFilter('all');
             setPage(1);
           }}
           className={`p-4 text-left transition sm:p-5 ${
@@ -354,93 +492,184 @@ export default function ReturPage() {
           <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-rose-700">
             {loading ? '—' : s?.action_needed ?? 0}
           </div>
-          <div className="mt-1 text-xs text-[#706B61]">Klik untuk filter kasus aktif</div>
+          <div className="mt-1 text-xs text-[#706B61]">Menunggu aksi Setujui / Banding</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setCategoryFilter(categoryFilter === 'failed_delivery' ? 'all' : 'failed_delivery');
+            setPage(1);
+          }}
+          className={`p-4 text-left transition sm:p-5 ${
+            categoryFilter === 'failed_delivery' ? 'bg-amber-50/50' : 'hover:bg-[#FAF9F6]'
+          }`}
+        >
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
+            Pengiriman Gagal / RTS
+          </div>
+          <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-amber-700">
+            {loading ? '—' : cats?.failed_delivery ?? 0}
+          </div>
+          <div className="mt-1 text-xs text-[#706B61]">
+            Barang &amp; Dana <span className="font-mono text-[#171615]">{cats?.return_refund ?? 0}</span> · Dana Saja{' '}
+            <span className="font-mono text-[#171615]">{cats?.refund_only ?? 0}</span>
+          </div>
         </button>
 
         <div className="p-4 sm:p-5">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
-            Pengiriman Retur
-          </div>
-          <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[#171615]">
-            {loading ? '—' : s?.in_transit ?? 0}
-          </div>
-          <div className="mt-1 text-xs text-[#706B61]">
-            Selesai <span className="font-mono font-semibold text-emerald-700">{s?.completed ?? 0}</span> · Banding{' '}
-            <span className="font-mono font-semibold text-[#524F48]">{s?.disputed_rejected ?? 0}</span>
-          </div>
-        </div>
-
-        <div className="p-4 sm:p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[#706B61]">
-            Akumulasi Nilai Refund
+            Total Nilai Terdampak
           </div>
           <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-[#171615]">
             {loading ? '—' : showFinance ? formatRupiah(s?.total_refund_amount ?? 0) : 'Terproteksi'}
           </div>
           <div className="mt-1 text-xs text-[#706B61]">
-            {showFinance ? `Nilai pengajuan ${days} hari terakhir` : 'Nominal khusus Owner & Viewer'}
+            {showFinance ? `Retur + Refund + Gagal Kirim (${days}H)` : 'Nominal khusus Owner & Viewer'}
           </div>
         </div>
       </div>
 
-      {/* Filter Toolbar */}
-      <div className="flex flex-col gap-3 rounded-2xl border border-[#E5E1D8] bg-white p-3.5 shadow-xs lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(['all', 'tiktok', 'shopee'] as const).map((ch) => (
-            <button
-              key={ch}
-              onClick={() => {
-                setChannelFilter(ch);
+      {/* Multi-Layer Filter Console: Channel + Category + Per-Marketplace Specific Status */}
+      <div className="space-y-3 rounded-2xl border border-[#E5E1D8] bg-white p-4 shadow-xs">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          {/* Row 1: Channel & Jenis Pengembalian */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'tiktok', 'shopee'] as const).map((ch) => (
+              <button
+                key={ch}
+                onClick={() => {
+                  setChannelFilter(ch);
+                  setRawStatusFilter('all');
+                  setPage(1);
+                }}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  channelFilter === ch
+                    ? 'bg-[#1C1B19] text-[#FAF9F6]'
+                    : 'bg-[#F3F0EA] text-[#524F48] hover:bg-[#EAE5DC]'
+                }`}
+              >
+                {ch === 'all'
+                  ? `Semua MP (${s?.total ?? 0})`
+                  : ch === 'tiktok'
+                    ? `TikTok Shop (${s?.tiktok_count ?? 0})`
+                    : `Shopee (${s?.shopee_count ?? 0})`}
+              </button>
+            ))}
+
+            <span className="mx-1 hidden h-4 w-px bg-[#E5E1D8] sm:inline-block" />
+
+            {(
+              [
+                ['all', 'Semua Jenis', s?.total ?? 0],
+                ['return_refund', 'Barang & Dana', cats?.return_refund ?? 0],
+                ['refund_only', 'Dana Saja', cats?.refund_only ?? 0],
+                ['failed_delivery', 'Pengiriman Gagal / RTS', cats?.failed_delivery ?? 0],
+                ['replacement', 'Tukar Barang', cats?.replacement ?? 0],
+              ] as const
+            ).map(([k, lbl, cnt]) => (
+              <button
+                key={k}
+                onClick={() => {
+                  setCategoryFilter(k);
+                  setPage(1);
+                }}
+                className={`rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
+                  categoryFilter === k
+                    ? 'border border-[#1C1B19] bg-white font-semibold text-[#171615]'
+                    : 'border border-transparent text-[#706B61] hover:bg-[#F8F6F2] hover:text-[#171615]'
+                }`}
+              >
+                {lbl} <span className="font-mono text-[10px] opacity-75">({cnt})</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full lg:w-64">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+            <input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
                 setPage(1);
               }}
-              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                channelFilter === ch
-                  ? 'bg-[#1C1B19] text-[#FAF9F6]'
-                  : 'bg-[#F3F0EA] text-[#524F48] hover:bg-[#EAE5DC]'
-              }`}
-            >
-              {ch === 'all' ? 'Semua Channel' : ch === 'tiktok' ? 'TikTok Shop' : 'Shopee'}
-            </button>
-          ))}
-          <span className="mx-1 hidden h-4 w-px bg-[#E5E1D8] sm:inline-block" />
-          {(
-            [
-              ['all', 'Semua Status'],
-              ['action_needed', 'Perlu Respon'],
-              ['in_transit', 'Proses Retur'],
-              ['completed', 'Selesai'],
-              ['disputed_rejected', 'Banding / Batal'],
-            ] as const
-          ).map(([k, lbl]) => (
-            <button
-              key={k}
-              onClick={() => {
-                setStatusFilter(k);
-                setPage(1);
-              }}
-              className={`rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
-                statusFilter === k
-                  ? 'border border-[#1C1B19] bg-white font-semibold text-[#171615]'
-                  : 'border border-transparent text-[#706B61] hover:bg-[#F8F6F2] hover:text-[#171615]'
-              }`}
-            >
-              {lbl}
-            </button>
-          ))}
+              placeholder="Cari no retur, order, resi, SKU..."
+              className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] py-2 pl-9 pr-3 text-xs text-[#171615] placeholder:text-[#918B80] focus:border-[#1C1B19] focus:bg-white focus:outline-none"
+            />
+          </div>
         </div>
 
-        <div className="relative w-full lg:w-72">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
-          <input
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Cari no retur, order, resi, SKU..."
-            className="w-full rounded-xl border border-[#E5E1D8] bg-[#FAF9F6] py-2 pl-9 pr-3 text-xs text-[#171615] placeholder:text-[#918B80] focus:border-[#1C1B19] focus:bg-white focus:outline-none"
-          />
-        </div>
+        {/* Row 2: Filter Status Spesifik Per Marketplace */}
+        {activeMarketplaceFacets.length > 0 && (
+          <div className="border-t border-[#EFECE6] pt-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[#706B61]">
+                Filter Status Spesifik{' '}
+                {channelFilter === 'tiktok'
+                  ? 'TikTok Shop'
+                  : channelFilter === 'shopee'
+                    ? 'Shopee'
+                    : 'Semua Marketplace'}
+              </span>
+              {(rawStatusFilter !== 'all' || statusFilter !== 'all' || categoryFilter !== 'all') && (
+                <button
+                  onClick={() => {
+                    setRawStatusFilter('all');
+                    setStatusFilter('all');
+                    setCategoryFilter('all');
+                    setPage(1);
+                  }}
+                  className="text-[11px] font-semibold text-[#524F48] underline hover:text-[#171615]"
+                >
+                  Reset Filter
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                onClick={() => {
+                  setRawStatusFilter('all');
+                  setStatusFilter('all');
+                  setPage(1);
+                }}
+                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition ${
+                  rawStatusFilter === 'all' && statusFilter === 'all'
+                    ? 'bg-[#1C1B19] text-[#FAF9F6]'
+                    : 'border border-[#E5E1D8] bg-[#FAF9F6] text-[#524F48] hover:border-[#1C1B19]'
+                }`}
+              >
+                Semua Status
+              </button>
+              {activeMarketplaceFacets.map((f) => {
+                const active = rawStatusFilter === f.code;
+                return (
+                  <button
+                    key={f.code}
+                    onClick={() => {
+                      setRawStatusFilter(active ? 'all' : f.code);
+                      setStatusFilter('all');
+                      setPage(1);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? 'bg-[#1C1B19] font-semibold text-[#FAF9F6]'
+                        : 'border border-[#E5E1D8] bg-white text-[#524F48] hover:border-[#1C1B19] hover:text-[#171615]'
+                    }`}
+                  >
+                    <span>{f.label}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                        active ? 'bg-white/20 text-white' : 'bg-[#F3F0EA] text-[#171615]'
+                      }`}
+                    >
+                      {f.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Case List */}
@@ -466,8 +695,8 @@ export default function ReturPage() {
         ) : paginated.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
             <RotateCcw className="h-8 w-8 text-[#C5BEB0]" />
-            <p className="mt-3 text-sm font-semibold text-[#171615]">Tidak ada kasus retur ditemukan</p>
-            <p className="mt-1 text-xs text-[#706B61]">Coba ubah filter status, channel, atau rentang waktu.</p>
+            <p className="mt-3 text-sm font-semibold text-[#171615]">Tidak ada kasus ditemukan</p>
+            <p className="mt-1 text-xs text-[#706B61]">Coba ubah filter marketplace, jenis, atau status spesifik di atas.</p>
           </div>
         ) : (
           <div className="divide-y divide-[#EFECE6]">
@@ -475,11 +704,13 @@ export default function ReturPage() {
               const accentBorder =
                 it.status_bucket === 'action_needed'
                   ? 'border-l-rose-600'
-                  : it.status_bucket === 'in_transit'
-                    ? 'border-l-amber-500'
-                    : it.status_bucket === 'completed'
-                      ? 'border-l-emerald-600'
-                      : 'border-l-[#C5BEB0]';
+                  : it.return_category === 'failed_delivery'
+                    ? 'border-l-amber-600'
+                    : it.status_bucket === 'in_transit'
+                      ? 'border-l-amber-500'
+                      : it.status_bucket === 'completed'
+                        ? 'border-l-emerald-600'
+                        : 'border-l-[#C5BEB0]';
               return (
                 <div
                   key={it.id}
@@ -487,7 +718,7 @@ export default function ReturPage() {
                 >
                   {/* Top Meta Row */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
                       <span
                         className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
                           it.channel === 'tiktok'
@@ -496,6 +727,9 @@ export default function ReturPage() {
                         }`}
                       >
                         {it.channel === 'tiktok' ? 'TikTok' : 'Shopee'}
+                      </span>
+                      <span className="rounded-md border border-[#E5E1D8] bg-[#FAF9F6] px-2 py-0.5 text-[10px] font-semibold text-[#524F48]">
+                        {CATEGORY_LABELS[it.return_category]}
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -508,25 +742,38 @@ export default function ReturPage() {
                                 : 'bg-[#F3F0EA] text-[#524F48]'
                         }`}
                       >
-                        {it.status_label}
+                        {it.raw_status_label}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => copyText(it.return_id)}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[#524F48] hover:bg-[#F3F0EA]"
-                        title="Salin Return ID"
-                      >
-                        #{it.return_id}
-                        {copiedId === it.return_id ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-2.5 w-2.5 opacity-60" />}
-                      </button>
+                      {!it.db_synced && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                          Perlu Sync Laba
+                        </span>
+                      )}
+                      {it.warehouse_arrival && (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            it.warehouse_arrival === 'sudah_datang'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : it.warehouse_arrival === 'tidak_datang_klaim'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-[#F3F0EA] text-[#706B61]'
+                          }`}
+                        >
+                          {it.warehouse_arrival === 'sudah_datang'
+                            ? 'Fisik Gudang: Sudah Datang'
+                            : it.warehouse_arrival === 'tidak_datang_klaim'
+                              ? 'Fisik Gudang: Klaim Hilang'
+                              : 'Fisik Gudang: Belum Datang'}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => copyText(it.order_no)}
-                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[#706B61] hover:bg-[#F3F0EA]"
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] text-[#524F48] hover:bg-[#F3F0EA]"
                         title="Salin Nomor Pesanan"
                       >
                         Order {it.order_no}
-                        {copiedId === it.order_no ? <Check className="h-3 w-3 text-emerald-600" /> : null}
+                        {copiedId === it.order_no ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-2.5 w-2.5 opacity-60" />}
                       </button>
                     </div>
 
@@ -637,7 +884,7 @@ export default function ReturPage() {
                           {it.can_approve && (
                             <button
                               onClick={() => setActionModal({ item: it, mode: 'approve' })}
-                              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1C1B19] px-3 py-2 text-xs font-semibold text-[#FAF9F6] transition hover:bg-[#312F2B]"
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1C1B19] px-3 py-2 text-xs font-semibold text-[#FAF9F6] hover:bg-[#312F2B]"
                             >
                               <Check className="h-3.5 w-3.5" /> Setujui
                             </button>
@@ -645,7 +892,7 @@ export default function ReturPage() {
                           {it.can_reject && (
                             <button
                               onClick={() => setActionModal({ item: it, mode: 'reject' })}
-                              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-50"
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
                             >
                               <XCircle className="h-3.5 w-3.5" /> Banding
                             </button>
