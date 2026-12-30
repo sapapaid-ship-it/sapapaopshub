@@ -3407,33 +3407,53 @@ export async function fetchTikTokMessages(params: {
   }
   const host = getTikTokApiHost(store.mode);
   const apiPath = `/customer_service/202309/conversations/${encodeURIComponent(conversationId)}/messages`;
-  const queryParams: Record<string, string> = {
-    app_key: store.app_key,
-    page_size: String(Math.min(20, Math.max(1, params.pageSize || 20))),
-    shop_cipher: store.shop_id,
-    sort_field: 'create_time',
-    sort_order: 'DESC',
-    timestamp: String(Math.floor(Date.now() / 1000)),
-  };
-  const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
-  const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
-    method: 'GET',
-    headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
-  });
-  const payload = (await res.json().catch(() => ({}))) as {
-    code?: number;
-    message?: string;
-    data?: { messages?: Array<Record<string, unknown>> };
-  };
-  if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
-    return {
-      ok: false,
-      messages: [],
-      scope_missing: payload.code === 105005,
-      error: String(payload.message || `HTTP ${res.status}`),
+  // TikTok Customer Service Messages API membatasi ketat `page_size` pada rentang 1..10 per halaman.
+  const desiredTotal = Math.min(30, Math.max(1, params.pageSize || 20));
+  const perPage = Math.min(10, desiredTotal);
+  const allMessages: Array<Record<string, unknown>> = [];
+  let pageToken = '';
+  let pageCount = 0;
+
+  while (allMessages.length < desiredTotal && pageCount < 3) {
+    pageCount += 1;
+    const queryParams: Record<string, string> = {
+      app_key: store.app_key,
+      page_size: String(perPage),
+      shop_cipher: store.shop_id,
+      sort_field: 'create_time',
+      sort_order: 'DESC',
+      timestamp: String(Math.floor(Date.now() / 1000)),
     };
+    if (pageToken) {
+      queryParams.page_token = pageToken;
+    }
+    const sign = signTikTokRequest({ appSecret: store.app_secret, apiPath, queryParams });
+    const res = await fetch(`${host}${apiPath}?${new URLSearchParams({ ...queryParams, sign }).toString()}`, {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json', 'x-tts-access-token': store.access_token },
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      code?: number;
+      message?: string;
+      data?: { messages?: Array<Record<string, unknown>>; next_page_token?: string };
+    };
+    if (!res.ok || (payload.code !== undefined && payload.code !== 0)) {
+      if (allMessages.length > 0) break;
+      return {
+        ok: false,
+        messages: [],
+        scope_missing: payload.code === 105005,
+        error: String(payload.message || `HTTP ${res.status}`),
+      };
+    }
+    const chunk = payload.data?.messages ?? [];
+    allMessages.push(...chunk);
+    const nextToken = String(payload.data?.next_page_token || '').trim();
+    if (!nextToken || chunk.length < perPage) break;
+    pageToken = nextToken;
   }
-  return { ok: true, messages: payload.data?.messages ?? [] };
+
+  return { ok: true, messages: allMessages.slice(0, desiredTotal) };
 }
 
 /**
