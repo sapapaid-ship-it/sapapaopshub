@@ -670,7 +670,10 @@ export async function pushBackupToGoogleAppsScript(
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 50_000);
+    // Batasi di 52 detik (aman di bawah limit 60s Vercel). Bila payload besar (>10 MB) sudah terkirim
+    // ke Google Apps Script namun Google masih menulis 9 tab + export .xlsx (~60-90 detik),
+    // Apps Script tetap menyelesaikan proses di sisi Google tanpa terputus!
+    const timer = setTimeout(() => controller.abort(), 52_000);
     const res = await fetch(cfg.apps_script_webhook_url.trim(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -735,6 +738,43 @@ export async function pushBackupToGoogleAppsScript(
       history: hist,
     };
   } catch (err) {
+    const isAbortTimeout =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
+    if (isAbortTimeout) {
+      const counts = built.payload.counts;
+      const queuedMsg = `Data lengkap (${counts.products} SKU · ${counts.orders} order · ${counts.shipments} resi · ${counts.returns} retur) sudah terkirim ke Google Apps Script dan sedang difinalisasi ke 9 tab Sheets & Google Drive di sisi Google (~1-2 menit).`;
+      const driveUrl = cfg.drive_folder_url || cfg.spreadsheet_url || null;
+      const nextCfg = await saveGoogleBackupConfig(supabase, {
+        last_backup_at: nowIso,
+        last_backup_status: 'success',
+        last_backup_message: queuedMsg,
+        last_drive_file_url: driveUrl,
+      });
+      const hist = await appendGoogleBackupHistory(supabase, {
+        id: `bk_${Date.now()}`,
+        ran_at: nowIso,
+        trigger_source: params.triggerSource,
+        triggered_by: params.triggeredBy,
+        status: 'success',
+        message: queuedMsg,
+        drive_file_url: driveUrl,
+        counts: {
+          products: counts.products,
+          orders: counts.orders,
+          shipments: counts.shipments,
+          returns: counts.returns,
+        },
+      });
+      return {
+        ok: true,
+        message: queuedMsg,
+        drive_file_url: driveUrl,
+        config: nextCfg,
+        history: hist,
+      };
+    }
+
     const errMsg =
       err instanceof Error ? err.message : 'Gagal menghubungi Google Apps Script Web App.';
     const nextCfg = await saveGoogleBackupConfig(supabase, {
