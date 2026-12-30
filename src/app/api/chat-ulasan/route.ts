@@ -29,10 +29,12 @@ function toIso(secOrNano: unknown): string {
 }
 
 function canReplyChat(role: string): boolean {
-  if (role === 'owner' || role === 'admin_toko' || role === 'admin_cs') return true;
+  if (role === 'owner' || role === 'admin_toko' || role === 'admin_cs' || role === 'admin_gudang') {
+    return true;
+  }
   // Role custom buatan owner yang sudah lolos requirePermission('crm') tetap boleh balas chat,
-  // sedangkan role bawaan non-CS (viewer, admin_gudang, admin_keuangan, staff_packing) tetap Read-Only.
-  return !['viewer', 'admin_gudang', 'admin_keuangan', 'staff_packing'].includes(role);
+  // sedangkan role bawaan non-operasional (viewer, admin_keuangan, staff_packing) tetap Read-Only.
+  return !['viewer', 'admin_keuangan', 'staff_packing'].includes(role);
 }
 
 function formatShopeePreviewLabel(messageType: string, contentObj: Record<string, unknown>): string {
@@ -347,7 +349,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_toko', 'admin_cs'], 'crm');
+  const auth = await requireRole(['owner', 'admin_toko', 'admin_cs', 'admin_gudang'], 'crm');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

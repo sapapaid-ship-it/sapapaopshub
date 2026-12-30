@@ -36,8 +36,11 @@ interface PushItemInput {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_toko']);
+  const auth = await requireRole(['owner', 'admin_toko', 'admin_gudang'], 'produk');
   if (auth.errorResponse) return auth.errorResponse;
+  if (auth.user.role === 'viewer') {
+    return NextResponse.json({ ok: false, error: 'Forbidden: Akun Viewer hanya baca-saja.' }, { status: 403 });
+  }
 
   const supabase = getSupabaseAdmin();
   if (!supabase) return NextResponse.json({ ok: false, error: 'Database belum terhubung.' }, { status: 503 });

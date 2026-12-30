@@ -105,9 +105,15 @@ export default function ProdukBulkPage() {
     void loadCatalog();
     fetch('/api/auth/me', { cache: 'no-store' })
       .then((r) => r.json())
-      .then((j: { ok?: boolean; user?: { role?: string } }) => {
+      .then((j: { ok?: boolean; user?: { role?: string; permissions?: string[] } }) => {
         const role = j?.user?.role || '';
-        setCanAct(role === 'owner' || role === 'admin_toko');
+        const perms = Array.isArray(j?.user?.permissions) ? j.user.permissions : [];
+        setCanAct(
+          role === 'owner' ||
+            role === 'admin_toko' ||
+            role === 'admin_gudang' ||
+            (role !== 'viewer' && perms.includes('produk'))
+        );
       })
       .catch(() => setCanAct(false));
   }, []);
