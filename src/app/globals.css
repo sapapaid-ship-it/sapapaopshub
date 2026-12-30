@@ -1,6 +1,54 @@
 @import "tailwindcss";
 
 :root {
+  --background: #F8FAFC;
+  --foreground: #0F172A;
+  --surface: #FFFFFF;
+  --surface-subtle: #F1F5F9;
+  --border-soft: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --ink-primary: #0F172A;
+  --ink-secondary: #475569;
+  --ink-muted: #64748B;
+  --shell-dark: #FFFFFF;
+  --accent-brand: #0284C7;
+}
+
+/* SAPAOPSHUB V2 Modern Fresh (Default: Airy Sky-Mint Light)
+   Ringan, segar, lapang di mata, kontras tajam, dengan opsi 1-klik ke tema Obsidian Klasik */
+@theme inline {
+  --font-sans: var(--font-jakarta), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: var(--font-jetbrains), "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Modern Sky-Cyan Brand Scale untuk aksi utama & active states di seluruh aplikasi */
+  --color-indigo-50: #F0F9FF;
+  --color-indigo-100: #E0F2FE;
+  --color-indigo-200: #BAE6FD;
+  --color-indigo-300: #7DD3FC;
+  --color-indigo-400: #38BDF8;
+  --color-indigo-500: #0EA5E9;
+  --color-indigo-600: #0284C7;
+  --color-indigo-700: #0369A1;
+  --color-indigo-800: #075985;
+  --color-indigo-900: #0C4A6E;
+  --color-indigo-950: #082F49;
+
+  /* Clean Slate Neutral Scale */
+  --color-slate-50: #F8FAFC;
+  --color-slate-100: #F1F5F9;
+  --color-slate-200: #E2E8F0;
+  --color-slate-300: #CBD5E1;
+  --color-slate-400: #94A3B8;
+  --color-slate-500: #64748B;
+  --color-slate-600: #475569;
+  --color-slate-700: #334155;
+  --color-slate-800: #1E293B;
+  --color-slate-900: #0F172A;
+  --color-slate-950: #020617;
+}
+
+/* Tema Alternatif: Quiet-Luxury Obsidian + Warm Stone (aktifkan via tombol tema di topbar) */
+html[data-theme="obsidian"] {
   --background: #F6F4EF;
   --foreground: #171615;
   --surface: #FFFFFF;
@@ -12,15 +60,6 @@
   --ink-muted: #706B61;
   --shell-dark: #131211;
   --accent-brand: #1C1B19;
-}
-
-/* SAPAPA Quiet-Luxury Atelier — Obsidian Velvet + Warm Stone Soft Gradient
-   Desain tenang, rendah silau, gradasi halus yang betah dipandang berjam-jam tanpa warna mencolok */
-@theme inline {
-  --font-sans: var(--font-jakarta), "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: var(--font-jetbrains), "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
-  /* Calm Obsidian Scale (menggantikan biru-ungu mencolok di seluruh halaman agar serasi & elegan) */
   --color-indigo-50: #F5F3EE;
   --color-indigo-100: #ECE8DF;
   --color-indigo-200: #DCD6CA;
@@ -32,49 +71,6 @@
   --color-indigo-800: #1F1E1C;
   --color-indigo-900: #151413;
   --color-indigo-950: #0C0C0B;
-
-  /* Muted Charcoal-Plum untuk violet/fuchsia/purple/pink agar tidak neon */
-  --color-violet-50: #F5F3EF;
-  --color-violet-100: #EAE6DE;
-  --color-violet-200: #D7D1C5;
-  --color-violet-300: #C2BBA9;
-  --color-violet-400: #8D8679;
-  --color-violet-500: #4A4741;
-  --color-violet-600: #2C2A27;
-  --color-violet-700: #1F1E1C;
-  --color-violet-800: #181715;
-  --color-violet-900: #11100F;
-
-  --color-fuchsia-50: #F5F3EF;
-  --color-fuchsia-100: #EBE7E0;
-  --color-fuchsia-200: #DCD6CA;
-  --color-fuchsia-300: #C6BFB1;
-  --color-fuchsia-400: #8E887B;
-  --color-fuchsia-500: #666157;
-  --color-fuchsia-600: #524F48;
-  --color-fuchsia-700: #3D3B36;
-  --color-fuchsia-800: #2A2825;
-  --color-fuchsia-900: #1A1917;
-
-  --color-purple-50: #F5F3EF;
-  --color-purple-100: #ECE8E0;
-  --color-purple-200: #DCD6CA;
-  --color-purple-300: #C5BEB0;
-  --color-purple-400: #8B8579;
-  --color-purple-500: #5E5A52;
-  --color-purple-600: #45423C;
-  --color-purple-700: #33312C;
-  --color-purple-800: #23211E;
-  --color-purple-900: #161513;
-
-  --color-pink-50: #F6F3EF;
-  --color-pink-100: #EEEAE2;
-  --color-pink-200: #DFD9CE;
-  --color-pink-600: #5B574F;
-  --color-pink-700: #43403A;
-  --color-pink-800: #2F2D29;
-
-  /* Warm Stone Neutral Scale (lebih hangat & lembut di mata daripada abu kebiruan) */
   --color-slate-50: #F8F6F2;
   --color-slate-100: #F1EEE8;
   --color-slate-200: #E5E1D8;
@@ -107,8 +103,7 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-/* Layer gradasi dipisah ke pseudo-element fixed (GPU-composited) menggantikan background-attachment: fixed
-   sehingga scroll tabel & daftar panjang berjalan mulus 60fps tanpa full-viewport CPU repaint */
+/* Layer gradasi dipisah ke pseudo-element fixed (GPU-composited) agar scroll 60fps mulus */
 body::before {
   content: "";
   position: fixed;
@@ -116,10 +111,17 @@ body::before {
   z-index: -1;
   pointer-events: none;
   background-image:
+    radial-gradient(ellipse 68% 48% at 10% 0%, rgba(14, 165, 233, 0.08) 0%, rgba(14, 165, 233, 0) 60%),
+    radial-gradient(ellipse 62% 45% at 92% 4%, rgba(16, 185, 129, 0.07) 0%, rgba(16, 185, 129, 0) 58%),
+    linear-gradient(180deg, #F8FAFC 0%, #F4F8FB 52%, #F8FAFC 100%);
+  transform: translateZ(0);
+}
+
+html[data-theme="obsidian"] body::before {
+  background-image:
     radial-gradient(ellipse 80% 55% at 15% 0%, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 62%),
     radial-gradient(ellipse 70% 50% at 88% 10%, rgba(235, 229, 217, 0.45) 0%, rgba(235, 229, 217, 0) 60%),
     linear-gradient(180deg, #FAF9F6 0%, #F4F1EA 52%, #F6F4EE 100%);
-  transform: translateZ(0);
 }
 
 /* Optimasi render baris tabel / kartu off-screen agar ratusan elemen tetap instan 60fps */
@@ -170,13 +172,13 @@ select {
 
 /* Browser Surface Craft: selection, caret, focus ring */
 ::selection {
-  background-color: #1C1B19;
-  color: #FAF9F6;
+  background-color: var(--accent-brand);
+  color: #FFFFFF;
 }
 
 input,
 textarea {
-  caret-color: #1C1B19;
+  caret-color: var(--accent-brand);
 }
 
 a {
@@ -184,7 +186,7 @@ a {
 }
 
 :is(a, button, input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid #2C2A27;
+  outline: 2px solid var(--accent-brand);
   outline-offset: 2px;
 }
 

@@ -17,11 +17,38 @@ import { Channel, DailyProfitSummary, DailyReportRow, LowStockAlertRow } from '@
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
+import { getOrderPrintStatusMap } from '@/lib/order-print-status';
 
 export const maxDuration = 60;
 
 function isValidDateStr(v: string | null): v is string {
   return Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
+}
+
+function shiftDateYmd(ymd: string, deltaDays: number): string {
+  const dt = new Date(`${ymd}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+function getWibHour(iso?: string | null): number {
+  if (!iso) return 12;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return 12;
+  const wibDate = new Date(ms + 7 * 3600 * 1000);
+  return Math.max(0, Math.min(23, wibDate.getUTCHours()));
+}
+
+function getCurrentWibHour(): number {
+  const wibNow = new Date(Date.now() + 7 * 3600 * 1000);
+  return Math.max(0, Math.min(23, wibNow.getUTCHours()));
+}
+
+function isRealTrackingNo(track?: string | null): boolean {
+  const t = String(track || '').trim().toUpperCase();
+  if (!t || t.length < 5) return false;
+  if (t.startsWith('ORD-') || t.startsWith('TT-') || t.startsWith('SHP-') || t === '-') return false;
+  return true;
 }
 
 const DEFAULT_STORES = ['SAPAPA GROUP', 'TikTok SAPAPA', 'SAPAPA'];
@@ -310,6 +337,11 @@ export async function GET(req: NextRequest) {
 
   const {
     ordersPeriodRes,
+    prevDayOrdersRes,
+    recentOrdersRes,
+    pipelineShipRes,
+    printMapRes,
+    activeStoresCount,
     negOrdersPeriodRes,
     compPeriodRes,
     lowStockRes,
@@ -322,17 +354,20 @@ export async function GET(req: NextRequest) {
     baseStores,
     targetSettingsRes,
   } = await getOrComputeCached(
-    `dashboard:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
+    `dashboard:v2:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
     60_000,
     async () => {
+      const prevDayDate = shiftDateYmd(endDate, -1);
+      const pipelineSinceIso = `${shiftDateYmd(today, -14)}T00:00:00+07:00`;
+
       const ordersPeriodPromise = fetchAllRows<Record<string, unknown>>(
         (from, to) => {
           let q = supabase
             .from('orders')
             .select(
               canSeeFinance
-                ? 'id, channel, store_name, status, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
-                : 'id, channel, store_name, status, gross_amount, order_items(qty)'
+                ? 'id, channel, store_name, status, order_date, created_at, gross_amount, admin_fee, net_amount, total_hpp, estimated_profit, notes, order_items(qty)'
+                : 'id, channel, store_name, status, order_date, created_at, gross_amount, order_items(qty)'
             )
             .not('status', 'in', '("cancelled","returned")')
             .gte('order_date', startDate)
@@ -345,6 +380,65 @@ export async function GET(req: NextRequest) {
         },
         { pageSize: 1000, maxRows: 50000, concurrency: 3 }
       );
+
+      // Query pembanding 1 hari sebelum endDate untuk kurva Omzet/Paket Per Jam (Hari ini vs Kemarin)
+      const prevDayOrdersPromise = fetchAllRows<{
+        id: string;
+        created_at?: string | null;
+        gross_amount?: number | null;
+      }>(
+        (from, to) => {
+          let q = supabase
+            .from('orders')
+            .select('id, created_at, gross_amount')
+            .not('status', 'in', '("cancelled","returned")')
+            .eq('order_date', prevDayDate)
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 15000, concurrency: 2 }
+      );
+
+      // 8 pesanan terbaru untuk Live Ticker ("Baru Masuk")
+      const recentOrdersPromise = (() => {
+        let q = supabase
+          .from('orders')
+          .select('id, order_no, channel, store_name, customer_name, gross_amount, status, order_date, created_at, order_items(product_name, sku, qty)')
+          .not('status', 'in', '("cancelled","returned")')
+          .order('created_at', { ascending: false })
+          .limit(8);
+        if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+        return q;
+      })();
+
+      // Status antrean 4-Tahap Alur Pesanan (14 hari terakhir, ringan)
+      const pipelineShipPromise = fetchAllRows<{
+        order_no?: string | null;
+        tracking_no?: string | null;
+        delivery_status?: string | null;
+        scanned_by?: string | null;
+        store_name?: string | null;
+      }>(
+        (from, to) => {
+          let q = supabase
+            .from('shipments')
+            .select('order_no, tracking_no, delivery_status, scanned_by, store_name')
+            .in('delivery_status', ['pending_scan', 'shipped'])
+            .gte('shipped_at', pipelineSinceIso)
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 15000, concurrency: 2 }
+      );
+
+      const activeStoresPromise = supabase
+        .from('marketplace_stores')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'connected');
 
       const shipRangePromise = fetchAllRows<{ courier?: string; store_name?: string }>(
         (from, to) => {
@@ -417,6 +511,11 @@ export async function GET(req: NextRequest) {
 
       const [
         oPer,
+        prevDayO,
+        recO,
+        pipeShp,
+        pMap,
+        actSt,
         negOPer,
         compPer,
         lowS,
@@ -430,6 +529,11 @@ export async function GET(req: NextRequest) {
         tSet,
       ] = await Promise.all([
         ordersPeriodPromise,
+        prevDayOrdersPromise,
+        recentOrdersPromise,
+        pipelineShipPromise,
+        getOrderPrintStatusMap(supabase).catch(() => ({} as Record<string, unknown>)),
+        activeStoresPromise,
         negOrdersPeriodPromise,
         compPeriodPromise,
         supabase.from('v_low_stock_alerts').select('*').limit(20),
@@ -467,6 +571,11 @@ export async function GET(req: NextRequest) {
       ]);
       return {
         ordersPeriodRes: oPer,
+        prevDayOrdersRes: prevDayO,
+        recentOrdersRes: recO,
+        pipelineShipRes: pipeShp,
+        printMapRes: pMap,
+        activeStoresCount: actSt.count ?? 0,
         negOrdersPeriodRes: negOPer,
         compPeriodRes: compPer,
         lowStockRes: lowS,
@@ -718,6 +827,134 @@ export async function GET(req: NextRequest) {
   const monthlyTargetOmzet =
     Number.isFinite(rawMonthlyTarget) && rawMonthlyTarget > 0 ? rawMonthlyTarget : 0;
 
+  // === COMMAND CENTER V2 DATA: Hourly Curve, Live Order Feed & 4-Stage Pipeline ===
+  const hourlyBuckets = Array.from({ length: 24 }, (_, h) => ({
+    hour: h,
+    label: `${String(h).padStart(2, '0')}.00`,
+    today_omzet: 0,
+    yesterday_omzet: 0,
+    today_orders: 0,
+    yesterday_orders: 0,
+  }));
+
+  const isSingleDay = startDate === endDate;
+  const isTodaySelected = isSingleDay && endDate === today;
+  const cutoffHour = isTodaySelected ? getCurrentWibHour() : 23;
+
+  for (const ord of (ordersPeriodRes.data ?? []) as Array<Record<string, unknown>>) {
+    // Jika rentang multi-hari, fokus kurva jam pada tanggal endDate agar tetap komparatif vs H-1
+    if (!isSingleDay && String(ord.order_date || '') !== endDate) continue;
+    const h = getWibHour(typeof ord.created_at === 'string' ? ord.created_at : null);
+    hourlyBuckets[h].today_orders += 1;
+    if (canSeeFinance) {
+      hourlyBuckets[h].today_omzet += Math.max(0, Number(ord.gross_amount || 0));
+    }
+  }
+
+  let yesterdayFullOmzet = 0;
+  let yesterdaySameHourOmzet = 0;
+  let yesterdayFullOrders = 0;
+  let yesterdaySameHourOrders = 0;
+  for (const ord of (prevDayOrdersRes.data ?? []) as Array<{
+    created_at?: string | null;
+    gross_amount?: number | null;
+  }>) {
+    const h = getWibHour(ord.created_at);
+    const gross = Math.max(0, Number(ord.gross_amount || 0));
+    hourlyBuckets[h].yesterday_orders += 1;
+    yesterdayFullOrders += 1;
+    if (h <= cutoffHour) yesterdaySameHourOrders += 1;
+    if (canSeeFinance) {
+      hourlyBuckets[h].yesterday_omzet += gross;
+      yesterdayFullOmzet += gross;
+      if (h <= cutoffHour) yesterdaySameHourOmzet += gross;
+    }
+  }
+
+  let peakHour = 0;
+  let peakVal = -1;
+  for (const b of hourlyBuckets) {
+    const v = canSeeFinance ? b.today_omzet : b.today_orders;
+    if (v > peakVal) {
+      peakVal = v;
+      peakHour = b.hour;
+    }
+  }
+
+  const endDayOmzet = hourlyBuckets.reduce((s, b) => s + b.today_omzet, 0);
+  const endDayOrders = hourlyBuckets.reduce((s, b) => s + b.today_orders, 0);
+  const omzetDeltaPct =
+    canSeeFinance && yesterdaySameHourOmzet > 0
+      ? Number((((endDayOmzet - yesterdaySameHourOmzet) / yesterdaySameHourOmzet) * 100).toFixed(1))
+      : null;
+  const ordersDeltaPct =
+    yesterdaySameHourOrders > 0
+      ? Number((((endDayOrders - yesterdaySameHourOrders) / yesterdaySameHourOrders) * 100).toFixed(1))
+      : null;
+
+  const recentOrders = ((recentOrdersRes.data ?? []) as Array<Record<string, unknown>>).map((o) => {
+    const items = Array.isArray(o.order_items)
+      ? (o.order_items as Array<{ product_name?: string | null; sku?: string | null; qty?: number | null }>)
+      : [];
+    const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0) || 1;
+    const first = items[0];
+    const baseName = String(first?.product_name || first?.sku || o.order_no || 'Pesanan').trim();
+    const extraCount = items.length > 1 ? ` +${items.length - 1} lainnya` : '';
+    return {
+      id: String(o.id),
+      order_no: String(o.order_no || ''),
+      channel: String(o.channel || 'shopee'),
+      store_name: String(o.store_name || (String(o.channel || '').toUpperCase())),
+      item_label: `${baseName.slice(0, 44)}${extraCount}`,
+      total_qty: totalQty,
+      gross_amount: canSeeFinance ? Math.round(Number(o.gross_amount || 0)) : 0,
+      created_at: String(o.created_at || `${o.order_date || today}T12:00:00+07:00`),
+      status: String(o.status || 'processing'),
+    };
+  });
+
+  // 4-Tahap Alur Pesanan
+  const printMap = (printMapRes ?? {}) as Record<string, unknown>;
+  let stage1ToProcess = 0;
+  let stage2ToPrint = 0;
+  let stage3ToPickup = 0;
+  let stage4Shipped = 0;
+  for (const sh of (pipelineShipRes.data ?? []) as Array<{
+    order_no?: string | null;
+    tracking_no?: string | null;
+    delivery_status?: string | null;
+    scanned_by?: string | null;
+  }>) {
+    const st = String(sh.delivery_status || '').toLowerCase();
+    if (st === 'shipped') {
+      stage4Shipped += 1;
+      continue;
+    }
+    if (st === 'pending_scan') {
+      const ordNo = String(sh.order_no || '').trim();
+      const hasRealTrack = isRealTrackingNo(sh.tracking_no);
+      const isPrinted = Boolean(ordNo && printMap[ordNo]);
+      if (!hasRealTrack) {
+        stage1ToProcess += 1;
+      } else if (!isPrinted) {
+        stage2ToPrint += 1;
+      } else {
+        stage3ToPickup += 1;
+      }
+    }
+  }
+  const totalQueue = stage1ToProcess + stage2ToPrint + stage3ToPickup;
+  let recommendedStage: 1 | 2 | 3 | 0 = 0;
+  if (totalQueue > 0) {
+    const maxStageCount = Math.max(stage1ToProcess, stage2ToPrint, stage3ToPickup);
+    recommendedStage =
+      stage1ToProcess === maxStageCount
+        ? 1
+        : stage2ToPrint === maxStageCount
+          ? 2
+          : 3;
+  }
+
   return NextResponse.json({
     ok: true,
     is_demo: false,
@@ -729,7 +966,10 @@ export async function GET(req: NextRequest) {
     end_date: endDate,
     store: storeFilter,
     stores: storesList,
+    active_stores_count: activeStoresCount || Math.min(storesList.length, 2),
+    updated_at: new Date().toISOString(),
     today_packages_count: todayPackagesCount,
+    total_pcs_period: periodTotalPcs,
     channels: canSeeFinance ? aggregatedChannels : [],
     low_stock: lowStockRows,
     pending_returns_count: returnsRes.count ?? 0,
@@ -745,5 +985,34 @@ export async function GET(req: NextRequest) {
     profit_today: canSeeFinance ? profitPeriod : undefined,
     profit_month: canSeeFinance ? profitMonth : undefined,
     monthly_target_omzet: canSeeFinance ? monthlyTargetOmzet : undefined,
+    command_center: {
+      cutoff_hour: cutoffHour,
+      is_today: isTodaySelected,
+      hourly_series: hourlyBuckets,
+      yesterday_full_omzet: canSeeFinance ? Math.round(yesterdayFullOmzet) : 0,
+      yesterday_same_hour_omzet: canSeeFinance ? Math.round(yesterdaySameHourOmzet) : 0,
+      yesterday_full_orders: yesterdayFullOrders,
+      yesterday_same_hour_orders: yesterdaySameHourOrders,
+      omzet_delta_pct: omzetDeltaPct,
+      orders_delta_pct: ordersDeltaPct,
+      avg_order_value:
+        canSeeFinance && todayPackagesCount > 0
+          ? Math.round(periodOmzetKotor / todayPackagesCount)
+          : 0,
+      peak_hour_label: `${String(peakHour).padStart(2, '0')}.00`,
+      peak_omzet: canSeeFinance ? Math.round(hourlyBuckets[peakHour]?.today_omzet || 0) : 0,
+      peak_orders: hourlyBuckets[peakHour]?.today_orders || 0,
+      recent_orders: recentOrders,
+      order_pipeline: {
+        stage1_to_process: stage1ToProcess,
+        stage2_to_print: stage2ToPrint,
+        stage3_to_pickup: stage3ToPickup,
+        stage4_shipped: stage4Shipped,
+        total_queue: totalQueue,
+        recommended_stage: recommendedStage,
+        attention_overdue: baseResi.retur_overdue_7d ?? 0,
+        attention_low_stock: lowStockRows.length,
+      },
+    },
   }, { headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=45' } });
 }

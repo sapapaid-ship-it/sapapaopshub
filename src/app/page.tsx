@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { getClientCache, setClientCache } from '@/lib/client-cache';
+import { getClientCache, setClientCache, fetchSessionMe } from '@/lib/client-cache';
 import DashboardInsightsPanel from '@/components/DashboardInsightsPanel';
+import CommandCenterHero, { type CommandCenterData } from '@/components/dashboard/CommandCenterHero';
+import { TENANT_CONFIG } from '@/lib/tenant-config';
 import {
   AlertTriangle,
   ArrowRight,
@@ -24,6 +26,7 @@ import {
   Store,
   Target,
   Pencil,
+  Tv,
 } from 'lucide-react';
 import { formatNumber, formatRupiah, getTodayDateWIB } from '@/lib/format';
 import {
@@ -46,7 +49,10 @@ interface DashboardResponse {
   end_date?: string;
   store?: string;
   stores?: string[];
+  active_stores_count?: number;
+  updated_at?: string;
   today_packages_count?: number;
+  total_pcs_period?: number;
   channels: DailyReportRow[];
   low_stock: LowStockAlertRow[];
   pending_returns_count: number;
@@ -54,6 +60,36 @@ interface DashboardResponse {
   profit_today?: DailyProfitSummary;
   profit_month?: DailyProfitSummary;
   monthly_target_omzet?: number;
+  command_center?: CommandCenterData;
+}
+
+function getWibGreeting(): string {
+  const wibHour = new Date(Date.now() + 7 * 3600 * 1000).getUTCHours();
+  if (wibHour < 11) return 'Selamat pagi';
+  if (wibHour < 15) return 'Selamat siang';
+  if (wibHour < 18) return 'Selamat sore';
+  return 'Selamat malam';
+}
+
+function formatWibLongDate(): string {
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(new Date());
+}
+
+function formatWibTimeShort(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(d);
 }
 
 function shiftDateWIB(baseDate: string, diffDays: number): string {
@@ -102,6 +138,20 @@ export default function DashboardPage() {
   const [editingTarget, setEditingTarget] = useState(false);
   const [targetInput, setTargetInput] = useState('');
   const [savingTarget, setSavingTarget] = useState(false);
+  const [tvMode, setTvMode] = useState(false);
+  const [userName, setUserName] = useState('');
+  const [greetingText, setGreetingText] = useState('Selamat datang');
+  const [longDateText, setLongDateText] = useState('');
+
+  useEffect(() => {
+    setGreetingText(getWibGreeting());
+    setLongDateText(formatWibLongDate());
+    fetchSessionMe().then((u) => {
+      if (u?.full_name) {
+        setUserName(u.full_name.split(' ')[0] || u.full_name);
+      }
+    });
+  }, []);
 
   async function handleDownloadAllSheets() {
     setExportingSheets(true);
@@ -193,6 +243,18 @@ export default function DashboardPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Auto-refresh lembut tiap 60 detik (30 detik saat Mode TV) untuk nuansa Command Center LIVE
+  useEffect(() => {
+    const intervalMs = tvMode ? 30_000 : 60_000;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDashboard(startDate, endDate, selectedStore);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tvMode, startDate, endDate, selectedStore]);
+
   const channels = data?.channels ?? [];
   const lowStock = data?.low_stock ?? [];
   const isOwner = data?.can_see_finance ?? data?.role === 'owner';
@@ -210,33 +272,64 @@ export default function DashboardPage() {
     { orders: 0, pcs: 0, net: 0, profit: 0 }
   );
 
+  const periodLabel =
+    activePreset === 'today'
+      ? 'Hari Ini'
+      : activePreset === 'yesterday'
+        ? 'Kemarin'
+        : activePreset === '7d'
+          ? '7 Hari'
+          : activePreset === 'month'
+            ? 'Bulan Ini'
+            : 'Periode';
+
   const allChannelKeys: Channel[] = ['shopee', 'tiktok', 'lazada', 'reseller'];
 
   return (
-    <div className="space-y-6">
-      {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+    <div className="space-y-5">
+      {/* Command Center Greeting & Mode Bar */}
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">
-            Dashboard Operasional
+          <h1 className="text-2xl sm:text-[26px] font-extrabold text-slate-900 tracking-tight">
+            {greetingText}
+            {userName ? `, ${userName}` : ''} 👋
           </h1>
-          <p className="text-sm text-slate-500">
-            Ringkasan performa harian • Tanggal {data?.date ?? '-'}
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            {longDateText || `Tanggal ${data?.date ?? '-'}`} · pusat komando operasional{' '}
+            <strong className="font-semibold text-slate-700">{TENANT_CONFIG.tenantName}</strong>
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {data?.is_demo && (
             <span className="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800 border border-amber-200">
-              Mode Demo (Supabase belum terhubung)
+              Mode Demo
             </span>
           )}
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80 tabular-nums">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            LIVE
+            {data?.updated_at && (
+              <span className="font-normal text-emerald-700/80">
+                · {formatWibTimeShort(data.updated_at)}
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => setTvMode(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:border-sky-300 hover:text-sky-700 transition-colors duration-150 shadow-xs"
+            title="Tampilan layar penuh untuk TV / monitor gudang"
+          >
+            <Tv className="w-3.5 h-3.5" aria-hidden="true" />
+            Mode TV
+          </button>
           <button
             type="button"
             onClick={() => loadDashboard(startDate, endDate, selectedStore)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors duration-150"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition-colors duration-150"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             Refresh
           </button>
           {isOwner && (
@@ -245,18 +338,18 @@ export default function DashboardPage() {
                 href="https://docs.google.com/spreadsheets/d/13NubTIRRRnQT1GC4HxYTPB6O77ELD0xRFu-a5GLuLkY/edit"
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
               >
-                <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                Google Sheets
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                Sheets
               </a>
               <button
                 type="button"
                 onClick={handleDownloadAllSheets}
                 disabled={exportingSheets}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors duration-150"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors duration-150"
               >
-                <Download className="w-4 h-4" aria-hidden="true" />
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 {exportingSheets ? 'Menyiapkan…' : 'Backup Excel'}
               </button>
             </>
@@ -264,21 +357,43 @@ export default function DashboardPage() {
           {!isCs && (
             <Link
               href="/upload"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors duration-150"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors duration-150 shadow-xs"
             >
-              <FileSpreadsheet className="w-4 h-4" aria-hidden="true" />
+              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
               Upload Excel
             </Link>
           )}
         </div>
       </div>
 
-      {/* Filter Tanggal Seller Center */}
-      <div className="bg-white rounded-2xl p-3.5 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      {/* Filter Periode & Toko */}
+      <div className="bg-white rounded-2xl p-3 border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 mr-1">
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50/90 focus-within:ring-2 focus-within:ring-sky-500/20">
+            <Store className="w-3.5 h-3.5 text-sky-600" aria-hidden="true" />
+            <select
+              aria-label="Filter toko"
+              value={selectedStore}
+              onChange={(e) => {
+                const st = e.target.value;
+                setSelectedStore(st);
+                loadDashboard(startDate, endDate, st);
+              }}
+              className="text-xs font-semibold bg-transparent text-slate-800 focus:outline-none"
+            >
+              <option value="all">Semua toko</option>
+              {(data?.stores ?? ['SAPAPA GROUP', 'TikTok SAPAPA']).map(
+                (st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                )
+              )}
+            </select>
+          </div>
+          <span className="h-4 w-px bg-slate-200 mx-1 hidden sm:inline-block" />
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 mr-0.5">
             <Calendar className="w-3.5 h-3.5" aria-hidden="true" />
-            Periode:
           </span>
           {(
             [
@@ -295,8 +410,8 @@ export default function DashboardPage() {
               aria-pressed={activePreset === p.id}
               className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors duration-150 ${
                 activePreset === p.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/80'
               }`}
             >
               {p.label}
@@ -305,28 +420,6 @@ export default function DashboardPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 focus-within:ring-2 focus-within:ring-[#141413]/25">
-            <Store className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-            <select
-              aria-label="Filter toko"
-              value={selectedStore}
-              onChange={(e) => {
-                const st = e.target.value;
-                setSelectedStore(st);
-                loadDashboard(startDate, endDate, st);
-              }}
-              className="text-xs font-semibold bg-transparent text-slate-800 focus:outline-none"
-            >
-              <option value="all">Semua Toko</option>
-              {(data?.stores ?? ['SAPAPA', 'By.Fanna', 'your.outwear']).map(
-                (st) => (
-                  <option key={st} value={st}>
-                    Toko: {st}
-                  </option>
-                )
-              )}
-            </select>
-          </div>
           <input
             type="date"
             aria-label="Tanggal mulai"
@@ -339,7 +432,7 @@ export default function DashboardPage() {
               setEndDate(nextEnd);
               if (val) loadDashboard(val, nextEnd, selectedStore);
             }}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
+            className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
           />
           <span className="text-xs text-slate-400">s/d</span>
           <input
@@ -354,10 +447,26 @@ export default function DashboardPage() {
               setStartDate(nextStart);
               if (val) loadDashboard(nextStart, val, selectedStore);
             }}
-            className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
+            className="px-2.5 py-1.5 rounded-xl border border-slate-200 text-xs font-medium bg-white tabular-nums"
           />
         </div>
       </div>
+
+      {/* COMMAND CENTER V2 HERO: Omzet/Paket + Kurva Per Jam + Live Feed + 4-Tahap Alur Pesanan */}
+      <CommandCenterHero
+        isOwner={isOwner}
+        loading={loading && !data}
+        periodLabel={periodLabel}
+        omzetValue={data?.profit_today?.omzet_kotor ?? totals.net}
+        ordersCount={isOwner ? totals.orders : data?.today_packages_count ?? 0}
+        pcsCount={isOwner ? totals.pcs : data?.total_pcs_period ?? 0}
+        activeStoresCount={data?.active_stores_count ?? (data?.stores?.length ?? 2)}
+        updatedAt={data?.updated_at}
+        commandCenter={data?.command_center}
+        tvMode={tvMode}
+        onCloseTvMode={() => setTvMode(false)}
+        appName={TENANT_CONFIG.appName}
+      />
 
       {/* Action Center (Radar Masalah) + Grafik Tren Harian & True ROAS */}
       <DashboardInsightsPanel
@@ -366,7 +475,7 @@ export default function DashboardPage() {
         store={selectedStore}
       />
 
-      {/* KPI Cards (dengan Skeleton saat muat awal agar tidak berkedip Rp 0) */}
+      {/* Ringkasan KPI Keuangan & Operasional Sekunder */}
       {loading && !data ? (
         <div
           aria-busy="true"
@@ -391,10 +500,10 @@ export default function DashboardPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
         {isOwner && (
           <>
-            <div className="bg-white rounded-2xl p-5 border border-slate-200">
+            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
-                  Omzet Bersih ({activePreset === 'today' ? 'Hari Ini' : activePreset === 'yesterday' ? 'Kemarin' : activePreset === '7d' ? '7 Hari' : activePreset === 'month' ? 'Bulan Ini' : 'Periode'})
+                  Dana Bersih ({periodLabel})
                 </span>
                 <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
                   <Wallet className="w-5 h-5" aria-hidden="true" />
@@ -408,7 +517,7 @@ export default function DashboardPage() {
               </p>
             </div>
 
-            <div className="bg-white rounded-2xl p-5 border border-slate-200">
+            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
                   Estimasi Profit Bersih
@@ -427,7 +536,7 @@ export default function DashboardPage() {
           </>
         )}
 
-        <div className="bg-white rounded-2xl p-5 border border-slate-200">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
               Jumlah Paket
@@ -442,12 +551,12 @@ export default function DashboardPage() {
           </p>
           <p className="mt-1 text-xs text-slate-500">
             {isOwner
-              ? `Total ${formatNumber(totals.pcs)} pcs terjual hari ini`
-              : 'Total paket diproses hari ini'}
+              ? `Total ${formatNumber(totals.pcs)} pcs terjual (${periodLabel.toLowerCase()})`
+              : `Total ${formatNumber(data?.total_pcs_period ?? 0)} pcs diproses (${periodLabel.toLowerCase()})`}
           </p>
         </div>
 
-        <div className="bg-white rounded-2xl p-5 border border-slate-200">
+        <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-500">
               Stok Menipis &amp; Retur

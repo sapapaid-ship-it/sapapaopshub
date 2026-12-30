@@ -34,6 +34,10 @@ import {
   MessageSquare,
   Activity,
   SlidersHorizontal,
+  Sun,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import {
@@ -303,7 +307,47 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [assistantMounted, setAssistantMounted] = useState(false);
   const [searchMounted, setSearchMounted] = useState(false);
+  const [theme, setTheme] = useState<'fresh' | 'obsidian'>('fresh');
+  const [sidebarCompact, setSidebarCompact] = useState(true);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      const savedTheme = window.localStorage.getItem('sapapa_theme');
+      const nextTheme = savedTheme === 'obsidian' ? 'obsidian' : 'fresh';
+      setTheme(nextTheme);
+      document.documentElement.dataset.theme = nextTheme;
+      const savedCompact = window.localStorage.getItem('sapapa_sidebar_compact');
+      if (savedCompact === '0') setSidebarCompact(false);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const toggleTheme = () => {
+    const next = theme === 'fresh' ? 'obsidian' : 'fresh';
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    try {
+      window.localStorage.setItem('sapapa_theme', next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleSidebarCompact = () => {
+    setSidebarCompact((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('sapapa_sidebar_compact', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const isFresh = theme === 'fresh';
 
   const scheduleHoverPrefetch = (href: string) => {
     if (hoverPrefetchTimerRef.current !== null) {
@@ -464,139 +508,313 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     .toUpperCase();
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-transparent text-[#171615]">
+    <div className={`min-h-screen flex flex-col md:flex-row bg-transparent ${isFresh ? 'text-slate-900' : 'text-[#171615]'}`}>
       {/* Skip to Main Content — Web Interface Guidelines Accessibility */}
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-[#1C1B19] focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[100] focus:px-4 focus:py-2 focus:rounded-xl focus:bg-sky-600 focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
       >
         Langsung ke konten utama
       </a>
 
-      {/* Sidebar Desktop — Quiet-Luxury Warm Obsidian Velvet Gradient */}
+      {/* Sidebar Desktop — Supports Fresh Airy Light (default) & Obsidian Velvet + Compact Icon-Rail (84px) / Expanded (256px) */}
       <aside
         aria-label="Navigasi utama"
-        className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[radial-gradient(ellipse_at_top_left,_rgba(255,248,236,0.07),_transparent_52%),linear-gradient(180deg,#1A1917_0%,#141311_55%,#0F0E0D_100%)] text-[#F5F3EE] border-r border-white/[0.06] print:hidden"
+        className={`hidden md:flex md:flex-col md:fixed md:inset-y-0 transition-[width] duration-200 print:hidden z-30 ${
+          sidebarCompact ? 'md:w-[84px]' : 'md:w-64'
+        } ${
+          isFresh
+            ? 'bg-white text-slate-700 border-r border-slate-200/90 shadow-[1px_0_0_rgba(15,23,42,0.02)]'
+            : 'bg-[radial-gradient(ellipse_at_top_left,_rgba(255,248,236,0.07),_transparent_52%),linear-gradient(180deg,#1A1917_0%,#141311_55%,#0F0E0D_100%)] text-[#F5F3EE] border-r border-white/[0.06]'
+        }`}
       >
-        <div className="px-5 py-4 border-b border-white/[0.07] flex items-center gap-3">
-          <img
-            src="/icon.svg"
-            alt={TENANT_CONFIG.appName}
-            width={36}
-            height={36}
-            className="w-9 h-9 rounded-xl shrink-0 ring-1 ring-white/15 shadow-sm"
-          />
-          <div className="min-w-0">
-            <div className="text-[15px] tracking-tight truncate leading-tight" translate="no">
-              <span className="font-extrabold text-white">{TENANT_CONFIG.brandPrefix}</span>
-              <span className="font-semibold text-emerald-400">{TENANT_CONFIG.brandSuffix}</span>
-            </div>
-            <p className="text-[11px] text-stone-400 truncate">
-              {TENANT_CONFIG.isCommercial ? TENANT_CONFIG.tenantName : 'Omnichannel Seller Center'}
-            </p>
-          </div>
+        <div
+          className={`h-14 border-b flex items-center ${
+            sidebarCompact ? 'justify-center px-2' : 'justify-between px-4'
+          } ${isFresh ? 'border-slate-200/80' : 'border-white/[0.07]'}`}
+        >
+          <Link href="/" className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/icon.svg"
+              alt={TENANT_CONFIG.appName}
+              width={34}
+              height={34}
+              className={`w-8 h-8 rounded-xl shrink-0 shadow-xs ${
+                isFresh ? 'ring-1 ring-slate-200' : 'ring-1 ring-white/15'
+              }`}
+            />
+            {!sidebarCompact && (
+              <div className="min-w-0">
+                <div className="text-[15px] tracking-tight truncate leading-tight" translate="no">
+                  <span className={`font-extrabold ${isFresh ? 'text-slate-900' : 'text-white'}`}>
+                    {TENANT_CONFIG.brandPrefix}
+                  </span>
+                  <span className={`font-bold ${isFresh ? 'text-sky-600' : 'text-emerald-400'}`}>
+                    {TENANT_CONFIG.brandSuffix}
+                  </span>
+                </div>
+                <p className={`text-[10.5px] truncate ${isFresh ? 'text-slate-400' : 'text-stone-400'}`}>
+                  {TENANT_CONFIG.isCommercial ? TENANT_CONFIG.tenantName : 'Omnichannel Seller Center'}
+                </p>
+              </div>
+            )}
+          </Link>
+          {!sidebarCompact && (
+            <button
+              type="button"
+              onClick={toggleSidebarCompact}
+              title="Ringkaskan sidebar (Mode Ikon)"
+              aria-label="Ringkaskan sidebar"
+              className={`p-1.5 rounded-lg transition-colors ${
+                isFresh
+                  ? 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                  : 'text-stone-400 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <PanelLeftClose className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-5 overflow-y-auto overscroll-contain">
-          {SECTION_ORDER.map((section) => {
-            const items = visibleNav.filter((item) => item.section === section);
-            if (items.length === 0) return null;
-            return (
-              <div key={section} className="space-y-1">
-                <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.09em] text-stone-500">
-                  {section}
-                </p>
-                {items.map((item) => {
-                  const Icon = item.icon;
-                  const active = pathname === item.href;
-                  return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
-                      prefetch={true}
-                      onMouseEnter={() => scheduleHoverPrefetch(item.href)}
-                      onMouseLeave={cancelHoverPrefetch}
-                      onFocus={() => prefetchRouteData(item.href)}
-                      aria-current={active ? 'page' : undefined}
-                      className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400 ${
-                        active
-                          ? 'bg-gradient-to-r from-white/[0.14] via-white/[0.09] to-white/[0.04] text-white font-semibold border border-white/[0.10] shadow-xs'
-                          : 'text-stone-400 font-medium hover:bg-white/[0.05] hover:text-stone-100 border border-transparent'
-                      }`}
-                    >
-                      <Icon
-                        aria-hidden="true"
-                        className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
-                          active
-                            ? 'text-stone-100'
-                            : 'text-stone-500 group-hover:text-stone-200'
+        <nav
+          className={`flex-1 overflow-y-auto overscroll-contain ${
+            sidebarCompact ? 'px-2 py-3 space-y-1.5' : 'px-3 py-4 space-y-5'
+          }`}
+        >
+          {sidebarCompact ? (
+            visibleNav.map((item) => {
+              const Icon = item.icon;
+              const active = pathname === item.href;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  prefetch={true}
+                  title={item.label}
+                  onMouseEnter={() => scheduleHoverPrefetch(item.href)}
+                  onMouseLeave={cancelHoverPrefetch}
+                  onFocus={() => prefetchRouteData(item.href)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`group flex flex-col items-center justify-center gap-1 px-1 py-2 rounded-xl transition-all duration-100 ${
+                    isFresh
+                      ? active
+                        ? 'bg-sky-50 text-sky-700 font-bold ring-1 ring-sky-200/80 shadow-[0_1px_2px_rgba(2,132,199,0.08)]'
+                        : 'text-slate-500 font-medium hover:bg-slate-50 hover:text-slate-900'
+                      : active
+                        ? 'bg-white/[0.12] text-white font-semibold ring-1 ring-white/15'
+                        : 'text-stone-400 font-medium hover:bg-white/[0.06] hover:text-stone-100'
+                  }`}
+                >
+                  <Icon
+                    aria-hidden="true"
+                    className={`w-[18px] h-[18px] shrink-0 transition-colors ${
+                      isFresh
+                        ? active
+                          ? 'text-sky-600'
+                          : 'text-slate-400 group-hover:text-slate-700'
+                        : active
+                          ? 'text-white'
+                          : 'text-stone-500 group-hover:text-stone-200'
+                    }`}
+                  />
+                  <span className="text-[10px] leading-tight text-center truncate w-full px-0.5">
+                    {item.shortLabel}
+                  </span>
+                </Link>
+              );
+            })
+          ) : (
+            SECTION_ORDER.map((section) => {
+              const items = visibleNav.filter((item) => item.section === section);
+              if (items.length === 0) return null;
+              return (
+                <div key={section} className="space-y-1">
+                  <p
+                    className={`px-3 text-[10px] font-semibold uppercase tracking-[0.09em] ${
+                      isFresh ? 'text-slate-400' : 'text-stone-500'
+                    }`}
+                  >
+                    {section}
+                  </p>
+                  {items.map((item) => {
+                    const Icon = item.icon;
+                    const active = pathname === item.href;
+                    return (
+                      <Link
+                        key={item.href}
+                        href={item.href}
+                        prefetch={true}
+                        onMouseEnter={() => scheduleHoverPrefetch(item.href)}
+                        onMouseLeave={cancelHoverPrefetch}
+                        onFocus={() => prefetchRouteData(item.href)}
+                        aria-current={active ? 'page' : undefined}
+                        className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                          isFresh
+                            ? active
+                              ? 'bg-sky-50 text-sky-700 font-bold border border-sky-200/80 shadow-[0_1px_2px_rgba(2,132,199,0.06)]'
+                              : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900 border border-transparent'
+                            : active
+                              ? 'bg-gradient-to-r from-white/[0.14] via-white/[0.09] to-white/[0.04] text-white font-semibold border border-white/[0.10] shadow-xs'
+                              : 'text-stone-400 font-medium hover:bg-white/[0.05] hover:text-stone-100 border border-transparent'
                         }`}
-                      />
-                      <span className="truncate flex-1">{item.label}</span>
-                      {active && (
-                        <span
+                      >
+                        <Icon
                           aria-hidden="true"
-                          className="w-1.5 h-1.5 rounded-full bg-stone-200 shrink-0"
+                          className={`w-4 h-4 shrink-0 transition-colors duration-150 ${
+                            isFresh
+                              ? active
+                                ? 'text-sky-600'
+                                : 'text-slate-400 group-hover:text-slate-700'
+                              : active
+                                ? 'text-stone-100'
+                                : 'text-stone-500 group-hover:text-stone-200'
+                          }`}
                         />
-                      )}
-                    </Link>
-                  );
-                })}
-              </div>
-            );
-          })}
+                        <span className="truncate flex-1">{item.label}</span>
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              isFresh ? 'bg-sky-500' : 'bg-stone-200'
+                            }`}
+                          />
+                        )}
+                      </Link>
+                    );
+                  })}
+                </div>
+              );
+            })
+          )}
         </nav>
 
-        <div className="p-3.5 border-t border-white/[0.07]">
-          {user && (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-gradient-to-r from-white/[0.06] to-white/[0.03] border border-white/[0.08]">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[#3A3732] to-[#1F1E1B] text-[#FAF9F6] text-xs font-bold flex items-center justify-center shrink-0 ring-1 ring-white/15">
-                  {initials}
-                </div>
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-white truncate">
-                    {user.full_name}
-                  </p>
-                  {badge && (
-                    <span
-                      className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${badge.darkCls}`}
-                    >
-                      {badge.label}
-                    </span>
-                  )}
-                </div>
-              </div>
+        <div
+          className={`p-2.5 border-t ${
+            isFresh ? 'border-slate-200/80' : 'border-white/[0.07]'
+          }`}
+        >
+          {sidebarCompact ? (
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
-                onClick={handleLogout}
-                title="Keluar dari akun"
-                aria-label="Keluar dari akun"
-                className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                onClick={toggleSidebarCompact}
+                title="Perlebar sidebar"
+                aria-label="Perlebar sidebar"
+                className={`p-2 rounded-xl transition-colors ${
+                  isFresh
+                    ? 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+                    : 'text-stone-400 hover:bg-white/10 hover:text-white'
+                }`}
               >
-                <LogOut className="w-4 h-4" aria-hidden="true" />
+                <PanelLeftOpen className="w-4 h-4" />
               </button>
+              {user && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title={`Keluar (${user.full_name})`}
+                  aria-label="Keluar dari akun"
+                  className={`p-2 rounded-xl transition-colors ${
+                    isFresh
+                      ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                      : 'text-slate-400 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <LogOut className="w-4 h-4" aria-hidden="true" />
+                </button>
+              )}
             </div>
+          ) : (
+            user && (
+              <div
+                className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border ${
+                  isFresh
+                    ? 'bg-slate-50/90 border-slate-200/80'
+                    : 'bg-gradient-to-r from-white/[0.06] to-white/[0.03] border-white/[0.08]'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-lg text-xs font-bold flex items-center justify-center shrink-0 ${
+                      isFresh
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'bg-gradient-to-br from-[#3A3732] to-[#1F1E1B] text-[#FAF9F6] ring-1 ring-white/15'
+                    }`}
+                  >
+                    {initials}
+                  </div>
+                  <div className="min-w-0">
+                    <p
+                      className={`text-xs font-semibold truncate ${
+                        isFresh ? 'text-slate-900' : 'text-white'
+                      }`}
+                    >
+                      {user.full_name}
+                    </p>
+                    {badge && (
+                      <span
+                        className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                          isFresh
+                            ? 'bg-sky-50 text-sky-700 border border-sky-200/70'
+                            : badge.darkCls
+                        }`}
+                      >
+                        {badge.label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title="Keluar dari akun"
+                  aria-label="Keluar dari akun"
+                  className={`p-2 rounded-lg transition-colors duration-150 ${
+                    isFresh
+                      ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                      : 'text-slate-400 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <LogOut className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+            )
           )}
         </div>
       </aside>
 
-      {/* Header Mobile — Calm Obsidian Velvet */}
-      <header className="md:hidden sticky top-0 z-30 bg-gradient-to-r from-[#1A1917] to-[#121110] text-white px-4 py-3 flex items-center justify-between border-b border-white/[0.08] print:hidden">
+      {/* Header Mobile */}
+      <header
+        className={`md:hidden sticky top-0 z-30 px-4 py-3 flex items-center justify-between border-b print:hidden ${
+          isFresh
+            ? 'bg-white/97 text-slate-900 border-slate-200/90'
+            : 'bg-gradient-to-r from-[#1A1917] to-[#121110] text-white border-white/[0.08]'
+        }`}
+      >
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/icon.svg"
             alt={TENANT_CONFIG.appName}
             width={32}
             height={32}
-            className="w-8 h-8 rounded-lg shrink-0 ring-1 ring-white/15"
+            className={`w-8 h-8 rounded-lg shrink-0 ${
+              isFresh ? 'ring-1 ring-slate-200' : 'ring-1 ring-white/15'
+            }`}
           />
           <div className="min-w-0">
             <span className="text-sm block leading-tight tracking-tight truncate" translate="no">
-              <span className="font-extrabold text-white">{TENANT_CONFIG.brandPrefix}</span>
-              <span className="font-semibold text-emerald-400">{TENANT_CONFIG.brandSuffix}</span>
+              <span className={`font-extrabold ${isFresh ? 'text-slate-900' : 'text-white'}`}>
+                {TENANT_CONFIG.brandPrefix}
+              </span>
+              <span className={`font-bold ${isFresh ? 'text-sky-600' : 'text-emerald-400'}`}>
+                {TENANT_CONFIG.brandSuffix}
+              </span>
             </span>
-            <span className="text-[11px] text-stone-400 block leading-tight truncate">
+            <span
+              className={`text-[11px] block leading-tight truncate ${
+                isFresh ? 'text-slate-500' : 'text-stone-400'
+              }`}
+            >
               {user ? `${user.full_name} (${badge?.label})` : 'Operasional Toko'}
             </span>
           </div>
@@ -604,9 +822,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            onClick={toggleTheme}
+            aria-label="Ganti tema tampilan"
+            className={`p-2 rounded-lg border transition-colors ${
+              isFresh
+                ? 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                : 'bg-white/10 text-stone-200 border-white/10 hover:bg-white/20'
+            }`}
+          >
+            {isFresh ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
             onClick={openAssistant}
             aria-label="Buka Asisten AI"
-            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold bg-white/12 text-stone-100 hover:bg-white/20 border border-white/10 transition-colors duration-150"
+            className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold border transition-colors duration-150 ${
+              isFresh
+                ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                : 'bg-white/12 text-stone-100 hover:bg-white/20 border-white/10'
+            }`}
           >
             <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
             AI
@@ -615,79 +849,159 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             type="button"
             onClick={openGlobalSearch}
             aria-label="Buka pencarian cepat"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-100 hover:bg-white/20 transition-colors duration-150"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors duration-150 ${
+              isFresh
+                ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                : 'bg-white/10 text-slate-100 hover:bg-white/20'
+            }`}
           >
             <Search className="w-3.5 h-3.5" aria-hidden="true" />
-            Cari
           </button>
           {user && (
             <button
               type="button"
               onClick={handleLogout}
               aria-label="Keluar dari akun"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/10 text-slate-200 hover:bg-white/15 transition-colors duration-150"
+              className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors duration-150 ${
+                isFresh
+                  ? 'bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-600'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/15'
+              }`}
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              Keluar
             </button>
           )}
         </div>
       </header>
 
-      {/* Content Area + Warm Alabaster Topbar (tanpa backdrop-blur berat agar scroll 60fps konstan) */}
-      <div className="flex-1 md:pl-64 flex flex-col min-w-0 print:pl-0">
-        <header className="hidden md:flex sticky top-0 z-20 h-14 bg-[#FAF9F6]/97 border-b border-[#E5E1D8]/90 px-6 lg:px-8 items-center justify-between gap-4 print:hidden">
-          <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
-            <span className="font-semibold text-slate-900 shrink-0" translate="no">
-              Seller Center
-            </span>
-            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
-            <span className="font-medium text-slate-500 truncate">
-              {activeItem?.section || 'Utama'}
-            </span>
-            <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
-            <span className="font-bold text-slate-900 truncate">
-              {activeItem?.label || 'Beranda'}
-            </span>
+      {/* Content Area + Modern Topbar */}
+      <div
+        className={`flex-1 flex flex-col min-w-0 transition-[padding] duration-200 print:pl-0 ${
+          sidebarCompact ? 'md:pl-[84px]' : 'md:pl-64'
+        }`}
+      >
+        <header
+          className={`hidden md:flex sticky top-0 z-20 h-14 px-5 lg:px-7 items-center justify-between gap-4 border-b print:hidden ${
+            isFresh
+              ? 'bg-white/95 border-slate-200/90'
+              : 'bg-[#FAF9F6]/97 border-[#E5E1D8]/90'
+          }`}
+        >
+          {/* Left: Sidebar Toggle + Breadcrumb */}
+          <div className="flex items-center gap-2.5 text-xs text-slate-500 min-w-0">
+            <button
+              type="button"
+              onClick={toggleSidebarCompact}
+              title={sidebarCompact ? 'Perlebar menu sidebar' : 'Ringkaskan menu sidebar'}
+              aria-label={sidebarCompact ? 'Perlebar menu sidebar' : 'Ringkaskan menu sidebar'}
+              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors shrink-0"
+            >
+              {sidebarCompact ? (
+                <PanelLeftOpen className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-extrabold text-slate-900 shrink-0" translate="no">
+                {TENANT_CONFIG.appName}
+              </span>
+              <ChevronRight className="w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
+              <span className="font-bold text-slate-800 truncate">
+                {activeItem?.label || 'Beranda'}
+              </span>
+            </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Center: Prominent Command Search Bar */}
+          <button
+            type="button"
+            onClick={openGlobalSearch}
+            className={`hidden lg:flex flex-1 max-w-md items-center justify-between gap-3 px-3.5 py-2 rounded-xl border text-xs transition-all duration-150 ${
+              isFresh
+                ? 'bg-slate-50/90 hover:bg-white border-slate-200 text-slate-500 hover:text-slate-800 hover:border-sky-300'
+                : 'bg-white/80 hover:bg-white border-[#E5E1D8] text-slate-500 hover:text-slate-800'
+            }`}
+            title="Pencarian cepat lintas menu (Ctrl+K)"
+          >
+            <span className="inline-flex items-center gap-2 truncate">
+              <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">Cari menu, no. pesanan, resi, atau SKU…</span>
+            </span>
+            <kbd
+              className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold border rounded shrink-0 ${
+                isFresh
+                  ? 'bg-white border-slate-200 text-slate-500'
+                  : 'bg-[#F5F3EE] border-[#E5E1D8] text-slate-600'
+              }`}
+            >
+              Ctrl&nbsp;K
+            </kbd>
+          </button>
+
+          {/* Right: Theme Switch, AI Assistant, Live Badge & User */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={openGlobalSearch}
-              className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white/80 hover:bg-white border border-[#E5E1D8] text-xs text-slate-500 hover:text-slate-800 transition-colors duration-150"
-              title="Pencarian cepat lintas menu (Ctrl+K)"
+              className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs text-slate-600"
+              title="Pencarian cepat (Ctrl+K)"
             >
-              <Search className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-              <span>Cari resi, order, SKU, PO…</span>
-              <kbd className="px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-[#F5F3EE] border border-[#E5E1D8] rounded text-slate-600">
-                Ctrl&nbsp;K
-              </kbd>
+              <Search className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={isFresh ? 'Ganti ke tema Obsidian Klasik' : 'Ganti ke tema Fresh Modern'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors ${
+                isFresh
+                  ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
+                  : 'bg-white/80 hover:bg-white border-[#E5E1D8] text-slate-700'
+              }`}
+            >
+              {isFresh ? (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-sky-500" />
+                  <span className="hidden xl:inline">Fresh</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-amber-600" />
+                  <span className="hidden xl:inline">Obsidian</span>
+                </>
+              )}
             </button>
             <button
               type="button"
               onClick={openAssistant}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-b from-[#292724] to-[#161514] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6] text-xs font-semibold shadow-xs transition-colors duration-150"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold shadow-xs transition-colors duration-150 ${
+                isFresh
+                  ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                  : 'bg-gradient-to-b from-[#292724] to-[#161514] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6]'
+              }`}
               title={`Buka Asisten AI ${TENANT_CONFIG.appName}`}
             >
-              <Sparkles className="w-3.5 h-3.5 text-stone-300" aria-hidden="true" />
-              <span>Asisten AI</span>
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Asisten AI</span>
             </button>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/80 border border-[#E5E1D8] text-[11px] font-semibold text-slate-700">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" aria-hidden="true" />
-              Toko Aktif
-            </span>
-            {todayLabel && (
-              <span className="text-xs text-slate-500 font-medium tabular-nums">
-                {todayLabel}
-              </span>
-            )}
             {user && badge && (
-              <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${badge.lightCls}`}
+              <div
+                className={`inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full border text-[11px] font-semibold ${
+                  isFresh
+                    ? 'bg-slate-50 border-slate-200 text-slate-700'
+                    : 'bg-white/80 border-[#E5E1D8] text-slate-700'
+                }`}
+                title={`${user.full_name} — ${badge.label}`}
               >
-                {badge.label}
-              </span>
+                <span
+                  className={`w-5 h-5 rounded-full text-[10px] font-extrabold flex items-center justify-center ${
+                    isFresh ? 'bg-sky-600 text-white' : 'bg-[#1C1B19] text-white'
+                  }`}
+                >
+                  {initials}
+                </span>
+                <span className="hidden xl:inline">{badge.label}</span>
+              </div>
             )}
           </div>
         </header>

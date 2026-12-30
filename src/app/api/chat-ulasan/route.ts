@@ -281,7 +281,7 @@ export async function GET(req: NextRequest) {
         } else if (rawStore.channel === 'tiktok') {
           const fresh = await ensureFreshTikTokStore(supabase, rawStore);
           if (!fresh.ok || !fresh.store) return;
-          const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 50 });
+          const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 40 });
           if (ttConv.scope_missing) {
             tiktokCsScopeMissing = true;
           } else if (ttConv.ok) {
