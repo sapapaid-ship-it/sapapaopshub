@@ -1,7 +1,7 @@
 import * as XLSX from 'xlsx';
 import { Channel, ReturnKind, ReturnSourceFormat } from './types';
 import { getTodayDateWIB } from './format';
-import { detectCourier } from './courier-detector';
+import { detectCourier, normalizeCourierName } from './courier-detector';
 import { parseIdCurrency, parseIdIntQty } from './number-parser';
 
 export interface ParsedMarketplaceRow {
@@ -26,19 +26,9 @@ export interface ParsedMarketplaceRow {
 }
 
 function normalizeCourier(raw: unknown, trackingNo?: string): string {
-  const s = String(raw ?? '').toUpperCase();
-  if (s) {
-    if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX Express';
-    if (s.includes('GTL') || s.includes('GOTO')) return 'GTL (GoTo Logistics)';
-    if (s.includes('J&T') || s.includes('JNT')) return 'J&T Express';
-    if (s.includes('JNE')) return 'JNE';
-    if (s.includes('SICEPAT')) return 'SiCepat';
-    if (s.includes('POS')) return 'Pos Indonesia';
-    if (s.includes('NINJA')) return 'Ninja Xpress';
-    if (s.includes('ANTERAJA')) return 'AnterAja';
-    if (s.includes('ID EXPRESS')) return 'ID Express';
-    if (s.includes('LAZADA') || s.includes('LEX')) return 'Lazada Logistics (LEX)';
-  }
+  const fromCarrier = normalizeCourierName(raw ? String(raw) : '');
+  if (fromCarrier === 'Instant' || fromCarrier === 'Cargo') return fromCarrier;
+  if (fromCarrier && fromCarrier !== 'Lainnya') return fromCarrier;
   if (trackingNo) {
     const det = detectCourier(trackingNo);
     if (det && det !== 'Lainnya') return det;
@@ -557,21 +547,10 @@ function parseReturnCurrency(val: unknown): number {
 }
 
 function normalizeReturnCourier(raw: unknown, trackingNo: string): string {
-  const s = cleanCellString(raw).toUpperCase();
-  if (s) {
-    if (s.includes('SPX') || s.includes('SHOPEE')) return 'SPX Express';
-    if (s.includes('GTL') || s.includes('GOTO')) return 'GTL (GoTo Logistics)';
-    if (s.includes('J&T') || s.includes('JNT')) return 'J&T Express';
-    if (s.includes('JNE')) return 'JNE';
-    if (s.includes('SICEPAT')) return 'SiCepat';
-    if (s.includes('POS')) return 'Pos Indonesia';
-    if (s.includes('NINJA')) return 'Ninja Xpress';
-    if (s.includes('ANTERAJA')) return 'AnterAja';
-    if (s.includes('ID EXPRESS')) return 'ID Express';
-    if (s.includes('LAZADA') || s.includes('LEX')) return 'Lazada Logistics (LEX)';
-  }
-  const detected = detectCourier(trackingNo);
-  return detected;
+  const fromCarrier = normalizeCourierName(cleanCellString(raw));
+  if (fromCarrier === 'Instant' || fromCarrier === 'Cargo') return fromCarrier;
+  if (fromCarrier && fromCarrier !== 'Lainnya') return fromCarrier;
+  return detectCourier(trackingNo);
 }
 
 export interface ParsedReturnRow {

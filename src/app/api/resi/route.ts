@@ -738,6 +738,7 @@ export async function POST(req: NextRequest) {
         id: string;
         tracking_no: string;
         order_no: string | null;
+        courier: string | null;
         item_summary: string | null;
         store_name: string | null;
         channel: string | null;
@@ -749,7 +750,7 @@ export async function POST(req: NextRequest) {
       const { data: existingRows } = await supabase
         .from('shipments')
         .select(
-          'id, tracking_no, order_no, item_summary, store_name, channel, delivery_status, courier_last_status'
+          'id, tracking_no, order_no, courier, item_summary, store_name, channel, delivery_status, courier_last_status'
         )
         .in('tracking_no', chunk);
       for (const row of existingRows ?? []) {
@@ -758,6 +759,7 @@ export async function POST(req: NextRequest) {
           id: String(row.id),
           tracking_no: canonicalTn,
           order_no: row.order_no ? String(row.order_no) : null,
+          courier: row.courier ? String(row.courier) : null,
           item_summary: row.item_summary ? String(row.item_summary) : null,
           store_name: row.store_name ? String(row.store_name) : null,
           channel: row.channel ? String(row.channel) : null,
@@ -1041,7 +1043,11 @@ export async function POST(req: NextRequest) {
             }
           }
 
-          if (!live && nextStatus === 'shipped' && !pinFlag) {
+          const shouldHealCourier =
+            detected === 'Instant'
+              ? existingShp.courier !== 'Instant'
+              : detected !== 'Lainnya' && (!existingShp.courier || existingShp.courier === 'Lainnya');
+          if (!live && nextStatus === 'shipped' && !pinFlag && !shouldHealCourier) {
             // Kumpulkan ID untuk bulk UPDATE (.in('id', chunk)) agar 900+ resi selesai dalam <0.5 detik (anti timeout!)
             bulkShippedPendingIds.push(existingShp.id);
           } else {
@@ -1051,6 +1057,7 @@ export async function POST(req: NextRequest) {
                 delivery_status: nextStatus,
                 scanned_by: scannedBy,
                 shipped_at: scanBatchTimestamp,
+                ...(shouldHealCourier ? { courier: detected } : {}),
                 courier_last_status: lastDesc,
                 courier_last_location: lastLoc,
                 courier_last_checked_at: checkedAt,
@@ -1081,7 +1088,13 @@ export async function POST(req: NextRequest) {
           } else {
             syncedFromPendingCount += 1;
             const matchedCourier =
-              detected !== 'Lainnya' ? detected : detectCourier(existingShp.tracking_no);
+              detected === 'Instant'
+                ? 'Instant'
+                : existingShp.courier && existingShp.courier !== 'Lainnya'
+                  ? existingShp.courier
+                  : detected !== 'Lainnya'
+                    ? detected
+                    : detectCourier(existingShp.tracking_no);
             const orderInfoPart = existingShp.order_no
               ? `Order ${existingShp.order_no}${existingShp.item_summary ? ` • ${existingShp.item_summary.slice(0, 60)}` : ''}`
               : `${matchedCourier}`;
@@ -1153,12 +1166,13 @@ export async function POST(req: NextRequest) {
         issueTag = 'Kurir Tidak Terdeteksi (Cek Resi)';
       }
 
-      // Auto-koreksi channel untuk resi eksklusif Shopee (SPXID / ID26...A / SHPE) atau TikTok (GTL)
-      const resolvedChannel = /^(SPXID|ID2\d{10,}|SHPE)/.test(trackingNo)
-        ? 'shopee'
-        : /^GTL\d/.test(trackingNo)
-          ? 'tiktok'
-          : channel;
+      // Auto-koreksi channel untuk resi eksklusif Shopee (SPXID / ID26...A / SHPE / Instant 33-39...) atau TikTok (GTL / GK- / IN- / TSPX-)
+      const resolvedChannel =
+        /^(SPXID|ID2\d{10,}|SHPE)/.test(trackingNo) || /^3[3-9]\d{15,18}$/.test(trackingNo)
+          ? 'shopee'
+          : /^(GTL\d|GK-\d|IN-\d|TSPX-\d)/.test(trackingNo)
+            ? 'tiktok'
+            : channel;
 
       toInsert.push({
         tracking_no: trackingNo,

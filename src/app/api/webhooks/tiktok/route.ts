@@ -124,18 +124,26 @@ export async function POST(req: NextRequest) {
       ) {
         const { data: existingShip } = await supabase
           .from('shipments')
-          .select('id, delivery_status, tracking_no, courier_last_status')
+          .select('id, delivery_status, tracking_no, courier, courier_last_status')
           .eq('order_no', orderId)
           .eq('channel', 'tiktok')
           .limit(1)
           .maybeSingle();
 
         if (existingShip) {
-          const curTrk = String(existingShip.tracking_no || '').trim();
+          const curTrk = String(existingShip.tracking_no || '').trim().toUpperCase();
+          const curCourier = String(existingShip.courier || '').trim();
           const hasRealTrk = Boolean(curTrk) && !curTrk.startsWith('ORD-') && !curTrk.startsWith('TT-');
+          const isInstantOrMutablePending =
+            existingShip.delivery_status === 'pending_scan' &&
+            (curCourier === 'Instant' ||
+              curCourier === 'Lainnya' ||
+              !curCourier ||
+              /^(GK-|IN-|TSPX-|GS-|GO-|GRAB|EM-)/.test(curTrk));
           if (eventType === 4 || orderStatus === 'AWAITING_COLLECTION') {
-            // Hanya noop bila resi asli sudah tersimpan; jika masih placeholder/kosong, lanjut tarik detail agar resi SC langsung masuk!
-            if (hasRealTrk) {
+            // Hanya noop bila resi asli sudah tersimpan DAN bukan paket Instant pending_scan
+            // (paket Instant sering ganti driver/resi Gojek GK-... <-> Grab IN-... lewat event type 4!).
+            if (hasRealTrk && !isInstantOrMutablePending) {
               return NextResponse.json({ ok: true, received: true, fast_path: 'tiktok_arrange_noop' });
             }
           } else {

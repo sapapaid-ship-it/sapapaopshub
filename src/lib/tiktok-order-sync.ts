@@ -370,9 +370,17 @@ export async function upsertTikTokOrdersIntoOpsHub(
         rawLineItems.find((li) => li.shipping_provider_name)?.shipping_provider_name ||
         ''
     ).trim();
+    const rawDeliveryOption = String(raw.delivery_option_name || '').trim();
+    const normalizedProvider = normalizeCourierName(
+      [rawProvider, rawDeliveryOption].filter(Boolean).join(' ')
+    );
     const detectedFromTrack = canonicalTracking ? detectCourier(canonicalTracking) : 'Lainnya';
     const courier =
-      detectedFromTrack !== 'Lainnya' ? detectedFromTrack : normalizeCourierName(rawProvider);
+      normalizedProvider === 'Instant' || normalizedProvider === 'Cargo'
+        ? normalizedProvider
+        : detectedFromTrack !== 'Lainnya'
+          ? detectedFromTrack
+          : normalizedProvider;
 
     const groupedItems = new Map<
       string,
@@ -804,10 +812,14 @@ export async function upsertTikTokOrdersIntoOpsHub(
         shipPatch.order_no = p.orderNo;
         shipmentsLinked += 1;
       }
-      if (
-        p.canonicalTracking &&
-        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('TT-'))
-      ) {
+      const isPlaceholderTrk =
+        existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('TT-');
+      // Jika pesanan masih pending_scan & driver Instant berganti (mis. Gojek GK-... -> Grab IN-...), update resi ke nomor terbaru!
+      const isReissuedPendingTrk =
+        existingShip.delivery_status === 'pending_scan' &&
+        existingShip.tracking_no.toUpperCase() !== p.canonicalTracking.toUpperCase() &&
+        !existingShip.tracking_no.includes('#');
+      if (p.canonicalTracking && (isPlaceholderTrk || isReissuedPendingTrk)) {
         const primaryKeyUpper = p.canonicalTracking.toUpperCase();
         const conflictRow = existingShipMap.get(primaryKeyUpper);
         const canUsePrimary =
@@ -826,7 +838,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
         (!existingShip.courier ||
           existingShip.courier === 'Lainnya' ||
           existingShip.courier === 'TikTok Logistics' ||
-          existingShip.courier === 'Belum Ada Resi')
+          existingShip.courier === 'Belum Ada Resi' ||
+          (p.courier === 'Instant' && existingShip.courier !== 'Instant'))
       ) {
         shipPatch.courier = p.courier;
       }

@@ -568,10 +568,12 @@ export default function StasiunScannerKantor({
       SiCepat: [],
       'Lazada Logistics (LEX)': [],
       'GTL (GoTo Logistics)': [],
+      Instant: [],
       'Ninja / Lainnya': [],
     };
     for (const item of todayStats.outboundList) {
-      if (item.courier.includes('J&T')) cols['J&T Express'].push(item.tracking_no);
+      if (item.courier.includes('Instant')) cols.Instant.push(item.tracking_no);
+      else if (item.courier.includes('J&T')) cols['J&T Express'].push(item.tracking_no);
       else if (item.courier.includes('SPX')) cols['SPX Express'].push(item.tracking_no);
       else if (item.courier.includes('JNE') || item.courier.includes('Pos')) {
         cols['JNE / Pos Indonesia'].push(item.tracking_no);
@@ -589,6 +591,7 @@ export default function StasiunScannerKantor({
       Sicepat: cols['SiCepat'][idx] || '',
       Lazada: cols['Lazada Logistics (LEX)'][idx] || '',
       GTL: cols['GTL (GoTo Logistics)'][idx] || '',
+      Instant: cols.Instant[idx] || '',
       'Ninja / Lainnya': cols['Ninja / Lainnya'][idx] || '',
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheet1Rows), 'Resi Keluar Hari Ini');

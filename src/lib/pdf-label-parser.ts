@@ -136,6 +136,11 @@ export function extractAllTrackingsWithPos(rawText: string): PositionedToken[] {
 
   // 2) Pola kurir presisi tinggi (tanpa \b akhir yang rapuh bila menempel huruf "COD"/"EZ"/"REG")
   const courierPatterns: RegExp[] = [
+    // Instant & Same Day (Gojek GK-..., Grab IN-..., Paxel TSPX-..., Shopee/SPX Instant 18-20 digit 33..39...)
+    /(?<![A-Z0-9])(GK-\d{1,4}-\d{6,14})(?![A-Z0-9])/gi,
+    /(?<![A-Z0-9])(IN-\d{1,4}-[A-Z0-9]{8,28})(?![A-Z0-9])/gi,
+    /(?<![A-Z0-9])(TSPX-\d{6,16})(?![A-Z0-9])/gi,
+    /(?<!\d)(3[3-9]\d{15,18})(?!\d)/g,
     // SPX Express (SPXID... atau Shopee return ID26...A)
     /(?<![A-Z0-9])(SPXID[A-Z0-9]{8,20}?)(?=(?:(?:NONCOD|COD|CASHLESS|REGULER|STANDARD|STD|HEMAT|KARGO|EXPRESS)(?![A-Z0-9])|[^A-Z0-9]|$))/gi,
     /(?<![A-Z0-9])(SPX[0-9][A-Z0-9]{7,18}?)(?=(?:(?:NONCOD|COD|CASHLESS|REGULER|STANDARD|STD|HEMAT|KARGO|EXPRESS)(?![A-Z0-9])|[^A-Z0-9]|$))/gi,
@@ -145,16 +150,20 @@ export function extractAllTrackingsWithPos(rawText: string): PositionedToken[] {
     // GTL / GoTo Logistics / Tokopedia
     /(?<![A-Z0-9])(GTL\s*[-]?\s*\d(?:\s*[-]?\s*\d){7,13})(?!\d)/gi,
     /(?<![A-Z0-9])((?:TG|TKP)\s*[-]?\s*\d(?:\s*[-]?\s*\d){7,13})(?!\d)/gi,
-    // J&T Express (JY, JP, JX, JT, JD, JO, JS, JB — termasuk bila berspasi/strip atau menempel huruf COD/EZ)
-    /(?<![A-Z0-9])((?:JY|JP|JX|JT|JD|JO|JS|JB)\s*[-]?\s*\d(?:\s*[-]?\s*\d){7,13})(?!\d)/gi,
+    // J&T Express (JY, JP, JX, JT, JD, JO, JS, JB, JZ — termasuk bila berspasi/strip atau menempel huruf COD/EZ)
+    /(?<![A-Z0-9])((?:JY|JP|JX|JT|JD|JO|JS|JB|JZ)\s*[-]?\s*\d(?:\s*[-]?\s*\d){7,13})(?!\d)/gi,
+    // J&T Cargo (200... 12 digit)
+    /(?<!\d)(200\d{9,11})(?!\d)/g,
     // JNE (CM, JN, TL, TJ)
     /(?<![A-Z0-9])((?:CM|JN|TL|TJ)\s*[-]?\s*\d(?:\s*[-]?\s*\d){7,13})(?!\d)/gi,
-    // Ninja Xpress
-    /(?<![A-Z0-9])((?:NLID|NVID|NV)\s*[-]?\s*[A-Z0-9]{8,16})(?![A-Z0-9])/gi,
+    // Ninja Xpress (NLID, NVID, NV, NJVTT)
+    /(?<![A-Z0-9])((?:NLID|NVID|NJVTT|NV|NJ)\s*[-]?\s*[A-Z0-9]{8,16})(?![A-Z0-9])/gi,
     // Lazada LEX
     /(?<![A-Z0-9])((?:LXAD|LZD|LEX)\s*[-]?\s*[A-Z0-9]{8,16})(?![A-Z0-9])/gi,
     // AnterAja (1000...)
     /(?<!\d)(1000\d{10,14})(?!\d)/g,
+    // Lion Parcel (11LP / 99LP) & SAP Express
+    /(?<![A-Z0-9])((?:11LP|99LP|SAP)[A-Z0-9]{6,18})(?![A-Z0-9])/gi,
     // SiCepat 12-13 digit berawalan 00 (mendukung spasi/dash seperti "0069 2861 9929")
     /(?<!\d)(00(?:\s*[-]?\s*\d){10,11})(?!\d)/g,
     // JNE numerik 13-16 digit (01/02/03/88...)

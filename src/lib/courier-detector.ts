@@ -11,6 +11,9 @@ export const COURIER_LIST = [
   'ID Express',
   'Cargo',
   'Wahana',
+  'Lion Parcel',
+  'TIKI',
+  'SAP Express',
   'Instant',
   'Lainnya',
 ] as const;
@@ -20,6 +23,24 @@ export type DetectedCourier = (typeof COURIER_LIST)[number];
 export function detectCourier(trackingNo: string): DetectedCourier {
   const code = trackingNo.trim().toUpperCase();
   if (!code) return 'Lainnya';
+
+  // Instant & Same Day (cek LEBIH DULU sebelum ID Express agar kode Instant seperti ID-GRAB/GK-/IN-/TSPX-/34... tidak pernah salah masuk!)
+  // - Shopee / SPX Instant & Sameday: 18-20 digit diawali 33..39 (mis. 338..., 339..., 340..., 341...854)
+  // - TikTok Gojek / GoSend Instant: GK-11-905254997, GS-..., GO-...
+  // - TikTok Grab / GrabExpress Instant: IN-2-0IUOIN3PMV..., GRAB-...
+  // - TikTok Paxel Same Day: TSPX-00366680602, EM-...
+  // - Lalamove / Borzo / Instant berawalan ID-GRAB / ID-GOJEK / IDGX / IDGS
+  if (
+    /^3[3-9]\d{15,18}$/.test(code) ||
+    /^GK-\d+-\d+/.test(code) ||
+    /^IN-\d+-[A-Z0-9]{6,}/.test(code) ||
+    /^TSPX-\d{6,}/.test(code) ||
+    /^(?:GS|GO|GRAB|PAXEL|LALA|BORZO)-?[A-Z0-9]{5,}/.test(code) ||
+    /^EM-[A-Z0-9-]{6,}/.test(code) ||
+    /^ID-?(?:GRAB|GOJEK|GOSEND|INSTANT|GX|GS)/.test(code)
+  ) {
+    return 'Instant';
+  }
 
   // SPX Express (SPXID... & SPX...)
   if (code.startsWith('SPXID') || code.startsWith('SPX')) {
@@ -34,6 +55,11 @@ export function detectCourier(trackingNo: string): DetectedCourier {
   // GTL (GoTo Logistics / Tokopedia-TikTok forward GTL... & TikTok return TG... / TKP...)
   if (code.startsWith('GTL') || /^TG\d{8,}$/.test(code) || /^TKP[0-9A-Z-]{6,}$/.test(code)) {
     return 'GTL (GoTo Logistics)';
+  }
+
+  // J&T Cargo (200... 12 digit atau awalan JTC)
+  if (/^200\d{9,11}$/.test(code) || code.startsWith('JTC')) {
+    return 'Cargo';
   }
 
   // J&T Express (JP, JX, JD, JT, JY, JO, JS, JB, JZ)
@@ -66,8 +92,18 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'AnterAja';
   }
 
-  // ID Express (termasuk ID26... baik berakhiran huruf maupun angka)
-  if (code.startsWith('ID')) {
+  // Lion Parcel (11LP... / 99LP... / LP...)
+  if (/^(?:11LP|99LP|LP\d)[A-Z0-9]{6,}$/.test(code)) {
+    return 'Lion Parcel';
+  }
+
+  // SAP Express
+  if (/^SAP[A-Z0-9]{6,}$/.test(code)) {
+    return 'SAP Express';
+  }
+
+  // ID Express (termasuk ID26... / IDE... baik berakhiran huruf maupun angka)
+  if (/^ID[A-Z0-9]{8,}$/.test(code)) {
     return 'ID Express';
   }
 
@@ -87,25 +123,42 @@ export function detectCourier(trackingNo: string): DetectedCourier {
     return 'JNE';
   }
 
-  // Shopee / Grab / GoSend Instant (18-20 digit diawali 333...)
-  if (/^333\d{15,17}$/.test(code)) {
-    return 'Instant';
-  }
-
   return 'Lainnya';
 }
 
 /**
  * Normalisasi nama ekspedisi mentah dari API marketplace (mis. "SPX Hemat", "SPX Standard",
- * "JNE Reguler", "Pos Reguler", "SPX Instant") ke nama kurir kanonik `COURIER_LIST`.
+ * "JNE Reguler", "Pos Reguler", "SPX Instant", "Gojek", "Grab", "Paxel") ke nama kurir kanonik `COURIER_LIST`.
  */
 export function normalizeCourierName(rawCarrier: string | null | undefined): DetectedCourier {
   const c = String(rawCarrier || '').trim().toLowerCase();
   if (!c) return 'Lainnya';
-  if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr') || c.includes('trucking')) {
+  if (
+    c.includes('cargo') ||
+    c.includes('kargo') ||
+    c.includes('jtr') ||
+    c.includes('trucking') ||
+    c.includes('gokil') ||
+    c.includes('sentral') ||
+    c.includes('indah')
+  ) {
     return 'Cargo';
   }
-  if (c.includes('instant') || c.includes('sameday') || c.includes('same day') || c.includes('gosend') || c.includes('grab')) {
+  if (
+    c.includes('instant') ||
+    c.includes('instan') ||
+    c.includes('sameday') ||
+    c.includes('same day') ||
+    c.includes('same-day') ||
+    c.includes('gosend') ||
+    c.includes('go-send') ||
+    c.includes('gojek') ||
+    c.includes('grab') ||
+    c.includes('paxel') ||
+    c.includes('lalamove') ||
+    c.includes('borzo') ||
+    c.includes('bluebird')
+  ) {
     return 'Instant';
   }
   if (c.includes('spx') || c.includes('shopee')) return 'SPX Express';
@@ -119,6 +172,9 @@ export function normalizeCourierName(rawCarrier: string | null | undefined): Det
   if (c.includes('anter') || c.includes('antar')) return 'AnterAja';
   if (c.includes('id express') || c === 'ide') return 'ID Express';
   if (c.includes('wahana')) return 'Wahana';
+  if (c.includes('lion')) return 'Lion Parcel';
+  if (c.includes('tiki')) return 'TIKI';
+  if (c.includes('sap express') || c === 'sap') return 'SAP Express';
   return 'Lainnya';
 }
 
@@ -145,7 +201,20 @@ export function mapCourierToTotalPaketBucket(courier: string): TotalPaketCourier
   if (c.includes('cargo') || c.includes('kargo') || c.includes('jtr') || c.includes('trucking')) {
     return 'cargo';
   }
-  if (c.includes('instant') || c.includes('gosend') || c.includes('grab') || c.includes('sameday') || c.includes('same day')) {
+  if (
+    c.includes('instant') ||
+    c.includes('instan') ||
+    c.includes('gosend') ||
+    c.includes('go-send') ||
+    c.includes('gojek') ||
+    c.includes('grab') ||
+    c.includes('paxel') ||
+    c.includes('lalamove') ||
+    c.includes('borzo') ||
+    c.includes('sameday') ||
+    c.includes('same day') ||
+    c.includes('same-day')
+  ) {
     return 'instant';
   }
   if (c.includes('spx') || c.includes('shopee')) return 'spx';

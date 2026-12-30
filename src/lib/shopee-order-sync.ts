@@ -240,9 +240,15 @@ export function normalizeShopeeOrderPayload(params: {
       ''
   ).trim();
 
+  const normalizedCarrier = normalizeCourierName(rawCarrier);
   const detectedFromTrack = canonicalTracking ? detectCourier(canonicalTracking) : 'Lainnya';
+  // Prioritaskan Instant / Cargo dari API Shopee agar resi awal SPX Instant (ID26...) tidak pernah salah terbaca "ID Express"!
   const courier =
-    detectedFromTrack !== 'Lainnya' ? detectedFromTrack : normalizeCourierName(rawCarrier);
+    normalizedCarrier === 'Instant' || normalizedCarrier === 'Cargo'
+      ? normalizedCarrier
+      : detectedFromTrack !== 'Lainnya'
+        ? detectedFromTrack
+        : normalizedCarrier;
 
   const groupedItems = new Map<
     string,
@@ -857,9 +863,14 @@ export async function upsertShopeeOrdersIntoOpsHub(
         shipmentsLinked += 1;
       }
       const conflictRow = existingShipMap.get(norm.canonicalTracking.toUpperCase());
+      const isPlaceholderTrk =
+        existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('SHP-');
+      const isReissuedPendingTrk =
+        existingShip.delivery_status === 'pending_scan' &&
+        existingShip.tracking_no.toUpperCase() !== norm.canonicalTracking.toUpperCase();
       if (
         norm.canonicalTracking &&
-        (existingShip.tracking_no.startsWith('ORD-') || existingShip.tracking_no.startsWith('SHP-')) &&
+        (isPlaceholderTrk || isReissuedPendingTrk) &&
         (!conflictRow || conflictRow.id === existingShip.id)
       ) {
         shipPatch.tracking_no = norm.canonicalTracking;
@@ -869,7 +880,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
         norm.courier !== 'Lainnya' &&
         (!existingShip.courier ||
           existingShip.courier === 'Lainnya' ||
-          existingShip.courier === 'Belum Ada Resi')
+          existingShip.courier === 'Belum Ada Resi' ||
+          (norm.courier === 'Instant' && existingShip.courier !== 'Instant'))
       ) {
         shipPatch.courier = norm.courier;
       }

@@ -82,10 +82,17 @@ function isShopeeOrderSn(code: string): boolean {
 }
 
 function detectChannelFromCode(canonical: string, rawCode: string): string {
-  if (/^(SPXID|ID2\d{9,}|SHPE|SHP-)/i.test(canonical) || isShopeeOrderSn(rawCode)) {
+  if (
+    /^(SPXID|ID2\d{9,}|SHPE|SHP-)/i.test(canonical) ||
+    /^3[3-9]\d{15,18}$/.test(canonical) ||
+    isShopeeOrderSn(rawCode)
+  ) {
     return 'shopee';
   }
-  if (/^(GTL\d|JX\d|JY\d|TT-)/i.test(canonical) || /^\d{15,22}$/.test(rawCode)) {
+  if (
+    /^(GTL\d|JX\d|JY\d|TT-|GK-\d|IN-\d|TSPX-\d)/i.test(canonical) ||
+    /^\d{15,22}$/.test(rawCode)
+  ) {
     return 'tiktok';
   }
   if (/^(LXAD|LZ)/i.test(canonical)) {
@@ -1391,10 +1398,16 @@ export async function POST(req: NextRequest) {
     } | null;
 
     // Auto-deteksi Jasa Kirim & Marketplace 100% otomatis tanpa filter manual!
+    // Jika pola resi jelas Instant (33x/34x... 19-digit Shopee Instant, GK- Gojek, IN- Grab, TSPX- Paxel),
+    // selalu koreksi ke 'Instant' agar data lama yang salah cap 'ID Express' / 'Lainnya' langsung sembuh saat scan!
+    const trackDetected = detectCourier(canonical);
+    const storedCourier = primaryShp?.courier ? String(primaryShp.courier).trim() : '';
     const detectedCourier =
-      primaryShp?.courier && String(primaryShp.courier).trim() && String(primaryShp.courier) !== 'Lainnya'
-        ? String(primaryShp.courier)
-        : detectCourier(canonical);
+      trackDetected === 'Instant'
+        ? 'Instant'
+        : storedCourier && storedCourier !== 'Lainnya'
+          ? storedCourier
+          : trackDetected;
     const resolvedChannel =
       primaryOrd?.channel ||
       (primaryShp?.channel ? String(primaryShp.channel) : '') ||

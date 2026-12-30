@@ -191,17 +191,29 @@ export async function POST(req: NextRequest) {
         const cleanTrk = canonicalizeTrackingForCourier(pushedTrackingNo);
         const { data: existingShip } = await supabase
           .from('shipments')
-          .select('id, tracking_no')
+          .select('id, tracking_no, courier')
           .eq('order_no', orderSn)
           .eq('channel', 'shopee')
           .limit(1)
           .maybeSingle();
 
         if (existingShip) {
+          const detCourier = detectCourier(cleanTrk);
+          const curCourier = String(existingShip.courier || '').trim();
+          const patch: Record<string, unknown> = {};
           if (cleanTrk && existingShip.tracking_no !== cleanTrk) {
-            const detCourier = detectCourier(cleanTrk);
-            const patch: Record<string, unknown> = { tracking_no: cleanTrk };
-            if (detCourier && detCourier !== 'Lainnya') patch.courier = detCourier;
+            patch.tracking_no = cleanTrk;
+          }
+          // Jangan pernah menimpa kurir 'Instant' menjadi 'ID Express' saat Shopee push resi awal ID26... pada SPX Instant!
+          const shouldUpdateCourier =
+            detCourier &&
+            detCourier !== 'Lainnya' &&
+            curCourier !== detCourier &&
+            !(curCourier === 'Instant' && detCourier === 'ID Express');
+          if (shouldUpdateCourier) {
+            patch.courier = detCourier;
+          }
+          if (Object.keys(patch).length > 0) {
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
             invalidateServerCache('seller-center:');
             invalidateServerCache('resi:');
