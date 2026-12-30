@@ -25,6 +25,7 @@ interface MasterLinkInfo {
   marketplace_model_id: string | null;
   qty: number;
   notes: string | null;
+  match_source?: 'manual' | 'auto';
 }
 
 interface MasterVariantItem {
@@ -59,6 +60,8 @@ interface MpCatalogCandidate {
   is_live_marketplace: boolean;
   mapped: boolean;
   mapping_id: string | null;
+  match_source?: 'manual' | 'auto' | null;
+  mapping_notes?: string | null;
   mapped_to: Array<{
     variant_id: string;
     sku: string;
@@ -75,6 +78,8 @@ interface MappingRow {
   mapping_type: string;
   sync_enabled: boolean;
   notes: string | null;
+  match_source?: 'manual' | 'auto';
+  last_pushed_at?: string | null;
   updated_at: string;
   components: Array<{
     variant_id: string;
@@ -99,6 +104,27 @@ interface MatchSummary {
   shopee_mapped: number;
   shopee_unmapped: number;
   total_mappings: number;
+  manual_mappings_count?: number;
+  auto_mappings_count?: number;
+}
+
+function isRowManual(m: { match_source?: 'manual' | 'auto' | null; notes?: string | null }): boolean {
+  if (m.match_source === 'manual') return true;
+  if (m.match_source === 'auto') return false;
+  return String(m.notes || '').toLowerCase().includes('cocok manual');
+}
+
+function formatWibDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
 }
 
 export default function ManualProductMatcherPanel() {
@@ -127,9 +153,10 @@ export default function ManualProductMatcherPanel() {
   const [shpSearch, setShpSearch] = useState('');
   const [shpFilter, setShpFilter] = useState<'unmapped' | 'all' | 'mapped'>('unmapped');
 
-  // List view filters
+  // List view filters (default tampilkan pencocokan manual admin agar tidak tercampur auto-sync sistem!)
   const [listSearch, setListSearch] = useState('');
   const [listChannel, setListChannel] = useState<'all' | 'tiktok' | 'shopee'>('all');
+  const [listSource, setListSource] = useState<'manual' | 'auto' | 'all'>('manual');
 
   // Create new master modal
   const [showCreateMaster, setShowCreateMaster] = useState(false);
@@ -217,21 +244,34 @@ export default function ManualProductMatcherPanel() {
     });
   }, [shpItems, shpSearch, shpFilter]);
 
+  const manualCount = useMemo(
+    () => summary?.manual_mappings_count ?? mappings.filter((m) => isRowManual(m)).length,
+    [summary, mappings]
+  );
+  const autoCount = useMemo(
+    () => summary?.auto_mappings_count ?? Math.max(0, mappings.length - manualCount),
+    [summary, mappings.length, manualCount]
+  );
+
   const filteredMappings = useMemo(() => {
     const q = listSearch.trim().toLowerCase();
     return mappings.filter((m) => {
+      const manual = isRowManual(m);
+      if (listSource === 'manual' && !manual) return false;
+      if (listSource === 'auto' && manual) return false;
       if (listChannel !== 'all' && m.channel !== listChannel) return false;
       if (!q) return true;
       return (
         m.marketplace_sku.toLowerCase().includes(q) ||
         (m.marketplace_product_name || '').toLowerCase().includes(q) ||
+        (m.notes || '').toLowerCase().includes(q) ||
         m.components.some(
           (c) =>
             c.sku.toLowerCase().includes(q) || c.product_name.toLowerCase().includes(q)
         )
       );
     });
-  }, [mappings, listSearch, listChannel]);
+  }, [mappings, listSearch, listChannel, listSource]);
 
   function toggleSet(setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) {
     setter((prev) => {
@@ -411,7 +451,7 @@ export default function ManualProductMatcherPanel() {
                     : 'text-[#524F48] hover:text-[#171615]'
                 }`}
               >
-                Daftar Tautan ({summary?.total_mappings ?? mappings.length})
+                Riwayat Pencocokan ({manualCount} Manual)
               </button>
             </div>
             <button
@@ -463,10 +503,13 @@ export default function ManualProductMatcherPanel() {
           </div>
           <div className="rounded-xl border border-[#E5E1D8] bg-white p-3">
             <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#706B61]">
-              Total Tautan Aktif
+              Tautan Manual / Auto-Sync
             </div>
             <div className="mt-1 font-mono text-xl font-bold tabular-nums text-[#171615]">
-              {summary?.total_mappings ?? 0}
+              {manualCount}{' '}
+              <span className="text-xs font-normal text-[#706B61]">
+                manual · {autoCount} auto
+              </span>
             </div>
           </div>
         </div>
@@ -730,8 +773,15 @@ export default function ManualProductMatcherPanel() {
                             Stok {it.stock_qty} · {formatRupiah(it.price)}
                           </span>
                           {it.mapped ? (
-                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-800">
-                              → {it.mapped_to.map((x) => x.sku).join(', ')}
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-semibold ${
+                                it.match_source === 'manual'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
+                              {it.match_source === 'manual' ? 'Manual' : 'Auto'} →{' '}
+                              {it.mapped_to.map((x) => x.sku).join(', ')}
                             </span>
                           ) : (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800">
@@ -851,8 +901,15 @@ export default function ManualProductMatcherPanel() {
                             Stok {it.stock_qty} · {formatRupiah(it.price)}
                           </span>
                           {it.mapped ? (
-                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-800">
-                              → {it.mapped_to.map((x) => x.sku).join(', ')}
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-semibold ${
+                                it.match_source === 'manual'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
+                              {it.match_source === 'manual' ? 'Manual' : 'Auto'} →{' '}
+                              {it.mapped_to.map((x) => x.sku).join(', ')}
                             </span>
                           ) : (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800">
@@ -935,6 +992,15 @@ export default function ManualProductMatcherPanel() {
                         TIKTOK
                       </span>
                       <span className="font-mono">{lk.marketplace_sku}</span>
+                      <span
+                        className={`rounded px-1 py-0.5 text-[9px] font-bold ${
+                          isRowManual(lk)
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {isRowManual(lk) ? 'Manual' : 'Auto'}
+                      </span>
                       {lk.qty > 1 && <span className="text-indigo-700">({lk.qty}x)</span>}
                       {canWrite && (
                         <button
@@ -957,6 +1023,15 @@ export default function ManualProductMatcherPanel() {
                         SHOPEE
                       </span>
                       <span className="font-mono">{lk.marketplace_sku}</span>
+                      <span
+                        className={`rounded px-1 py-0.5 text-[9px] font-bold ${
+                          isRowManual(lk)
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {isRowManual(lk) ? 'Manual' : 'Auto'}
+                      </span>
                       {lk.qty > 1 && <span className="text-indigo-700">({lk.qty}x)</span>}
                       {canWrite && (
                         <button
@@ -976,33 +1051,66 @@ export default function ManualProductMatcherPanel() {
           </div>
         </div>
       ) : (
-        /* TABEL DAFTAR TAUTAN AKTIF */
+        /* TABEL RIWAYAT PENCOCOKAN & DAFTAR TAUTAN */
         <div className="overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFECE6] bg-[#FAF9F6] p-3.5">
-            <div className="flex gap-1.5">
-              {(['all', 'tiktok', 'shopee'] as const).map((ch) => (
-                <button
-                  key={ch}
-                  type="button"
-                  onClick={() => setListChannel(ch)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                    listChannel === ch
-                      ? 'bg-[#1C1B19] text-[#FAF9F6]'
-                      : 'bg-white border border-[#E5E1D8] text-[#524F48]'
-                  }`}
-                >
-                  {ch === 'all' ? 'Semua' : ch === 'tiktok' ? 'TikTok Shop' : 'Shopee'}
-                </button>
-              ))}
+          <div className="flex flex-col gap-2.5 border-b border-[#EFECE6] bg-[#FAF9F6] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { k: 'manual' as const, l: `Cocok Manual Saya (${manualCount})` },
+                  { k: 'auto' as const, l: `Auto-Sync Sistem (${autoCount})` },
+                  { k: 'all' as const, l: `Semua (${mappings.length})` },
+                ].map((src) => (
+                  <button
+                    key={src.k}
+                    type="button"
+                    onClick={() => setListSource(src.k)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      listSource === src.k
+                        ? src.k === 'manual'
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-[#1C1B19] text-[#FAF9F6]'
+                        : 'bg-white border border-[#E5E1D8] text-[#524F48] hover:bg-[#F3F0EA]'
+                    }`}
+                  >
+                    {src.l}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex gap-1">
+                  {(['all', 'tiktok', 'shopee'] as const).map((ch) => (
+                    <button
+                      key={ch}
+                      type="button"
+                      onClick={() => setListChannel(ch)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
+                        listChannel === ch
+                          ? 'bg-[#1C1B19] text-[#FAF9F6]'
+                          : 'bg-white border border-[#E5E1D8] text-[#524F48]'
+                      }`}
+                    >
+                      {ch === 'all' ? 'Semua Channel' : ch === 'tiktok' ? 'TikTok' : 'Shopee'}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+                  <input
+                    value={listSearch}
+                    onChange={(e) => setListSearch(e.target.value)}
+                    placeholder="Cari SKU Marketplace / Master…"
+                    className="w-full rounded-xl border border-[#E5E1D8] bg-white py-1.5 pl-8 pr-3 text-xs"
+                  />
+                </div>
+              </div>
             </div>
-            <div className="relative w-full sm:w-72">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
-              <input
-                value={listSearch}
-                onChange={(e) => setListSearch(e.target.value)}
-                placeholder="Cari SKU Marketplace / Master…"
-                className="w-full rounded-xl border border-[#E5E1D8] bg-white py-1.5 pl-8 pr-3 text-xs"
-              />
+            <div className="text-[11px] text-[#6B665C]">
+              {listSource === 'manual'
+                ? 'Menampilkan khusus produk yang Anda cocokkan secara manual (per variasi warna & ukuran). Sinkronisasi stok otomatis tidak lagi mengubah daftar ini.'
+                : listSource === 'auto'
+                  ? 'Menampilkan tautan bawaan hasil Auto-Map / sinkronisasi katalog sistem. Anda dapat melepas atau menimpanya kapan saja lewat Studio 3-Kolom.'
+                  : 'Menampilkan gabungan tautan Manual Admin dan Auto-Sync Sistem.'}
             </div>
           </div>
 
@@ -1010,58 +1118,84 @@ export default function ManualProductMatcherPanel() {
             <table className="w-full text-left text-xs">
               <thead className="border-b border-[#EFECE6] bg-white text-[10.5px] font-semibold uppercase tracking-wider text-[#706B61]">
                 <tr>
-                  <th className="px-4 py-2.5">Channel</th>
+                  <th className="px-4 py-2.5">Channel &amp; Sumber</th>
                   <th className="px-3 py-2.5">SKU &amp; Nama Marketplace</th>
                   <th className="px-3 py-2.5">Cocok ke Master Ops Hub</th>
-                  <th className="px-3 py-2.5">Catatan</th>
+                  <th className="px-3 py-2.5">Waktu &amp; Catatan</th>
                   <th className="px-4 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F3F0EA]">
-                {filteredMappings.slice(0, 200).map((m) => (
-                  <tr key={m.id} className="hover:bg-[#FAF9F6]">
-                    <td className="px-4 py-2.5">
-                      <span
-                        className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase text-white ${
-                          m.channel === 'shopee' ? 'bg-orange-600' : 'bg-slate-900'
-                        }`}
-                      >
-                        {m.channel}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <div className="font-mono font-bold text-[#171615]">{m.marketplace_sku}</div>
-                      {m.marketplace_product_name && (
-                        <div className="max-w-xs truncate text-[11px] text-[#706B61]">
-                          {m.marketplace_product_name}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      {m.components.map((c, idx) => (
-                        <div key={`${c.variant_id}-${idx}`} className="flex items-center gap-1.5">
-                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-emerald-800">
-                            {c.qty}x {c.sku}
+                {filteredMappings.slice(0, 200).map((m) => {
+                  const manual = isRowManual(m);
+                  return (
+                    <tr key={m.id} className="hover:bg-[#FAF9F6]">
+                      <td className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase text-white ${
+                              m.channel === 'shopee' ? 'bg-orange-600' : 'bg-slate-900'
+                            }`}
+                          >
+                            {m.channel}
                           </span>
-                          <span className="truncate text-[11px] text-[#524F48]">{c.product_name}</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              manual
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {manual ? 'Manual' : 'Auto-Sistem'}
+                          </span>
                         </div>
-                      ))}
-                    </td>
-                    <td className="px-3 py-2.5 text-[11px] text-[#706B61]">{m.notes || '—'}</td>
-                    <td className="px-4 py-2.5 text-right">
-                      {canWrite && (
-                        <button
-                          type="button"
-                          onClick={() => void handleUnlink(m.id, `${m.channel.toUpperCase()} ${m.marketplace_sku}`)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
-                        >
-                          <Unlink className="h-3 w-3" />
-                          Lepas
-                        </button>
-                      )}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="font-mono font-bold text-[#171615]">{m.marketplace_sku}</div>
+                        {m.marketplace_product_name && (
+                          <div className="max-w-xs truncate text-[11px] text-[#706B61]">
+                            {m.marketplace_product_name}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        {m.components.map((c, idx) => (
+                          <div key={`${c.variant_id}-${idx}`} className="flex items-center gap-1.5">
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-emerald-800">
+                              {c.qty}x {c.sku}
+                            </span>
+                            <span className="truncate text-[11px] text-[#524F48]">{c.product_name}</span>
+                          </div>
+                        ))}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="font-mono text-[10.5px] font-semibold text-[#171615]">
+                          {formatWibDateTime(m.updated_at)} WIB
+                        </div>
+                        <div className="text-[11px] text-[#706B61]">{m.notes || '—'}</div>
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        {canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => void handleUnlink(m.id, `${m.channel.toUpperCase()} ${m.marketplace_sku}`)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                          >
+                            <Unlink className="h-3 w-3" />
+                            Lepas
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredMappings.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-10 text-center text-xs text-[#706B61]">
+                      Belum ada data tautan pada filter ini.
                     </td>
                   </tr>
-                ))}
+                )}
               </tbody>
             </table>
           </div>

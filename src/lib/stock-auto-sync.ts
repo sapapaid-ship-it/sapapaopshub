@@ -792,6 +792,8 @@ export async function syncVariantStockAcrossChannels(
     });
 
     // Batch update sku_mappings.last_pushed_stock secara paralel terkendali
+    // CATATAN PENTING: JANGAN ubah `updated_at` saat push stok otomatis!
+    // `updated_at` dipakai khusus untuk urutan Riwayat Pencocokan Produk agar tidak tercampur dengan push stok background.
     for (let i = 0; i < succeededUpdates.length; i += 20) {
       const slice = succeededUpdates.slice(i, i + 20);
       await Promise.all(
@@ -801,7 +803,6 @@ export async function syncVariantStockAcrossChannels(
             .update({
               last_pushed_stock: u.stock,
               last_pushed_at: nowIso,
-              updated_at: nowIso,
             })
             .eq('id', u.mapping_id)
         )

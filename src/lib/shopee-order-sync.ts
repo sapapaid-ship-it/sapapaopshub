@@ -281,6 +281,8 @@ export function normalizeShopeeOrderPayload(params: {
       sellerSku: sellerSkuRaw,
       skuName: modelName,
       productTitle: itemName,
+      itemId: li.item_id as string | number | undefined,
+      modelId: (li.model_id as string | number | undefined) ?? '0',
       channel: 'shopee',
       index: resolvedIndex,
     });
@@ -2001,6 +2003,8 @@ export async function syncShopeeProductsToOpsHub(
           sellerSku: u.modelSku || itemSku || itemName,
           skuName: u.modelName,
           productTitle: itemName,
+          itemId,
+          modelId: u.modelId,
           channel: 'shopee',
           index: skuIndex,
         });
@@ -2037,21 +2041,35 @@ export async function syncShopeeProductsToOpsHub(
       if (!seenMappingKeys.has(itemModelKey)) {
         seenMappingKeys.add(itemModelKey);
         const nextProductName = itemName.slice(0, 180);
+        const isExistingManual = Boolean(
+          existingMap && String(existingMap.notes || '').toLowerCase().includes('cocok manual')
+        );
         const existingCompVarId =
           existingMap &&
           Array.isArray(existingMap.components) &&
           existingMap.components.length === 1
             ? String(existingMap.components[0]?.variant_id || '')
             : '';
-        const needsMappingWrite =
+        const structuralChanged =
           !existingMap ||
           existingCompVarId !== matchedVariantId ||
           String(existingMap.marketplace_item_id || '') !== String(itemId) ||
           String(existingMap.marketplace_model_id || '0') !== u.modelId ||
-          String(existingMap.marketplace_product_name || '') !== nextProductName ||
-          Number(existingMap.last_pushed_stock ?? -1) !== u.stock;
+          String(existingMap.marketplace_product_name || '') !== nextProductName;
+        const stockChanged = Number(existingMap?.last_pushed_stock ?? -1) !== u.stock;
 
-        if (needsMappingWrite) {
+        if (isExistingManual && existingMap) {
+          // Lindungi 100% baris Cocok Manual Admin: JANGAN timpa notes/components/updated_at!
+          if (stockChanged) {
+            mappingUpserts.push({
+              existingId: existingMap.id,
+              payload: {
+                last_pushed_stock: u.stock,
+                last_pushed_at: nowIso,
+              },
+            });
+          }
+        } else if (structuralChanged) {
           const mpSkuLabel = `${u.modelSku || itemName.slice(0, 48)}${u.modelName ? ` (${u.modelName})` : ''} #${itemId}`.slice(0, 120);
           mappingUpserts.push({
             existingId: existingMap?.id,
@@ -2069,6 +2087,15 @@ export async function syncShopeeProductsToOpsHub(
               last_pushed_at: nowIso,
               notes: 'Auto-link katalog Shopee -> Master SKU (Omnichannel Resolver)',
               updated_at: nowIso,
+            },
+          });
+        } else if (existingMap && stockChanged) {
+          // Hanya stok yang berubah: jangan bump `updated_at` agar tidak memenuhi Riwayat Pencocokan
+          mappingUpserts.push({
+            existingId: existingMap.id,
+            payload: {
+              last_pushed_stock: u.stock,
+              last_pushed_at: nowIso,
             },
           });
         }

@@ -65,6 +65,31 @@ interface MpLinkPayload {
   qty?: number;
 }
 
+function isManualMappingNote(notes?: string | null): boolean {
+  return String(notes || '').toLowerCase().includes('cocok manual');
+}
+
+function buildDistinctMarketplaceSku(params: {
+  channel: 'tiktok' | 'shopee';
+  sellerSku?: string | null;
+  variantName?: string | null;
+  itemId?: string | null;
+  modelId?: string | null;
+}): string {
+  const base = String(params.sellerSku || '').trim().toUpperCase();
+  const rawVar = String(params.variantName || '').trim();
+  const cleanVar = rawVar && rawVar !== '-' && rawVar.toLowerCase() !== 'standard' ? rawVar : '';
+  if (base) {
+    if (cleanVar && !base.includes(cleanVar.toUpperCase())) {
+      return `${base} (${cleanVar})`.slice(0, 120);
+    }
+    return base.slice(0, 120);
+  }
+  return `${params.channel.toUpperCase()}-${params.itemId || ''}-${params.modelId || ''}`
+    .replace(/-+$/, '')
+    .slice(0, 120);
+}
+
 export async function GET() {
   const auth = await requireMatcherAccess(false);
   if (auth.errorResponse) return auth.errorResponse;
@@ -92,6 +117,8 @@ export async function GET() {
         shopee_mapped: 0,
         shopee_unmapped: 0,
         total_mappings: 0,
+        manual_mappings_count: 0,
+        auto_mappings_count: 0,
       },
     });
   }
@@ -166,9 +193,20 @@ export async function GET() {
     });
   }
 
-  // Indeks sku_mappings untuk pencocokan cepat ke katalog TikTok/Shopee & ke Master Varian
+  // Hitung frekuensi seller_sku per channel di katalog langsung marketplace.
+  // Banyak produk memakai seller_sku induk yang sama untuk banyak warna/ukuran (mis. "PITA", "COLUNA", "CHINNES JAKET CROP").
+  // Karena itu, pencocokan per varian WAJIB ketat memakai `(channel, item_id, model_id)` dan TIDAK BOLEH bocor ke varian lain!
+  const catalogSkuFreq = new Map<string, number>();
+  for (const it of mpCatalog.items) {
+    const skuUp = String(it.seller_sku || '').trim().toUpperCase();
+    if (!skuUp) continue;
+    const key = `${it.channel}:${skuUp}`;
+    catalogSkuFreq.set(key, (catalogSkuFreq.get(key) ?? 0) + 1);
+  }
+
+  // Indeks sku_mappings untuk pencocokan ketat ke katalog TikTok/Shopee & ke Master Varian
   const mapByChannelModel = new Map<string, SkuMappingRecord>();
-  const mapByChannelSku = new Map<string, SkuMappingRecord>();
+  const mapByChannelLegacySku = new Map<string, SkuMappingRecord>();
   const linksByVariantId = new Map<
     string,
     {
@@ -180,6 +218,7 @@ export async function GET() {
         marketplace_model_id: string | null;
         qty: number;
         notes: string | null;
+        match_source: 'manual' | 'auto';
       }>;
       shopee: Array<{
         mapping_id: string;
@@ -189,6 +228,7 @@ export async function GET() {
         marketplace_model_id: string | null;
         qty: number;
         notes: string | null;
+        match_source: 'manual' | 'auto';
       }>;
     }
   >();
@@ -198,11 +238,19 @@ export async function GET() {
     const itemId = String(m.marketplace_item_id || '').trim();
     const modelId = String(m.marketplace_model_id || '').trim();
     const skuUp = String(m.marketplace_sku || '').trim().toUpperCase();
+    const matchSource: 'manual' | 'auto' = isManualMappingNote(m.notes) ? 'manual' : 'auto';
+    const isSmartAlias = String(m.notes || '').toLowerCase().includes('smart alias');
+
     if (itemId && modelId) {
-      mapByChannelModel.set(`${ch}:${itemId}:${modelId}`, m);
-    }
-    if (skuUp && !mapByChannelSku.has(`${ch}:${skuUp}`)) {
-      mapByChannelSku.set(`${ch}:${skuUp}`, m);
+      const modelKey = `${ch}:${itemId}:${modelId}`;
+      const prev = mapByChannelModel.get(modelKey);
+      // Prioritaskan hasil Cocok Manual Admin bila ada lebih dari satu baris untuk item+model yang sama
+      if (!prev || (matchSource === 'manual' && !isManualMappingNote(prev.notes))) {
+        mapByChannelModel.set(modelKey, m);
+      }
+    } else if (skuUp && !isSmartAlias && !mapByChannelLegacySku.has(`${ch}:${skuUp}`)) {
+      // Hanya simpan mapping legacy tanpa model_id (dan bukan Smart Alias generik)
+      mapByChannelLegacySku.set(`${ch}:${skuUp}`, m);
     }
 
     const comps = Array.isArray(m.components) ? m.components : [];
@@ -218,6 +266,7 @@ export async function GET() {
           marketplace_model_id: m.marketplace_model_id || null,
           qty: Math.max(1, Number(c.qty || 1)),
           notes: m.notes || null,
+          match_source: matchSource,
         });
         linksByVariantId.set(c.variant_id, bucket);
       }
@@ -242,6 +291,8 @@ export async function GET() {
       mapping_type: m.mapping_type,
       sync_enabled: m.sync_enabled,
       notes: m.notes,
+      match_source: matchSource,
+      last_pushed_at: m.last_pushed_at || null,
       updated_at: m.updated_at,
       components: hydratedComps,
     };
@@ -252,11 +303,20 @@ export async function GET() {
     const itemId = String(it.item_id || '').trim();
     const modelId = String(it.model_id || '').trim();
     const skuUp = String(it.seller_sku || '').trim().toUpperCase();
+    const skuFreq = skuUp ? (catalogSkuFreq.get(`${ch}:${skuUp}`) ?? 0) : 0;
+    // Ketat: cocokkan berdasarkan exact (channel, item_id, model_id).
+    // Fallback legacy SKU hanya diizinkan bila seller_sku 100% unik (hanya 1 varian di seluruh katalog channel tersebut)
+    // dan baris mapping tidak memiliki model_id milik varian lain!
     const matched =
       (itemId && modelId ? mapByChannelModel.get(`${ch}:${itemId}:${modelId}`) : undefined) ||
-      (skuUp ? mapByChannelSku.get(`${ch}:${skuUp}`) : undefined) ||
+      (skuUp && skuFreq === 1 ? mapByChannelLegacySku.get(`${ch}:${skuUp}`) : undefined) ||
       null;
     const comps = matched && Array.isArray(matched.components) ? matched.components : [];
+    const matchSource: 'manual' | 'auto' | null = matched
+      ? isManualMappingNote(matched.notes)
+        ? 'manual'
+        : 'auto'
+      : null;
     return {
       id: it.id,
       channel: ch,
@@ -275,6 +335,8 @@ export async function GET() {
       is_live_marketplace: Boolean(it.is_live_marketplace),
       mapped: Boolean(matched),
       mapping_id: matched?.id || null,
+      match_source: matchSource,
+      mapping_notes: matched?.notes || null,
       mapped_to: comps.map((c) => {
         const vi = variantInfoMap.get(c.variant_id);
         return {
@@ -310,6 +372,8 @@ export async function GET() {
 
   const ttMapped = tiktokItems.filter((x) => x.mapped).length;
   const shpMapped = shopeeItems.filter((x) => x.mapped).length;
+  const manualMappingsCount = enrichedMappings.filter((m) => m.match_source === 'manual').length;
+  const autoMappingsCount = enrichedMappings.length - manualMappingsCount;
 
   return NextResponse.json(
     {
@@ -333,6 +397,8 @@ export async function GET() {
         shopee_mapped: shpMapped,
         shopee_unmapped: shopeeItems.length - shpMapped,
         total_mappings: enrichedMappings.length,
+        manual_mappings_count: manualMappingsCount,
+        auto_mappings_count: autoMappingsCount,
       },
     },
     { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
@@ -480,15 +546,21 @@ export async function POST(req: NextRequest) {
   let linkedCount = 0;
   let updatedCount = 0;
   const savedSummaries: string[] = [];
+  const workingMaps: SkuMappingRecord[] = [...(existingMaps ?? [])];
 
   for (const item of rawLinks) {
     const ch = String(item.channel || '').toLowerCase();
     if (ch !== 'tiktok' && ch !== 'shopee') continue;
     const itemId = String(item.item_id || '').trim() || null;
     const modelId = String(item.model_id || '').trim() || null;
-    const mpSku =
-      String(item.seller_sku || '').trim().toUpperCase() ||
-      `${ch.toUpperCase()}-${itemId || ''}-${modelId || ''}`.replace(/-+$/, '');
+    // Buat marketplace_sku spesifik per varian (menyertakan warna/ukuran) agar tidak pernah bentrok antar warna!
+    const mpSku = buildDistinctMarketplaceSku({
+      channel: ch,
+      sellerSku: item.seller_sku,
+      variantName: item.variant_name,
+      itemId,
+      modelId,
+    });
     const qty = Math.max(1, Math.floor(Number(item.qty || 1)));
     const mpProdLabel = [item.product_name, item.variant_name].filter(Boolean).join(' — ').slice(0, 220) || null;
 
@@ -501,53 +573,67 @@ export async function POST(req: NextRequest) {
       },
     ];
 
-    // Cari apakah produk MP ini sudah punya baris sku_mappings (berdasarkan item_id+model_id atau marketplace_sku)
-    const existing = (existingMaps ?? []).find((m) => {
+    // Cari apakah produk MP ini sudah punya baris sku_mappings secara KETAT:
+    // Jika itemId + modelId tersedia, WAJIB cocokkan exact (channel, item_id, model_id) saja!
+    // DILARANG mencocokkan baris milik model_id berbeda hanya karena seller_sku induknya sama (mencegah timpa warna lain!).
+    const existing = workingMaps.find((m) => {
       if (String(m.channel).toLowerCase() !== ch) return false;
-      if (itemId && modelId && m.marketplace_item_id === itemId && m.marketplace_model_id === modelId) {
-        return true;
+      if (itemId && modelId) {
+        return (
+          String(m.marketplace_item_id || '').trim() === itemId &&
+          String(m.marketplace_model_id || '').trim() === modelId
+        );
       }
-      if (mpSku && String(m.marketplace_sku || '').trim().toUpperCase() === mpSku) {
-        return true;
-      }
-      return false;
+      return (
+        !m.marketplace_model_id &&
+        Boolean(mpSku) &&
+        String(m.marketplace_sku || '').trim().toUpperCase() === mpSku.toUpperCase()
+      );
     });
 
     if (existing) {
+      const updatePayload = {
+        store_id: item.store_id || existing.store_id || null,
+        marketplace_sku: mpSku,
+        marketplace_item_id: itemId || existing.marketplace_item_id,
+        marketplace_model_id: modelId || existing.marketplace_model_id,
+        marketplace_product_name: mpProdLabel || existing.marketplace_product_name,
+        mapping_type: qty > 1 ? ('bundle' as const) : ('single' as const),
+        components,
+        sync_enabled: true,
+        notes: `Cocok Manual oleh ${user.full_name || user.username}`,
+        updated_at: nowIso,
+      };
       const { error: uErr } = await supabase
         .from('sku_mappings')
-        .update({
-          store_id: item.store_id || existing.store_id || null,
-          marketplace_sku: mpSku,
-          marketplace_item_id: itemId || existing.marketplace_item_id,
-          marketplace_model_id: modelId || existing.marketplace_model_id,
-          marketplace_product_name: mpProdLabel || existing.marketplace_product_name,
-          mapping_type: qty > 1 ? 'bundle' : 'single',
-          components,
-          sync_enabled: true,
-          notes: `Cocok Manual oleh ${user.full_name || user.username}`,
-          updated_at: nowIso,
-        })
+        .update(updatePayload)
         .eq('id', existing.id);
       if (!uErr) {
+        Object.assign(existing, updatePayload);
         updatedCount += 1;
         savedSummaries.push(`${ch.toUpperCase()}:${mpSku}`);
       }
     } else {
-      const { error: iErr } = await supabase.from('sku_mappings').insert({
+      const insertPayload = {
         store_id: item.store_id || null,
         channel: ch,
         marketplace_sku: mpSku,
         marketplace_item_id: itemId,
         marketplace_model_id: modelId,
         marketplace_product_name: mpProdLabel,
-        mapping_type: qty > 1 ? 'bundle' : 'single',
+        mapping_type: qty > 1 ? ('bundle' as const) : ('single' as const),
         components,
         sync_enabled: true,
         notes: `Cocok Manual oleh ${user.full_name || user.username}`,
         updated_at: nowIso,
-      });
+      };
+      const { data: inserted, error: iErr } = await supabase
+        .from('sku_mappings')
+        .insert(insertPayload)
+        .select('*')
+        .single();
       if (!iErr) {
+        if (inserted) workingMaps.push(inserted as SkuMappingRecord);
         linkedCount += 1;
         savedSummaries.push(`${ch.toUpperCase()}:${mpSku}`);
       }

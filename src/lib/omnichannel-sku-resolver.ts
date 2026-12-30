@@ -34,6 +34,7 @@ export interface OmnichannelSkuIndex {
   variantById: Map<string, MasterVariantForResolver & { prodName: string }>;
   variantBySku: Map<string, MasterVariantForResolver & { prodName: string }>;
   mappingBySku: Map<string, SkuMappingRecord>;
+  mappingByItemModel: Map<string, SkuMappingRecord>;
   productGroups: ProductGroupEntry[];
   productByTightName: Map<string, ProductGroupEntry>;
 }
@@ -271,15 +272,39 @@ export function buildOmnichannelSkuIndex(
   }
 
   const mappingBySku = new Map<string, SkuMappingRecord>();
-  // Masukkan mapping global dulu, lalu timpa dengan mapping spesifik `storeId` bila ada
+  const mappingByItemModel = new Map<string, SkuMappingRecord>();
+  const skuDistinctModels = new Map<string, Set<string>>();
+
+  // Masukkan mapping global & auto dulu, lalu timpa dengan mapping spesifik `storeId` dan `Cocok Manual` bila ada
+  const isManualNote = (notes?: string | null) =>
+    String(notes || '').toLowerCase().includes('cocok manual');
   const sortedMappings = [...mappings].sort((a, b) => {
     const aSpec = storeId && a.store_id === storeId ? 1 : 0;
     const bSpec = storeId && b.store_id === storeId ? 1 : 0;
-    return aSpec - bSpec;
+    if (aSpec !== bSpec) return aSpec - bSpec;
+    const aMan = isManualNote(a.notes) ? 1 : 0;
+    const bMan = isManualNote(b.notes) ? 1 : 0;
+    return aMan - bMan;
   });
   for (const m of sortedMappings) {
     if (!m.store_id || !storeId || m.store_id === storeId) {
-      mappingBySku.set(m.marketplace_sku.trim().toUpperCase(), m);
+      const skuKey = m.marketplace_sku.trim().toUpperCase();
+      const itemId = String(m.marketplace_item_id || '').trim();
+      const modelId = String(m.marketplace_model_id || '').trim();
+      if (itemId && modelId) {
+        mappingByItemModel.set(`${itemId}:${modelId}`, m);
+        const modSet = skuDistinctModels.get(skuKey) ?? new Set<string>();
+        modSet.add(`${itemId}:${modelId}`);
+        skuDistinctModels.set(skuKey, modSet);
+      }
+      mappingBySku.set(skuKey, m);
+    }
+  }
+  // Jika satu string `marketplace_sku` polos (tanpa pembeda varian) dipakai oleh >1 model berbeda,
+  // jangan biarkan lookup string polos memaksa semua warna lain ke 1 varian saja.
+  for (const [skuKey, modSet] of skuDistinctModels.entries()) {
+    if (modSet.size > 1) {
+      mappingBySku.delete(skuKey);
     }
   }
 
@@ -287,6 +312,7 @@ export function buildOmnichannelSkuIndex(
     variantById,
     variantBySku,
     mappingBySku,
+    mappingByItemModel,
     productGroups,
     productByTightName,
   };
@@ -474,12 +500,16 @@ export function resolveMarketplaceLineItem(params: {
   sellerSku: string;
   skuName?: string | null;
   productTitle?: string | null;
+  itemId?: string | number | null;
+  modelId?: string | number | null;
   channel: 'tiktok' | 'shopee';
   index: OmnichannelSkuIndex;
 }): ResolvedVariantComponent[] {
   const cleanSku = String(params.sellerSku || '').trim().toUpperCase();
   const cleanSkuName = String(params.skuName || '').trim();
   const cleanTitle = String(params.productTitle || '').trim();
+  const cleanItemId = params.itemId !== undefined && params.itemId !== null ? String(params.itemId).trim() : '';
+  const cleanModelId = params.modelId !== undefined && params.modelId !== null ? String(params.modelId).trim() : '';
   const { color, size } = parseColorAndSizeFromSkuName(cleanSkuName, cleanTitle);
 
   const pickPrice = (v: MasterVariantForResolver | undefined): number => {
@@ -490,10 +520,20 @@ export function resolveMarketplaceLineItem(params: {
     return Number(v.harga_jual_shopee || v.harga_fix || 0);
   };
 
-  // 1. Cek `sku_mappings` (composite `SKU|SKUNAME` dulu, lalu `SKU`)
-  const compositeKey = cleanSkuName ? `${cleanSku}|${cleanSkuName.toUpperCase()}` : '';
+  // 0. Prioritas tertinggi: exact `marketplace_item_id + marketplace_model_id` (mis. hasil Cocok Manual per varian)
+  const exactModelMapped =
+    cleanItemId && cleanModelId
+      ? params.index.mappingByItemModel.get(`${cleanItemId}:${cleanModelId}`)
+      : undefined;
+
+  // 1. Cek `sku_mappings` (exact item+model dulu, lalu composite `SKU|SKUNAME` / `SKU (SKUNAME)`, lalu `SKU`)
+  const skuNameUp = cleanSkuName.toUpperCase();
+  const compositePipeKey = cleanSkuName ? `${cleanSku}|${skuNameUp}` : '';
+  const compositeParenKey = cleanSkuName ? `${cleanSku} (${skuNameUp})` : '';
   const mapped =
-    (compositeKey ? params.index.mappingBySku.get(compositeKey) : undefined) ||
+    exactModelMapped ||
+    (compositePipeKey ? params.index.mappingBySku.get(compositePipeKey) : undefined) ||
+    (compositeParenKey ? params.index.mappingBySku.get(compositeParenKey) : undefined) ||
     (cleanSku ? params.index.mappingBySku.get(cleanSku) : undefined);
 
   if (mapped && Array.isArray(mapped.components) && mapped.components.length > 0) {
@@ -519,8 +559,8 @@ export function resolveMarketplaceLineItem(params: {
       });
     }
 
-    // Single mapping: jika SKU marketplace berbeda dari SKU varian master (alias level model, mis. "COAT SAKU ZIPPER"),
-    // cari varian warna+ukuran paling pas dari produk master yang ditunjuk mapping!
+    // Single mapping: jika cocok langsung via exact item_id+model_id, pakai persis varian yang ditunjuk mapping!
+    // Hanya jalankan alias level model untuk baris legacy tanpa model_id (mis. "COAT SAKU ZIPPER").
     const comp = mapped.components[0];
     const baseVar =
       params.index.variantById.get(comp.variant_id) ||
@@ -528,7 +568,11 @@ export function resolveMarketplaceLineItem(params: {
 
     if (baseVar) {
       let chosen = baseVar;
-      const isModelAlias = baseVar.sku.trim().toUpperCase() !== cleanSku && (color || size);
+      const isExactVariantMapping =
+        Boolean(exactModelMapped) ||
+        Boolean(mapped.marketplace_item_id && mapped.marketplace_model_id);
+      const isModelAlias =
+        !isExactVariantMapping && baseVar.sku.trim().toUpperCase() !== cleanSku && (color || size);
       if (isModelAlias) {
         const group = params.index.productByTightName.get(
           tokenizeModelName(baseVar.prodName).join('')

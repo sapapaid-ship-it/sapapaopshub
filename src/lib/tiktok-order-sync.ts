@@ -406,6 +406,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
         sellerSku: sellerSkuRaw,
         skuName: liSkuName,
         productTitle: liProdTitle,
+        itemId: li.product_id as string | number | undefined,
+        modelId: (li.sku_id as string | number | undefined) ?? undefined,
         channel: 'tiktok',
         index: skuIndex,
       });
@@ -1719,6 +1721,7 @@ export async function syncTikTokStockToOpsHub(
     marketplace_item_id: string;
     marketplace_model_id: string;
     last_pushed_stock: number;
+    idsChanged: boolean;
   }> = [];
   let totalStockSynced = 0;
   let totalExistingLinked = 0;
@@ -1742,20 +1745,27 @@ export async function syncTikTokStockToOpsHub(
     if (entry.livePrice > 0 && prevPrice !== entry.livePrice) {
       priceUpdates.push({ variantId: entry.variantId, price: entry.livePrice });
     }
-    const existingMap =
-      mapByModelId.get(entry.tiktokSkuId) || mapByMasterSku.get(entry.masterSku);
+    const fallbackMasterMap = mapByMasterSku.get(entry.masterSku);
+    const safeMasterMap =
+      fallbackMasterMap &&
+      (!fallbackMasterMap.marketplace_model_id ||
+        String(fallbackMasterMap.marketplace_model_id) === entry.tiktokSkuId)
+        ? fallbackMasterMap
+        : undefined;
+    const existingMap = mapByModelId.get(entry.tiktokSkuId) || safeMasterMap;
     if (existingMap && entry.tiktokProductId && entry.tiktokSkuId) {
       totalExistingLinked += 1;
-      const needsUpdate =
+      const idsChanged =
         String(existingMap.marketplace_item_id || '') !== entry.tiktokProductId ||
-        String(existingMap.marketplace_model_id || '') !== entry.tiktokSkuId ||
-        Number(existingMap.last_pushed_stock ?? -1) !== entry.qty;
-      if (needsUpdate) {
+        String(existingMap.marketplace_model_id || '') !== entry.tiktokSkuId;
+      const stockChanged = Number(existingMap.last_pushed_stock ?? -1) !== entry.qty;
+      if (idsChanged || stockChanged) {
         mappingUpdates.push({
           id: existingMap.id,
           marketplace_item_id: entry.tiktokProductId,
           marketplace_model_id: entry.tiktokSkuId,
           last_pushed_stock: entry.qty,
+          idsChanged,
         });
       }
     }
@@ -1783,13 +1793,20 @@ export async function syncTikTokStockToOpsHub(
       batch.map((m) =>
         supabase
           .from('sku_mappings')
-          .update({
-            marketplace_item_id: m.marketplace_item_id,
-            marketplace_model_id: m.marketplace_model_id,
-            last_pushed_stock: m.last_pushed_stock,
-            last_pushed_at: nowIso,
-            updated_at: nowIso,
-          })
+          .update(
+            m.idsChanged
+              ? {
+                  marketplace_item_id: m.marketplace_item_id,
+                  marketplace_model_id: m.marketplace_model_id,
+                  last_pushed_stock: m.last_pushed_stock,
+                  last_pushed_at: nowIso,
+                  updated_at: nowIso,
+                }
+              : {
+                  last_pushed_stock: m.last_pushed_stock,
+                  last_pushed_at: nowIso,
+                }
+          )
           .eq('id', m.id)
       )
     );
