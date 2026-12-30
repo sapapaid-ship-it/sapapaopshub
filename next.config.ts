@@ -14,6 +14,11 @@ const SECURITY_HEADERS = [
     // Izinkan camera & geolocation hanya untuk origin sendiri (Absensi Selfie & Video Packing)
     value: "camera=(self), microphone=(), geolocation=(self), payment=()",
   },
+  {
+    key: "Content-Security-Policy",
+    // Cegah clickjacking, pembajakan <base>, plugin berbahaya, dan exfiltrasi form ke domain asing
+    value: "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self';",
+  },
 ];
 
 const nextConfig: NextConfig = {
