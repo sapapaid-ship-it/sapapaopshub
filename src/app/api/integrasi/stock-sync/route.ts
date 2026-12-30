@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import {
   buildMultiChannelStockPlan,
   getStockLocks,
@@ -61,23 +62,30 @@ export async function GET(req: NextRequest) {
   const limit = Math.min(500, Math.max(20, Number(sp.get('limit') || 200)));
 
   try {
-    const [plan, logsRes, variantsRes] = await Promise.all([
-      buildMultiChannelStockPlan(supabase),
-      supabase
-        .from('marketplace_sync_logs')
-        .select('id, store_id, store_name, channel, sync_type, direction, status, items_processed, items_failed, message, created_at')
-        .eq('sync_type', 'stock_push')
-        .order('created_at', { ascending: false })
-        .limit(30),
-      fetchAllRows<Record<string, unknown>>((from, to) =>
-        supabase
-          .from('product_variants')
-          .select('id, sku, color, size, stock_qty, products(name)')
-          .order('sku', { ascending: true })
-          .order('id', { ascending: true })
-          .range(from, to)
-      ),
-    ]);
+    const { plan, logsRes, variantsRes } = await getOrComputeCached(
+      'integrasi:stock-sync:base',
+      25_000,
+      async () => {
+        const [p, l, v] = await Promise.all([
+          buildMultiChannelStockPlan(supabase),
+          supabase
+            .from('marketplace_sync_logs')
+            .select('id, store_id, store_name, channel, sync_type, direction, status, items_processed, items_failed, message, created_at')
+            .eq('sync_type', 'stock_push')
+            .order('created_at', { ascending: false })
+            .limit(30),
+          fetchAllRows<Record<string, unknown>>((from, to) =>
+            supabase
+              .from('product_variants')
+              .select('id, sku, color, size, stock_qty, products(name)')
+              .order('sku', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to)
+          ),
+        ]);
+        return { plan: p, logsRes: l, variantsRes: v };
+      }
+    );
 
     const nowMs = Date.now();
     const locksWithState = plan.locks.map((l) => ({
@@ -176,6 +184,7 @@ export async function POST(req: NextRequest) {
   }
 
   const action = String(body.action || '').trim();
+  invalidateServerCache('integrasi:stock-sync:');
 
   // 1. Update kebijakan auto-sync & buffer per toko secara cepat
   if (action === 'update_store_policy') {

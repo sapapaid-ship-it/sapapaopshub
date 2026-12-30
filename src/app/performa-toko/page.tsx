@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
 import { RefreshCw, CheckCircle2, AlertTriangle, ShieldCheck, Award } from 'lucide-react';
 
 interface MetricRow {
@@ -59,7 +60,17 @@ export default function PerformaTokoPage() {
   const [error, setError] = useState<string | null>(null);
 
   async function load(force = false) {
-    setLoading(true);
+    if (!force) {
+      const cached = getClientCache<HealthPayload>('performa-toko:v1', 90_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await fetch(`/api/performa-toko${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
@@ -68,6 +79,7 @@ export default function PerformaTokoPage() {
         setError(json.error || 'Gagal menarik data kesehatan toko.');
       } else {
         setData(json);
+        setClientCache('performa-toko:v1', json);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Koneksi gagal.');

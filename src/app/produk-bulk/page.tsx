@@ -20,6 +20,7 @@ import {
   Package,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { fetchSessionMe, getClientCache, setClientCache } from '@/lib/client-cache';
 
 interface MpItem {
   id: string;
@@ -86,8 +87,18 @@ export default function ProdukBulkPage() {
   const [slotResult, setSlotResult] = useState<PickupSlotResult | null>(null);
   const [slotErr, setSlotErr] = useState<string | null>(null);
 
-  async function loadCatalog() {
-    setLoading(true);
+  async function loadCatalog(useCache = false) {
+    if (useCache) {
+      const cached = getClientCache<{ ok?: boolean; items?: MpItem[] }>('produk:mp-catalog:v1', 60_000);
+      if (cached && cached.ok) {
+        setItems(cached.items ?? []);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetch('/api/produk/mp-catalog', { cache: 'no-store' });
       const json = (await res.json()) as { ok: boolean; items?: MpItem[]; error?: string };
@@ -95,6 +106,7 @@ export default function ProdukBulkPage() {
         setToast({ type: 'err', text: json.error || 'Gagal memuat katalog produk marketplace.' });
       } else {
         setItems(json.items ?? []);
+        setClientCache('produk:mp-catalog:v1', json);
       }
     } finally {
       setLoading(false);
@@ -102,12 +114,11 @@ export default function ProdukBulkPage() {
   }
 
   useEffect(() => {
-    void loadCatalog();
-    fetch('/api/auth/me', { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((j: { ok?: boolean; user?: { role?: string; permissions?: string[] } }) => {
-        const role = j?.user?.role || '';
-        const perms = Array.isArray(j?.user?.permissions) ? j.user.permissions : [];
+    void loadCatalog(true);
+    fetchSessionMe()
+      .then((u) => {
+        const role = u?.role || '';
+        const perms = Array.isArray(u?.permissions) ? u.permissions : [];
         setCanAct(
           role === 'owner' ||
             role === 'admin_toko' ||

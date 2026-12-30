@@ -197,7 +197,15 @@ export function prefetchRouteData(href: string): void {
   } else if (href === '/resi') {
     prefetchClientJson('resi:workflow:full', '/api/resi/workflow', 45_000);
   } else if (href === '/produk') {
-    prefetchClientJson('produk:list', '/api/produk', 60_000);
+    prefetchClientJson('produk:mp-catalog:v1', '/api/produk/mp-catalog', 60_000);
+  } else if (href === '/produk-bulk') {
+    prefetchClientJson('produk:mp-catalog:v1', '/api/produk/mp-catalog', 60_000);
+  } else if (href === '/chat-ulasan') {
+    prefetchClientJson('chat-ulasan:inbox:v1', '/api/chat-ulasan', 45_000);
+  } else if (href === '/promo') {
+    prefetchClientJson('promo:live:v1', '/api/promo', 45_000);
+  } else if (href === '/performa-toko') {
+    prefetchClientJson('performa-toko:v1', '/api/performa-toko', 60_000);
   } else if (href === '/stok') {
     prefetchClientJson('stock:list', '/api/stock', 60_000);
   } else if (href === '/keuangan') {

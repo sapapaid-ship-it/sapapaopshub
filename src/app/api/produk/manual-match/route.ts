@@ -4,7 +4,7 @@ import { getSessionUser } from '@/lib/auth';
 import { getRoleInfo } from '@/lib/permissions';
 import { logActivity } from '@/lib/activity-logger';
 import { fetchAllRows } from '@/lib/supabase-paginate';
-import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { loadCombinedDirectMpCatalog } from '@/lib/marketplace-direct-catalog';
 import { loadProductImagesMap } from '@/lib/product-image-store';
 import type { SkuMappingComponent, SkuMappingRecord } from '@/lib/marketplace-connectors';
@@ -123,7 +123,8 @@ export async function GET() {
     });
   }
 
-  const [variantRes, mapRes, mpCatalog, storeRes, imgMap] = await Promise.all([
+  const cachedPayload = await getOrComputeCached('produk:manual-match:v1', 45_000, async () => {
+    const [variantRes, mapRes, mpCatalog, storeRes, imgMap] = await Promise.all([
     fetchAllRows<{
       id: string;
       product_id: string;
@@ -370,15 +371,12 @@ export async function GET() {
     (m) => m.tiktok_links.length === 0 && m.shopee_links.length === 0
   ).length;
 
-  const ttMapped = tiktokItems.filter((x) => x.mapped).length;
-  const shpMapped = shopeeItems.filter((x) => x.mapped).length;
-  const manualMappingsCount = enrichedMappings.filter((m) => m.match_source === 'manual').length;
-  const autoMappingsCount = enrichedMappings.length - manualMappingsCount;
+    const ttMapped = tiktokItems.filter((x) => x.mapped).length;
+    const shpMapped = shopeeItems.filter((x) => x.mapped).length;
+    const manualMappingsCount = enrichedMappings.filter((m) => m.match_source === 'manual').length;
+    const autoMappingsCount = enrichedMappings.length - manualMappingsCount;
 
-  return NextResponse.json(
-    {
-      ok: true,
-      can_write: auth.canWrite,
+    return {
       master_variants: masterVariants,
       tiktok_items: tiktokItems,
       shopee_items: shopeeItems,
@@ -400,8 +398,16 @@ export async function GET() {
         manual_mappings_count: manualMappingsCount,
         auto_mappings_count: autoMappingsCount,
       },
+    };
+  });
+
+  return NextResponse.json(
+    {
+      ok: true,
+      can_write: auth.canWrite,
+      ...cachedPayload,
     },
-    { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
+    { headers: { 'Cache-Control': 'private, max-age=10, stale-while-revalidate=30', Vary: 'Cookie' } }
   );
 }
 

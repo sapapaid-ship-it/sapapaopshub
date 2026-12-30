@@ -14,6 +14,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
 
 interface ShopeeVoucher {
   voucher_id: number;
@@ -64,17 +65,19 @@ interface PromoPayload {
   error?: string;
 }
 
+const PROMO_WIB_FMT = new Intl.DateTimeFormat('id-ID', {
+  day: '2-digit',
+  month: 'short',
+  year: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  timeZone: 'Asia/Jakarta',
+});
+
 function fmtDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('id-ID', {
-    day: '2-digit',
-    month: 'short',
-    year: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    timeZone: 'Asia/Jakarta',
-  });
+  return PROMO_WIB_FMT.format(d);
 }
 
 export default function PromoPage() {
@@ -99,7 +102,17 @@ export default function PromoPage() {
   const [vDays, setVDays] = useState(14);
 
   async function load(force = false) {
-    setLoading(true);
+    if (!force) {
+      const cached = getClientCache<PromoPayload>('promo:live:v1', 60_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetch(`/api/promo${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
       const json = (await res.json()) as PromoPayload;
@@ -107,6 +120,7 @@ export default function PromoPage() {
         setToast({ type: 'err', text: json.error || 'Gagal menarik data promo live.' });
       } else {
         setData(json);
+        setClientCache('promo:live:v1', json);
       }
     } finally {
       setLoading(false);

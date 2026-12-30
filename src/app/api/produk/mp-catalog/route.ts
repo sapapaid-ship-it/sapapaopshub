@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
-import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
 import { DEMO_FEE_SETTINGS } from '@/lib/demo-data';
 import type { MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
 import {
@@ -58,44 +58,51 @@ export async function GET(req: NextRequest) {
 
   const channelFilter = (req.nextUrl.searchParams.get('channel') || 'all').toLowerCase();
 
-  const [catalog, feeRes] = await Promise.all([
-    loadCombinedDirectMpCatalog(supabase),
-    isOwner
-      ? supabase
-          .from('marketplace_fee_settings')
-          .select('*')
-          .order('channel', { ascending: true })
-      : Promise.resolve({ data: null }),
-  ]);
+  const payload = await getOrComputeCached(
+    `produk:mp-catalog:${isOwner ? '1' : '0'}:${channelFilter}`,
+    30_000,
+    async () => {
+      const [catalog, feeRes] = await Promise.all([
+        loadCombinedDirectMpCatalog(supabase),
+        isOwner
+          ? supabase
+              .from('marketplace_fee_settings')
+              .select('*')
+              .order('channel', { ascending: true })
+          : Promise.resolve({ data: null }),
+      ]);
 
-  let items = catalog.items;
-  if (channelFilter === 'tiktok' || channelFilter === 'shopee') {
-    items = items.filter((it) => it.channel === channelFilter);
-  }
+      let items = catalog.items;
+      if (channelFilter === 'tiktok' || channelFilter === 'shopee') {
+        items = items.filter((it) => it.channel === channelFilter);
+      }
 
-  const safeItems = isOwner
-    ? items
-    : items.map((it) => ({
-        ...it,
-        hpp: 0,
-        packing_cost: 0,
-      }));
+      const safeItems = isOwner
+        ? items
+        : items.map((it) => ({
+            ...it,
+            hpp: 0,
+            packing_cost: 0,
+          }));
 
-  return NextResponse.json(
-    {
-      ok: true,
-      is_demo: false,
-      can_see_finance: isOwner,
-      items: safeItems,
-      summary: catalog.summary,
-      fee_settings: isOwner
-        ? feeRes.data?.length
-          ? feeRes.data
-          : DEMO_FEE_SETTINGS
-        : [],
-    },
-    { headers: { 'Cache-Control': 'private, no-store', Vary: 'Cookie' } }
+      return {
+        ok: true,
+        is_demo: false,
+        can_see_finance: isOwner,
+        items: safeItems,
+        summary: catalog.summary,
+        fee_settings: isOwner
+          ? feeRes.data?.length
+            ? feeRes.data
+            : DEMO_FEE_SETTINGS
+          : [],
+      };
+    }
   );
+
+  return NextResponse.json(payload, {
+    headers: { 'Cache-Control': 'private, max-age=15, stale-while-revalidate=45', Vary: 'Cookie' },
+  });
 }
 
 /**

@@ -16,6 +16,7 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, setClientCache } from '@/lib/client-cache';
 
 interface MasterLinkInfo {
   mapping_id: string;
@@ -166,8 +167,31 @@ export default function ManualProductMatcherPanel() {
   const [newMasterSize, setNewMasterSize] = useState('ALL SIZE');
   const [newMasterStock, setNewMasterStock] = useState('0');
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (useCache = false) => {
+    if (useCache) {
+      const cached = getClientCache<{
+        ok?: boolean;
+        can_write?: boolean;
+        master_variants?: MasterVariantItem[];
+        tiktok_items?: MpCatalogCandidate[];
+        shopee_items?: MpCatalogCandidate[];
+        mappings?: MappingRow[];
+        summary?: MatchSummary;
+      }>('produk:manual-match:v1', 60_000);
+      if (cached && cached.ok) {
+        setCanWrite(Boolean(cached.can_write));
+        setMasters(cached.master_variants ?? []);
+        setTtItems(cached.tiktok_items ?? []);
+        setShpItems(cached.shopee_items ?? []);
+        setMappings(cached.mappings ?? []);
+        setSummary(cached.summary ?? null);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetch('/api/produk/manual-match', { cache: 'no-store' });
       const json = await res.json();
@@ -178,6 +202,7 @@ export default function ManualProductMatcherPanel() {
         setShpItems(json.shopee_items ?? []);
         setMappings(json.mappings ?? []);
         setSummary(json.summary ?? null);
+        setClientCache('produk:manual-match:v1', json);
       } else {
         setToast({ type: 'error', text: json.error || 'Gagal memuat data pencocokan produk.' });
       }
@@ -189,7 +214,7 @@ export default function ManualProductMatcherPanel() {
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void loadData(true);
   }, [loadData]);
 
   const selectedMaster = useMemo(
