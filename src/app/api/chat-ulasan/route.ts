@@ -122,7 +122,11 @@ export async function GET(req: NextRequest) {
             message_id: String(m.id || ''),
             from_shop_id: 0,
             from_id: 0,
-            is_seller: roleUp === 'SHOP' || roleUp === 'SELLER' || roleUp === 'CUSTOMER_SERVICE',
+            is_seller:
+              roleUp === 'SHOP' ||
+              roleUp === 'SELLER' ||
+              roleUp === 'CUSTOMER_SERVICE' ||
+              roleUp === 'ROBOT',
             message_type: String(m.type || 'text').toLowerCase(),
             text: parsed.text,
             image_url: parsed.imageUrl,
@@ -275,24 +279,31 @@ export async function GET(req: NextRequest) {
         } else if (rawStore.channel === 'tiktok') {
           const fresh = await ensureFreshTikTokStore(supabase, rawStore);
           if (!fresh.ok || !fresh.store) return;
-          const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 20 });
+          const ttConv = await fetchTikTokConversations({ store: fresh.store, pageSize: 50 });
           if (ttConv.scope_missing) {
             tiktokCsScopeMissing = true;
           } else if (ttConv.ok) {
             for (const tc of ttConv.conversations) {
               const latestMsg = tc.latest_message as { content?: string; type?: string; create_time?: number } | undefined;
               const parsedLatest = parseTikTokMessageContent(latestMsg?.content, latestMsg?.type);
+              const participants = Array.isArray(tc.participants)
+                ? (tc.participants as Array<{ nickname?: string; role?: string; avatar?: string }>)
+                : [];
+              const buyerPart =
+                participants.find((p) => String(p.role || '').toUpperCase() === 'BUYER') ||
+                participants.find((p) => String(p.role || '').toUpperCase() !== 'SHOP') ||
+                participants[0];
               conversations.push({
                 channel: 'tiktok',
                 store_id: rawStore.id,
                 store_name: rawStore.store_name,
                 conversation_id: String(tc.id || ''),
                 to_id: 0,
-                buyer_name: String((tc.participants as Array<{ nickname?: string }> | undefined)?.[0]?.nickname || 'Pembeli TikTok'),
-                buyer_avatar: null,
+                buyer_name: String(buyerPart?.nickname || 'Pembeli TikTok'),
+                buyer_avatar: buyerPart?.avatar ? String(buyerPart.avatar) : null,
                 unread_count: Number(tc.unread_count || 0),
                 last_message_text: parsedLatest.text || '(Pesan TikTok)',
-                last_message_at: toIso(latestMsg?.create_time),
+                last_message_at: toIso(latestMsg?.create_time || tc.create_time),
               });
             }
           } else if (ttConv.error) {

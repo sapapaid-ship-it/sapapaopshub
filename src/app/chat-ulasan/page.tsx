@@ -99,6 +99,7 @@ export default function ChatUlasanPage() {
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'chat' | 'reviews'>('chat');
   const [convSearch, setConvSearch] = useState('');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'shopee' | 'tiktok'>('all');
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [starFilter, setStarFilter] = useState<'all' | 'low' | 'unreplied'>('all');
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -228,11 +229,12 @@ export default function ChatUlasanPage() {
   const filteredConversations = useMemo(() => {
     const q = convSearch.trim().toLowerCase();
     return (data?.conversations ?? []).filter((c) => {
+      if (channelFilter !== 'all' && c.channel !== channelFilter) return false;
       if (onlyUnread && c.unread_count <= 0) return false;
       if (!q) return true;
       return c.buyer_name.toLowerCase().includes(q) || c.last_message_text.toLowerCase().includes(q);
     });
-  }, [data, convSearch, onlyUnread]);
+  }, [data, convSearch, channelFilter, onlyUnread]);
 
   const filteredReviews = useMemo(() => {
     return (data?.reviews ?? []).filter((r) => {
@@ -378,24 +380,48 @@ export default function ChatUlasanPage() {
         <div className="grid h-[620px] overflow-hidden rounded-2xl border border-[#E5E1D8] bg-white shadow-xs lg:grid-cols-12">
           {/* Left Rail */}
           <div className="flex flex-col border-b border-[#EFECE6] lg:col-span-4 lg:border-b-0 lg:border-r">
-            <div className="flex items-center gap-2 border-b border-[#EFECE6] bg-[#FAF9F6] p-3">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
-                <input
-                  value={convSearch}
-                  onChange={(e) => setConvSearch(e.target.value)}
-                  placeholder="Cari pembeli..."
-                  className="w-full rounded-lg border border-[#E5E1D8] bg-white py-1.5 pl-8 pr-2.5 text-xs text-[#171615] focus:border-[#1C1B19] focus:outline-none"
-                />
+            <div className="space-y-2 border-b border-[#EFECE6] bg-[#FAF9F6] p-3">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#918B80]" />
+                  <input
+                    value={convSearch}
+                    onChange={(e) => setConvSearch(e.target.value)}
+                    placeholder="Cari pembeli..."
+                    className="w-full rounded-lg border border-[#E5E1D8] bg-white py-1.5 pl-8 pr-2.5 text-xs text-[#171615] focus:border-[#1C1B19] focus:outline-none"
+                  />
+                </div>
+                <button
+                  onClick={() => setOnlyUnread((v) => !v)}
+                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                    onlyUnread ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'border border-[#E5E1D8] bg-white text-[#524F48]'
+                  }`}
+                >
+                  Unread{s?.unread_chats ? ` (${s.unread_chats})` : ''}
+                </button>
               </div>
-              <button
-                onClick={() => setOnlyUnread((v) => !v)}
-                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                  onlyUnread ? 'bg-[#1C1B19] text-[#FAF9F6]' : 'border border-[#E5E1D8] bg-white text-[#524F48]'
-                }`}
-              >
-                Unread{s?.unread_chats ? ` (${s.unread_chats})` : ''}
-              </button>
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    ['all', `Semua (${data?.conversations.length ?? 0})`],
+                    ['shopee', `Shopee (${(data?.conversations ?? []).filter((c) => c.channel === 'shopee').length})`],
+                    ['tiktok', `TikTok (${(data?.conversations ?? []).filter((c) => c.channel === 'tiktok').length})`],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setChannelFilter(k)}
+                    className={`rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                      channelFilter === k
+                        ? 'bg-[#1C1B19] text-[#FAF9F6]'
+                        : 'border border-[#E5E1D8] bg-white text-[#524F48] hover:text-[#171615]'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex-1 divide-y divide-[#F3F0EA] overflow-y-auto">
@@ -428,7 +454,18 @@ export default function ChatUlasanPage() {
                       )}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-bold text-[#171615]">{c.buyer_name}</span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${
+                                c.channel === 'tiktok'
+                                  ? 'bg-[#1C1B19] text-[#FAF9F6]'
+                                  : 'bg-orange-100 text-orange-800'
+                              }`}
+                            >
+                              {c.channel === 'tiktok' ? 'TT' : 'SHP'}
+                            </span>
+                            <span className="truncate text-xs font-bold text-[#171615]">{c.buyer_name}</span>
+                          </div>
                           {c.unread_count > 0 && (
                             <span className="rounded-full bg-rose-600 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
                               {c.unread_count}
