@@ -41,6 +41,7 @@ export interface RecentOrderTickerItem {
   gross_amount: number;
   created_at: string;
   status: string;
+  image_url?: string | null;
 }
 
 export interface OrderPipelineSummary {
@@ -607,10 +608,30 @@ export default function CommandCenterHero({
                     href="/pesanan"
                     className="flex items-center gap-3 py-2.5 first:pt-0.5 last:pb-0 hover:bg-slate-50/80 -mx-2 px-2 rounded-xl transition-colors"
                   >
-                    <div
-                      className={`w-9 h-9 rounded-xl ${pill.bg} text-xs font-extrabold flex items-center justify-center shrink-0 shadow-xs`}
-                    >
-                      {pill.letter}
+                    <div className="relative w-10 h-10 shrink-0">
+                      {ord.image_url ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={ord.image_url}
+                          alt={ord.item_label}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-10 h-10 rounded-xl border border-slate-200/90 bg-slate-50 object-cover shadow-2xs"
+                        />
+                      ) : (
+                        <div
+                          className={`w-10 h-10 rounded-xl ${pill.bg} text-xs font-extrabold flex items-center justify-center shadow-xs`}
+                        >
+                          {pill.letter}
+                        </div>
+                      )}
+                      {ord.image_url && (
+                        <span
+                          className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-md ${pill.bg} text-[9px] font-extrabold flex items-center justify-center ring-2 ring-white`}
+                        >
+                          {pill.letter}
+                        </span>
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold text-slate-900 truncate">

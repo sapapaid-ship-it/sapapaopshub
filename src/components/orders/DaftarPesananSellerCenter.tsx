@@ -73,6 +73,8 @@ interface OrderItemRow {
   unit_price: number;
   unit_hpp: number;
   subtotal: number;
+  image_url?: string | null;
+  full_image_url?: string | null;
 }
 
 interface SellerOrderCard {
@@ -4217,25 +4219,49 @@ export default function DaftarPesananSellerCenter({
                   {/* Body 3 Kolom */}
                   <div className="p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
                     {/* Kolom 1: Daftar Produk & Harga Jual Per Pesanan */}
-                    <div className="lg:col-span-5 space-y-2">
+                    <div className="lg:col-span-5 space-y-2.5">
                       {ord.items.length > 0 ? (
                         ord.items.map((it) => (
                           <div
                             key={it.id}
                             className="flex items-start justify-between gap-3 text-xs"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-mono text-[11px] font-bold">
-                                  {it.sku}
-                                </span>
-                                <span className="font-bold text-slate-900">×{it.qty}</span>
-                              </div>
-                              {it.product_name && (
-                                <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
-                                  {it.product_name}
-                                </p>
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              {it.image_url ? (
+                                <a
+                                  href={it.full_image_url || it.image_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={`Lihat foto ${it.product_name || it.sku}`}
+                                  className="shrink-0 block rounded-xl overflow-hidden border border-slate-200 bg-slate-50 hover:ring-2 hover:ring-sky-400 transition-shadow"
+                                >
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={it.image_url}
+                                    alt={it.product_name || it.sku}
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-11 h-11 object-cover"
+                                  />
+                                </a>
+                              ) : (
+                                <div className="w-11 h-11 rounded-xl border border-slate-200 bg-slate-100/80 text-slate-400 flex items-center justify-center shrink-0">
+                                  <Package className="w-4 h-4" />
+                                </div>
                               )}
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 font-mono text-[11px] font-bold">
+                                    {it.sku}
+                                  </span>
+                                  <span className="font-bold text-slate-900">×{it.qty}</span>
+                                </div>
+                                {it.product_name && (
+                                  <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
+                                    {it.product_name}
+                                  </p>
+                                )}
+                              </div>
                             </div>
                             {canSeeProfit && (
                               <div className="text-right shrink-0 tabular-nums">

@@ -18,6 +18,7 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 import { getOrderPrintStatusMap } from '@/lib/order-print-status';
+import { loadProductImagesMap } from '@/lib/product-image-store';
 
 export const maxDuration = 60;
 
@@ -339,6 +340,7 @@ export async function GET(req: NextRequest) {
     ordersPeriodRes,
     prevDayOrdersRes,
     recentOrdersRes,
+    imgMapRes,
     pipelineShipRes,
     printMapRes,
     activeStoresCount,
@@ -405,7 +407,7 @@ export async function GET(req: NextRequest) {
       const recentOrdersPromise = (() => {
         let q = supabase
           .from('orders')
-          .select('id, order_no, channel, store_name, customer_name, gross_amount, status, order_date, created_at, order_items(product_name, sku, qty)')
+          .select('id, order_no, channel, store_name, customer_name, gross_amount, status, order_date, created_at, order_items(variant_id, product_name, sku, qty)')
           .not('status', 'in', '("cancelled","returned")')
           .order('created_at', { ascending: false })
           .limit(8);
@@ -513,6 +515,7 @@ export async function GET(req: NextRequest) {
         oPer,
         prevDayO,
         recO,
+        imgM,
         pipeShp,
         pMap,
         actSt,
@@ -531,6 +534,7 @@ export async function GET(req: NextRequest) {
         ordersPeriodPromise,
         prevDayOrdersPromise,
         recentOrdersPromise,
+        loadProductImagesMap(supabase),
         pipelineShipPromise,
         getOrderPrintStatusMap(supabase).catch(() => ({} as Record<string, unknown>)),
         activeStoresPromise,
@@ -573,6 +577,7 @@ export async function GET(req: NextRequest) {
         ordersPeriodRes: oPer,
         prevDayOrdersRes: prevDayO,
         recentOrdersRes: recO,
+        imgMapRes: imgM,
         pipelineShipRes: pipeShp,
         printMapRes: pMap,
         activeStoresCount: actSt.count ?? 0,
@@ -894,12 +899,21 @@ export async function GET(req: NextRequest) {
 
   const recentOrders = ((recentOrdersRes.data ?? []) as Array<Record<string, unknown>>).map((o) => {
     const items = Array.isArray(o.order_items)
-      ? (o.order_items as Array<{ product_name?: string | null; sku?: string | null; qty?: number | null }>)
+      ? (o.order_items as Array<{ variant_id?: string | null; product_name?: string | null; sku?: string | null; qty?: number | null }>)
       : [];
     const totalQty = items.reduce((s, it) => s + Math.max(1, Number(it.qty || 1)), 0) || 1;
     const first = items[0];
     const baseName = String(first?.product_name || first?.sku || o.order_no || 'Pesanan').trim();
     const extraCount = items.length > 1 ? ` +${items.length - 1} lainnya` : '';
+    let imageUrl: string | null = null;
+    for (const it of items) {
+      const vid = it.variant_id ? String(it.variant_id) : '';
+      const media = vid ? imgMapRes?.by_variant_id?.[vid] : null;
+      if (media?.url) {
+        imageUrl = media.url;
+        break;
+      }
+    }
     return {
       id: String(o.id),
       order_no: String(o.order_no || ''),
@@ -910,6 +924,7 @@ export async function GET(req: NextRequest) {
       gross_amount: canSeeFinance ? Math.round(Number(o.gross_amount || 0)) : 0,
       created_at: String(o.created_at || `${o.order_date || today}T12:00:00+07:00`),
       status: String(o.status || 'processing'),
+      image_url: imageUrl,
     };
   });
 

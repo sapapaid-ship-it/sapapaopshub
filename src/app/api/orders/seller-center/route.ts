@@ -21,6 +21,7 @@ import {
 } from '@/lib/buyer-risk';
 import { allocateOrderAdsCost } from '@/lib/daily-extra-ads';
 import { applyAdsPpn } from '@/lib/ads-tax';
+import { loadProductImagesMap } from '@/lib/product-image-store';
 
 export const maxDuration = 60;
 import {
@@ -1363,7 +1364,9 @@ export async function GET(req: NextRequest) {
   const pageSlice = stageFiltered.slice(startIdx, startIdx + limit);
 
   const pageOrderIds = pageSlice.map((r) => r.order.id);
-  const itemsByOrderId = new Map<string, OrderItemDbRow[]>();
+  const itemsByOrderId = new Map<string, Array<OrderItemDbRow & { image_url: string | null; full_image_url: string | null }>>();
+  const imgMap = await loadProductImagesMap(supabase);
+
   if (pageOrderIds.length > 0) {
     const idChunks: string[][] = [];
     for (let i = 0; i < pageOrderIds.length; i += 150) {
@@ -1377,11 +1380,43 @@ export async function GET(req: NextRequest) {
           .in('order_id', chunk)
       )
     );
+    const allPageItems: OrderItemDbRow[] = [];
+    const missingVarIds = new Set<string>();
     for (const res of itemResults) {
       for (const it of (res.data ?? []) as OrderItemDbRow[]) {
-        if (!itemsByOrderId.has(it.order_id)) itemsByOrderId.set(it.order_id, []);
-        itemsByOrderId.get(it.order_id)!.push(it);
+        allPageItems.push(it);
+        if (it.variant_id && !imgMap.by_variant_id[it.variant_id]?.url) {
+          missingVarIds.add(it.variant_id);
+        }
       }
+    }
+
+    // Fallback by product_id hanya bila ada variant_id yang belum punya foto varian langsung
+    const prodIdByVarId = new Map<string, string>();
+    if (missingVarIds.size > 0) {
+      const { data: vRows } = await supabase
+        .from('product_variants')
+        .select('id, product_id')
+        .in('id', Array.from(missingVarIds));
+      for (const vr of (vRows ?? []) as Array<{ id: string; product_id: string }>) {
+        if (vr.id && vr.product_id) prodIdByVarId.set(vr.id, vr.product_id);
+      }
+    }
+
+    for (const it of allPageItems) {
+      const vid = it.variant_id || '';
+      const pid = vid ? prodIdByVarId.get(vid) || '' : '';
+      const media =
+        (vid ? imgMap.by_variant_id[vid] : undefined) ||
+        (pid ? imgMap.by_product_id[pid] : undefined) ||
+        null;
+      const hydrated = {
+        ...it,
+        image_url: media?.url || null,
+        full_image_url: media?.full_url || media?.url || null,
+      };
+      if (!itemsByOrderId.has(it.order_id)) itemsByOrderId.set(it.order_id, []);
+      itemsByOrderId.get(it.order_id)!.push(hydrated);
     }
   }
 
