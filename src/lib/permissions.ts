@@ -32,7 +32,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     slug: 'admin_gudang',
     label: 'Admin Gudang',
     description:
-      'Fokus operasional gudang & etalase: pesanan/resi, scanner keluar/retur, WMS packing, omnichannel & auto-sync stok, master produk & pencocokan SKU, bulk push & promo, stok/opname, chat pembeli & absensi (tanpa laba/HPP/Ads).',
+      'Fokus operasional gudang & etalase: pesanan/resi, scanner keluar/retur, WMS packing, omnichannel & auto-sync stok, master produk & pencocokan SKU, bulk push & promo, stok/opname, POS & reseller, chat pembeli & absensi (tanpa laba/HPP/Ads).',
     permissions: [
       'dashboard',
       'resi',
@@ -41,6 +41,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'integrasi',
       'produk',
       'stok',
+      'operasional',
       'crm',
       'absensi',
     ],
