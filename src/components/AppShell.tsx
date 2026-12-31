@@ -463,25 +463,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       : TENANT_CONFIG.appName;
   }, [pathname, isPublicStandalonePage]);
 
-  async function handleLogout() {
-    await fetch('/api/auth/logout', { method: 'POST' });
-    clearSessionCache();
-    setUser(null);
-    router.push('/login');
-    router.refresh();
-  }
-
-  if (isPublicStandalonePage) {
-    return <>{children}</>;
-  }
-
   const userPerms = user?.permissions ?? [];
   const isViewer = user?.role === 'viewer';
 
   // Global Read-Only Guard khusus akun Viewer: cegah seluruh mutasi API & OAuth dari sisi client
   // (lapisan tambahan di atas proteksi Edge middleware.ts & requireRole backend) + tampilkan toast jelas.
+  // WAJIB diletakkan SEBELUM early return `if (isPublicStandalonePage)` agar urutan React Hooks selalu konsisten!
   useEffect(() => {
-    if (!isViewer || typeof window === 'undefined') return;
+    if (isPublicStandalonePage || !isViewer || typeof window === 'undefined') return;
     const origFetch = window.fetch.bind(window);
     const showNotice = (msg: string) => {
       setViewerNotice(msg);
@@ -543,7 +532,19 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         viewerNoticeTimerRef.current = null;
       }
     };
-  }, [isViewer]);
+  }, [isViewer, isPublicStandalonePage]);
+
+  async function handleLogout() {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    clearSessionCache();
+    setUser(null);
+    router.push('/login');
+    router.refresh();
+  }
+
+  if (isPublicStandalonePage) {
+    return <>{children}</>;
+  }
 
   const canUsePerm = (perm: PermissionKey) => {
     if (user?.role === 'owner' || isViewer) return true;

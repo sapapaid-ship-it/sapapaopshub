@@ -609,7 +609,9 @@ export default function DashboardPage() {
 
       {/* Estimasi Uang di Jalan / Belum Cair (Semua Marketplace) */}
       {(inTransitFunds || data?.in_transit_funds) && (() => {
-        const itf = inTransitFunds ?? data!.in_transit_funds!;
+        const itf = inTransitFunds ?? data?.in_transit_funds;
+        if (!itf || !itf.stages) return null;
+        const itfChannels = Array.isArray(itf.by_channel) ? itf.by_channel : [];
         return (
         <section className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden tabular-nums">
           <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-sky-50/70 via-white to-emerald-50/40 border-b border-slate-100">
@@ -700,10 +702,10 @@ export default function DashboardPage() {
                 <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500 block">
                   Rincian per Marketplace
                 </span>
-                {itf.by_channel.length === 0 ? (
+                {itfChannels.length === 0 ? (
                   <p className="text-xs text-slate-400">Belum ada dana belum cair aktif.</p>
                 ) : (
-                  itf.by_channel.map((ch) => (
+                  itfChannels.map((ch) => (
                     <div
                       key={ch.channel}
                       className="flex items-center justify-between gap-2 text-xs"
