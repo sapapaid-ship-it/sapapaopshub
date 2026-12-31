@@ -1,7 +1,8 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
+import { invalidatePersistentPrefix } from '@/lib/persistent-cache';
 import {
   fetchShopeeEscrowDetail,
   fetchShopeeEscrowList,
@@ -290,7 +291,7 @@ export async function GET(req: NextRequest) {
             while (rem > 0) {
               const span = Math.min(14, rem);
               const startSec = endSec - span * 86400;
-              for (let pageNo = 1; pageNo <= 6; pageNo += 1) {
+              for (let pageNo = 1; pageNo <= 25; pageNo += 1) {
                 const res = await fetchShopeeEscrowList({
                   store,
                   releaseTimeFrom: startSec,
@@ -428,11 +429,21 @@ export async function GET(req: NextRequest) {
     };
 
     const liveReleasedOrderNos = new Set<string>();
+    const liveReleasedShopee: string[] = [];
+    const liveReleasedTiktok: string[] = [];
     for (const e of shopeeEscrows) {
-      if (e.order_sn) liveReleasedOrderNos.add(String(e.order_sn).trim());
+      if (e.order_sn) {
+        const sn = String(e.order_sn).trim();
+        liveReleasedOrderNos.add(sn);
+        liveReleasedShopee.push(sn);
+      }
     }
     for (const t of tiktokTransactions) {
-      if (t.order_id && t.order_id !== '-') liveReleasedOrderNos.add(String(t.order_id).trim());
+      if (t.order_id && t.order_id !== '-') {
+        const oid = String(t.order_id).trim();
+        liveReleasedOrderNos.add(oid);
+        liveReleasedTiktok.push(oid);
+      }
     }
 
     const inTransitFunds = await computeInTransitFunds(supabase, {
@@ -442,6 +453,74 @@ export async function GET(req: NextRequest) {
       liveReleasedOrderNos,
       bypassCache: force,
     });
+
+    // Khusus Owner (BUKAN Viewer agar tetap 100% read-only): sinkronkan status `settled` ke DB secara non-blocking
+    // di belakang layar via after() agar Dashboard & Neraca otomatis ikut akurat tanpa memperlambat respons!
+    if (
+      auth.user.role === 'owner' &&
+      (liveReleasedShopee.length > 0 || liveReleasedTiktok.length > 0)
+    ) {
+      const syncBackTask = async () => {
+        try {
+          let touched = false;
+          for (let i = 0; i < liveReleasedShopee.length; i += 100) {
+            const chunk = liveReleasedShopee.slice(i, i + 100);
+            const { count } = await supabase
+              .from('orders')
+              .update({ settlement_status: 'settled' }, { count: 'exact' })
+              .eq('channel', 'shopee')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            if ((count ?? 0) > 0) touched = true;
+            await supabase
+              .from('shipments')
+              .update({ settlement_status: 'settled' })
+              .eq('channel', 'shopee')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            await supabase
+              .from('shipments')
+              .update({ delivery_status: 'delivered' })
+              .eq('channel', 'shopee')
+              .eq('delivery_status', 'shipped')
+              .in('order_no', chunk);
+          }
+          for (let i = 0; i < liveReleasedTiktok.length; i += 100) {
+            const chunk = liveReleasedTiktok.slice(i, i + 100);
+            const { count } = await supabase
+              .from('orders')
+              .update({ settlement_status: 'settled' }, { count: 'exact' })
+              .eq('channel', 'tiktok')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            if ((count ?? 0) > 0) touched = true;
+            await supabase
+              .from('shipments')
+              .update({ settlement_status: 'settled' })
+              .eq('channel', 'tiktok')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            await supabase
+              .from('shipments')
+              .update({ delivery_status: 'delivered' })
+              .eq('channel', 'tiktok')
+              .eq('delivery_status', 'shipped')
+              .in('order_no', chunk);
+          }
+          if (touched) {
+            invalidateServerCache('in-transit-funds:');
+            await invalidatePersistentPrefix(supabase, 'in-transit:');
+          }
+        } catch {
+          // non-fatal
+        }
+      };
+      try {
+        after(syncBackTask);
+      } catch {
+        // ignore outside request context
+      }
+    }
 
     return {
       ok: true,

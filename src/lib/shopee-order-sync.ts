@@ -1639,22 +1639,58 @@ export async function syncShopeeFinanceSettlements(
     if (s.order_no) deliveredOrderNos.add(String(s.order_no).trim());
   }
 
-  // Cek juga daftar escrow 14 hari terakhir yang memiliki payout_amount < 0 (pesanan minus / ongkir retur ditanggung toko)
+  // Tarik seluruh daftar escrow 14 hari terakhir dari Shopee `get_escrow_list` (hingga 25 halaman = 2.500 order):
+  // 1) Tandai semua order yang benar-benar sudah cair sebagai `settlement_status = 'settled'` (mencegah angka "Uang di Jalan" menggelembung!)
+  // 2) Deteksi semua pesanan minus (`payout_amount < 0`) untuk enrichment detail ongkir retur
   const negativeEscrowOrderNos = new Set<string>();
+  const releasedEscrowOrderNos = new Set<string>();
   try {
     const nowSec = Math.floor(Date.now() / 1000);
-    const escRes = await fetchShopeeEscrowList({
-      store: ready.store,
-      releaseTimeFrom: nowSec - 14 * 86400,
-      releaseTimeTo: nowSec,
-      pageNo: 1,
-      pageSize: 100,
-    });
-    if (escRes.ok) {
+    for (let pageNo = 1; pageNo <= 25; pageNo += 1) {
+      const escRes = await fetchShopeeEscrowList({
+        store: ready.store,
+        releaseTimeFrom: nowSec - 14 * 86400,
+        releaseTimeTo: nowSec,
+        pageNo,
+        pageSize: 100,
+      });
+      if (!escRes.ok) break;
       for (const item of escRes.escrow_list) {
-        if (item.order_sn && Number(item.payout_amount || 0) < 0) {
-          negativeEscrowOrderNos.add(String(item.order_sn).trim());
+        const sn = String(item.order_sn || '').trim();
+        if (!sn) continue;
+        releasedEscrowOrderNos.add(sn);
+        if (Number(item.payout_amount || 0) < 0) {
+          negativeEscrowOrderNos.add(sn);
         }
+      }
+      if (!escRes.more || escRes.escrow_list.length === 0) break;
+    }
+
+    // Batch-update status `settled` untuk seluruh order yang sudah rilis cair dari Shopee Escrow
+    if (releasedEscrowOrderNos.size > 0) {
+      const releasedArr = Array.from(releasedEscrowOrderNos);
+      for (let i = 0; i < releasedArr.length; i += 100) {
+        const chunk = releasedArr.slice(i, i + 100);
+        await Promise.all([
+          supabase
+            .from('orders')
+            .update({ settlement_status: 'settled' })
+            .eq('channel', 'shopee')
+            .neq('settlement_status', 'settled')
+            .in('order_no', chunk),
+          supabase
+            .from('shipments')
+            .update({ settlement_status: 'settled' })
+            .eq('channel', 'shopee')
+            .neq('settlement_status', 'settled')
+            .in('order_no', chunk),
+          supabase
+            .from('shipments')
+            .update({ delivery_status: 'delivered' })
+            .eq('channel', 'shopee')
+            .eq('delivery_status', 'shipped')
+            .in('order_no', chunk),
+        ]);
       }
     }
   } catch {
@@ -1718,6 +1754,7 @@ export async function syncShopeeFinanceSettlements(
       totalAff += parsed.affiliate_commission;
       updated += 1;
       const shouldMarkSettled =
+        releasedEscrowOrderNos.has(ord.order_no) ||
         deliveredOrderNos.has(ord.order_no) ||
         ord.status === 'returned' ||
         parsed.net_settlement < 0;

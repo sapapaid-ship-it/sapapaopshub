@@ -14,6 +14,15 @@ import {
   loadGoogleBackupConfig,
   pushBackupToGoogleAppsScript,
 } from '@/lib/google-backup';
+import {
+  fetchShopeeEscrowList,
+  fetchTikTokStatements,
+  fetchTikTokStatementTransactions,
+  type MarketplaceStoreRecord,
+} from '@/lib/marketplace-connectors';
+import { ensureFreshShopeeStore } from '@/lib/shopee-order-sync';
+import { ensureFreshTikTokStore } from '@/lib/tiktok-order-sync';
+import { invalidatePersistentPrefix } from '@/lib/persistent-cache';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -92,6 +101,116 @@ export async function GET(req: NextRequest) {
     // non-fatal
   }
 
+  // Sinkronisasi cepat status cair (`settlement_status = 'settled'`) 5 hari terakhir untuk Shopee & TikTok
+  // agar estimasi "Uang di Jalan / Belum Cair" & Neraca SELALU akurat otomatis setiap malam!
+  let quickSettledSynced = { shopee: 0, tiktok: 0 };
+  try {
+    if (Date.now() - startedAt < 25_000) {
+      const { data: connStores } = await supabase
+        .from('marketplace_stores')
+        .select('*')
+        .eq('status', 'connected')
+        .in('channel', ['shopee', 'tiktok']);
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const rawStore of (connStores ?? []) as MarketplaceStoreRecord[]) {
+        if (Date.now() - startedAt > 30_000) break;
+        if (rawStore.channel === 'shopee') {
+          const fresh = await ensureFreshShopeeStore(supabase, rawStore);
+          if (!fresh.ok || !fresh.store) continue;
+          const sns: string[] = [];
+          for (let pg = 1; pg <= 12; pg += 1) {
+            const esc = await fetchShopeeEscrowList({
+              store: fresh.store,
+              releaseTimeFrom: nowSec - 5 * 86400,
+              releaseTimeTo: nowSec,
+              pageNo: pg,
+              pageSize: 100,
+            });
+            if (!esc.ok) break;
+            for (const it of esc.escrow_list) {
+              if (it.order_sn) sns.push(String(it.order_sn).trim());
+            }
+            if (!esc.more || esc.escrow_list.length === 0) break;
+          }
+          for (let i = 0; i < sns.length; i += 100) {
+            const chunk = sns.slice(i, i + 100);
+            const { count } = await supabase
+              .from('orders')
+              .update({ settlement_status: 'settled' }, { count: 'exact' })
+              .eq('channel', 'shopee')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            quickSettledSynced.shopee += Number(count || 0);
+            await supabase
+              .from('shipments')
+              .update({ settlement_status: 'settled' })
+              .eq('channel', 'shopee')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            await supabase
+              .from('shipments')
+              .update({ delivery_status: 'delivered' })
+              .eq('channel', 'shopee')
+              .eq('delivery_status', 'shipped')
+              .in('order_no', chunk);
+          }
+        } else if (rawStore.channel === 'tiktok') {
+          const fresh = await ensureFreshTikTokStore(supabase, rawStore);
+          if (!fresh.ok || !fresh.store) continue;
+          const stRes = await fetchTikTokStatements({ store: fresh.store, pageSize: 5 });
+          if (!stRes.ok) continue;
+          const oids: string[] = [];
+          for (const st of stRes.statements.slice(0, 3)) {
+            if (!st.id) continue;
+            let tok: string | undefined;
+            for (let pg = 0; pg < 6; pg += 1) {
+              const txRes = await fetchTikTokStatementTransactions({
+                store: fresh.store,
+                statementId: String(st.id),
+                pageSize: 100,
+                pageToken: tok,
+              });
+              if (!txRes.ok) break;
+              for (const t of txRes.transactions) {
+                if (t.order_id) oids.push(String(t.order_id).trim());
+              }
+              if (!txRes.nextPageToken) break;
+              tok = txRes.nextPageToken;
+            }
+          }
+          const uniqOids = Array.from(new Set(oids));
+          for (let i = 0; i < uniqOids.length; i += 100) {
+            const chunk = uniqOids.slice(i, i + 100);
+            const { count } = await supabase
+              .from('orders')
+              .update({ settlement_status: 'settled' }, { count: 'exact' })
+              .eq('channel', 'tiktok')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            quickSettledSynced.tiktok += Number(count || 0);
+            await supabase
+              .from('shipments')
+              .update({ settlement_status: 'settled' })
+              .eq('channel', 'tiktok')
+              .neq('settlement_status', 'settled')
+              .in('order_no', chunk);
+            await supabase
+              .from('shipments')
+              .update({ delivery_status: 'delivered' })
+              .eq('channel', 'tiktok')
+              .eq('delivery_status', 'shipped')
+              .in('order_no', chunk);
+          }
+        }
+      }
+      if (quickSettledSynced.shopee > 0 || quickSettledSynced.tiktok > 0) {
+        await invalidatePersistentPrefix(supabase, 'in-transit:');
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   // Jalankan Auto-Backup ke Google Sheets & Google Drive bila diaktifkan Owner di /integrasi,
   // dengan anggaran waktu ketat (aman di bawah 60s Vercel maxDuration agar tidak pernah timeout crash!)
   let googleBackupResult: { ok: boolean; message: string } | null = null;
@@ -124,6 +243,7 @@ export async function GET(req: NextRequest) {
     summary: snapshot.summary,
     caught_up_dates: caughtUp,
     pruned_sync_logs: prunedSyncLogs,
+    quick_settled_synced: quickSettledSynced,
     google_backup: googleBackupResult,
     elapsed_ms: Date.now() - startedAt,
     generated_at: snapshot.generated_at,

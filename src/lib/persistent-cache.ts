@@ -194,3 +194,18 @@ export function invalidatePersistentL1(prefix?: string) {
     if (k.startsWith(prefix)) l1Store.delete(k);
   }
 }
+
+export async function invalidatePersistentPrefix(
+  supabase: SupabaseClient,
+  prefix: string
+): Promise<void> {
+  invalidatePersistentL1(prefix);
+  try {
+    await supabase
+      .from('app_settings')
+      .delete()
+      .like('key', `${KEY_PREFIX}${prefix}%`);
+  } catch {
+    // non-fatal
+  }
+}

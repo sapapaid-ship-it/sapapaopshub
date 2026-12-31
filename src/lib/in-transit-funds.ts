@@ -286,7 +286,7 @@ async function computeInTransitFundsCore(
   const startDate = shiftDateYmd(todayWib, -(windowDays - 1));
   const shipmentStartIso = `${shiftDateYmd(todayWib, -(windowDays + 7))}T00:00:00+07:00`;
 
-  const cacheKey = `in-transit-funds:raw:v2:${windowDays}:${storeFilter}:${includeOrders ? '1' : '0'}`;
+  const cacheKey = `in-transit-funds:raw:v3:${windowDays}:${storeFilter}:${includeOrders ? '1' : '0'}`;
 
   const computeRaw = async () => {
     const orderSelectCols = includeOrders
@@ -296,7 +296,7 @@ async function computeInTransitFundsCore(
       ? 'order_no, tracking_no, courier, delivery_status, settlement_status, shipped_at, order_note'
       : 'order_no, delivery_status, settlement_status, shipped_at, order_note';
 
-    const [ordersRes, shipRes, retRes, feeRes] = await Promise.all([
+    const [ordersRes, retRes, feeRes] = await Promise.all([
       fetchAllRows<RawOrderRow>(
         (from, to) => {
           let q = supabase
@@ -314,19 +314,7 @@ async function computeInTransitFundsCore(
           }
           return q;
         },
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
-      ),
-      fetchAllRows<RawShipmentRow>(
-        (from, to) =>
-          supabase
-            .from('shipments')
-            .select(shipSelectCols)
-            .in('channel', ['shopee', 'tiktok', 'lazada', 'tokopedia'])
-            .in('delivery_status', ['pending_scan', 'shipped', 'returned', 'cancelled'])
-            .gte('created_at', shipmentStartIso)
-            .order('created_at', { ascending: false })
-            .range(from, to),
-        { pageSize: 1000, maxRows: 20000, initialParallel: true }
+        { pageSize: 1000, maxRows: 20000, concurrency: 5 }
       ),
       fetchAllRows<RawReturnRow>(
         (from, to) =>
@@ -344,9 +332,39 @@ async function computeInTransitFundsCore(
         .select('channel, admin_fee_pct, extra_program_fee_pct, fixed_fee_per_order'),
     ]);
 
+    const ordersListRaw = ordersRes.data ?? [];
+    // Tarik HANYA baris shipments milik pesanan unpaid melalui index `idx_shipments_order_no` (termasuk status `delivered`!)
+    // sehingga 100% akurat tanpa pernah menyentuh puluhan ribu shipment yang sudah cair.
+    const uniqueOrderNos = Array.from(
+      new Set(ordersListRaw.map((o) => String(o.order_no || '').trim()).filter(Boolean))
+    );
+    const shipmentsListRaw: RawShipmentRow[] = [];
+    const CHUNK_SIZE = 250;
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueOrderNos.length; i += CHUNK_SIZE) {
+      chunks.push(uniqueOrderNos.slice(i, i + CHUNK_SIZE));
+    }
+    for (let i = 0; i < chunks.length; i += 6) {
+      const wave = chunks.slice(i, i + 6);
+      const waveResults = await Promise.all(
+        wave.map((orderNosChunk) =>
+          supabase
+            .from('shipments')
+            .select(shipSelectCols)
+            .in('order_no', orderNosChunk)
+            .order('created_at', { ascending: false })
+        )
+      );
+      for (const r of waveResults) {
+        if (Array.isArray(r.data)) {
+          shipmentsListRaw.push(...(r.data as unknown as RawShipmentRow[]));
+        }
+      }
+    }
+
     return {
-      orders: ordersRes.data ?? [],
-      shipments: shipRes.data ?? [],
+      orders: ordersListRaw,
+      shipments: shipmentsListRaw,
       returns: retRes.data ?? [],
       feeSettings: (feeRes.data ?? []) as RawFeeSettingRow[],
     };
