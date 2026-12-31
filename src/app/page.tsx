@@ -37,6 +37,7 @@ import {
   ResiSummary,
   UserRole,
 } from '@/lib/types';
+import type { InTransitFundsResult } from '@/lib/in-transit-funds';
 
 interface DashboardResponse {
   ok: boolean;
@@ -60,6 +61,7 @@ interface DashboardResponse {
   profit_today?: DailyProfitSummary;
   profit_month?: DailyProfitSummary;
   monthly_target_omzet?: number;
+  in_transit_funds?: InTransitFundsResult;
   command_center?: CommandCenterData;
 }
 
@@ -258,6 +260,7 @@ export default function DashboardPage() {
   const channels = data?.channels ?? [];
   const lowStock = data?.low_stock ?? [];
   const isOwner = data?.can_see_finance ?? data?.role === 'owner';
+  const isTrueOwner = data?.role === 'owner';
   const isCs =
     data?.can_upload !== undefined ? !data.can_upload : data?.role === 'admin_cs';
 
@@ -332,7 +335,7 @@ export default function DashboardPage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             Refresh
           </button>
-          {isOwner && (
+          {isTrueOwner && (
             <>
               <a
                 href="https://docs.google.com/spreadsheets/d/13NubTIRRRnQT1GC4HxYTPB6O77ELD0xRFu-a5GLuLkY/edit"
@@ -579,6 +582,146 @@ export default function DashboardPage() {
       {isOwner && (
         <>
 
+      {/* Estimasi Uang di Jalan / Belum Cair (Semua Marketplace) */}
+      {data?.in_transit_funds && (
+        <section className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden tabular-nums">
+          <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-sky-50/70 via-white to-emerald-50/40 border-b border-slate-100">
+            <div className="flex items-start gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-2xl bg-sky-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                <Truck className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-sky-700">
+                    Estimasi Uang di Jalan · Belum Cair (Semua Marketplace)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-sky-200 text-sky-700">
+                    {formatNumber(data.in_transit_funds.total_orders)} paket aktif · {data.in_transit_funds.window_days}H
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
+                    {formatRupiah(data.in_transit_funds.total_est_net_cair)}
+                  </p>
+                  <span className="text-xs text-slate-500">
+                    est. cair bersih dari omzet kotor{' '}
+                    <strong className="text-slate-700">
+                      {formatRupiah(data.in_transit_funds.total_gross)}
+                    </strong>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <Link
+              href="/settlement?tab=in_transit"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs transition-colors shrink-0"
+            >
+              Lihat Rincian di Escrow
+              <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+
+          <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* 3 Tahap Pencairan */}
+            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {[
+                {
+                  key: 'perlu_dikirim',
+                  title: 'Perlu Dikirim (Gudang)',
+                  dot: 'bg-amber-500',
+                  box: 'bg-amber-50/50 border-amber-200/70',
+                  data: data.in_transit_funds.stages.perlu_dikirim,
+                },
+                {
+                  key: 'dikirim',
+                  title: 'Sedang di Jalan (Kurir)',
+                  dot: 'bg-sky-500',
+                  box: 'bg-sky-50/50 border-sky-200/70',
+                  data: data.in_transit_funds.stages.dikirim,
+                },
+                {
+                  key: 'menunggu_cair',
+                  title: 'Sampai · Menunggu Cair',
+                  dot: 'bg-emerald-500',
+                  box: 'bg-emerald-50/50 border-emerald-200/70',
+                  data: data.in_transit_funds.stages.menunggu_cair,
+                },
+              ].map((st) => (
+                <Link
+                  key={st.key}
+                  href={`/settlement?tab=in_transit&stage=${st.key}`}
+                  className={`rounded-xl border p-3 transition-colors hover:border-slate-300 ${st.box}`}
+                >
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                    <span className={`w-2 h-2 rounded-full ${st.dot}`} />
+                    <span className="truncate">{st.title}</span>
+                  </div>
+                  <p className="mt-1.5 text-base font-extrabold text-slate-900">
+                    {formatRupiah(st.data.est_net_cair)}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    {formatNumber(st.data.count)} paket
+                  </p>
+                </Link>
+              ))}
+            </div>
+
+            {/* Rincian per Marketplace + COD/Non-COD */}
+            <div className="lg:col-span-5 flex flex-col justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+              <div className="space-y-1.5">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500 block">
+                  Rincian per Marketplace
+                </span>
+                {data.in_transit_funds.by_channel.length === 0 ? (
+                  <p className="text-xs text-slate-400">Belum ada dana belum cair aktif.</p>
+                ) : (
+                  data.in_transit_funds.by_channel.map((ch) => (
+                    <div
+                      key={ch.channel}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            ch.channel === 'shopee'
+                              ? 'bg-orange-500'
+                              : ch.channel === 'tiktok'
+                                ? 'bg-slate-900'
+                                : 'bg-blue-600'
+                          }`}
+                        />
+                        {ch.label}
+                        <span className="text-[11px] font-normal text-slate-400">
+                          ({formatNumber(ch.count)})
+                        </span>
+                      </span>
+                      <span className="font-bold text-slate-900">
+                        {formatRupiah(ch.est_net_cair)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>
+                  COD:{' '}
+                  <strong className="text-slate-700">
+                    {formatRupiah(data.in_transit_funds.cod_est_net_cair)}
+                  </strong>
+                </span>
+                <span>
+                  Non-COD:{' '}
+                  <strong className="text-slate-700">
+                    {formatRupiah(data.in_transit_funds.non_cod_est_net_cair)}
+                  </strong>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Profit Bersih Real & ROAS (Hari Ini vs Bulan Ini) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
@@ -775,7 +918,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
 
-                {!editingTarget ? (
+                {isTrueOwner && (!editingTarget ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -816,7 +959,7 @@ export default function DashboardPage() {
                       Batal
                     </button>
                   </form>
-                )}
+                ))}
               </div>
 
               {targetOmzet > 0 ? (

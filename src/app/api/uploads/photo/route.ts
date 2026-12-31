@@ -4,7 +4,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { UploadDataType } from '@/lib/types';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs'], 'upload');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_cs'], 'upload');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

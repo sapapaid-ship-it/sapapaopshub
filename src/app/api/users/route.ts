@@ -34,7 +34,7 @@ const DEMO_USER_LIST: AppUserRow[] = [
 ];
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const roles = await getAllRoles();

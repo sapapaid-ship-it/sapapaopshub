@@ -92,6 +92,14 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     ],
     is_system: false,
   },
+  {
+    slug: 'viewer',
+    label: 'Viewer (Hanya Lihat)',
+    description:
+      'Akses lihat penuh (Read-Only) ke seluruh menu, laporan keuangan, produk, pesanan, omnichannel, dan tim — terkunci penuh dari segala aksi edit, tambah, hapus, cetak/kirim, atau sinkronisasi.',
+    permissions: [...ALL_PERMISSIONS],
+    is_system: true,
+  },
 ];
 
 const DEFAULT_ROLE_MAP = new Map<string, RoleDefinition>(
@@ -107,7 +115,7 @@ export function invalidateRolesCache() {
 export function sanitizePermissions(
   raw: unknown,
   allowOwnerOnly = false,
-  allowViewerFinance = false
+  allowViewerAll = false
 ): PermissionKey[] {
   if (!Array.isArray(raw)) return [];
   const validSet = new Set<string>(ALL_PERMISSIONS);
@@ -117,11 +125,9 @@ export function sanitizePermissions(
         .map((x) => String(x || '').trim())
         .filter((x): x is PermissionKey => {
           if (!validSet.has(x)) return false;
-          if (x === 'users' && !allowOwnerOnly) return false;
-          if (!allowOwnerOnly && OWNER_ONLY_PERMISSION_SET.has(x as PermissionKey)) {
-            if (allowViewerFinance && (x === 'biaya' || x === 'keuangan')) {
-              return true;
-            }
+          if (allowOwnerOnly || allowViewerAll) return true;
+          if (x === 'users') return false;
+          if (OWNER_ONLY_PERMISSION_SET.has(x as PermissionKey)) {
             return false;
           }
           return true;
@@ -156,9 +162,9 @@ export async function getAllRoles(): Promise<RoleDefinition[]> {
       label: String(r.label || r.slug),
       description: String(r.description || ''),
       permissions:
-        r.slug === 'owner'
+        r.slug === 'owner' || r.slug === 'viewer'
           ? [...ALL_PERMISSIONS]
-          : sanitizePermissions(r.permissions, false, r.slug === 'viewer'),
+          : sanitizePermissions(r.permissions, false, false),
       is_system: Boolean(r.is_system),
     }));
 
@@ -176,7 +182,12 @@ export async function getRoleInfo(roleSlug: string): Promise<RoleDefinition> {
   }
   const roles = await getAllRoles();
   const found = roles.find((r) => r.slug === slug);
-  if (found) return found;
+  if (found) {
+    if (slug === 'viewer') {
+      return { ...found, permissions: [...ALL_PERMISSIONS] };
+    }
+    return found;
+  }
   return (
     DEFAULT_ROLE_MAP.get(slug) ?? {
       slug,

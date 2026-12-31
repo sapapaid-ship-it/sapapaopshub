@@ -49,7 +49,7 @@ async function loadPriceMap(
 }
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang'], 'upload');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang'], 'upload');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();

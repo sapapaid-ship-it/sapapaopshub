@@ -6,7 +6,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { logActivity } from '@/lib/activity-logger';
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const { searchParams } = new URL(req.url);

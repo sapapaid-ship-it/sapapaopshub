@@ -19,6 +19,7 @@ import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 import { getOrderPrintStatusMap } from '@/lib/order-print-status';
 import { loadProductImagesMap } from '@/lib/product-image-store';
+import { buildEmptyInTransitFunds, computeInTransitFunds } from '@/lib/in-transit-funds';
 
 export const maxDuration = 60;
 
@@ -151,6 +152,7 @@ export async function GET(req: NextRequest) {
       profit_today: canSeeFinance ? DEMO_PROFIT_TODAY : undefined,
       profit_month: canSeeFinance ? DEMO_PROFIT_MONTH : undefined,
       monthly_target_omzet: canSeeFinance ? 150_000_000 : undefined,
+      in_transit_funds: canSeeFinance ? buildEmptyInTransitFunds(45) : undefined,
     });
   }
 
@@ -355,6 +357,7 @@ export async function GET(req: NextRequest) {
     hostsPeriodRes,
     baseStores,
     targetSettingsRes,
+    inTransitFundsRes,
   } = await getOrComputeCached(
     `dashboard:v2:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
     60_000,
@@ -530,6 +533,7 @@ export async function GET(req: NextRequest) {
         hPer,
         bSt,
         tSet,
+        inTransitRes,
       ] = await Promise.all([
         ordersPeriodPromise,
         prevDayOrdersPromise,
@@ -572,6 +576,13 @@ export async function GET(req: NextRequest) {
               .select('key, value')
               .in('key', [`MONTHLY_OMZET_TARGET_${monthPrefix}`, 'MONTHLY_OMZET_TARGET_DEFAULT'])
           : Promise.resolve({ data: [], error: null }),
+        canSeeFinance
+          ? computeInTransitFunds(supabase, {
+              windowDays: 45,
+              storeFilter,
+              includeOrders: false,
+            })
+          : Promise.resolve(undefined),
       ]);
       return {
         ordersPeriodRes: oPer,
@@ -592,6 +603,7 @@ export async function GET(req: NextRequest) {
         hostsPeriodRes: hPer,
         baseStores: bSt,
         targetSettingsRes: tSet,
+        inTransitFundsRes: inTransitRes,
       };
     }
   );
@@ -1000,6 +1012,7 @@ export async function GET(req: NextRequest) {
     profit_today: canSeeFinance ? profitPeriod : undefined,
     profit_month: canSeeFinance ? profitMonth : undefined,
     monthly_target_omzet: canSeeFinance ? monthlyTargetOmzet : undefined,
+    in_transit_funds: canSeeFinance ? inTransitFundsRes : undefined,
     command_center: {
       cutoff_hour: cutoffHour,
       is_today: isTodaySelected,

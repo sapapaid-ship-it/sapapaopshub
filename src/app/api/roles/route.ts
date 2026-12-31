@@ -21,7 +21,7 @@ function slugifyRole(name: string): string {
 }
 
 export async function GET() {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const roles = await getAllRoles();
@@ -68,7 +68,7 @@ export async function POST(req: NextRequest) {
       label: r.label,
       description: r.description,
       permissions:
-        r.slug === 'owner'
+        r.slug === 'owner' || r.slug === 'viewer'
           ? [...ALL_PERMISSIONS]
           : sanitizePermissions(r.permissions, false),
       is_system: r.is_system,
@@ -258,7 +258,7 @@ export async function DELETE(req: NextRequest) {
       { status: 400 }
     );
   }
-  if (slug === 'owner' || slug === 'admin_gudang' || slug === 'admin_cs') {
+  if (slug === 'owner' || slug === 'admin_gudang' || slug === 'admin_cs' || slug === 'viewer') {
     return NextResponse.json(
       {
         ok: false,

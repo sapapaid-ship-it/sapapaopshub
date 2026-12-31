@@ -13,7 +13,8 @@ export async function GET() {
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
   const isOwner = role === 'owner';
-  const canSeeHpp = isOwner;
+  const canSeeHpp = isOwner || role === 'viewer';
+  const canSeeMovements = isOwner || role === 'viewer' || role === 'admin_gudang' || (role !== 'admin_cs' && auth.permissions.includes('stok'));
   const canEditStock =
     isOwner ||
     role === 'admin_gudang' ||
@@ -32,12 +33,12 @@ export async function GET() {
       can_see_hpp: canSeeHpp,
       can_edit_stock: canEditStock,
       variants,
-      movements: canEditStock ? DEMO_MOVEMENTS : [],
+      movements: canSeeMovements ? DEMO_MOVEMENTS : [],
     });
   }
 
   const computed = await getOrComputeCached(
-    `stock:list:${canSeeHpp ? 1 : 0}:${canEditStock ? 1 : 0}`,
+    `stock:list:${canSeeHpp ? 1 : 0}:${canSeeMovements ? 1 : 0}`,
     30_000,
     async () => {
       const [variantsInitialRes, movRes, imgMap] = await Promise.all([
@@ -70,7 +71,7 @@ export async function GET() {
               .range(from, to),
           { pageSize: 1000, maxRows: 5000, initialParallel: true }
         ),
-        canEditStock
+        canSeeMovements
           ? supabase
               .from('inventory_movements')
               .select(

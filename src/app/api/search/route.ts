@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
 
   const roleInfo = await getRoleInfo(user.role);
   const perms = roleInfo.permissions;
-  const isOwner = user.role === 'owner';
+  const isOwner = user.role === 'owner' || user.role === 'viewer';
   const canSeeResi = isOwner || perms.includes('resi');
   const canSeeStok = isOwner || perms.includes('stok') || perms.includes('produk');
   const canSeeKonveksi = isOwner || perms.includes('konveksi');

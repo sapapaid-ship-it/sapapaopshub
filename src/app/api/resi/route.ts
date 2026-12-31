@@ -99,7 +99,7 @@ function isValidTrackingFormat(tn: string): boolean {
 export async function GET(req: NextRequest) {
   const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_cs', 'staff_packing', 'admin_toko'], 'resi');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.user.role === 'viewer';
 
   const supabase = getSupabaseAdmin();
 

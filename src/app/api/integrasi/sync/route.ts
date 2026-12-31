@@ -42,7 +42,7 @@ function stripFinancialNoteForNonOwner(text: string | null | undefined): string 
 export async function GET(req: NextRequest) {
   const { user, errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;
-  const isOwner = user.role === 'owner';
+  const isOwner = user.role === 'owner' || user.role === 'viewer';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {

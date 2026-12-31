@@ -117,7 +117,7 @@ export interface SkuAnalyticsItem {
 }
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requireRole(['owner']);
+  const { errorResponse } = await requireRole(['owner', 'viewer']);
   if (errorResponse) return errorResponse;
 
   const supabase = getSupabaseAdmin();

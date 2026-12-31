@@ -7,7 +7,7 @@ import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cach
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'rekonsiliasi');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_cs', 'admin_keuangan'], 'rekonsiliasi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const sp = req.nextUrl.searchParams;

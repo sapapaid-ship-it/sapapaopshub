@@ -95,13 +95,10 @@ export async function requirePermission(
   }
 
   const roleInfo = await getRoleInfo(user.role);
-  if (user.role === 'owner') {
+  if (user.role === 'owner' || user.role === 'viewer') {
     return { user, permissions: roleInfo.permissions, errorResponse: null };
   }
   if (OWNER_ONLY_PERMISSION_SET.has(permission)) {
-    if (user.role === 'viewer' && permission !== 'users' && roleInfo.permissions.includes(permission)) {
-      return { user, permissions: roleInfo.permissions, errorResponse: null };
-    }
     return {
       user: null,
       permissions: roleInfo.permissions,

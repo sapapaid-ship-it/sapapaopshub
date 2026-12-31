@@ -267,7 +267,7 @@ export async function GET(req: NextRequest) {
   }
 
   const summaryOnly = req.nextUrl.searchParams.get('summary_only') === '1';
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.user.role === 'viewer';
   const todayWib = getTodayDateWIB();
   const todayStartIsoWib = `${todayWib}T00:00:00+07:00`;
   const sevenDaysAgoIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();

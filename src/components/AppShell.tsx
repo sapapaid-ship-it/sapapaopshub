@@ -38,6 +38,8 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Eye,
+  Lock,
 } from 'lucide-react';
 import { SessionUser } from '@/lib/types';
 import {
@@ -291,6 +293,13 @@ function getRoleBadgeStyle(role: string, label?: string) {
       lightCls: 'bg-[#F3F0EA] text-[#3A3833] border border-[#DDD7CB]',
     };
   }
+  if (role === 'viewer') {
+    return {
+      label: label || 'Viewer (Hanya Lihat)',
+      darkCls: 'bg-sky-500/20 text-sky-200 border border-sky-400/30',
+      lightCls: 'bg-sky-50 text-sky-700 border border-sky-200',
+    };
+  }
   return {
     label: label || role.replace(/_/g, ' '),
     darkCls: 'bg-white/10 text-stone-200 border border-white/15',
@@ -309,6 +318,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [searchMounted, setSearchMounted] = useState(false);
   const [theme, setTheme] = useState<'fresh' | 'obsidian'>('fresh');
   const [sidebarCompact, setSidebarCompact] = useState(true);
+  const [viewerNotice, setViewerNotice] = useState<string | null>(null);
+  const viewerNoticeTimerRef = useRef<number | null>(null);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -459,11 +470,79 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   const userPerms = user?.permissions ?? [];
   const isViewer = user?.role === 'viewer';
+
+  // Global Read-Only Guard khusus akun Viewer: cegah seluruh mutasi API & OAuth dari sisi client
+  // (lapisan tambahan di atas proteksi Edge middleware.ts & requireRole backend) + tampilkan toast jelas.
+  useEffect(() => {
+    if (!isViewer || typeof window === 'undefined') return;
+    const origFetch = window.fetch.bind(window);
+    const showNotice = (msg: string) => {
+      setViewerNotice(msg);
+      if (viewerNoticeTimerRef.current !== null) {
+        window.clearTimeout(viewerNoticeTimerRef.current);
+      }
+      viewerNoticeTimerRef.current = window.setTimeout(() => {
+        setViewerNotice(null);
+        viewerNoticeTimerRef.current = null;
+      }, 3600);
+    };
+
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      try {
+        const rawUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const parsed = new URL(rawUrl, window.location.origin);
+        const isSameOriginApi =
+          parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/');
+        if (isSameOriginApi) {
+          const method = (
+            init?.method ||
+            (typeof input !== 'string' && !(input instanceof URL) ? input.method : 'GET') ||
+            'GET'
+          ).toUpperCase();
+          const isLogout = parsed.pathname === '/api/auth/logout';
+          const isMutating = !isLogout && !['GET', 'HEAD', 'OPTIONS'].includes(method);
+          const isBlockedGet =
+            /^\/api\/integrations\/[^/]+\/(auth|callback)(\/|$)/.test(parsed.pathname) ||
+            parsed.pathname === '/api/bot/sheets-export' ||
+            (parsed.pathname === '/api/backup/google' && Boolean(parsed.searchParams.get('download')));
+
+          if (isMutating || isBlockedGet) {
+            const msg =
+              'Mode Viewer (Hanya Lihat): akun ini tidak diizinkan mengubah, menambah, menghapus, atau memicu aksi.';
+            showNotice(msg);
+            return Promise.resolve(
+              new Response(JSON.stringify({ ok: false, error: msg }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' },
+              })
+            );
+          }
+        }
+      } catch {
+        // Fallback ke fetch asli (tetap dijaga oleh middleware.ts di server)
+      }
+      return origFetch(input, init);
+    };
+
+    return () => {
+      window.fetch = origFetch;
+      if (viewerNoticeTimerRef.current !== null) {
+        window.clearTimeout(viewerNoticeTimerRef.current);
+        viewerNoticeTimerRef.current = null;
+      }
+    };
+  }, [isViewer]);
+
   const canUsePerm = (perm: PermissionKey) => {
-    if (user?.role === 'owner') return true;
+    if (user?.role === 'owner' || isViewer) return true;
     if (perm === 'users') return false;
     if (OWNER_ONLY_PERMISSION_SET.has(perm)) {
-      return isViewer && userPerms.includes(perm);
+      return false;
     }
     return userPerms.includes(perm);
   };
@@ -471,13 +550,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     (item) => TENANT_CONFIG.enableKonveksi || item.href !== '/konveksi'
   );
   const visibleNav = user
-    ? user.role === 'owner'
+    ? user.role === 'owner' || isViewer
       ? enabledNavItems
-      : enabledNavItems.filter(
-          (item) =>
-            !(isViewer && item.href === '/produk-bulk') &&
-            canUsePerm(item.permKey)
-        )
+      : enabledNavItems.filter((item) => canUsePerm(item.permKey))
     : enabledNavItems.filter((item) => item.href === '/' || item.href === pathname);
 
   const MOBILE_PRIMARY_HREFS = ['/', '/pesanan', '/resi', '/stok', '/operasional', '/absensi'];
@@ -832,19 +907,21 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
           >
             {isFresh ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
           </button>
-          <button
-            type="button"
-            onClick={openAssistant}
-            aria-label="Buka Asisten AI"
-            className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold border transition-colors duration-150 ${
-              isFresh
-                ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
-                : 'bg-white/12 text-stone-100 hover:bg-white/20 border-white/10'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-            AI
-          </button>
+          {!isViewer && (
+            <button
+              type="button"
+              onClick={openAssistant}
+              aria-label="Buka Asisten AI"
+              className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-semibold border transition-colors duration-150 ${
+                isFresh
+                  ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                  : 'bg-white/12 text-stone-100 hover:bg-white/20 border-white/10'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              AI
+            </button>
+          )}
           <button
             type="button"
             onClick={openGlobalSearch}
@@ -971,19 +1048,29 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 </>
               )}
             </button>
-            <button
-              type="button"
-              onClick={openAssistant}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold shadow-xs transition-colors duration-150 ${
-                isFresh
-                  ? 'bg-sky-600 hover:bg-sky-700 text-white'
-                  : 'bg-gradient-to-b from-[#292724] to-[#161514] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6]'
-              }`}
-              title={`Buka Asisten AI ${TENANT_CONFIG.appName}`}
-            >
-              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Asisten AI</span>
-            </button>
+            {isViewer ? (
+              <span
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold"
+                title="Akun Viewer: bisa melihat seluruh fitur tanpa izin ubah/hapus"
+              >
+                <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Mode Lihat Saja</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={openAssistant}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold shadow-xs transition-colors duration-150 ${
+                  isFresh
+                    ? 'bg-sky-600 hover:bg-sky-700 text-white'
+                    : 'bg-gradient-to-b from-[#292724] to-[#161514] hover:from-[#33312D] hover:to-[#1E1D1B] text-[#FAF9F6]'
+                }`}
+                title={`Buka Asisten AI ${TENANT_CONFIG.appName}`}
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Asisten AI</span>
+              </button>
+            )}
             {user && badge && (
               <div
                 className={`inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full border text-[11px] font-semibold ${
@@ -1008,6 +1095,25 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
         <main id="main-content" className="flex-1 pb-24 md:pb-10 print:pb-0">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+            {isViewer && (
+              <div
+                role="status"
+                className="mb-4 rounded-2xl border border-sky-200/90 bg-sky-50/90 px-4 py-2.5 text-xs text-sky-900 flex flex-wrap items-center justify-between gap-2 print:hidden"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-6 h-6 rounded-lg bg-sky-600 text-white flex items-center justify-center shrink-0">
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  </span>
+                  <p className="leading-snug">
+                    <strong className="font-bold">Mode Viewer (Hanya Lihat):</strong> Anda dapat membuka dan memantau seluruh menu &amp; data, namun seluruh aksi edit, tambah, hapus, cetak/kirim, dan sinkronisasi terkunci otomatis.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-sky-200 text-[10.5px] font-bold text-sky-700 shrink-0">
+                  <Lock className="w-3 h-3" aria-hidden="true" />
+                  Read-Only
+                </span>
+              </div>
+            )}
             {subscription?.enforced && subscription.status !== 'active' && (
               <div
                 role="alert"
@@ -1180,10 +1286,32 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
+      {/* Toast notifikasi Read-Only ketika akun Viewer mencoba aksi ubah/hapus/sync */}
+      {viewerNotice && (
+        <div
+          role="alert"
+          className="fixed bottom-20 md:bottom-6 right-4 z-[90] max-w-sm rounded-2xl border border-sky-200 bg-slate-900 text-white px-4 py-3 shadow-xl flex items-start gap-2.5 text-xs print:hidden"
+        >
+          <Lock className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <p className="font-bold text-sky-300">Aksi Dikunci (Mode Viewer)</p>
+            <p className="text-slate-200 mt-0.5 leading-relaxed">{viewerNotice}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setViewerNotice(null)}
+            aria-label="Tutup pemberitahuan"
+            className="text-slate-400 hover:text-white p-0.5"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Modal Global Search (hanya di-mount & download chunk saat tombol Cari / Ctrl+K dipakai) */}
       {searchMounted && <GlobalSearchModal hideTrigger />}
       {/* Asisten AI Chatbox (lazy mounted & bebas floating pill agar tidak menutupi tombol aksi!) */}
-      {assistantMounted && (
+      {!isViewer && assistantMounted && (
         <AssistantChatbox
           userName={user?.full_name}
           role={user?.role}

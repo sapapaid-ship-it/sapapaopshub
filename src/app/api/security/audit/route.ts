@@ -3,7 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole, verifyPassword } from '@/lib/auth';
 
 export async function GET() {
-  const { errorResponse } = await requireRole(['owner']);
+  const { errorResponse } = await requireRole(['owner', 'viewer']);
   if (errorResponse) return errorResponse;
 
   const authSecretConfigured = Boolean(

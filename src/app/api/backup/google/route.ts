@@ -17,8 +17,9 @@ export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
+  const isViewer = auth.user.role === 'viewer';
 
   const supabase = getSupabaseAdmin();
   if (!supabase) {
@@ -30,6 +31,12 @@ export async function GET(req: NextRequest) {
 
   const downloadMode = (req.nextUrl.searchParams.get('download') || '').trim().toLowerCase();
   if (downloadMode === 'json') {
+    if (isViewer) {
+      return NextResponse.json(
+        { ok: false, error: 'Forbidden: Akun Viewer tidak diizinkan mengunduh dump backup JSON.' },
+        { status: 403 }
+      );
+    }
     const built = await buildFullBackupPayload(supabase, req.nextUrl.origin);
     if (!built.ok) {
       return NextResponse.json({ ok: false, error: built.error }, { status: 500 });
@@ -51,10 +58,19 @@ export async function GET(req: NextRequest) {
     loadGoogleBackupHistory(supabase),
   ]);
 
+  const safeConfig = isViewer
+    ? {
+        ...config,
+        apps_script_webhook_url: config.apps_script_webhook_url
+          ? 'https://script.google.com/macros/s/••••••••/exec'
+          : '',
+      }
+    : config;
+
   return NextResponse.json(
     {
       ok: true,
-      config,
+      config: safeConfig,
       history,
       origin: req.nextUrl.origin,
       app_name: TENANT_CONFIG.appName,

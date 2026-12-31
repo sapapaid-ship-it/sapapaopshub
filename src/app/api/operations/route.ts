@@ -27,13 +27,13 @@ export const maxDuration = 60;
 
 export async function GET() {
   const auth = await requireRole(
-    ['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan'],
+    ['owner', 'viewer', 'admin_gudang', 'admin_cs', 'admin_keuangan'],
     'operasional'
   );
   if (auth.errorResponse) return auth.errorResponse;
   const role = auth.user.role;
-  const isOwner = role === 'owner';
-  const canSeeOpsAll = role === 'owner' || role === 'admin_keuangan';
+  const isOwner = role === 'owner' || role === 'viewer';
+  const canSeeOpsAll = role === 'owner' || role === 'viewer' || role === 'admin_keuangan';
 
   const supabase = getSupabaseAdmin();
 

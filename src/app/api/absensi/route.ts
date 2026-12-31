@@ -5,7 +5,7 @@ import { getTodayDateWIB } from '@/lib/format';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
 
 export async function GET() {
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'absensi');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_cs', 'admin_keuangan', 'staff_packing', 'admin_toko'], 'absensi');
   if (auth.errorResponse) return auth.errorResponse;
 
   const supabase = getSupabaseAdmin();
@@ -26,7 +26,7 @@ export async function GET() {
     .order('check_in_at', { ascending: false })
     .limit(100);
 
-  if (auth.user.role !== 'owner') {
+  if (auth.user.role !== 'owner' && auth.user.role !== 'viewer') {
     query = query.eq('employee_name', auth.user.full_name);
   }
 

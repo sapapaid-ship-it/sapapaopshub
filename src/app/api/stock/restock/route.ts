@@ -42,7 +42,7 @@ export async function GET(req: NextRequest) {
       { status: 403 }
     );
   }
-  const canSeeHpp = auth.user.role === 'owner';
+  const canSeeHpp = auth.user.role === 'owner' || auth.user.role === 'viewer';
 
   const { searchParams } = new URL(req.url);
   const parseClampedInt = (val: string | null, def: number, min: number, max: number) => {

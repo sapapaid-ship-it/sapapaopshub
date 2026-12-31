@@ -27,9 +27,9 @@ interface KonveksiItemInput {
 
 export async function GET(req: NextRequest) {
   if (!TENANT_CONFIG.enableKonveksi) return konveksiDisabledResponse();
-  const auth = await requireRole(['owner', 'admin_gudang', 'admin_keuangan'], 'konveksi');
+  const auth = await requireRole(['owner', 'viewer', 'admin_gudang', 'admin_keuangan'], 'konveksi');
   if (auth.errorResponse) return auth.errorResponse;
-  const isOwner = auth.user.role === 'owner';
+  const isOwner = auth.user.role === 'owner' || auth.user.role === 'viewer';
 
   const sp = req.nextUrl.searchParams;
   const pdfId = (sp.get('pdf_id') || '').trim();

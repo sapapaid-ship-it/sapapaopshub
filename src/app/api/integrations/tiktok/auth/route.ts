@@ -4,8 +4,14 @@ import { requirePermission } from '@/lib/auth';
 import { buildTikTokAuthUrl, MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
 
 export async function GET(req: NextRequest) {
-  const { errorResponse } = await requirePermission('integrasi');
+  const { user, errorResponse } = await requirePermission('integrasi');
   if (errorResponse) return errorResponse;
+  if (user.role === 'viewer') {
+    return NextResponse.json(
+      { ok: false, error: 'Forbidden: Akun Viewer tidak diizinkan menghubungkan OAuth toko.' },
+      { status: 403 }
+    );
+  }
 
   const storeId = req.nextUrl.searchParams.get('store_id')?.trim();
   if (!storeId) {

@@ -76,21 +76,26 @@ export async function middleware(req: NextRequest) {
     }
   }
 
-  // Akun khusus Viewer (Read-Only AI Agent): BLOKIR TOTAL semua method write/mutate (POST/PUT/PATCH/DELETE)!
-  if (
-    user.role === 'viewer' &&
-    pathname.startsWith('/api/') &&
-    req.method !== 'GET' &&
-    req.method !== 'HEAD' &&
-    req.method !== 'OPTIONS'
-  ) {
-    return NextResponse.json(
-      {
-        ok: false,
-        error: 'Forbidden: Akun Viewer bersifat Read-Only dan tidak diizinkan mengubah atau menghapus data.',
-      },
-      { status: 403 }
-    );
+  // Akun khusus Viewer (Hanya Lihat / Read-Only):
+  // 1) BLOKIR TOTAL semua method write/mutate (POST/PUT/PATCH/DELETE)
+  // 2) BLOKIR juga endpoint GET yang memicu OAuth/mutasi/unduh dump database penuh
+  if (user.role === 'viewer' && pathname.startsWith('/api/')) {
+    const isMutatingMethod =
+      req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    const isBlockedViewerGet =
+      /^\/api\/integrations\/[^/]+\/(auth|callback)(\/|$)/.test(pathname) ||
+      pathname === '/api/bot/sheets-export' ||
+      (pathname === '/api/backup/google' && Boolean(req.nextUrl.searchParams.get('download')));
+    if (isMutatingMethod || isBlockedViewerGet) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            'Forbidden: Akun Viewer bersifat Hanya Lihat (Read-Only) dan tidak diizinkan mengubah, menghapus, atau memicu aksi.',
+        },
+        { status: 403 }
+      );
+    }
   }
 
   // Pembatasan akses halaman & API sekarang dikontrol dinamis oleh app_roles (RBAC)

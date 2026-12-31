@@ -15,7 +15,7 @@ export async function GET(req: NextRequest) {
       { status: 403 }
     );
   }
-  const auth = await requireRole(['owner']);
+  const auth = await requireRole(['owner', 'viewer']);
   if (auth.errorResponse) return auth.errorResponse;
 
   const today = getTodayDateWIB();

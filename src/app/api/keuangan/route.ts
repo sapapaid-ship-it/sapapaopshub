@@ -14,6 +14,7 @@ import { BalanceSheetGroup, IncomeStatementData } from '@/lib/types';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
+import { computeInTransitFunds } from '@/lib/in-transit-funds';
 
 export const maxDuration = 60;
 
@@ -87,20 +88,14 @@ export async function GET(req: NextRequest) {
             .range(from, to)
         ),
         (async () => {
-          const { data } = await fetchAllRows<{ net_amount?: number }>(
-            (from, to) =>
-              supabase
-                .from('orders')
-                .select('id, net_amount')
-                .not('status', 'in', '("cancelled","returned")')
-                .in('channel', ['shopee', 'tiktok', 'lazada'])
-                .eq('settlement_status', 'unpaid')
-                .order('id', { ascending: true })
-                .range(from, to),
-            { pageSize: 1000, maxRows: 50000, initialParallel: true }
-          );
-          const totalRec = data.reduce((s, r) => s + Number(r.net_amount || 0), 0);
-          return { totalRec: Math.round(totalRec), countOrders: data.length };
+          const inTransit = await computeInTransitFunds(supabase, {
+            windowDays: 45,
+            includeOrders: false,
+          });
+          return {
+            totalRec: inTransit.total_est_net_cair,
+            countOrders: inTransit.total_orders,
+          };
         })(),
       ]);
       return { invRes: iRes, bsRes: bRes, allMonthsRes: mRes, konvDebtRes: kRes, mpRecRes: recRes };

@@ -15,6 +15,10 @@ import {
   parseShopeeEscrowDetail,
   parseTikTokFinanceTransaction,
 } from '@/lib/marketplace-fees';
+import {
+  buildEmptyInTransitFunds,
+  computeInTransitFunds,
+} from '@/lib/in-transit-funds';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -106,6 +110,7 @@ export async function GET(req: NextRequest) {
         shopee_ams_affiliate_sample: 0,
         shopee_commission_sample: 0,
       },
+      in_transit_funds: buildEmptyInTransitFunds(45),
       diagnostics: [],
     });
   }
@@ -406,6 +411,22 @@ export async function GET(req: NextRequest) {
       shopee_commission_sample: shopeeEscrows.reduce((s, r) => s + (r.commission_fee || 0), 0),
     };
 
+    const liveReleasedOrderNos = new Set<string>();
+    for (const e of shopeeEscrows) {
+      if (e.order_sn) liveReleasedOrderNos.add(String(e.order_sn).trim());
+    }
+    for (const t of tiktokTransactions) {
+      if (t.order_id && t.order_id !== '-') liveReleasedOrderNos.add(String(t.order_id).trim());
+    }
+
+    const inTransitFunds = await computeInTransitFunds(supabase, {
+      windowDays: 45,
+      includeOrders: true,
+      maxOrdersList: 1200,
+      liveReleasedOrderNos,
+      bypassCache: force,
+    });
+
     return {
       ok: true,
       days,
@@ -414,6 +435,7 @@ export async function GET(req: NextRequest) {
       tiktok_transactions: tiktokTransactions,
       shopee_escrows: shopeeEscrows,
       summary,
+      in_transit_funds: inTransitFunds,
       diagnostics,
     };
   });
