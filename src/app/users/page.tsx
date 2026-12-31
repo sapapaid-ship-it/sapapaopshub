@@ -23,6 +23,7 @@ import {
   RoleDefinition,
 } from '@/lib/permissions-catalog';
 import ActivityLogTab from '@/components/ActivityLogTab';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 const SECTION_ORDER = [
   'Utama',
@@ -72,8 +73,30 @@ export default function UsersPage() {
     password: string;
   } | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (force = false) => {
+    const cacheKey = 'users:and:roles';
+    if (!force) {
+      const cached = getClientCache<{
+        uJson: { ok?: boolean; is_demo?: boolean; users?: AppUserRow[] };
+        rJson: { ok?: boolean; roles?: RoleDefinition[]; catalog?: PermissionDefinition[] };
+      }>(cacheKey, 180_000);
+      if (cached?.uJson?.ok && cached?.rJson?.ok) {
+        setIsDemo(Boolean(cached.uJson.is_demo));
+        setUsers(cached.uJson.users ?? []);
+        const list = cached.rJson.roles ?? [];
+        setRoles(list);
+        setCatalog(cached.rJson.catalog ?? []);
+        const drafts: Record<string, PermissionKey[]> = {};
+        for (const r of list) drafts[r.slug] = [...r.permissions];
+        setRoleDrafts(drafts);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 60_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const [uRes, rRes] = await Promise.all([
         fetch('/api/users', { cache: 'no-store' }),
@@ -82,6 +105,9 @@ export default function UsersPage() {
       const uJson = await uRes.json();
       const rJson = await rRes.json();
 
+      if (uJson.ok && rJson.ok) {
+        setClientCache(cacheKey, { uJson, rJson });
+      }
       if (uJson.ok) {
         setIsDemo(Boolean(uJson.is_demo));
         setUsers(uJson.users ?? []);

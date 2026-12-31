@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
 import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
@@ -108,6 +109,10 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  const insightsPayload = await getOrComputePersistentCache(
+    supabase,
+    `dashboard-insights:v2:${isOwner ? '1' : '0'}:${canSeeKonveksi ? '1' : '0'}:${canSeeRekonsiliasi ? '1' : '0'}:${trendStart}:${endDate}:${storeFilter}`,
+    async () => {
   const {
     unscannedReturnsRes,
     negSettlementRes,
@@ -137,7 +142,7 @@ export async function GET(req: NextRequest) {
               if (hasStoreFilter) q = q.eq('store_name', storeFilter);
               return q;
             },
-            { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+            { pageSize: 1000, maxRows: 50000, concurrency: 5 }
           )
         : Promise.resolve({ data: [] as Record<string, unknown>[], error: null });
 
@@ -414,7 +419,7 @@ export async function GET(req: NextRequest) {
   const actualRoas = sumAds > 0 ? sumOmzet / sumAds : 0;
   const breakEvenRoas = marginBeforeAds > 0 ? 1 / marginBeforeAds : 0;
 
-  return NextResponse.json({
+    return {
     ok: true,
     is_demo: false,
     is_owner: isOwner,
@@ -489,5 +494,12 @@ export async function GET(req: NextRequest) {
             sumAds === 0 || (breakEvenRoas > 0 && actualRoas >= breakEvenRoas),
         }
       : null,
-  }, { headers: { 'Cache-Control': 'private, max-age=20, stale-while-revalidate=60' } });
+  };
+    },
+    { freshMs: 180_000, staleMs: 1_800_000 }
+  );
+
+  return NextResponse.json(insightsPayload, {
+    headers: { 'Cache-Control': 'private, max-age=20, stale-while-revalidate=60' },
+  });
 }

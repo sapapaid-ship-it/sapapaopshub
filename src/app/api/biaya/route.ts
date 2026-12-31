@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
@@ -80,7 +81,10 @@ export async function GET() {
     });
   }
 
-  const computedBiaya = await getOrComputeCached(`biaya:computed:${monthPrefix}`, 120_000, async () => {
+  const computedBiaya = await getOrComputePersistentCache(
+    supabase,
+    `biaya:computed:${monthPrefix}`,
+    async () => {
     const [adsRes, feeRes, ordersMonthRes, dailyExtraCfg] = await Promise.all([
       fetchAllRows<Record<string, unknown>>(
         (from, to) =>
@@ -92,7 +96,7 @@ export async function GET() {
             .order('created_at', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+        { pageSize: 1000, maxRows: 10000, concurrency: 3 }
       ),
       supabase
         .from('marketplace_fee_settings')
@@ -108,7 +112,7 @@ export async function GET() {
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+        { pageSize: 1000, maxRows: 50000, concurrency: 5 }
       ),
       getDailyExtraAdsConfig(supabase),
     ]);

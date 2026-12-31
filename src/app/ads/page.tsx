@@ -17,6 +17,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { formatRupiah, getTodayDateWIB } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 interface PlatformStat {
   key: string;
@@ -100,8 +101,20 @@ export default function DashboardAdsPage() {
   const [syncing, setSyncing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  async function loadDashboard(s = startDate, e = endDate) {
-    setLoading(true);
+  async function loadDashboard(s = startDate, e = endDate, force = false) {
+    const cacheKey = `ads:dashboard:${s}:${e}`;
+    if (!force) {
+      const cached = getClientCache<AdsDashboardPayload>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 60_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetch(
         `/api/ads/dashboard?start=${encodeURIComponent(s)}&end=${encodeURIComponent(e)}`,
@@ -109,6 +122,7 @@ export default function DashboardAdsPage() {
       );
       const json = (await res.json()) as AdsDashboardPayload;
       if (json.ok) {
+        setClientCache(cacheKey, json);
         setData(json);
       } else {
         setFeedback({ type: 'error', text: 'Gagal memuat Dashboard Ads.' });

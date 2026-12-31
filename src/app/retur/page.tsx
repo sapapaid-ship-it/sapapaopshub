@@ -22,6 +22,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 type ReturnCategory = 'return_refund' | 'refund_only' | 'failed_delivery' | 'replacement';
 
@@ -157,7 +158,19 @@ export default function ReturPage() {
   const [submitting, setSubmitting] = useState(false);
 
   async function loadData(targetDays = days, force = false) {
-    setLoading(true);
+    const cacheKey = `retur:live:${targetDays}`;
+    if (!force) {
+      const cached = getClientCache<ReturResponse>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 45_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const res = await fetch(`/api/retur?days=${targetDays}${force ? '&refresh=1' : ''}`, { cache: 'no-store' });
@@ -165,6 +178,7 @@ export default function ReturPage() {
       if (!res.ok || !json.ok) {
         setError(json.error || 'Gagal memuat data retur dari marketplace.');
       } else {
+        setClientCache(cacheKey, json);
         setData(json);
       }
     } catch (e) {

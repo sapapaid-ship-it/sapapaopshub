@@ -318,9 +318,14 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [searchMounted, setSearchMounted] = useState(false);
   const [theme, setTheme] = useState<'fresh' | 'obsidian'>('fresh');
   const [sidebarCompact, setSidebarCompact] = useState(true);
+  const [navigatingTo, setNavigatingTo] = useState<string | null>(null);
   const [viewerNotice, setViewerNotice] = useState<string | null>(null);
   const viewerNoticeTimerRef = useRef<number | null>(null);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setNavigatingTo(null);
+  }, [pathname]);
 
   useEffect(() => {
     try {
@@ -361,13 +366,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const isFresh = theme === 'fresh';
 
   const scheduleHoverPrefetch = (href: string) => {
+    if (href === pathname) return;
     if (hoverPrefetchTimerRef.current !== null) {
       window.clearTimeout(hoverPrefetchTimerRef.current);
     }
+    // Debounce 320ms agar kursor yang hanya melintas di sidebar tidak memicu storm API!
     hoverPrefetchTimerRef.current = window.setTimeout(() => {
       hoverPrefetchTimerRef.current = null;
       prefetchRouteData(href);
-    }, 140);
+    }, 320);
   };
 
   const cancelHoverPrefetch = () => {
@@ -584,6 +591,15 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className={`min-h-screen flex flex-col md:flex-row bg-transparent ${isFresh ? 'text-slate-900' : 'text-[#171615]'}`}>
+      {/* Instant top loading bar saat klik pindah menu agar navigasi terasa responsif seketika */}
+      {navigatingTo && navigatingTo !== pathname && (
+        <div
+          aria-hidden="true"
+          className="fixed top-0 inset-x-0 z-[110] h-[2.5px] bg-sky-100 overflow-hidden pointer-events-none print:hidden"
+        >
+          <div className="h-full w-1/3 bg-sky-600 sapapa-top-loader" />
+        </div>
+      )}
       {/* Skip to Main Content — Web Interface Guidelines Accessibility */}
       <a
         href="#main-content"
@@ -664,11 +680,13 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 <Link
                   key={item.href}
                   href={item.href}
-                  prefetch={true}
+                  prefetch={false}
                   title={item.label}
+                  onClick={() => {
+                    if (item.href !== pathname) setNavigatingTo(item.href);
+                  }}
                   onMouseEnter={() => scheduleHoverPrefetch(item.href)}
                   onMouseLeave={cancelHoverPrefetch}
-                  onFocus={() => prefetchRouteData(item.href)}
                   aria-current={active ? 'page' : undefined}
                   className={`group flex flex-col items-center justify-center gap-1 px-1 py-2 rounded-xl transition-all duration-100 ${
                     isFresh
@@ -718,10 +736,12 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                       <Link
                         key={item.href}
                         href={item.href}
-                        prefetch={true}
+                        prefetch={false}
+                        onClick={() => {
+                          if (item.href !== pathname) setNavigatingTo(item.href);
+                        }}
                         onMouseEnter={() => scheduleHoverPrefetch(item.href)}
                         onMouseLeave={cancelHoverPrefetch}
-                        onFocus={() => prefetchRouteData(item.href)}
                         aria-current={active ? 'page' : undefined}
                         className={`group flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                           isFresh

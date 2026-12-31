@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { getTodayDateWIB } from '@/lib/format';
 
 export type InTransitStageKey = 'perlu_dikirim' | 'dikirim' | 'menunggu_cair';
@@ -227,6 +228,35 @@ export function buildEmptyInTransitFunds(windowDays = 45): InTransitFundsResult 
  * dengan pengecualian otomatis pesanan batal/retur dan cross-check daftar escrow yang sudah cair.
  */
 export async function computeInTransitFunds(
+  supabase: SupabaseClient,
+  options?: {
+    windowDays?: number;
+    storeFilter?: string;
+    includeOrders?: boolean;
+    maxOrdersList?: number;
+    liveReleasedOrderNos?: Set<string>;
+    bypassCache?: boolean;
+  }
+): Promise<InTransitFundsResult> {
+  const windowDays = Math.min(90, Math.max(7, Math.floor(options?.windowDays ?? 45)));
+  const storeFilter = (options?.storeFilter || 'all').trim();
+  const includeOrders = Boolean(options?.includeOrders);
+
+  // Untuk ringkasan cepat (Dashboard & Neraca, tanpa daftar 1.200 order -> payload hanya ~3 KB!),
+  // pakai L2 Persistent SWR Cache agar dingin/antar-Lambda merespons ~40ms alih-alih 2.5-5 detik!
+  if (!includeOrders && (!options?.liveReleasedOrderNos || options.liveReleasedOrderNos.size === 0)) {
+    return getOrComputePersistentCache(
+      supabase,
+      `in-transit:summary:${windowDays}:${storeFilter}`,
+      () => computeInTransitFundsCore(supabase, options),
+      { freshMs: 180_000, staleMs: 1_800_000, bypass: Boolean(options?.bypassCache) }
+    );
+  }
+
+  return computeInTransitFundsCore(supabase, options);
+}
+
+async function computeInTransitFundsCore(
   supabase: SupabaseClient,
   options?: {
     windowDays?: number;

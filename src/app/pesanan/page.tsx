@@ -35,6 +35,9 @@ export default function PesananPage() {
       if (u.role === 'owner') {
         setIsOwner(true);
         setCanWrite(true);
+      } else if (u.role === 'viewer') {
+        setIsOwner(true);
+        setCanWrite(false);
       } else {
         setIsOwner(false);
         setCanWrite(u.permissions?.includes('resi') ?? false);

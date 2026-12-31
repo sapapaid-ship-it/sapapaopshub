@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import {
   buildEstimatedOrderFeeBreakdown,
@@ -158,9 +159,9 @@ export async function GET(req: NextRequest) {
     daysParam === 'all' ? 0 : Math.min(180, Math.max(1, Number(daysParam) || 30));
   const startDate = daysNum > 0 ? shiftDateYmd(todayWib, -(daysNum - 1)) : '';
 
-  const payload = await getOrComputeCached(
+  const payload = await getOrComputePersistentCache(
+    supabase,
     `produk:sku-analytics:${daysParam}:${channelFilter}`,
-    120_000,
     async () => {
       const [ordersRes, variantsRes, returnsRes, feeRes, adsRes] = await Promise.all([
         fetchAllRows<OrderRow & { order_items?: OrderItemRow[] | null }>(

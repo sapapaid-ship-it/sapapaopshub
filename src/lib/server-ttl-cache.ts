@@ -1,3 +1,5 @@
+import { invalidatePersistentL1 } from './persistent-cache';
+
 /**
  * Lightweight server-side in-memory LRU TTL cache with singleflight (in-flight deduplication).
  * Mempercepat perpindahan tab, filter, dan navigasi antar halaman hingga 10x–100x
@@ -59,6 +61,7 @@ export async function getOrComputeCached<T>(
 }
 
 export function invalidateServerCache(prefix?: string) {
+  invalidatePersistentL1(prefix);
   if (!prefix) {
     store.clear();
     return;

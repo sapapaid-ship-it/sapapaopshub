@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { requirePermission } from '@/lib/auth';
 import {
   DEMO_CASHFLOW,
@@ -183,12 +184,11 @@ export async function GET(req: NextRequest) {
       : DEFAULT_OPS_PACKING_PER_PCS;
   };
 
-  // Pisahkan agregasi BULANAN (18.000+ order) ke cache 5 menit tersendiri agar pindah filter Hari Ini / Kemarin / 7 Hari
-  // tidak pernah menarik ulang 18.000+ baris order bulan ini!
+  // Pisahkan agregasi BULANAN (19.000+ order) ke L2 Persistent SWR Cache (app_settings ~40ms lintas semua Lambda!)
   const monthSummaryAgg = canSeeFinance
-    ? await getOrComputeCached(
+    ? await getOrComputePersistentCache(
+        supabase,
         `dashboard:month-agg:${monthPrefix}:${storeFilter}`,
-        300_000,
         async () => {
           const [mOrd, mNegOrd, mCompIn, mAds, mHost] = await Promise.all([
             fetchAllRows<Record<string, unknown>>(
@@ -205,7 +205,7 @@ export async function GET(req: NextRequest) {
                 if (hasStoreFilter) q = q.eq('store_name', storeFilter);
                 return q;
               },
-              { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+              { pageSize: 1000, maxRows: 50000, concurrency: 5 }
             ),
             fetchAllRows<{ channel?: string; net_amount?: number; notes?: string | null }>(
               (from, to) => {

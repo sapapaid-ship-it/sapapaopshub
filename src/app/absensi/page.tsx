@@ -12,6 +12,7 @@ import {
   Award,
 } from 'lucide-react';
 import { AttendanceRow } from '@/lib/types';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 import PayrollKpiTab from '@/components/PayrollKpiTab';
 
 function compressImageToDataUrl(file: File): Promise<string> {
@@ -59,11 +60,21 @@ export default function AbsensiPage() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  async function loadAbsensi() {
+  async function loadAbsensi(force = false) {
+    const cacheKey = 'absensi:list';
+    if (!force) {
+      const cached = getClientCache<{ ok?: boolean; is_demo?: boolean; attendances?: AttendanceRow[] }>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        setIsDemo(Boolean(cached.is_demo));
+        setRecords(cached.attendances ?? []);
+        if (getClientCacheAgeMs(cacheKey) < 45_000) return;
+      }
+    }
     try {
       const res = await fetch('/api/absensi', { cache: 'no-store' });
       const json = await res.json();
       if (json.ok) {
+        setClientCache(cacheKey, json);
         setIsDemo(Boolean(json.is_demo));
         setRecords(json.attendances ?? []);
       } else {

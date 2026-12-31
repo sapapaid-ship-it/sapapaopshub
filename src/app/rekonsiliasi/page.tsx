@@ -17,6 +17,7 @@ import {
   Info,
 } from 'lucide-react';
 import { formatRupiah } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 
 interface KpiData {
   total_batches: number;
@@ -196,17 +197,40 @@ export default function RekonsiliasiPage() {
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (force = false) => {
+    const params = new URLSearchParams();
+    if (channelFilter !== 'all') params.set('channel', channelFilter);
+    if (storeFilter !== 'all') params.set('store', storeFilter);
+    if (syncFilter !== 'all') params.set('sync_filter', syncFilter);
+    if (search.trim()) params.set('search', search.trim());
+    const qs = params.toString();
+    const cacheKey = `rekonsiliasi:${qs || 'all'}`;
+
+    const applyJson = (json: Record<string, unknown>) => {
+      setNeedsMigration(false);
+      setKpi(json.kpi as KpiData);
+      setStores((json.stores as string[]) ?? ['SAPAPA']);
+      setBatches((json.batches as BatchRow[]) ?? []);
+      setAlerts((json.alerts as SettlementItemRow[]) ?? []);
+      setAdjustments((json.adjustments as SettlementItemRow[]) ?? []);
+      setSyncRows((json.sync_rows as SyncRow[]) ?? []);
+    };
+
+    if (!force) {
+      const cached = getClientCache<Record<string, unknown>>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        applyJson(cached);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 45_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     setLoadError(null);
     try {
-      const params = new URLSearchParams();
-      if (channelFilter !== 'all') params.set('channel', channelFilter);
-      if (storeFilter !== 'all') params.set('store', storeFilter);
-      if (syncFilter !== 'all') params.set('sync_filter', syncFilter);
-      if (search.trim()) params.set('search', search.trim());
-
-      const res = await fetch(`/api/rekonsiliasi?${params.toString()}`, {
+      const res = await fetch(`/api/rekonsiliasi?${qs}`, {
         cache: 'no-store',
       });
       const json = await res.json();
@@ -214,13 +238,8 @@ export default function RekonsiliasiPage() {
         if (json.needs_migration) setNeedsMigration(true);
         setLoadError(json.error || 'Gagal memuat data rekonsiliasi.');
       } else {
-        setNeedsMigration(false);
-        setKpi(json.kpi);
-        setStores(json.stores ?? ['SAPAPA']);
-        setBatches(json.batches ?? []);
-        setAlerts(json.alerts ?? []);
-        setAdjustments(json.adjustments ?? []);
-        setSyncRows(json.sync_rows ?? []);
+        setClientCache(cacheKey, json);
+        applyJson(json);
       }
     } catch {
       setLoadError('Terjadi kesalahan jaringan saat memuat data.');
@@ -417,7 +436,7 @@ export default function RekonsiliasiPage() {
           </p>
         </div>
         <button
-          onClick={fetchData}
+          onClick={() => fetchData(true)}
           disabled={loading}
           className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 transition"
         >

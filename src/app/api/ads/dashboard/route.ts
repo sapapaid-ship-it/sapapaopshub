@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { applyAdsPpn, ADS_PPN_RATE } from '@/lib/ads-tax';
 
@@ -55,9 +56,9 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const data = await getOrComputeCached(
+  const data = await getOrComputePersistentCache(
+    supabase,
     `ads:dashboard:${startDate}:${endDate}`,
-    30_000,
     async () => {
       const [adsRes, ordersRes, ttCfgRes] = await Promise.all([
         fetchAllRows<{
@@ -79,7 +80,7 @@ export async function GET(req: NextRequest) {
               .order('ad_date', { ascending: false })
               .order('id', { ascending: false })
               .range(from, to),
-          { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+          { pageSize: 1000, maxRows: 10000, concurrency: 3 }
         ),
         fetchAllRows<{
           order_date: string;
@@ -97,7 +98,7 @@ export async function GET(req: NextRequest) {
               .neq('status', 'returned')
               .order('id', { ascending: true })
               .range(from, to),
-          { pageSize: 1000, maxRows: 50000, concurrency: 3 }
+          { pageSize: 1000, maxRows: 50000, concurrency: 5 }
         ),
         supabase
           .from('app_settings')

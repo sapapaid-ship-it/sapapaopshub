@@ -22,6 +22,7 @@ import type {
   DailyShippedHistoryEntry,
   DailyShippedReportSnapshot,
 } from '@/lib/daily-shipped-report';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 import { TENANT_CONFIG } from '@/lib/tenant-config';
 
 function formatDateId(ymd: string): string {
@@ -81,8 +82,23 @@ export default function LaporanHarianPage() {
     text: string;
   } | null>(null);
 
-  async function loadReport(date?: string) {
-    setLoading(true);
+  async function loadReport(date?: string, force = false) {
+    const cacheKey = `laporan-harian:${date || 'latest'}`;
+    if (!force) {
+      const cached = getClientCache<Record<string, unknown>>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        setToday(String(cached.today || ''));
+        setSelectedDate(String(cached.selected_date || date || cached.today || ''));
+        setHistory((cached.history as DailyShippedHistoryEntry[]) || []);
+        setReport((cached.report as DailyShippedReportSnapshot | null) || null);
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 60_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     try {
       const qs = date ? `?date=${encodeURIComponent(date)}` : '';
       const res = await fetch(`/api/reports/daily-shipped${qs}`, {
@@ -90,6 +106,7 @@ export default function LaporanHarianPage() {
       });
       const json = await res.json();
       if (json.ok) {
+        setClientCache(cacheKey, json);
         setToday(json.today || '');
         setSelectedDate(json.selected_date || date || json.today || '');
         setHistory(json.history || []);

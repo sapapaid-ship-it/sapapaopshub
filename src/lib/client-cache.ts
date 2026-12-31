@@ -11,8 +11,9 @@ interface CacheEntry<T> {
 const memoryCache = new Map<string, CacheEntry<unknown>>();
 const inflightRequests = new Map<string, Promise<unknown>>();
 const SESSION_PREFIX = 'sp_swr_v1:';
-const MAX_MEM_ENTRIES = 80;
-const MAX_SESSION_BYTES = 420_000;
+const MAX_MEM_ENTRIES = 100;
+const MAX_SESSION_BYTES = 1_400_000; // 1.4 MB agar katalog produk, stok, pesanan & escrow ikut tersimpan lintas klik/F5
+let activePrefetchCount = 0;
 
 function readSessionEntry<T>(key: string): CacheEntry<T> | null {
   if (typeof window === 'undefined') return null;
@@ -141,12 +142,16 @@ export function invalidateClientCache(prefix?: string): void {
 export function prefetchClientJson<T = unknown>(
   cacheKey: string,
   url: string,
-  freshWindowMs = 45_000
+  freshWindowMs = 60_000
 ): void {
   if (typeof window === 'undefined') return;
   if (getClientCacheAgeMs(cacheKey) < freshWindowMs) return;
   if (inflightRequests.has(cacheKey)) return;
+  // Batasi maksimal 1 background prefetch bersamaan agar gerakan mouse di sidebar TIDAK pernah
+  // membanjiri browser & Supabase dengan banyak request sekaligus!
+  if (activePrefetchCount >= 1) return;
 
+  activePrefetchCount += 1;
   const promise = fetch(url, { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))
     .then((json: (T & { ok?: boolean }) | null) => {
@@ -157,6 +162,7 @@ export function prefetchClientJson<T = unknown>(
     })
     .catch(() => null)
     .finally(() => {
+      activePrefetchCount = Math.max(0, activePrefetchCount - 1);
       inflightRequests.delete(cacheKey);
     });
 

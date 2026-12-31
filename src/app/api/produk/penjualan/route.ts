@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { requireRole } from '@/lib/auth';
 import { DEMO_VARIANTS } from '@/lib/demo-data';
 import { getTodayDateWIB } from '@/lib/format';
@@ -188,7 +189,7 @@ export async function GET(req: NextRequest) {
   }
 
   const cacheKey = `produk:penjualan:${startDate}:${endDate}:${channelFilter}:${storeFilter}:${groupBy}`;
-  const computed = await getOrComputeCached(cacheKey, 45_000, async () => {
+  const computed = await getOrComputePersistentCache(supabase, cacheKey, async () => {
     // 1. Ambil seluruh product_variants, orders + embedded order_items, dan returns SECARA PARALEL PENUH (zero 260-chunk waterfall!)
     interface VariantLookup {
       id: string;

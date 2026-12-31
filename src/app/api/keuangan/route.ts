@@ -4,6 +4,7 @@ import { logActivity } from '@/lib/activity-logger';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
+import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import {
   DEMO_BALANCE_SHEET_ITEMS,
   DEMO_INCOME_STATEMENT,
@@ -142,9 +143,10 @@ export async function GET(req: NextRequest) {
     pEnd: string,
     pLabel: string
   ): Promise<{ error: string | null; statement: IncomeStatementData | null }> => {
-    const calcRes = await getOrComputeCached(
-      `keuangan:pnl:${pStart}:${pEnd}`,
-      120_000,
+    const isPastPeriod = pEnd < getTodayDateWIB();
+    return getOrComputePersistentCache(
+      supabase,
+      `keuangan:pnl-stmt:${pStart}:${pEnd}`,
       async () => {
         const [ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes] = await Promise.all([
           fetchAllRows<{
@@ -167,7 +169,7 @@ export async function GET(req: NextRequest) {
                 .order('order_date', { ascending: false })
                 .order('id', { ascending: false })
                 .range(from, to),
-            { pageSize: 1000, maxRows: 50000, initialParallel: true }
+            { pageSize: 1000, maxRows: 50000, concurrency: 5 }
           ),
           // Pesanan retur / batal yang tetap memotong saldo toko (pesanan minus: ongkir pengembalian, ongkir kirim awal, fee non-refund)
           fetchAllRows<{
@@ -252,11 +254,7 @@ export async function GET(req: NextRequest) {
           ),
           supabase.from('marketplace_fee_settings').select('channel, ops_packing_cost'),
         ]);
-        return { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes };
-      }
-    );
 
-    const { ordersRes, negOrdersRes, retRes, adsRes, hostRes, cfRes, compInRes, feeRes } = calcRes;
     const dbErr =
       ordersRes.error || negOrdersRes.error || retRes.error || adsRes.error || hostRes.error || cfRes.error || compInRes.error;
     if (dbErr) {
@@ -424,6 +422,12 @@ export async function GET(req: NextRequest) {
             : 0,
       },
     };
+      },
+      {
+        freshMs: isPastPeriod ? 3_600_000 : 180_000,
+        staleMs: isPastPeriod ? 86_400_000 : 3_600_000,
+      }
+    );
   };
 
   const prevMonthKey = getPrevMonthStr(monthParam);
