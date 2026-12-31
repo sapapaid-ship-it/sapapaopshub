@@ -612,6 +612,7 @@ export async function pushBackupToGoogleAppsScript(
     origin: string;
     triggerSource: 'manual' | 'cron_midnight';
     triggeredBy: string;
+    maxTotalMs?: number;
   }
 ): Promise<{
   ok: boolean;
@@ -620,6 +621,8 @@ export async function pushBackupToGoogleAppsScript(
   config: GoogleBackupConfig;
   history: GoogleBackupHistoryEntry[];
 }> {
+  const startedAt = Date.now();
+  const maxTotalMs = Math.max(15_000, Math.min(50_000, Number(params.maxTotalMs ?? 50_000)));
   const cfg = await loadGoogleBackupConfig(supabase);
   const nowIso = new Date().toISOString();
 
@@ -670,10 +673,10 @@ export async function pushBackupToGoogleAppsScript(
 
   try {
     const controller = new AbortController();
-    // Batasi di 52 detik (aman di bawah limit 60s Vercel). Bila payload besar (>10 MB) sudah terkirim
-    // ke Google Apps Script namun Google masih menulis 9 tab + export .xlsx (~60-90 detik),
-    // Apps Script tetap menyelesaikan proses di sisi Google tanpa terputus!
-    const timer = setTimeout(() => controller.abort(), 52_000);
+    // Hitung sisa budget dinamis agar total (build payload + POST Apps Script) SELALU aman di bawah batas 60s Vercel!
+    const elapsedMs = Date.now() - startedAt;
+    const fetchTimeoutMs = Math.max(8_000, maxTotalMs - elapsedMs);
+    const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
     const res = await fetch(cfg.apps_script_webhook_url.trim(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

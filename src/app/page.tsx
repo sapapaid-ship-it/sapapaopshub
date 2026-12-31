@@ -135,6 +135,7 @@ export default function DashboardPage() {
     'today' | 'yesterday' | '7d' | 'month' | 'custom'
   >('today');
   const [data, setData] = useState<DashboardResponse | null>(null);
+  const [inTransitFunds, setInTransitFunds] = useState<InTransitFundsResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [exportingSheets, setExportingSheets] = useState(false);
   const [editingTarget, setEditingTarget] = useState(false);
@@ -244,6 +245,30 @@ export default function DashboardPage() {
     loadDashboard(todayWib, todayWib, 'all');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Tarik ringkasan "Estimasi Uang di Jalan / Belum Cair" secara asinkron paralel agar Dashboard utama tetap <400ms
+  useEffect(() => {
+    const canSee = data?.can_see_finance ?? data?.role === 'owner';
+    if (!canSee) return;
+    let active = true;
+    const cacheKey = `in-transit:summary:${selectedStore}`;
+    const cached = getClientCache<InTransitFundsResult>(cacheKey, 180_000);
+    if (cached) {
+      setInTransitFunds(cached);
+    }
+    const qs = new URLSearchParams({ summary_only: '1', store: selectedStore }).toString();
+    fetch(`/api/settlement?${qs}`, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { ok?: boolean; in_transit_funds?: InTransitFundsResult } | null) => {
+        if (!active || !json?.ok || !json.in_transit_funds) return;
+        setInTransitFunds(json.in_transit_funds);
+        setClientCache(cacheKey, json.in_transit_funds);
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, [data?.can_see_finance, data?.role, selectedStore]);
 
   // Auto-refresh lembut tiap 60 detik (30 detik saat Mode TV) untuk nuansa Command Center LIVE
   useEffect(() => {
@@ -583,7 +608,9 @@ export default function DashboardPage() {
         <>
 
       {/* Estimasi Uang di Jalan / Belum Cair (Semua Marketplace) */}
-      {data?.in_transit_funds && (
+      {(inTransitFunds || data?.in_transit_funds) && (() => {
+        const itf = inTransitFunds ?? data!.in_transit_funds!;
+        return (
         <section className="bg-white rounded-2xl border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden tabular-nums">
           <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-sky-50/70 via-white to-emerald-50/40 border-b border-slate-100">
             <div className="flex items-start gap-3.5 min-w-0">
@@ -596,17 +623,17 @@ export default function DashboardPage() {
                     Estimasi Uang di Jalan · Belum Cair (Semua Marketplace)
                   </span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-sky-200 text-sky-700">
-                    {formatNumber(data.in_transit_funds.total_orders)} paket aktif · {data.in_transit_funds.window_days}H
+                    {formatNumber(itf.total_orders)} paket aktif · {itf.window_days}H
                   </span>
                 </div>
                 <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
                   <p className="text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight">
-                    {formatRupiah(data.in_transit_funds.total_est_net_cair)}
+                    {formatRupiah(itf.total_est_net_cair)}
                   </p>
                   <span className="text-xs text-slate-500">
                     est. cair bersih dari omzet kotor{' '}
                     <strong className="text-slate-700">
-                      {formatRupiah(data.in_transit_funds.total_gross)}
+                      {formatRupiah(itf.total_gross)}
                     </strong>
                   </span>
                 </div>
@@ -631,21 +658,21 @@ export default function DashboardPage() {
                   title: 'Perlu Dikirim (Gudang)',
                   dot: 'bg-amber-500',
                   box: 'bg-amber-50/50 border-amber-200/70',
-                  data: data.in_transit_funds.stages.perlu_dikirim,
+                  data: itf.stages.perlu_dikirim,
                 },
                 {
                   key: 'dikirim',
                   title: 'Sedang di Jalan (Kurir)',
                   dot: 'bg-sky-500',
                   box: 'bg-sky-50/50 border-sky-200/70',
-                  data: data.in_transit_funds.stages.dikirim,
+                  data: itf.stages.dikirim,
                 },
                 {
                   key: 'menunggu_cair',
                   title: 'Sampai · Menunggu Cair',
                   dot: 'bg-emerald-500',
                   box: 'bg-emerald-50/50 border-emerald-200/70',
-                  data: data.in_transit_funds.stages.menunggu_cair,
+                  data: itf.stages.menunggu_cair,
                 },
               ].map((st) => (
                 <Link
@@ -673,10 +700,10 @@ export default function DashboardPage() {
                 <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500 block">
                   Rincian per Marketplace
                 </span>
-                {data.in_transit_funds.by_channel.length === 0 ? (
+                {itf.by_channel.length === 0 ? (
                   <p className="text-xs text-slate-400">Belum ada dana belum cair aktif.</p>
                 ) : (
-                  data.in_transit_funds.by_channel.map((ch) => (
+                  itf.by_channel.map((ch) => (
                     <div
                       key={ch.channel}
                       className="flex items-center justify-between gap-2 text-xs"
@@ -707,20 +734,21 @@ export default function DashboardPage() {
                 <span>
                   COD:{' '}
                   <strong className="text-slate-700">
-                    {formatRupiah(data.in_transit_funds.cod_est_net_cair)}
+                    {formatRupiah(itf.cod_est_net_cair)}
                   </strong>
                 </span>
                 <span>
-                  Non-COD:{' '}
+                  Non-COD / Escrow:{' '}
                   <strong className="text-slate-700">
-                    {formatRupiah(data.in_transit_funds.non_cod_est_net_cair)}
+                    {formatRupiah(itf.non_cod_est_net_cair)}
                   </strong>
                 </span>
               </div>
             </div>
           </div>
         </section>
-      )}
+        );
+      })()}
 
       {/* Profit Bersih Real & ROAS (Hari Ini vs Bulan Ini) */}
       <section className="space-y-3">

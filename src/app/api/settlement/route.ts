@@ -120,7 +120,23 @@ export async function GET(req: NextRequest) {
   const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(30, Math.floor(rawDays)) : 14;
   const requestedStatementId = sp.get('statement_id')?.trim() || '';
   const lookupOrderSn = sp.get('order_sn')?.trim() || '';
+  const summaryOnly = sp.get('summary_only') === '1';
+  const storeFilter = (sp.get('store') || 'all').trim();
   const force = sp.get('refresh') === '1';
+
+  // Mode super cepat khusus widget Dashboard: hanya hitung ringkasan uang di jalan (tanpa call API eksternal)
+  if (summaryOnly) {
+    const inTransitFunds = await computeInTransitFunds(supabase, {
+      windowDays: 45,
+      storeFilter,
+      includeOrders: false,
+      bypassCache: force,
+    });
+    return NextResponse.json(
+      { ok: true, in_transit_funds: inTransitFunds },
+      { headers: { 'Cache-Control': 'private, max-age=30, stale-while-revalidate=90' } }
+    );
+  }
 
   // On-demand single Shopee order escrow lookup (cek lintas semua toko Shopee yang terhubung)
   if (lookupOrderSn) {

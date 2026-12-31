@@ -218,6 +218,20 @@ export function prefetchRouteData(href: string): void {
     prefetchClientJson('integrasi:stores', '/api/integrasi/stores', 60_000);
   } else if (href === '/konveksi') {
     prefetchClientJson('konveksi:all', '/api/konveksi', 60_000);
+  } else if (href === '/settlement') {
+    prefetchClientJson('settlement:live:14:latest', '/api/settlement?days=14', 60_000);
+  } else if (href === '/retur') {
+    prefetchClientJson('retur:live:v1', '/api/retur', 45_000);
+  } else if (href === '/ads') {
+    prefetchClientJson('ads:dashboard:7d', '/api/ads/dashboard?days=7', 60_000);
+  } else if (href === '/rekonsiliasi') {
+    prefetchClientJson('rekonsiliasi:all:all', '/api/rekonsiliasi?channel=all&store=all', 60_000);
+  } else if (href === '/fulfillment') {
+    prefetchClientJson('fulfillment:manifest', '/api/fulfillment/manifest', 45_000);
+  } else if (href === '/crm') {
+    prefetchClientJson('crm:customers:all', '/api/crm/customers', 60_000);
+  } else if (href === '/users') {
+    prefetchClientJson('users:list', '/api/users', 60_000);
   }
 }
 

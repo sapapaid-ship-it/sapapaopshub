@@ -17,6 +17,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatNumber, formatRupiah } from '@/lib/format';
+import { getClientCache, getClientCacheAgeMs, setClientCache } from '@/lib/client-cache';
 import type { InTransitFundsResult, InTransitStageKey } from '@/lib/in-transit-funds';
 
 interface TikTokStatementRow {
@@ -144,7 +145,22 @@ export default function SettlementPage() {
   }, []);
 
   async function load(d = days, stmtId = selectedStatementId, force = false) {
-    setLoading(true);
+    const cacheKey = `settlement:live:${d}:${stmtId || 'latest'}`;
+    if (!force) {
+      const cached = getClientCache<SettlementPayload>(cacheKey, 180_000);
+      if (cached && cached.ok) {
+        setData(cached);
+        if (!stmtId && cached.selected_statement_id) {
+          setSelectedStatementId(cached.selected_statement_id);
+        }
+        setLoading(false);
+        if (getClientCacheAgeMs(cacheKey) < 45_000) return;
+      } else {
+        setLoading(true);
+      }
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const qs = new URLSearchParams({ days: String(d) });
@@ -155,6 +171,7 @@ export default function SettlementPage() {
       if (!res.ok || !json.ok) {
         setError(json.error || 'Gagal menarik data settlement live.');
       } else {
+        setClientCache(cacheKey, json);
         setData(json);
         if (!stmtId && json.selected_statement_id) {
           setSelectedStatementId(json.selected_statement_id);

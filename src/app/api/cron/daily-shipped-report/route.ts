@@ -54,6 +54,7 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const startedAt = Date.now();
   const explicitDate = (req.nextUrl.searchParams.get('date') || '').trim();
   const todayWib = getTodayDateWIB();
   // Saat cron jalan tepat pukul 00:00 WIB (hari baru), hari yang baru selesai adalah kemarin WIB (H-1)
@@ -67,20 +68,51 @@ export async function GET(req: NextRequest) {
     triggerSource: 'cron_midnight',
   });
 
-  // Catch-up juga bila ada hari sebelumnya (maks 3 hari ke belakang) yang sempat terlewat
-  const caughtUp = await ensureRecentMissingDailyShippedReports(supabase, 3).catch(() => []);
+  // Catch-up juga bila ada hari sebelumnya (maks 2 hari ke belakang) yang sempat terlewat
+  const caughtUp = await ensureRecentMissingDailyShippedReports(supabase, 2).catch(() => []);
 
-  // Jalankan Auto-Backup ke Google Sheets & Google Drive bila diaktifkan Owner di /integrasi
+  // Pembersihan otomatis log webhook/stock_push > 7 hari & log sync lama > 30 hari agar DB tetap ramping & cepat
+  let prunedSyncLogs = 0;
+  try {
+    const cutoff7d = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const cutoff30d = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const [r1, r2] = await Promise.all([
+      supabase
+        .from('marketplace_sync_logs')
+        .delete({ count: 'exact' })
+        .in('sync_type', ['webhook', 'stock_push'])
+        .lt('created_at', cutoff7d),
+      supabase
+        .from('marketplace_sync_logs')
+        .delete({ count: 'exact' })
+        .lt('created_at', cutoff30d),
+    ]);
+    prunedSyncLogs = Number(r1.count || 0) + Number(r2.count || 0);
+  } catch {
+    // non-fatal
+  }
+
+  // Jalankan Auto-Backup ke Google Sheets & Google Drive bila diaktifkan Owner di /integrasi,
+  // dengan anggaran waktu ketat (aman di bawah 60s Vercel maxDuration agar tidak pernah timeout crash!)
   let googleBackupResult: { ok: boolean; message: string } | null = null;
   try {
     const bkCfg = await loadGoogleBackupConfig(supabase);
     if (bkCfg.auto_cron_enabled && isValidGoogleAppsScriptUrl(bkCfg.apps_script_webhook_url)) {
-      const bkRes = await pushBackupToGoogleAppsScript(supabase, {
-        origin: req.nextUrl.origin,
-        triggerSource: 'cron_midnight',
-        triggeredBy: 'Auto Cron 00:00 WIB',
-      });
-      googleBackupResult = { ok: bkRes.ok, message: bkRes.message };
+      const remainingBudgetMs = 49_000 - (Date.now() - startedAt);
+      if (remainingBudgetMs >= 15_000) {
+        const bkRes = await pushBackupToGoogleAppsScript(supabase, {
+          origin: req.nextUrl.origin,
+          triggerSource: 'cron_midnight',
+          triggeredBy: 'Auto Cron 00:00 WIB',
+          maxTotalMs: remainingBudgetMs,
+        });
+        googleBackupResult = { ok: bkRes.ok, message: bkRes.message };
+      } else {
+        googleBackupResult = {
+          ok: false,
+          message: 'Auto-backup dilewati sementara karena sisa waktu eksekusi cron < 15 detik.',
+        };
+      }
     }
   } catch {
     googleBackupResult = { ok: false, message: 'Auto-backup Google gagal dijalankan.' };
@@ -91,7 +123,9 @@ export async function GET(req: NextRequest) {
     report_date: snapshot.report_date,
     summary: snapshot.summary,
     caught_up_dates: caughtUp,
+    pruned_sync_logs: prunedSyncLogs,
     google_backup: googleBackupResult,
+    elapsed_ms: Date.now() - startedAt,
     generated_at: snapshot.generated_at,
   });
 }

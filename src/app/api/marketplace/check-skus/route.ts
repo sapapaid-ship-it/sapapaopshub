@@ -3,6 +3,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { requireRole } from '@/lib/auth';
 import { loadCatalogMatcher } from '@/lib/sku-matcher';
+import { getOrComputeCached } from '@/lib/server-ttl-cache';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -58,27 +59,29 @@ export async function GET() {
   }
 
   try {
-    const [{ variants }, priceMap] = await Promise.all([
-      loadCatalogMatcher(supabase),
-      loadPriceMap(supabase),
-    ]);
+    const catalogOptions = await getOrComputeCached('marketplace:check-skus:catalog', 45_000, async () => {
+      const [{ variants }, priceMap] = await Promise.all([
+        loadCatalogMatcher(supabase),
+        loadPriceMap(supabase),
+      ]);
 
-    const catalogOptions = variants.map((v) => {
-      const p = priceMap.get(v.id);
-      return {
-        id: v.id,
-        sku: v.sku,
-        label: `${v.sku} — ${v.product_name} (${v.color} / ${v.size}) [Stok: ${v.stock_qty}]`,
-        product_name: v.product_name,
-        color: v.color,
-        size: v.size,
-        stock_qty: v.stock_qty,
-        shopee_price: p?.shopee || p?.fix || 0,
-        tiktok_price: p?.tiktok || p?.fix || 0,
-        lazada_price: p?.lazada || p?.fix || 0,
-        reseller_price: p?.reseller || p?.fix || 0,
-        fix_price: p?.fix || 0,
-      };
+      return variants.map((v) => {
+        const p = priceMap.get(v.id);
+        return {
+          id: v.id,
+          sku: v.sku,
+          label: `${v.sku} — ${v.product_name} (${v.color} / ${v.size}) [Stok: ${v.stock_qty}]`,
+          product_name: v.product_name,
+          color: v.color,
+          size: v.size,
+          stock_qty: v.stock_qty,
+          shopee_price: p?.shopee || p?.fix || 0,
+          tiktok_price: p?.tiktok || p?.fix || 0,
+          lazada_price: p?.lazada || p?.fix || 0,
+          reseller_price: p?.reseller || p?.fix || 0,
+          fix_price: p?.fix || 0,
+        };
+      });
     });
 
     return NextResponse.json({ ok: true, catalog_options: catalogOptions });

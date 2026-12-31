@@ -152,8 +152,7 @@ interface RawOrderRow {
   gross_amount: number | null;
   admin_fee: number | null;
   net_amount: number | null;
-  customer_name: string | null;
-  notes: string | null;
+  customer_name?: string | null;
 }
 
 interface RawShipmentRow {
@@ -257,19 +256,25 @@ export async function computeInTransitFunds(
   const startDate = shiftDateYmd(todayWib, -(windowDays - 1));
   const shipmentStartIso = `${shiftDateYmd(todayWib, -(windowDays + 7))}T00:00:00+07:00`;
 
-  const cacheKey = `in-transit-funds:raw:${windowDays}:${storeFilter}`;
+  const cacheKey = `in-transit-funds:raw:v2:${windowDays}:${storeFilter}:${includeOrders ? '1' : '0'}`;
 
   const computeRaw = async () => {
+    const orderSelectCols = includeOrders
+      ? 'id, order_no, channel, store_name, order_date, status, settlement_status, gross_amount, admin_fee, net_amount, customer_name'
+      : 'id, order_no, channel, store_name, order_date, status, settlement_status, gross_amount, admin_fee, net_amount';
+    const shipSelectCols = includeOrders
+      ? 'order_no, tracking_no, courier, delivery_status, settlement_status, shipped_at, order_note'
+      : 'order_no, delivery_status, settlement_status, shipped_at, order_note';
+
     const [ordersRes, shipRes, retRes, feeRes] = await Promise.all([
       fetchAllRows<RawOrderRow>(
         (from, to) => {
           let q = supabase
             .from('orders')
-            .select(
-              'id, order_no, channel, store_name, order_date, status, settlement_status, gross_amount, admin_fee, net_amount, customer_name, notes'
-            )
+            .select(orderSelectCols)
             .in('channel', ['shopee', 'tiktok', 'lazada', 'tokopedia'])
             .not('status', 'in', '("cancelled","returned")')
+            .not('settlement_status', 'in', '("settled","paid")')
             .gte('order_date', startDate)
             .order('order_date', { ascending: false })
             .order('id', { ascending: false })
@@ -279,18 +284,19 @@ export async function computeInTransitFunds(
           }
           return q;
         },
-        { pageSize: 1000, maxRows: 30000, initialParallel: true }
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
       ),
       fetchAllRows<RawShipmentRow>(
         (from, to) =>
           supabase
             .from('shipments')
-            .select('order_no, tracking_no, courier, delivery_status, settlement_status, shipped_at, order_note')
+            .select(shipSelectCols)
             .in('channel', ['shopee', 'tiktok', 'lazada', 'tokopedia'])
+            .in('delivery_status', ['pending_scan', 'shipped', 'returned', 'cancelled'])
             .gte('created_at', shipmentStartIso)
             .order('created_at', { ascending: false })
             .range(from, to),
-        { pageSize: 1000, maxRows: 35000, initialParallel: true }
+        { pageSize: 1000, maxRows: 20000, initialParallel: true }
       ),
       fetchAllRows<RawReturnRow>(
         (from, to) =>
@@ -318,7 +324,7 @@ export async function computeInTransitFunds(
 
   const raw = options?.bypassCache
     ? await computeRaw()
-    : await getOrComputeCached(cacheKey, 120_000, computeRaw);
+    : await getOrComputeCached(cacheKey, 180_000, computeRaw);
 
   const shipByOrderNo = new Map<string, RawShipmentRow>();
   for (const s of raw.shipments) {
@@ -429,7 +435,7 @@ export async function computeInTransitFunds(
       else stage = 'menunggu_cair';
     }
 
-    const noteUpper = `${String(o.notes || '').slice(0, 120)} ${String(ship?.order_note || '')}`.toUpperCase();
+    const noteUpper = String(ship?.order_note || '').toUpperCase();
     const isCod = noteUpper.includes('COD') && !noteUpper.includes('NON-COD');
     const ageDays = daysBetweenYmd(ship?.shipped_at ? ship.shipped_at.slice(0, 10) : o.order_date, todayWib);
     const storeName = String(o.store_name || '').trim() || channelDisplayLabel(ch);
