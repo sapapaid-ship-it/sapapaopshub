@@ -358,28 +358,41 @@ export function parseShopeeEscrowDetail(
   const pos = (v: unknown) => Math.round(Math.max(0, num(v)));
 
   const orderSellingPrice = pos(
-    income.order_selling_price || income.order_discounted_price || income.cost_of_goods_sold
+    income.order_selling_price || income.order_discounted_price
+  );
+  const shopeeSubsidy = pos(income.shopee_discount);
+  // Di Shopee v2, `order_selling_price` sudah dipotong subsidi harga produk dari Shopee (`shopee_discount`),
+  // padahal subsidi tsb DIBAYARKAN Shopee ke seller (setara `cost_of_goods_sold` = dasar hitung komisi & layanan)!
+  const grossMerchValue =
+    orderSellingPrice > 0
+      ? orderSellingPrice + shopeeSubsidy
+      : pos(income.cost_of_goods_sold);
+  const sellerReturnRefund = Math.round(
+    Math.abs(Math.min(0, num(income.seller_return_refund)))
   );
   const catalogPrice =
     pos(income.order_original_price || income.original_price) ||
-    (orderSellingPrice > 0 ? prevBreakdown?.catalog_price || orderSellingPrice : 0);
+    (grossMerchValue > 0 ? prevBreakdown?.catalog_price || grossMerchValue : 0);
   const voucherSeller = pos(income.voucher_from_seller);
   const sellerCoinCashback = pos(income.seller_coin_cash_back);
   const sellerDiscountRaw = pos(income.order_seller_discount || income.seller_discount);
   const sellerDiscount =
-    orderSellingPrice > 0
-      ? Math.max(sellerDiscountRaw, Math.max(0, catalogPrice - orderSellingPrice)) +
+    grossMerchValue > 0
+      ? Math.max(sellerDiscountRaw, Math.max(0, catalogPrice - grossMerchValue)) +
         voucherSeller +
         sellerCoinCashback
       : 0;
   const platformDiscount =
-    pos(income.voucher_from_shopee) + pos(income.shopee_discount) + pos(income.coins);
+    pos(income.voucher_from_shopee) + shopeeSubsidy + pos(income.coins);
   const buyerPaid =
     pos(income.buyer_total_amount) ||
-    Math.max(0, orderSellingPrice - voucherSeller - platformDiscount);
+    Math.max(0, grossMerchValue - voucherSeller - platformDiscount);
 
-  // Pendapatan kotor seller per pesanan (setelah diskon produk & voucher toko yang ditanggung seller)
-  const sellerRevenue = Math.max(0, orderSellingPrice - voucherSeller - sellerCoinCashback);
+  // Pendapatan kotor seller per pesanan = nilai barang (termasuk subsidi produk Shopee) - retur parsial - voucher & koin seller
+  const sellerRevenue = Math.max(
+    0,
+    grossMerchValue - sellerReturnRefund - voucherSeller - sellerCoinCashback
+  );
 
   // Penting: baca `escrow_amount` BERTANDA (bisa NEGATIF saat retur/ongkir pengembalian ditanggung seller!)
   const rawEscrow = Math.round(
@@ -413,8 +426,11 @@ export function parseShopeeEscrowDetail(
     pos(income.final_return_to_seller_shipping_fee) +
     pos(income.return_handling_fee) +
     pos(income.overseas_return_service_fee);
-  // Di Shopee, `final_shipping_fee` bernilai NEGATIF (mis. -11000) saat ongkir kirim awal ditanggung seller pada pesanan retur/gagal kirim!
-  const forwardShippingLoss = Math.round(Math.abs(Math.min(0, num(income.final_shipping_fee))));
+  // Di Shopee v2, `final_shipping_fee` bernilai NEGATIF sebesar porsi ongkir non-subsidi (mis. -13000) yang pada order normal
+  // SUDAH dibayar pembeli (`buyer_paid_shipping_fee` = +13000 -> neto 0 untuk seller!).
+  // Beban ongkir kirim awal hanya ditanggung seller bila (buyer_paid_shipping_fee + final_shipping_fee) < 0 (mis. retur/selisih berat)!
+  const netForwardShipping = num(income.buyer_paid_shipping_fee) + num(income.final_shipping_fee);
+  const forwardShippingLoss = Math.round(Math.abs(Math.min(0, netForwardShipping)));
   const shippingProtectionFees =
     pos(income.delivery_seller_protection_fee_premium_amount) +
     pos(income.shipping_seller_protection_fee_amount) +
@@ -424,7 +440,7 @@ export function parseShopeeEscrowDetail(
 
   if (
     sellerRevenue <= 0 &&
-    orderSellingPrice <= 0 &&
+    grossMerchValue <= 0 &&
     rawEscrow >= 0 &&
     returnShippingFee <= 0 &&
     shippingProgramFee <= 0
