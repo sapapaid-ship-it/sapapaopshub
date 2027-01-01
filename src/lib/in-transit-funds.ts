@@ -448,8 +448,12 @@ async function computeInTransitFundsCore(
         estNet = gross - estFee;
       } else {
         const fsRow = feeSettingByChannel.get(ch);
+        const defaultAdmin = ch === 'tiktok' ? 6.5 : ch === 'shopee' ? 8.25 : 7.0;
+        const defaultExtra = ch === 'tiktok' ? 13.7 : ch === 'shopee' ? 12.5 : 6.0;
         const pct =
-          (Number(fsRow?.admin_fee_pct ?? 8.25) + Number(fsRow?.extra_program_fee_pct ?? 13.5)) / 100;
+          (Number(fsRow?.admin_fee_pct ?? defaultAdmin) +
+            Number(fsRow?.extra_program_fee_pct ?? defaultExtra)) /
+          100;
         const fixed = Number(fsRow?.fixed_fee_per_order ?? 1250);
         estFee = Math.round(gross * pct + fixed);
         estNet = Math.max(0, gross - estFee);

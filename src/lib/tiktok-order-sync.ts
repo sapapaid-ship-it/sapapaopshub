@@ -552,20 +552,21 @@ export async function upsertTikTokOrdersIntoOpsHub(
   // 2. BATCH SELECT existing orders (chunks of 200)
   const existingOrderMap = new Map<
     string,
-    { id: string; status: string; admin_fee: number; total_hpp: number; notes: string | null }
+    { id: string; status: string; admin_fee: number; net_amount: number; total_hpp: number; notes: string | null }
   >();
   const allOrderNos = preparedList.map((p) => p.orderNo);
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const chunk = allOrderNos.slice(i, i + 200);
     const { data: rows } = await supabase
       .from('orders')
-      .select('id, order_no, status, admin_fee, total_hpp, notes')
+      .select('id, order_no, status, admin_fee, net_amount, total_hpp, notes')
       .in('order_no', chunk);
     for (const r of rows ?? []) {
       existingOrderMap.set(String(r.order_no), {
         id: String(r.id),
         status: String(r.status),
         admin_fee: Number(r.admin_fee || 0),
+        net_amount: Number(r.net_amount || 0),
         total_hpp: Number(r.total_hpp || 0),
         notes: r.notes ? String(r.notes) : null,
       });
@@ -576,7 +577,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
   const newOrderPrepared = preparedList.filter((p) => !existingOrderMap.has(p.orderNo));
   const existingFeeBackfillList = preparedList.filter((p) => {
     const ex = existingOrderMap.get(p.orderNo);
-    if (!ex) return false;
+    // PENTING: Jangan pernah menimpa balik admin_fee/net_amount pada pesanan yang sudah batal (`cancelled`)!
+    if (!ex || p.isCancelled || ex.status === 'cancelled') return false;
     const decoded = decodeOrderNotesWithFees(ex.notes);
     // Jangan timpa order yang sudah punya settlement aktual dari Finance API!
     if (decoded.breakdown?.source === 'actual_settlement') {
@@ -587,7 +589,10 @@ export async function upsertTikTokOrdersIntoOpsHub(
   const cancelOrderIds = preparedList
     .filter((p) => {
       const ex = existingOrderMap.get(p.orderNo);
-      return Boolean(ex && p.isCancelled && ex.status !== 'cancelled');
+      if (!ex || !p.isCancelled) return false;
+      if (ex.status !== 'cancelled') return true;
+      // Bersihkan juga pesanan batal yang sempat tertimpa admin_fee/net_amount positif (jaga pesanan minus net_amount < 0!)
+      return ex.net_amount >= 0 && (ex.admin_fee > 0 || ex.net_amount > 0);
     })
     .map((p) => existingOrderMap.get(p.orderNo)!.id);
 
@@ -2077,6 +2082,22 @@ export async function syncTikTokFinanceSettlements(
       );
       ordersUpdated += batch.length;
     }
+
+    // Tandai juga baris shipments terkait sebagai `settled` (+ naikkan shipped -> delivered)
+    await Promise.all([
+      supabase
+        .from('shipments')
+        .update({ settlement_status: 'settled' })
+        .eq('channel', 'tiktok')
+        .neq('settlement_status', 'settled')
+        .in('order_no', slice),
+      supabase
+        .from('shipments')
+        .update({ delivery_status: 'delivered' })
+        .eq('channel', 'tiktok')
+        .eq('delivery_status', 'shipped')
+        .in('order_no', slice),
+    ]);
   }
 
   // Otomatis sinkronkan juga Tambahan Biaya Ads Harian (luar settlement) sesuai pengaturan `/biaya`

@@ -502,8 +502,11 @@ export function parseShopeeEscrowDetail(
 /**
  * Hitung estimasi rincian biaya Seller Center untuk pesanan yang belum cair (Perlu Dikirim / Dikirim)
  * memakai profil persentase aktual SAPAPA (TikTok Indonesia / Shopee Indonesia / Lazada).
+ * Kalibrasi aktual Dec 2026–Jan 2027 (n=1.430 TikTok & n=1.435 Shopee):
+ * - TikTok: 6.5% Komisi Platform + 13.7% Program/Dinamis/Ongkir/PPh (8.0% Dinamis, 4.0% Growth Xtra, 0.5% PPh22, 1.2% Logistik) + Rp 1.250 + ~3.5% est. Afiliasi
+ * - Shopee: 8.25% Admin + 12.5% Program/PPh (12.0% Service Fee, 0.5% PPh22) + Rp 1.250 (fallback bila Escrow API belum tersedia)
  */
-export const DEFAULT_TIKTOK_AFFILIATE_EST_PCT = 3.7;
+export const DEFAULT_TIKTOK_AFFILIATE_EST_PCT = 3.5;
 
 export function buildEstimatedOrderFeeBreakdown(params: {
   channel: string;
@@ -558,9 +561,10 @@ export function buildEstimatedOrderFeeBreakdown(params: {
   let affiliateCommission = 0;
 
   if (ch === 'tiktok') {
-    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA: 5% Admin + 13.5% Program/PPh/Ongkir + Rp 1.250 + ~3.7% estimasi Komisi Afiliasi)
-    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 5.0);
-    const extraPct = Number(params.feeSetting?.extra_program_fee_pct ?? 13.5);
+    // Mengikuti pengaturan toko di `marketplace_fee_settings` (kalibrasi aktual SAPAPA pasca kenaikan tarif 20 Des 2026:
+    // 6.5% Komisi Platform + 13.7% Dinamis/GrowthXtra/PPh22/Logistik + Rp 1.250 + ~3.5% estimasi Komisi Afiliasi)
+    const adminPct = Number(params.feeSetting?.admin_fee_pct ?? 6.5);
+    const extraPct = Number(params.feeSetting?.extra_program_fee_pct ?? 13.7);
     const estAffPct =
       params.affiliateRatePct !== undefined
         ? Math.max(0, Number(params.affiliateRatePct))
@@ -568,12 +572,13 @@ export function buildEstimatedOrderFeeBreakdown(params: {
     fixedProcessFee = Math.round(Number(params.feeSetting?.fixed_fee_per_order ?? 1250));
     platformCommission = Math.round((revenue * adminPct) / 100);
     affiliateCommission = Math.round((revenue * estAffPct) / 100);
-    // Pecah 13.5% sesuai rincian aktual TikTok Seller Center SAPAPA:
-    // Komisi dinamis (8.0%), Program Growth Xtra (4.0%), PPh Pasal 22 (0.5%), Ongkir (~1.0%)
+    // Pecah extraPct sesuai rincian aktual TikTok Seller Center SAPAPA:
+    // Komisi dinamis (8.0%), Program Growth Xtra (4.0%), PPh Pasal 22 (0.5%), Ongkir/Logistik (~1.2% / Rp 990)
     const totalExtraRp = Math.round((revenue * extraPct) / 100);
-    dynamicCommission = Math.round(totalExtraRp * (8.0 / 13.5));
-    programCashbackFee = Math.round(totalExtraRp * (4.0 / 13.5));
-    pph22Tax = Math.round(totalExtraRp * (0.5 / 13.5));
+    const refBase = Math.max(12.5, extraPct);
+    dynamicCommission = Math.round(totalExtraRp * (8.0 / refBase));
+    programCashbackFee = Math.round(totalExtraRp * (4.0 / refBase));
+    pph22Tax = Math.round(totalExtraRp * (0.5 / refBase));
     shippingProgramFee = Math.max(
       0,
       totalExtraRp - dynamicCommission - programCashbackFee - pph22Tax

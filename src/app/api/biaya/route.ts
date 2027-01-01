@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached, invalidateServerCache } from '@/lib/server-ttl-cache';
-import { getOrComputePersistentCache } from '@/lib/persistent-cache';
+import { getOrComputePersistentCache, invalidatePersistentPrefix } from '@/lib/persistent-cache';
 import { requireRole } from '@/lib/auth';
 import { logActivity } from '@/lib/activity-logger';
 import {
@@ -477,6 +477,12 @@ export async function POST(req: NextRequest) {
     invalidateServerCache('dashboard-insights:');
     invalidateServerCache('seller-center:');
     invalidateServerCache('produk:');
+    await Promise.all([
+      invalidatePersistentPrefix(supabase, 'biaya:'),
+      invalidatePersistentPrefix(supabase, 'dashboard:'),
+      invalidatePersistentPrefix(supabase, 'keuangan:'),
+      invalidatePersistentPrefix(supabase, 'produk:'),
+    ]);
     return NextResponse.json({
       ok: true,
       daily_extra_ads_config: saved,
@@ -536,6 +542,12 @@ export async function POST(req: NextRequest) {
   invalidateServerCache('dashboard-insights:');
   invalidateServerCache('seller-center:');
   invalidateServerCache('produk:');
+  await Promise.all([
+    invalidatePersistentPrefix(supabase, 'biaya:'),
+    invalidatePersistentPrefix(supabase, 'dashboard:'),
+    invalidatePersistentPrefix(supabase, 'keuangan:'),
+    invalidatePersistentPrefix(supabase, 'produk:'),
+  ]);
 
   return NextResponse.json({
     ok: true,
@@ -591,11 +603,19 @@ export async function PUT(req: NextRequest) {
 
   invalidateServerCache('biaya:');
   invalidateServerCache('fee:');
+  invalidateServerCache('sync:catalog:');
   invalidateServerCache('keuangan:');
   invalidateServerCache('dashboard:');
   invalidateServerCache('dashboard-insights:');
   invalidateServerCache('seller-center:');
   invalidateServerCache('produk:');
+  await Promise.all([
+    invalidatePersistentPrefix(supabase, 'biaya:'),
+    invalidatePersistentPrefix(supabase, 'dashboard:'),
+    invalidatePersistentPrefix(supabase, 'keuangan:'),
+    invalidatePersistentPrefix(supabase, 'in-transit:'),
+    invalidatePersistentPrefix(supabase, 'produk:'),
+  ]);
 
   return NextResponse.json({
     ok: true,

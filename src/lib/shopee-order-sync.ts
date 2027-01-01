@@ -559,19 +559,20 @@ export async function upsertShopeeOrdersIntoOpsHub(
   // 1. BATCH SELECT existing orders (cek status, total_hpp & apakah sudah actual_settlement)
   const existingOrderMap = new Map<
     string,
-    { id: string; status: string; admin_fee: number; total_hpp: number; notes: string | null }
+    { id: string; status: string; admin_fee: number; net_amount: number; total_hpp: number; notes: string | null }
   >();
   const allOrderNos = normList.map((n) => n.orderNo);
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const { data: rows } = await supabase
       .from('orders')
-      .select('id, order_no, status, admin_fee, total_hpp, notes')
+      .select('id, order_no, status, admin_fee, net_amount, total_hpp, notes')
       .in('order_no', allOrderNos.slice(i, i + 200));
     for (const r of rows ?? []) {
       existingOrderMap.set(String(r.order_no), {
         id: String(r.id),
         status: String(r.status),
         admin_fee: Number(r.admin_fee || 0),
+        net_amount: Number(r.net_amount || 0),
         total_hpp: Number(r.total_hpp || 0),
         notes: r.notes ? String(r.notes) : null,
       });
@@ -589,14 +590,15 @@ export async function upsertShopeeOrdersIntoOpsHub(
       .filter((n) => {
         if (n.isCancelled || escrowMap.has(n.orderNo)) return false;
         const ex = existingOrderMap.get(n.orderNo);
+        if (ex?.status === 'cancelled') return false;
         if (!ex) return true;
         const decoded = decodeOrderNotesWithFees(ex.notes);
         return decoded.breakdown?.source !== 'actual_settlement';
       })
-      .slice(0, 120);
+      .slice(0, 200);
 
-    for (let i = 0; i < escrowTargets.length; i += 8) {
-      const batch = escrowTargets.slice(i, i + 8);
+    for (let i = 0; i < escrowTargets.length; i += 10) {
+      const batch = escrowTargets.slice(i, i + 10);
       const settled = await Promise.all(
         batch.map(async (n) => {
           try {
@@ -628,7 +630,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   const newOrderList = normList.filter((n) => !existingOrderMap.has(n.orderNo));
   const existingBackfillList = normList.filter((n) => {
     const ex = existingOrderMap.get(n.orderNo);
-    if (!ex || n.isCancelled) return false;
+    if (!ex || n.isCancelled || ex.status === 'cancelled') return false;
     const decoded = decodeOrderNotesWithFees(ex.notes);
     if (decoded.breakdown?.source === 'actual_settlement') {
       return ex.total_hpp === 0 && n.totalHpp > 0;
@@ -637,7 +639,10 @@ export async function upsertShopeeOrdersIntoOpsHub(
   });
   const cancelOrderUpdates = normList.filter((n) => {
     const ex = existingOrderMap.get(n.orderNo);
-    return Boolean(ex && n.isCancelled && ex.status !== 'cancelled');
+    if (!ex || !n.isCancelled) return false;
+    if (ex.status !== 'cancelled') return true;
+    // Bersihkan juga pesanan yang sudah berstatus cancelled tetapi sempat tertimpa admin_fee/net_amount positif
+    return ex.net_amount >= 0 && (ex.admin_fee > 0 || ex.net_amount > 0);
   });
 
   const buildOrderBreakdown = (n: NormalizedShopeeOrder): OrderFeeBreakdown => {
@@ -1553,7 +1558,9 @@ export async function syncSingleShopeeOrderBySn(
     prefilled
   );
   return upsertShopeeOrdersIntoOpsHub(supabase, ready.store, detRes.orders, trackingMap, {
-    skipEscrowFetch: true,
+    // Tarik live Escrow Detail untuk 1 order webhook (~250ms, fail-safe fallback ke estimasi)
+    // agar pesanan Shopee baru LANGSUNG memakai potongan biaya 100% AKTUAL sejak detik pertama!
+    skipEscrowFetch: false,
     // Webhook satuan Shopee TIDAK boleh auto-mark status print agar tidak balapan dengan batch cetak aktif Ops Hub!
     skipAutoMarkSellerCenterPrint: true,
   });
@@ -1609,11 +1616,12 @@ export async function syncShopeeFinanceSettlements(
     notes: string | null;
     status: string;
     order_date: string;
+    settlement_status?: string | null;
   }>(
     (from, to) =>
       supabase
         .from('orders')
-        .select('id, order_no, gross_amount, admin_fee, net_amount, notes, status, order_date')
+        .select('id, order_no, gross_amount, admin_fee, net_amount, notes, status, order_date, settlement_status')
         .eq('channel', 'shopee')
         .neq('status', 'cancelled')
         .order('order_date', { ascending: false })
@@ -1702,27 +1710,40 @@ export async function syncShopeeFinanceSettlements(
       id: String(o.id),
       order_no: String(o.order_no || '').trim(),
       status: String(o.status || ''),
+      settlement_status: String(o.settlement_status || ''),
       net_amount: Number(o.net_amount || 0),
       notes: o.notes ? String(o.notes) : null,
       decoded: decodeOrderNotesWithFees(o.notes ? String(o.notes) : null, 'shopee'),
     }))
     .filter((o) => Boolean(o.order_no));
 
-  // Prioritaskan pesanan minus/retur yang belum punya angka minus, lalu order yang belum punya actual_settlement
+  // Prioritaskan:
+  // 1) Pesanan minus/retur yang belum punya angka minus
+  // 2) Pesanan yang belum punya actual_settlement (EST -> ACTUAL)
+  // 3) Pesanan yang baru rilis cair di `get_escrow_list` (refresh komponen post-shipment spt proteksi kirim / biaya teknis escrow)
+  // 4) Pesanan actual lainnya (refresh berkala)
   const priorityNegOrRet = candidates.filter(
     (c) =>
       (negativeEscrowOrderNos.has(c.order_no) || c.status === 'returned') &&
       c.net_amount >= 0
   );
   const prioritySet = new Set(priorityNegOrRet.map((c) => c.id));
+  const notActualYet = candidates.filter(
+    (c) => !prioritySet.has(c.id) && c.decoded.breakdown?.source !== 'actual_settlement'
+  );
+  for (const c of notActualYet) prioritySet.add(c.id);
+  const newlyReleasedNeedFinalRefresh = candidates.filter(
+    (c) =>
+      !prioritySet.has(c.id) &&
+      releasedEscrowOrderNos.has(c.order_no) &&
+      c.settlement_status !== 'settled'
+  );
+  for (const c of newlyReleasedNeedFinalRefresh) prioritySet.add(c.id);
   const unsettledFirst = [
     ...priorityNegOrRet,
-    ...candidates.filter(
-      (c) => !prioritySet.has(c.id) && c.decoded.breakdown?.source !== 'actual_settlement'
-    ),
-    ...candidates.filter(
-      (c) => !prioritySet.has(c.id) && c.decoded.breakdown?.source === 'actual_settlement'
-    ),
+    ...notActualYet,
+    ...newlyReleasedNeedFinalRefresh,
+    ...candidates.filter((c) => !prioritySet.has(c.id)),
   ].slice(0, maxOrders);
 
   let updated = 0;
