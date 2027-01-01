@@ -1633,6 +1633,7 @@ export async function PATCH(req: NextRequest) {
     });
     invalidateServerCache('seller-center:resp:');
     invalidateServerCache('seller-center:print-meta');
+    invalidateServerCache('dashboard:');
     return NextResponse.json({
       ok: true,
       action: 'toggle_auto_sync_sc_print',
@@ -1727,6 +1728,7 @@ export async function PATCH(req: NextRequest) {
     });
     invalidateServerCache('seller-center:resp:');
     invalidateServerCache('seller-center:print-meta');
+    invalidateServerCache('dashboard:');
 
     return NextResponse.json({
       ok: true,
@@ -1820,6 +1822,7 @@ export async function PATCH(req: NextRequest) {
     });
     invalidateServerCache('seller-center:resp:');
     invalidateServerCache('seller-center:print-meta');
+    invalidateServerCache('dashboard:');
     return NextResponse.json({
       ok: true,
       action: 'mark_unprinted',
@@ -1896,6 +1899,7 @@ export async function PATCH(req: NextRequest) {
     summary: `Mengubah status pesanan ${orderNo} -> ${target.replace('_', ' ')}`,
   });
   invalidateServerCache('seller-center:');
+  invalidateServerCache('dashboard:');
   invalidateServerCache('paket-rekap:');
   invalidateServerCache('resi:');
 

@@ -169,6 +169,7 @@ export async function POST(req: NextRequest) {
               }
               await supabase.from('shipments').update(patch).eq('id', existingShip.id);
               invalidateServerCache('seller-center:');
+              invalidateServerCache('dashboard:');
               invalidateServerCache('resi:');
               invalidateServerCache('paket-rekap:');
               invalidateServerCache('fulfillment:');

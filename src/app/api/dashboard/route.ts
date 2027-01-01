@@ -342,6 +342,7 @@ export async function GET(req: NextRequest) {
     recentOrdersRes,
     imgMapRes,
     pipelineShipRes,
+    pipelineDeadOrderNos,
     printMapRes,
     activeStoresCount,
     negOrdersPeriodRes,
@@ -357,7 +358,7 @@ export async function GET(req: NextRequest) {
     targetSettingsRes,
   } = await getOrComputeCached(
     `dashboard:v2:${canSeeFinance ? '1' : '0'}:${startDate}:${endDate}:${storeFilter}`,
-    60_000,
+    20_000,
     async () => {
       const prevDayDate = shiftDateYmd(endDate, -1);
       const pipelineSinceIso = `${shiftDateYmd(today, -14)}T00:00:00+07:00`;
@@ -415,8 +416,12 @@ export async function GET(req: NextRequest) {
         return q;
       })();
 
-      // Status antrean 4-Tahap Alur Pesanan (14 hari terakhir, ringan)
-      const pipelineShipPromise = fetchAllRows<{
+      // Status antrean 4-Tahap Alur Pesanan:
+      // 1) Seluruh `pending_scan` aktif (selaras 1:1 dengan tab "Perlu Dikirim" di /pesanan)
+      // 2) `shipped` 14 hari terakhir (Tahap 4 "Sedang Dikirim")
+      // 3) Cross-check status aktual di tabel `orders` + `returns` agar pesanan batal/retur TIDAK PERNAH masuk antrean!
+      const pipelinePendingPromise = fetchAllRows<{
+        id?: string;
         order_no?: string | null;
         tracking_no?: string | null;
         delivery_status?: string | null;
@@ -426,8 +431,29 @@ export async function GET(req: NextRequest) {
         (from, to) => {
           let q = supabase
             .from('shipments')
-            .select('order_no, tracking_no, delivery_status, scanned_by, store_name')
-            .in('delivery_status', ['pending_scan', 'shipped'])
+            .select('id, order_no, tracking_no, delivery_status, scanned_by, store_name')
+            .eq('delivery_status', 'pending_scan')
+            .order('id', { ascending: false })
+            .range(from, to);
+          if (hasStoreFilter) q = q.eq('store_name', storeFilter);
+          return q;
+        },
+        { pageSize: 1000, maxRows: 10000, concurrency: 2 }
+      );
+
+      const pipelineShippedPromise = fetchAllRows<{
+        id?: string;
+        order_no?: string | null;
+        tracking_no?: string | null;
+        delivery_status?: string | null;
+        scanned_by?: string | null;
+        store_name?: string | null;
+      }>(
+        (from, to) => {
+          let q = supabase
+            .from('shipments')
+            .select('id, order_no, tracking_no, delivery_status, scanned_by, store_name')
+            .eq('delivery_status', 'shipped')
             .gte('shipped_at', pipelineSinceIso)
             .order('id', { ascending: false })
             .range(from, to);
@@ -435,6 +461,62 @@ export async function GET(req: NextRequest) {
           return q;
         },
         { pageSize: 1000, maxRows: 15000, concurrency: 2 }
+      );
+
+      const pipelineShipPromise = Promise.all([pipelinePendingPromise, pipelineShippedPromise]).then(
+        async ([pendRes, shpRes]) => {
+          const combined = [...(pendRes.data ?? []), ...(shpRes.data ?? [])];
+          const allOrdNos = Array.from(
+            new Set(
+              combined
+                .map((r) => String(r.order_no || '').trim())
+                .filter(Boolean)
+            )
+          );
+          const deadSet = new Set<string>();
+          if (allOrdNos.length > 0) {
+            // Cek dalam batch paralel ringan memakai index `orders.order_no` & `returns.order_no`
+            const chunks: string[][] = [];
+            for (let i = 0; i < allOrdNos.length; i += 250) {
+              chunks.push(allOrdNos.slice(i, i + 250));
+            }
+            const [ordChecks, retChecks] = await Promise.all([
+              Promise.all(
+                chunks.map((c) =>
+                  supabase
+                    .from('orders')
+                    .select('order_no, status')
+                    .in('order_no', c)
+                    .in('status', ['cancelled', 'returned'])
+                )
+              ),
+              Promise.all(
+                chunks.map((c) =>
+                  supabase
+                    .from('returns')
+                    .select('order_no, return_kind')
+                    .in('order_no', c)
+                )
+              ),
+            ]);
+            for (const r of ordChecks) {
+              for (const row of (r.data ?? []) as Array<{ order_no?: string | null }>) {
+                if (row.order_no) deadSet.add(String(row.order_no).trim());
+              }
+            }
+            for (const r of retChecks) {
+              for (const row of (r.data ?? []) as Array<{
+                order_no?: string | null;
+                return_kind?: string | null;
+              }>) {
+                if (row.order_no && row.return_kind !== 'batal_gagal_kirim') {
+                  deadSet.add(String(row.order_no).trim());
+                }
+              }
+            }
+          }
+          return { data: combined, deadOrderNos: Array.from(deadSet) };
+        }
       );
 
       const activeStoresPromise = supabase
@@ -536,7 +618,7 @@ export async function GET(req: NextRequest) {
         recentOrdersPromise,
         loadProductImagesMap(supabase),
         pipelineShipPromise,
-        getOrderPrintStatusMap(supabase).catch(() => ({} as Record<string, unknown>)),
+        getOrderPrintStatusMap(supabase).catch(() => new Map()),
         activeStoresPromise,
         negOrdersPeriodPromise,
         compPeriodPromise,
@@ -579,6 +661,7 @@ export async function GET(req: NextRequest) {
         recentOrdersRes: recO,
         imgMapRes: imgM,
         pipelineShipRes: pipeShp,
+        pipelineDeadOrderNos: pipeShp.deadOrderNos,
         printMapRes: pMap,
         activeStoresCount: actSt.count ?? 0,
         negOrdersPeriodRes: negOPer,
@@ -928,27 +1011,47 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  // 4-Tahap Alur Pesanan
-  const printMap = (printMapRes ?? {}) as Record<string, unknown>;
+  // 4-Tahap Alur Pesanan (sinkron 1:1 dengan Seller Center & /pesanan: exclude batal/retur, dedup per order_no, baca Map print dengan benar!)
+  const deadOrderSet = new Set<string>(pipelineDeadOrderNos ?? []);
+  const seenPipelineOrders = new Set<string>();
+  const hasPrintedOrder = (ordNo: string): boolean => {
+    if (!ordNo || !printMapRes) return false;
+    if (printMapRes instanceof Map) return printMapRes.has(ordNo);
+    return Boolean((printMapRes as Record<string, unknown>)[ordNo]);
+  };
   let stage1ToProcess = 0;
   let stage2ToPrint = 0;
   let stage3ToPickup = 0;
   let stage4Shipped = 0;
-  for (const sh of (pipelineShipRes.data ?? []) as Array<{
-    order_no?: string | null;
-    tracking_no?: string | null;
-    delivery_status?: string | null;
-    scanned_by?: string | null;
-  }>) {
+  // Proses `shipped` lebih dulu atau dedup per order_no agar order yang sudah shipped tidak pernah dihitung juga di pending_scan
+  const orderedPipeRows = [
+    ...((pipelineShipRes.data ?? []) as Array<{
+      order_no?: string | null;
+      tracking_no?: string | null;
+      delivery_status?: string | null;
+      scanned_by?: string | null;
+    }>).filter((s) => String(s.delivery_status || '').toLowerCase() === 'shipped'),
+    ...((pipelineShipRes.data ?? []) as Array<{
+      order_no?: string | null;
+      tracking_no?: string | null;
+      delivery_status?: string | null;
+      scanned_by?: string | null;
+    }>).filter((s) => String(s.delivery_status || '').toLowerCase() === 'pending_scan'),
+  ];
+  for (const sh of orderedPipeRows) {
+    const ordNo = String(sh.order_no || '').trim();
+    if (ordNo) {
+      if (deadOrderSet.has(ordNo) || seenPipelineOrders.has(ordNo)) continue;
+      seenPipelineOrders.add(ordNo);
+    }
     const st = String(sh.delivery_status || '').toLowerCase();
     if (st === 'shipped') {
       stage4Shipped += 1;
       continue;
     }
     if (st === 'pending_scan') {
-      const ordNo = String(sh.order_no || '').trim();
       const hasRealTrack = isRealTrackingNo(sh.tracking_no);
-      const isPrinted = Boolean(ordNo && printMap[ordNo]);
+      const isPrinted = hasPrintedOrder(ordNo);
       if (!hasRealTrack) {
         stage1ToProcess += 1;
       } else if (!isPrinted) {

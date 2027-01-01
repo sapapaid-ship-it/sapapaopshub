@@ -216,6 +216,7 @@ export async function POST(req: NextRequest) {
           if (Object.keys(patch).length > 0) {
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
             invalidateServerCache('seller-center:');
+            invalidateServerCache('dashboard:');
             invalidateServerCache('resi:');
             invalidateServerCache('fulfillment:');
           }
@@ -265,6 +266,7 @@ export async function POST(req: NextRequest) {
             }
             await supabase.from('shipments').update(patch).eq('id', existingShip.id);
             invalidateServerCache('seller-center:');
+            invalidateServerCache('dashboard:');
             invalidateServerCache('resi:');
             invalidateServerCache('paket-rekap:');
             invalidateServerCache('fulfillment:');
@@ -320,6 +322,7 @@ export async function POST(req: NextRequest) {
 
       if (parts.length > 0) syncNote = parts.join(' | ');
       invalidateServerCache('seller-center:');
+      invalidateServerCache('dashboard:');
       invalidateServerCache('resi:');
     }
 

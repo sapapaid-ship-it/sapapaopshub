@@ -333,6 +333,7 @@ export async function POST(req: NextRequest) {
     markedShipped = Boolean(updated && updated.length > 0);
     if (markedShipped) {
       invalidateServerCache('seller-center:');
+      invalidateServerCache('dashboard:');
       invalidateServerCache('resi:');
       invalidateServerCache('paket-rekap:');
     }

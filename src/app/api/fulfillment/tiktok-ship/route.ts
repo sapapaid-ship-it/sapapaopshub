@@ -912,6 +912,7 @@ export async function POST(req: NextRequest) {
             skipAutoMarkSellerCenterPrint: true,
           });
           invalidateServerCache('seller-center:');
+        invalidateServerCache('dashboard:');
         } catch {
           // Jangan halangi respons 409 jika sync cleanup gagal sementara
         }
@@ -1055,6 +1056,7 @@ export async function POST(req: NextRequest) {
           await markOrdersArrangedUnprinted(supabase, arrangedOrderIds);
         }
         invalidateServerCache('seller-center:');
+        invalidateServerCache('dashboard:');
       }
     }
 
@@ -1646,6 +1648,7 @@ export async function POST(req: NextRequest) {
           skipAutoMarkSellerCenterPrint: true,
         });
         invalidateServerCache('seller-center:');
+        invalidateServerCache('dashboard:');
       } catch {
         // Jangan gagalkan respons cetak bila sync cleanup sementara gagal
       }
@@ -1679,6 +1682,7 @@ export async function POST(req: NextRequest) {
           markedPrintedCount = markRes.updated;
           if (arrangedCount > 0) {
             invalidateServerCache('seller-center:');
+        invalidateServerCache('dashboard:');
           } else {
             invalidateServerCache('seller-center:resp:');
             invalidateServerCache('seller-center:print-meta');

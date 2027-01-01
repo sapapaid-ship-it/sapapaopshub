@@ -939,7 +939,8 @@ export async function upsertTikTokOrdersIntoOpsHub(
       !p.canonicalTracking &&
       (p.targetDeliveryStatus === 'pending_scan' ||
         p.targetDeliveryStatus === 'delivered' ||
-        p.targetDeliveryStatus === 'shipped')
+        p.targetDeliveryStatus === 'shipped' ||
+        (p.isCancelled && existingShipByOrderMap.has(p.orderNo)))
   );
   if (noTrackingOrders.length > 0) {
     const ntInserts: Array<Record<string, unknown>> = [];
@@ -963,15 +964,30 @@ export async function upsertTikTokOrdersIntoOpsHub(
         }
         if (
           (ex.delivery_status === 'pending_scan' &&
-            (p.targetDeliveryStatus === 'shipped' || p.targetDeliveryStatus === 'delivered')) ||
-          (ex.delivery_status === 'shipped' && p.targetDeliveryStatus === 'delivered')
+            (p.targetDeliveryStatus === 'shipped' ||
+              p.targetDeliveryStatus === 'delivered' ||
+              p.targetDeliveryStatus === 'cancelled')) ||
+          (ex.delivery_status === 'shipped' &&
+            (p.targetDeliveryStatus === 'delivered' || p.targetDeliveryStatus === 'cancelled'))
         ) {
           patch.delivery_status = p.targetDeliveryStatus;
+        }
+        if (p.isCancelled && p.cancelledCourierStatus) {
+          const curLast = String(ex.courier_last_status || '').trim();
+          const curHasDetail = /^CANCELLED\s*\(.+\)$/i.test(curLast);
+          const targetHasDetail = /^CANCELLED\s*\(.+\)$/i.test(p.cancelledCourierStatus);
+          if (
+            (targetHasDetail && curLast !== p.cancelledCourierStatus) ||
+            (!curHasDetail && curLast !== p.cancelledCourierStatus)
+          ) {
+            patch.courier_last_status = p.cancelledCourierStatus;
+            patch.courier_last_checked_at = nowSyncIso;
+          }
         }
         if (Object.keys(patch).length > 0) {
           ntUpdates.push({ id: ex.id, patch });
         }
-      } else {
+      } else if (!p.isCancelled) {
         ntInserts.push({
           tracking_no: `TT-${p.orderNo}`,
           order_no: p.orderNo,

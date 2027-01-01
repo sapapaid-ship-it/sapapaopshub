@@ -677,6 +677,7 @@ export async function POST(req: NextRequest) {
         skipEscrowFetch: true,
       });
       invalidateServerCache('seller-center:');
+      invalidateServerCache('dashboard:');
     }
 
     if (rawJobs.length === 0) {
@@ -821,6 +822,7 @@ export async function POST(req: NextRequest) {
           await markOrdersArrangedUnprinted(supabase, arrangedSns);
         }
         invalidateServerCache('seller-center:');
+      invalidateServerCache('dashboard:');
       }
     }
 
@@ -1241,6 +1243,7 @@ export async function POST(req: NextRequest) {
         markedPrintedCount = markRes.updated;
         if (arrangedCount > 0) {
           invalidateServerCache('seller-center:');
+      invalidateServerCache('dashboard:');
         } else {
           invalidateServerCache('seller-center:resp:');
           invalidateServerCache('seller-center:print-meta');

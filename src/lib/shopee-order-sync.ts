@@ -992,7 +992,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
         n.targetDeliveryStatus === 'shipped' ||
         n.targetDeliveryStatus === 'returned' ||
         (n.isCancelled &&
-          (n.hasPickupDone ||
+          (existingShipByOrderMap.has(n.orderNo) ||
+            n.hasPickupDone ||
             n.logisticsStatus.includes('FAILED') ||
             isShopeeFailedDeliveryText(n.cancelReason))))
   );
