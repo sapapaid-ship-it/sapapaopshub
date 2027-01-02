@@ -296,9 +296,14 @@ export default function IntegrasiPage() {
 
   useEffect(() => {
     let forceOnOauth = false;
+    let requestedTab = '';
     if (typeof window !== 'undefined') {
       setOrigin(window.location.origin);
       const sp = new URLSearchParams(window.location.search);
+      requestedTab = (sp.get('tab') || '').trim().toLowerCase();
+      if (['stores', 'autosync', 'mappings', 'matrix', 'logs', 'audit'].includes(requestedTab)) {
+        setTab(requestedTab as 'stores' | 'autosync' | 'mappings' | 'matrix' | 'logs' | 'audit');
+      }
       const oauth = sp.get('oauth');
       const ch = sp.get('channel');
       if (oauth === 'success') {
@@ -316,7 +321,11 @@ export default function IntegrasiPage() {
     }
     loadStoresOnly(forceOnOauth);
     fetchSessionMe().then((u) => {
-      setIsOwner(u?.role === 'owner');
+      const owner = u?.role === 'owner';
+      setIsOwner(owner);
+      if (owner && requestedTab === 'backup') {
+        setTab('backup');
+      }
     });
   }, [loadStoresOnly]);
 

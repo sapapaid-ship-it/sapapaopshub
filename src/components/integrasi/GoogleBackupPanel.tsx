@@ -504,7 +504,7 @@ export default function GoogleBackupPanel() {
 
           <div className="md:col-span-2">
             <label className="block text-[11px] font-semibold text-[#524F48] mb-1">
-              URL Google Apps Script Web App * (untuk Push 1-Klik &amp; Auto-Backup 00:00 WIB)
+              URL Google Apps Script Web App * (untuk Push 1-Klik &amp; Auto-Backup 01:00 WIB)
             </label>
             <input
               type="url"
@@ -541,8 +541,8 @@ export default function GoogleBackupPanel() {
               className="w-4 h-4 rounded border-slate-300"
             />
             <label htmlFor="auto-cron-google-backup" className="text-xs text-[#141413] font-medium">
-              Aktifkan <strong>Auto-Backup Otomatis setiap pukul 00:00 WIB</strong> (ikut jalan
-              bersama Daily Report harian)
+              Aktifkan <strong>Auto-Backup Otomatis setiap pukul 01:00 WIB</strong> (cron khusus
+              terpisah dengan jatah penuh 60 detik, tidak bentrok Daily Report)
             </label>
           </div>
         </div>
@@ -633,7 +633,7 @@ export default function GoogleBackupPanel() {
                       {formatWibDateTime(h.ran_at)}
                     </td>
                     <td className="py-2.5 px-3 text-[#524F48] whitespace-nowrap">
-                      {h.trigger_source === 'cron_midnight' ? 'Auto 00:00 WIB' : h.triggered_by}
+                      {h.trigger_source === 'cron_midnight' ? 'Auto 01:00 WIB' : h.triggered_by}
                     </td>
                     <td className="py-2.5 px-3">
                       <span

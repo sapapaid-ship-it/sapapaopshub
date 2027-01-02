@@ -652,7 +652,11 @@ export async function GET(req: NextRequest) {
           ? supabase
               .from('app_settings')
               .select('key, value')
-              .in('key', [`MONTHLY_OMZET_TARGET_${monthPrefix}`, 'MONTHLY_OMZET_TARGET_DEFAULT'])
+              .in('key', [
+                `MONTHLY_OMZET_TARGET_${monthPrefix}`,
+                'MONTHLY_OMZET_TARGET_DEFAULT',
+                'GOOGLE_BACKUP_CONFIG_V1',
+              ])
           : Promise.resolve({ data: [], error: null }),
       ]);
       return {
@@ -915,6 +919,25 @@ export async function GET(req: NextRequest) {
   const monthlyTargetOmzet =
     Number.isFinite(rawMonthlyTarget) && rawMonthlyTarget > 0 ? rawMonthlyTarget : 0;
 
+  let backupSpreadsheetUrl: string | null = null;
+  if (role === 'owner') {
+    const rawBackupCfg = targetMap.get('GOOGLE_BACKUP_CONFIG_V1');
+    if (rawBackupCfg) {
+      try {
+        const parsedCfg =
+          typeof rawBackupCfg === 'string'
+            ? (JSON.parse(rawBackupCfg) as { spreadsheet_url?: string })
+            : (rawBackupCfg as { spreadsheet_url?: string });
+        const candidate = String(parsedCfg?.spreadsheet_url || '').trim();
+        if (candidate.startsWith('https://docs.google.com/')) {
+          backupSpreadsheetUrl = candidate;
+        }
+      } catch {
+        backupSpreadsheetUrl = null;
+      }
+    }
+  }
+
   // === COMMAND CENTER V2 DATA: Hourly Curve, Live Order Feed & 4-Stage Pipeline ===
   const hourlyBuckets = Array.from({ length: 24 }, (_, h) => ({
     hour: h,
@@ -1103,6 +1126,7 @@ export async function GET(req: NextRequest) {
     profit_today: canSeeFinance ? profitPeriod : undefined,
     profit_month: canSeeFinance ? profitMonth : undefined,
     monthly_target_omzet: canSeeFinance ? monthlyTargetOmzet : undefined,
+    backup_spreadsheet_url: role === 'owner' ? backupSpreadsheetUrl : undefined,
     command_center: {
       cutoff_hour: cutoffHour,
       is_today: isTodaySelected,

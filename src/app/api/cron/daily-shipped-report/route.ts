@@ -9,11 +9,6 @@ import {
   isValidYmd,
   shiftWibDateYmd,
 } from '@/lib/daily-shipped-report';
-import {
-  isValidGoogleAppsScriptUrl,
-  loadGoogleBackupConfig,
-  pushBackupToGoogleAppsScript,
-} from '@/lib/google-backup';
 import { type MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
 import { syncShopeeFinanceSettlements } from '@/lib/shopee-order-sync';
 import { syncTikTokFinanceSettlements } from '@/lib/tiktok-order-sync';
@@ -137,32 +132,8 @@ export async function GET(req: NextRequest) {
     // non-fatal
   }
 
-  // Jalankan Auto-Backup ke Google Sheets & Google Drive bila diaktifkan Owner di /integrasi,
-  // dengan anggaran waktu ketat (aman di bawah 60s Vercel maxDuration agar tidak pernah timeout crash!)
-  let googleBackupResult: { ok: boolean; message: string } | null = null;
-  try {
-    const bkCfg = await loadGoogleBackupConfig(supabase);
-    if (bkCfg.auto_cron_enabled && isValidGoogleAppsScriptUrl(bkCfg.apps_script_webhook_url)) {
-      const remainingBudgetMs = 49_000 - (Date.now() - startedAt);
-      if (remainingBudgetMs >= 15_000) {
-        const bkRes = await pushBackupToGoogleAppsScript(supabase, {
-          origin: req.nextUrl.origin,
-          triggerSource: 'cron_midnight',
-          triggeredBy: 'Auto Cron 00:00 WIB',
-          maxTotalMs: remainingBudgetMs,
-        });
-        googleBackupResult = { ok: bkRes.ok, message: bkRes.message };
-      } else {
-        googleBackupResult = {
-          ok: false,
-          message: 'Auto-backup dilewati sementara karena sisa waktu eksekusi cron < 15 detik.',
-        };
-      }
-    }
-  } catch {
-    googleBackupResult = { ok: false, message: 'Auto-backup Google gagal dijalankan.' };
-  }
-
+  // Auto-Backup Google Sheets & Drive kini berjalan di cron khusus /api/cron/google-backup (01:00 WIB)
+  // agar mendapat jatah penuh 60 detik dan tidak pernah ter-skip oleh proses Daily Report + Escrow Sync.
   return NextResponse.json({
     ok: true,
     report_date: snapshot.report_date,
@@ -170,7 +141,6 @@ export async function GET(req: NextRequest) {
     caught_up_dates: caughtUp,
     pruned_sync_logs: prunedSyncLogs,
     quick_settled_synced: quickSettledSynced,
-    google_backup: googleBackupResult,
     elapsed_ms: Date.now() - startedAt,
     generated_at: snapshot.generated_at,
   });

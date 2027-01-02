@@ -61,6 +61,7 @@ interface DashboardResponse {
   profit_today?: DailyProfitSummary;
   profit_month?: DailyProfitSummary;
   monthly_target_omzet?: number;
+  backup_spreadsheet_url?: string | null;
   in_transit_funds?: InTransitFundsResult;
   command_center?: CommandCenterData;
 }
@@ -362,15 +363,27 @@ export default function DashboardPage() {
           </button>
           {isTrueOwner && (
             <>
-              <a
-                href="https://docs.google.com/spreadsheets/d/13NubTIRRRnQT1GC4HxYTPB6O77ELD0xRFu-a5GLuLkY/edit"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
-              >
-                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                Sheets
-              </a>
+              {data?.backup_spreadsheet_url ? (
+                <a
+                  href={data.backup_spreadsheet_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Buka Google Sheet Backup aktif (9 Tab: Resi Terkirim, Retur, Orders, Produk & Stok, Keuangan)"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  Sheets
+                </a>
+              ) : (
+                <Link
+                  href="/integrasi?tab=backup"
+                  title="Buka pengaturan Backup Google Sheets & Drive"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  Sheets
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={handleDownloadAllSheets}

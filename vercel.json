@@ -2,12 +2,12 @@
   "regions": ["sin1"],
   "crons": [
     {
-      "path": "/api/health",
-      "schedule": "0 2 * * *"
-    },
-    {
       "path": "/api/cron/daily-shipped-report",
       "schedule": "0 17 * * *"
+    },
+    {
+      "path": "/api/cron/google-backup",
+      "schedule": "0 18 * * *"
     }
   ]
 }

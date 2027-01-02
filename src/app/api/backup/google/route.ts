@@ -142,7 +142,7 @@ export async function POST(req: NextRequest) {
     await logActivity(auth.user, {
       module: 'integrasi',
       action: 'save_google_backup_config',
-      summary: `Simpan konfigurasi Backup Google Sheets & Drive (auto-cron 00:00 WIB: ${saved.auto_cron_enabled ? 'AKTIF' : 'NONAKTIF'})`,
+      summary: `Simpan konfigurasi Backup Google Sheets & Drive (auto-cron 01:00 WIB: ${saved.auto_cron_enabled ? 'AKTIF' : 'NONAKTIF'})`,
     });
 
     return NextResponse.json({
