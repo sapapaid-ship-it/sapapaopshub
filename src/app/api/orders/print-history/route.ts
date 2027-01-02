@@ -16,6 +16,7 @@ import {
 } from '@/lib/thermal-label-stamp';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const TRACKED_ACTIVITY_ACTIONS = [
   'tiktok_arrange_and_print_labels',
@@ -178,6 +179,8 @@ function coalesceLegacyChunkBatches(
 
     const headSize = Math.max(head.printed_count, head.arranged_count);
     const group: PrintHistoryBatchEntry[] = [head];
+    // Hanya kunci 35 jika head=35; jika head=25 jangan langsung kunci 25 karena bisa jadi ekor dari batch 35x5+25=200!
+    let detectedFullChunk: 35 | 25 | null = headSize === 35 ? 35 : null;
     let j = i + 1;
     while (j < entries.length && headSize <= 35) {
       const prevInGroup = group[group.length - 1];
@@ -196,10 +199,34 @@ function coalesceLegacyChunkBatches(
       const tCand = Date.parse(cand.created_at);
       if (!Number.isFinite(tPrev) || !Number.isFinite(tCand)) break;
       const gap = tPrev - tCand;
-      // Chunk sebelumnya (`cand`) dalam 1 batch lama 35-an PASTI berukuran penuh (35);
-      // jika `candSize < 35` (mis. 25 di akhir batch 200 sebelumnya), itu batas akhir batch terdahulu -> STOP!
+      if (gap < 0 || gap > MAX_GAP_MS) break;
+
       const candSize = Math.max(cand.printed_count, cand.arranged_count);
-      if (gap < 0 || gap > MAX_GAP_MS || candSize !== 35) break;
+      const prevSize = Math.max(prevInGroup.printed_count, prevInGroup.arranged_count);
+
+      if (detectedFullChunk === 35) {
+        // Dalam seri chunk 35-an lama, chunk sebelumnya harus penuh (35);
+        // jika < 35 (mis. 25 di akhir batch 200 sebelumnya), itu batas akhir batch terdahulu -> STOP!
+        if (candSize !== 35) break;
+      } else if (detectedFullChunk === 25) {
+        // Dalam seri chunk 25-an, chunk sebelumnya harus penuh (25) atau mendekati penuh (22-25 bila ada 1-3 gagal di gelombang tersebut)
+        if (candSize < 22 || candSize > 25) break;
+      } else {
+        // Belum tahu seri 35 atau 25 (karena head adalah ekor batch, mis. 17 atau 1-2 retry Shopee)
+        if (candSize === 35) {
+          detectedFullChunk = 35;
+        } else if (candSize === 25) {
+          detectedFullChunk = 25;
+        } else if (prevSize <= 5 && candSize >= 20 && candSize <= 25 && gap <= 65_000) {
+          // Ekor retry otomatis 1-5 paket tepat setelah gelombang 20-25 (mis. Shopee 23 -> 1 -> 1)
+          detectedFullChunk = 25;
+        } else if (prevSize <= 3 && candSize <= 3 && gap <= 65_000) {
+          // Dua gelombang retry 1-3 paket beruntun tepat di akhir batch (mis. 23 -> 1 -> 1)
+        } else {
+          break;
+        }
+      }
+
       group.push(cand);
       j += 1;
     }
