@@ -1061,6 +1061,10 @@ export default function DaftarPesananSellerCenter({
       let anyOk = false;
       let anyBlocked = false;
 
+      // 1 batch_group_id per klik aksi Atur/Cetak agar seluruh sub-batch 25-an otomatis tergabung
+      // menjadi 1 baris batch utuh di Riwayat Print sesuai jumlah yang diatur (mis. 50 / 100 / 200 paket)!
+      const batchGroupId = `bg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
       const executeSingleChunk = async (params: {
         ch: 'tiktok' | 'shopee';
         endpoint: string;
@@ -1078,6 +1082,8 @@ export default function DaftarPesananSellerCenter({
             exclude_order_nos: params.excludeOrderNos ?? [],
             auto_select_unprinted_batch: params.isAuto,
             batch_limit: params.chunkLimit,
+            batch_group_id: batchGroupId,
+            requested_total: isUnlimitedBatch ? undefined : requestedTotal,
             sub_status_filter:
               action === 'arrange_shipment' && params.isAuto ? 'awaiting_shipment' : subStatus,
             courier_filter: courier,

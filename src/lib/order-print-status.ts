@@ -752,6 +752,10 @@ export type PrintHistoryActionType =
 export interface PrintHistoryBatchEntry {
   id: string;
   created_at: string;
+  started_at?: string;
+  batch_group_id?: string | null;
+  requested_total?: number;
+  wave_count?: number;
   actor_name: string;
   actor_username: string;
   actor_role: string;
@@ -767,6 +771,8 @@ export interface PrintHistoryBatchEntry {
   total_pcs?: number;
   resi_pdf_path?: string | null;
   picklist_pdf_path?: string | null;
+  resi_pdf_paths?: string[];
+  picklist_pdf_paths?: string[];
   handover_method?: string | null;
   doc_type?: string | null;
   reprint_reason?: string | null;
@@ -803,6 +809,38 @@ export async function getPrintHistoryEntries(
   }
 }
 
+function mergeTopSkusList(
+  prevList: PrintHistoryBatchEntry['top_skus'],
+  addList: PrintHistoryBatchEntry['top_skus']
+): NonNullable<PrintHistoryBatchEntry['top_skus']> {
+  const agg = new Map<
+    string,
+    { sku: string; qty: number; packages: number; color?: string; size?: string; rack_location?: string; product_name?: string }
+  >();
+  for (const s of [...(prevList ?? []), ...(addList ?? [])]) {
+    if (!s || !s.sku) continue;
+    const key = `${s.sku}|${s.color || ''}|${s.size || ''}|${s.rack_location || ''}|${s.product_name || ''}`;
+    const ex = agg.get(key);
+    if (ex) {
+      ex.qty += Math.max(0, Number(s.qty || 0));
+      ex.packages += Math.max(0, Number(s.packages || 0));
+    } else {
+      agg.set(key, {
+        sku: String(s.sku).slice(0, 48),
+        qty: Math.max(0, Number(s.qty || 0)),
+        packages: Math.max(0, Number(s.packages || 0)),
+        ...(s.color ? { color: String(s.color).slice(0, 30) } : {}),
+        ...(s.size ? { size: String(s.size).slice(0, 20) } : {}),
+        ...(s.rack_location ? { rack_location: String(s.rack_location).slice(0, 20) } : {}),
+        ...(s.product_name ? { product_name: String(s.product_name).slice(0, 60) } : {}),
+      });
+    }
+  }
+  return Array.from(agg.values())
+    .sort((a, b) => b.qty - a.qty)
+    .slice(0, 120);
+}
+
 export async function appendPrintHistoryEntry(
   supabase: SupabaseClient,
   input: Omit<PrintHistoryBatchEntry, 'id' | 'created_at'> & {
@@ -813,9 +851,22 @@ export async function appendPrintHistoryEntry(
   try {
     const nowIso = input.created_at || new Date().toISOString();
     const entryId = input.id || `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const cleanGroupId = input.batch_group_id
+      ? String(input.batch_group_id).trim().slice(0, 64)
+      : null;
+    const resiPathClean = input.resi_pdf_path ? String(input.resi_pdf_path).slice(0, 180) : null;
+    const pickPathClean = input.picklist_pdf_path
+      ? String(input.picklist_pdf_path).slice(0, 180)
+      : null;
+    const requestedTotal = Math.max(0, Number(input.requested_total || 0));
+
     const entry: PrintHistoryBatchEntry = {
       id: entryId,
       created_at: nowIso,
+      started_at: input.started_at || nowIso,
+      ...(cleanGroupId ? { batch_group_id: cleanGroupId } : {}),
+      ...(requestedTotal > 0 ? { requested_total: requestedTotal } : {}),
+      wave_count: Math.max(1, Number(input.wave_count || 1)),
       actor_name: String(input.actor_name || 'Tim Gudang').slice(0, 60),
       actor_username: String(input.actor_username || 'system').slice(0, 40),
       actor_role: String(input.actor_role || 'staff').slice(0, 30),
@@ -829,36 +880,122 @@ export async function appendPrintHistoryEntry(
       total_pages: Math.max(0, Number(input.total_pages || 0)),
       picklist_pages: Math.max(0, Number(input.picklist_pages || 0)),
       total_pcs: Math.max(0, Number(input.total_pcs || 0)),
-      resi_pdf_path: input.resi_pdf_path ? String(input.resi_pdf_path).slice(0, 180) : null,
-      picklist_pdf_path: input.picklist_pdf_path ? String(input.picklist_pdf_path).slice(0, 180) : null,
+      resi_pdf_path: resiPathClean,
+      picklist_pdf_path: pickPathClean,
+      ...(resiPathClean ? { resi_pdf_paths: [resiPathClean] } : {}),
+      ...(pickPathClean ? { picklist_pdf_paths: [pickPathClean] } : {}),
       handover_method: input.handover_method ? String(input.handover_method).slice(0, 20) : null,
       doc_type: input.doc_type ? String(input.doc_type).slice(0, 40) : null,
       reprint_reason: input.reprint_reason ? String(input.reprint_reason).trim().slice(0, 140) : null,
       order_nos: Array.from(
         new Set((input.order_nos || []).map((x) => String(x || '').trim()).filter(Boolean))
-      ).slice(0, 200),
-      top_skus: (input.top_skus || []).slice(0, 100).map((s) => ({
-        sku: String(s.sku || '').slice(0, 48),
-        qty: Math.max(0, Number(s.qty || 0)),
-        packages: Math.max(0, Number(s.packages || 0)),
-        ...(s.color ? { color: String(s.color).slice(0, 30) } : {}),
-        ...(s.size ? { size: String(s.size).slice(0, 20) } : {}),
-        ...(s.rack_location ? { rack_location: String(s.rack_location).slice(0, 20) } : {}),
-        ...(s.product_name ? { product_name: String(s.product_name).slice(0, 60) } : {}),
-      })),
+      ).slice(0, 600),
+      top_skus: mergeTopSkusList([], input.top_skus),
     };
 
-    await mutateAppSettingAtomic(
+    const finalId = await mutateAppSettingAtomic(
       supabase,
       PRINT_HISTORY_KEY,
       parseHistoryStore,
-      (existing) => ({
-        next: [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES),
-        changed: true,
-        result: undefined,
-      })
+      (existing) => {
+        if (cleanGroupId) {
+          const matchIdx = existing.findIndex(
+            (e) =>
+              e.batch_group_id === cleanGroupId &&
+              (e.channel || null) === (entry.channel || null) &&
+              e.action === entry.action
+          );
+          if (matchIdx >= 0) {
+            const prev = existing[matchIdx];
+            const prevResiPaths = Array.isArray(prev.resi_pdf_paths)
+              ? prev.resi_pdf_paths
+              : prev.resi_pdf_path
+                ? [prev.resi_pdf_path]
+                : [];
+            const prevPickPaths = Array.isArray(prev.picklist_pdf_paths)
+              ? prev.picklist_pdf_paths
+              : prev.picklist_pdf_path
+                ? [prev.picklist_pdf_path]
+                : [];
+            const nextResiPaths = Array.from(
+              new Set([...prevResiPaths, ...(resiPathClean ? [resiPathClean] : [])])
+            );
+            const nextPickPaths = Array.from(
+              new Set([...prevPickPaths, ...(pickPathClean ? [pickPathClean] : [])])
+            );
+            const nextArranged = prev.arranged_count + entry.arranged_count;
+            const nextPrinted = prev.printed_count + entry.printed_count;
+            const nextBlocked = prev.blocked_count + entry.blocked_count;
+            const nextPages = prev.total_pages + entry.total_pages;
+            const nextPickPages = (prev.picklist_pages || 0) + (entry.picklist_pages || 0);
+            const nextPcs = (prev.total_pcs || 0) + (entry.total_pcs || 0);
+            const nextWaves = (prev.wave_count || 1) + 1;
+            const nextReqTotal = Math.max(prev.requested_total || 0, requestedTotal);
+            const mergedOrderNos = Array.from(
+              new Set([...(prev.order_nos || []), ...entry.order_nos])
+            ).slice(0, 600);
+            const chTag =
+              entry.channel === 'shopee'
+                ? 'Shopee'
+                : entry.channel === 'tiktok'
+                  ? 'TikTok'
+                  : (entry.channel || '').toUpperCase();
+            const batchMainCount =
+              entry.action === 'arrange_shipment' ? nextArranged : nextPrinted || nextArranged;
+            const targetHint =
+              nextReqTotal > 0 && nextReqTotal !== batchMainCount
+                ? ` dari target ${nextReqTotal}`
+                : '';
+            const mergedSummary =
+              entry.action === 'arrange_shipment'
+                ? `Atur Pengiriman ${chTag} Batch ${nextArranged} paket${targetHint} (${nextWaves} gelombang, belum diprint).`
+                : entry.action === 'reprint_override'
+                  ? `CETAK ULANG ${chTag} Batch ${nextPrinted} paket (${nextPages} hal. · ${nextWaves} gelombang) — Alasan: "${entry.reprint_reason || prev.reprint_reason || '-'}"`
+                  : `${entry.label} Batch ${batchMainCount} paket${targetHint}: ${nextArranged > 0 ? `${nextArranged} diatur pengiriman, ` : ''}${nextPrinted} paket dicetak (${nextPages} hal. · ${nextWaves} gelombang)${nextBlocked > 0 ? `, ${nextBlocked} diblokir` : ''}.`;
+
+            const merged: PrintHistoryBatchEntry = {
+              ...prev,
+              created_at: nowIso,
+              started_at: prev.started_at || prev.created_at,
+              ...(nextReqTotal > 0 ? { requested_total: nextReqTotal } : {}),
+              wave_count: nextWaves,
+              arranged_count: nextArranged,
+              printed_count: nextPrinted,
+              blocked_count: nextBlocked,
+              total_pages: nextPages,
+              picklist_pages: nextPickPages,
+              total_pcs: nextPcs,
+              resi_pdf_path: nextResiPaths[0] || null,
+              picklist_pdf_path: nextPickPaths[0] || null,
+              resi_pdf_paths: nextResiPaths,
+              picklist_pdf_paths: nextPickPaths,
+              order_nos: mergedOrderNos,
+              top_skus: mergeTopSkusList(prev.top_skus, entry.top_skus),
+              summary: mergedSummary.slice(0, 260),
+            };
+
+            const nextList = [
+              merged,
+              ...existing.slice(0, matchIdx),
+              ...existing.slice(matchIdx + 1),
+            ].slice(0, MAX_HISTORY_ENTRIES);
+
+            return {
+              next: nextList,
+              changed: true,
+              result: prev.id,
+            };
+          }
+        }
+
+        return {
+          next: [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES),
+          changed: true,
+          result: entryId,
+        };
+      }
     );
-    return entryId;
+    return finalId;
   } catch {
     // Non-fatal: jangan pernah gagalkan proses cetak/atur pengiriman utama
     return null;

@@ -24,6 +24,10 @@ import {
 interface PrintHistoryBatch {
   id: string;
   created_at: string;
+  started_at?: string;
+  batch_group_id?: string | null;
+  requested_total?: number;
+  wave_count?: number;
   actor_name: string;
   actor_username: string;
   actor_role: string;
@@ -263,18 +267,31 @@ export default function RiwayatPrintModal({
     setToast(null);
     try {
       const customPrefs = readCustomResiPrefs();
-      const jobs: Array<{ endpoint: string; docType: string; nos: string[] }> = [];
-      if (tiktokNos.length > 0) {
-        jobs.push({ endpoint: '/api/fulfillment/tiktok-ship', docType: 'SHIPPING_LABEL', nos: tiktokNos });
+      const CHUNK_SIZE = 25;
+      const batchGroupId = `bg_rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const jobs: Array<{ ch: 'tiktok' | 'shopee'; endpoint: string; docType: string; nos: string[] }> = [];
+      for (let i = 0; i < tiktokNos.length; i += CHUNK_SIZE) {
+        jobs.push({
+          ch: 'tiktok',
+          endpoint: '/api/fulfillment/tiktok-ship',
+          docType: 'SHIPPING_LABEL',
+          nos: tiktokNos.slice(i, i + CHUNK_SIZE),
+        });
       }
-      if (shopeeNos.length > 0) {
-        jobs.push({ endpoint: '/api/fulfillment/shopee-ship', docType: 'THERMAL_AIR_WAYBILL', nos: shopeeNos });
+      for (let i = 0; i < shopeeNos.length; i += CHUNK_SIZE) {
+        jobs.push({
+          ch: 'shopee',
+          endpoint: '/api/fulfillment/shopee-ship',
+          docType: 'THERMAL_AIR_WAYBILL',
+          nos: shopeeNos.slice(i, i + CHUNK_SIZE),
+        });
       }
 
       let openedAny = false;
       let blockedAny = false;
       const msgs: string[] = [];
       const errs: string[] = [];
+      const pdfChunksByCh: Record<'tiktok' | 'shopee', Uint8Array[]> = { tiktok: [], shopee: [] };
 
       for (const job of jobs) {
         const res = await fetch(job.endpoint, {
@@ -283,6 +300,8 @@ export default function RiwayatPrintModal({
           body: JSON.stringify({
             action: 'print_labels',
             order_nos: job.nos,
+            batch_group_id: batchGroupId,
+            requested_total: job.ch === 'tiktok' ? tiktokNos.length : shopeeNos.length,
             document_type: job.docType,
             document_size: 'A6',
             sort_by_sku: true,
@@ -301,15 +320,36 @@ export default function RiwayatPrintModal({
           const binary = atob(json.pdf_base64);
           const bytes = new Uint8Array(binary.length);
           for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          const blob = new Blob([bytes], { type: 'application/pdf' });
-          const url = URL.createObjectURL(blob);
-          window.open(url, '_blank', 'noopener,noreferrer');
+          pdfChunksByCh[job.ch].push(bytes);
           if (json.message) msgs.push(json.message);
         } else if (json.double_print_blocked && !params.allowReprint) {
           blockedAny = true;
         } else {
           errs.push(json.error || json.message || 'Gagal membuka PDF resi.');
         }
+      }
+
+      for (const chKey of ['tiktok', 'shopee'] as const) {
+        const chunks = pdfChunksByCh[chKey];
+        if (chunks.length === 0) continue;
+        let finalBytes: Uint8Array;
+        if (chunks.length === 1) {
+          finalBytes = chunks[0];
+        } else {
+          const { PDFDocument } = await import('pdf-lib');
+          const combined = await PDFDocument.create();
+          for (const chunkBytes of chunks) {
+            const src = await PDFDocument.load(chunkBytes);
+            const copied = await combined.copyPages(src, src.getPageIndices());
+            for (const pg of copied) combined.addPage(pg);
+          }
+          finalBytes = await combined.save();
+        }
+        const safeBuf = new Uint8Array(finalBytes.byteLength);
+        safeBuf.set(finalBytes);
+        const blob = new Blob([safeBuf], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        window.open(url, '_blank', 'noopener,noreferrer');
       }
 
       if (openedAny) {
@@ -730,6 +770,28 @@ export default function RiwayatPrintModal({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold tabular-nums">
+                          {(() => {
+                            const batchQty =
+                              b.action === 'arrange_shipment'
+                                ? b.arranged_count
+                                : b.printed_count || b.arranged_count || b.order_nos.length;
+                            return batchQty > 0 ? (
+                              <span className="px-2.5 py-0.5 rounded-full bg-[#1C1B19] text-[#FAF9F6] font-bold">
+                                Batch {batchQty} Paket
+                                {b.requested_total && b.requested_total > batchQty
+                                  ? ` / ${b.requested_total}`
+                                  : ''}
+                              </span>
+                            ) : null;
+                          })()}
+                          {(b.wave_count ?? 1) > 1 && (
+                            <span
+                              className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200"
+                              title="Digabung otomatis menjadi 1 PDF utuh dari beberapa gelombang cetak"
+                            >
+                              {b.wave_count} gelombang → 1 PDF
+                            </span>
+                          )}
                           {b.arranged_count > 0 && (
                             <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-900 border border-sky-200">
                               {b.arranged_count} diatur
@@ -751,17 +813,17 @@ export default function RiwayatPrintModal({
                             </span>
                           )}
 
-                          {/* Tombol Buka PDF Resi Tersimpan (1-Klik langsung dari Arsip Storage!) */}
+                          {/* Tombol Buka PDF Resi Tersimpan (1-Klik langsung dari Arsip Storage — otomatis digabung utuh bila multi-gelombang!) */}
                           {b.has_resi_pdf && (
                             <a
                               href={`/api/orders/print-history?pdf=resi&entry_id=${encodeURIComponent(b.id)}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold transition-colors"
-                              title="Buka file PDF Resi A6 tersimpan dari batch ini"
+                              title="Buka file PDF Resi A6 utuh untuk seluruh paket pada batch ini"
                             >
                               <Printer className="w-3 h-3" />
-                              PDF Resi
+                              PDF Resi{b.total_pages > 0 ? ` (${b.total_pages})` : ''}
                             </a>
                           )}
 

@@ -251,6 +251,8 @@ export async function POST(req: NextRequest) {
     mark_printed?: boolean;
     allow_reprint?: boolean;
     reprint_reason?: string;
+    batch_group_id?: string;
+    requested_total?: number;
   };
   try {
     body = await req.json();
@@ -265,6 +267,8 @@ export async function POST(req: NextRequest) {
   const wantsPrint = action !== 'arrange_shipment';
   const allowReprint = body.allow_reprint === true;
   const reprintReason = String(body.reprint_reason || '').trim().slice(0, 140);
+  const batchGroupId = body.batch_group_id ? String(body.batch_group_id).trim().slice(0, 64) : null;
+  const requestedTotal = Math.max(0, Number(body.requested_total || 0));
   const actorName = user.full_name || user.username;
 
   if (wantsPrint && allowReprint && reprintReason.length < 3) {
@@ -1097,6 +1101,8 @@ export async function POST(req: NextRequest) {
           }
         }
         await appendPrintHistoryEntry(supabase, {
+          batch_group_id: batchGroupId,
+          requested_total: requestedTotal || undefined,
           actor_name: actorName,
           actor_username: user.username,
           actor_role: user.role,
@@ -1771,6 +1777,8 @@ export async function POST(req: NextRequest) {
           ]);
           await appendPrintHistoryEntry(supabase, {
             id: historyEntryId,
+            batch_group_id: batchGroupId,
+            requested_total: requestedTotal || undefined,
             actor_name: actorName,
             actor_username: user.username,
             actor_role: user.role,

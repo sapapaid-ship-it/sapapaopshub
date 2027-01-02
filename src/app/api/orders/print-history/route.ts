@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { PDFDocument } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requirePermission } from '@/lib/auth';
 import { getTodayDateWIB } from '@/lib/format';
@@ -133,6 +134,155 @@ function toWibDateStr(iso: string): string {
   return new Date(ms + 7 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+function getResiPdfPaths(b: PrintHistoryBatchEntry): string[] {
+  if (Array.isArray(b.resi_pdf_paths) && b.resi_pdf_paths.length > 0) {
+    return Array.from(new Set(b.resi_pdf_paths.filter(Boolean)));
+  }
+  return b.resi_pdf_path ? [b.resi_pdf_path] : [];
+}
+
+function getPicklistPdfPaths(b: PrintHistoryBatchEntry): string[] {
+  if (Array.isArray(b.picklist_pdf_paths) && b.picklist_pdf_paths.length > 0) {
+    return Array.from(new Set(b.picklist_pdf_paths.filter(Boolean)));
+  }
+  return b.picklist_pdf_path ? [b.picklist_pdf_path] : [];
+}
+
+/**
+ * Gabungkan riwayat chunk lama (sebelum adanya `batch_group_id`, mis. 35+35+35+35+35+25 = 200 paket)
+ * menjadi 1 baris batch utuh agar daftar Riwayat Print langsung rapi sesuai jumlah batch yang diatur!
+ */
+function coalesceLegacyChunkBatches(
+  entries: PrintHistoryBatchEntry[]
+): PrintHistoryBatchEntry[] {
+  const COALESCABLE_ACTIONS = new Set<PrintHistoryActionType>([
+    'arrange_and_print',
+    'print_labels',
+    'arrange_shipment',
+  ]);
+  const MAX_GAP_MS = 120_000;
+  // Entries datang dalam urutan DESC (terbaru dulu)
+  const out: PrintHistoryBatchEntry[] = [];
+  let i = 0;
+  while (i < entries.length) {
+    const head = entries[i];
+    if (
+      head.batch_group_id ||
+      !COALESCABLE_ACTIONS.has(head.action) ||
+      head.id.startsWith('act_')
+    ) {
+      out.push(head);
+      i += 1;
+      continue;
+    }
+
+    const headSize = Math.max(head.printed_count, head.arranged_count);
+    const group: PrintHistoryBatchEntry[] = [head];
+    let j = i + 1;
+    while (j < entries.length && headSize <= 35) {
+      const prevInGroup = group[group.length - 1];
+      const cand = entries[j];
+      if (
+        cand.batch_group_id ||
+        cand.id.startsWith('act_') ||
+        cand.action !== head.action ||
+        cand.actor_username !== head.actor_username ||
+        inferBatchChannel(cand) !== inferBatchChannel(head) ||
+        cand.label !== head.label
+      ) {
+        break;
+      }
+      const tPrev = Date.parse(prevInGroup.created_at);
+      const tCand = Date.parse(cand.created_at);
+      if (!Number.isFinite(tPrev) || !Number.isFinite(tCand)) break;
+      const gap = tPrev - tCand;
+      // Chunk sebelumnya (`cand`) dalam 1 batch lama 35-an PASTI berukuran penuh (35);
+      // jika `candSize < 35` (mis. 25 di akhir batch 200 sebelumnya), itu batas akhir batch terdahulu -> STOP!
+      const candSize = Math.max(cand.printed_count, cand.arranged_count);
+      if (gap < 0 || gap > MAX_GAP_MS || candSize !== 35) break;
+      group.push(cand);
+      j += 1;
+    }
+
+    if (group.length === 1) {
+      out.push(head);
+    } else {
+      // Urutkan kronologis (lama -> baru) untuk urutan halaman PDF yang konsisten
+      const chrono = [...group].reverse();
+      const ids = chrono.map((g) => g.id);
+      const totalArranged = chrono.reduce((s, g) => s + g.arranged_count, 0);
+      const totalPrinted = chrono.reduce((s, g) => s + g.printed_count, 0);
+      const totalBlocked = chrono.reduce((s, g) => s + g.blocked_count, 0);
+      const totalPages = chrono.reduce((s, g) => s + g.total_pages, 0);
+      const totalPickPages = chrono.reduce((s, g) => s + (g.picklist_pages || 0), 0);
+      const totalPcs = chrono.reduce((s, g) => s + (g.total_pcs || 0), 0);
+      const resiPaths = Array.from(new Set(chrono.flatMap((g) => getResiPdfPaths(g))));
+      const pickPaths = Array.from(new Set(chrono.flatMap((g) => getPicklistPdfPaths(g))));
+      const orderNos = Array.from(new Set(chrono.flatMap((g) => g.order_nos || [])));
+      const skuAgg = new Map<
+        string,
+        { sku: string; qty: number; packages: number; color?: string; size?: string; rack_location?: string; product_name?: string }
+      >();
+      for (const g of chrono) {
+        for (const s of g.top_skus ?? []) {
+          const k = `${s.sku}|${s.color || ''}|${s.size || ''}|${s.rack_location || ''}|${s.product_name || ''}`;
+          const ex = skuAgg.get(k);
+          if (ex) {
+            ex.qty += s.qty;
+            ex.packages += s.packages;
+          } else {
+            skuAgg.set(k, { ...s });
+          }
+        }
+      }
+      const ch = inferBatchChannel(head);
+      const chTag = ch === 'shopee' ? 'Shopee' : ch === 'tiktok' ? 'TikTok' : ch.toUpperCase();
+      const mainCount =
+        head.action === 'arrange_shipment' ? totalArranged : totalPrinted || totalArranged;
+      const mergedSummary =
+        head.action === 'arrange_shipment'
+          ? `Atur Pengiriman ${chTag} Batch ${totalArranged} paket (${chrono.length} gelombang, belum diprint).`
+          : `${head.label} Batch ${mainCount} paket: ${totalArranged > 0 ? `${totalArranged} diatur pengiriman, ` : ''}${totalPrinted} paket dicetak (${totalPages} hal. · ${chrono.length} gelombang)${totalBlocked > 0 ? `, ${totalBlocked} diblokir` : ''}.`;
+
+      out.push({
+        ...head,
+        id: `grp_${ids.join(',')}`,
+        created_at: head.created_at,
+        started_at: chrono[0].created_at,
+        wave_count: chrono.length,
+        arranged_count: totalArranged,
+        printed_count: totalPrinted,
+        blocked_count: totalBlocked,
+        total_pages: totalPages,
+        picklist_pages: totalPickPages,
+        total_pcs: totalPcs,
+        resi_pdf_path: resiPaths[0] || null,
+        picklist_pdf_path: pickPaths[0] || null,
+        resi_pdf_paths: resiPaths,
+        picklist_pdf_paths: pickPaths,
+        order_nos: orderNos,
+        top_skus: Array.from(skuAgg.values())
+          .sort((a, b) => b.qty - a.qty)
+          .slice(0, 120),
+        summary: mergedSummary,
+      });
+    }
+    i = j;
+  }
+  return out;
+}
+
+async function mergePdfBuffersServer(buffers: Uint8Array[]): Promise<Uint8Array> {
+  if (buffers.length === 1) return buffers[0];
+  const combined = await PDFDocument.create();
+  for (const buf of buffers) {
+    const src = await PDFDocument.load(buf, { ignoreEncryption: true });
+    const pages = await combined.copyPages(src, src.getPageIndices());
+    for (const pg of pages) combined.addPage(pg);
+  }
+  return combined.save();
+}
+
 export async function GET(req: NextRequest) {
   const { errorResponse } = await requirePermission('resi');
   if (errorResponse) return errorResponse;
@@ -146,10 +296,60 @@ export async function GET(req: NextRequest) {
   const pdfKind = (sp.get('pdf') || '').toLowerCase();
   const entryId = (sp.get('entry_id') || '').trim();
 
-  // MODE DOWNLOAD / VIEW PDF LANGSUNG DARI RIWAYAT (PDF Resi tersimpan ATAU PDF Picklist A4!)
+  // MODE DOWNLOAD / VIEW PDF LANGSUNG DARI RIWAYAT (Mendukung Batch Utuh Multi-Gelombang & Legacy Grouped!)
   if ((pdfKind === 'resi' || pdfKind === 'picklist') && entryId) {
     const storedBatches = await getPrintHistoryEntries(supabase);
-    let target: PrintHistoryBatchEntry | undefined = storedBatches.find((b) => b.id === entryId);
+    let target: PrintHistoryBatchEntry | undefined;
+
+    if (entryId.startsWith('grp_')) {
+      const subIds = entryId
+        .slice(4)
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+      const subMap = new Map(storedBatches.map((b) => [b.id, b]));
+      const foundSubs = subIds
+        .map((id) => subMap.get(id))
+        .filter((b): b is PrintHistoryBatchEntry => Boolean(b));
+      if (foundSubs.length > 0) {
+        const last = foundSubs[foundSubs.length - 1];
+        const resiPaths = Array.from(new Set(foundSubs.flatMap((g) => getResiPdfPaths(g))));
+        const pickPaths = Array.from(new Set(foundSubs.flatMap((g) => getPicklistPdfPaths(g))));
+        const skuAgg = new Map<
+          string,
+          { sku: string; qty: number; packages: number; color?: string; size?: string; rack_location?: string; product_name?: string }
+        >();
+        for (const g of foundSubs) {
+          for (const s of g.top_skus ?? []) {
+            const k = `${s.sku}|${s.color || ''}|${s.size || ''}|${s.rack_location || ''}|${s.product_name || ''}`;
+            const ex = skuAgg.get(k);
+            if (ex) {
+              ex.qty += s.qty;
+              ex.packages += s.packages;
+            } else {
+              skuAgg.set(k, { ...s });
+            }
+          }
+        }
+        target = {
+          ...last,
+          id: entryId,
+          wave_count: foundSubs.length,
+          arranged_count: foundSubs.reduce((s, g) => s + g.arranged_count, 0),
+          printed_count: foundSubs.reduce((s, g) => s + g.printed_count, 0),
+          blocked_count: foundSubs.reduce((s, g) => s + g.blocked_count, 0),
+          total_pages: foundSubs.reduce((s, g) => s + g.total_pages, 0),
+          resi_pdf_path: resiPaths[0] || null,
+          picklist_pdf_path: pickPaths[0] || null,
+          resi_pdf_paths: resiPaths,
+          picklist_pdf_paths: pickPaths,
+          order_nos: Array.from(new Set(foundSubs.flatMap((g) => g.order_nos || []))),
+          top_skus: Array.from(skuAgg.values()).sort((a, b) => b.qty - a.qty),
+        };
+      }
+    } else {
+      target = storedBatches.find((b) => b.id === entryId);
+    }
 
     if (!target && entryId.startsWith('act_')) {
       const actId = entryId.slice(4);
@@ -175,7 +375,8 @@ export async function GET(req: NextRequest) {
     const dateStamp = toWibDateStr(target.created_at) || getTodayDateWIB();
 
     if (pdfKind === 'resi') {
-      if (!target.resi_pdf_path) {
+      const resiPaths = getResiPdfPaths(target);
+      if (resiPaths.length === 0) {
         return NextResponse.json(
           {
             ok: false,
@@ -185,15 +386,18 @@ export async function GET(req: NextRequest) {
           { status: 404 }
         );
       }
-      const bytes = await downloadPrintBatchPdf(supabase, target.resi_pdf_path);
-      if (!bytes) {
+      const downloaded = (
+        await Promise.all(resiPaths.map((p) => downloadPrintBatchPdf(supabase, p)))
+      ).filter((buf): buf is Uint8Array => Boolean(buf && buf.byteLength > 0));
+      if (downloaded.length === 0) {
         return NextResponse.json(
           { ok: false, error: 'File PDF Resi tidak ditemukan di penyimpanan.' },
           { status: 404 }
         );
       }
+      const mergedBytes = await mergePdfBuffersServer(downloaded);
       const filename = `SAPAPA-Resi-${ch.toUpperCase()}-${target.printed_count || target.order_nos.length}Pkt-${dateStamp}.pdf`;
-      return new NextResponse(Buffer.from(bytes), {
+      return new NextResponse(Buffer.from(mergedBytes), {
         status: 200,
         headers: {
           'Content-Type': 'application/pdf',
@@ -203,9 +407,12 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // pdfKind === 'picklist' -> cek storage dulu, kalau batch lama generate on-the-fly dari top_skus / order_items!
-    if (target.picklist_pdf_path) {
-      const storedBytes = await downloadPrintBatchPdf(supabase, target.picklist_pdf_path);
+    // pdfKind === 'picklist' -> jika single-wave & punya arsip storage pakai langsung;
+    // jika multi-wave (>1 gelombang) generate 1 PDF Picklist A4 UTUH gabungan seluruh order batch!
+    const pickPaths = getPicklistPdfPaths(target);
+    const isSingleWave = (target.wave_count || 1) <= 1 && pickPaths.length === 1;
+    if (isSingleWave && pickPaths[0]) {
+      const storedBytes = await downloadPrintBatchPdf(supabase, pickPaths[0]);
       if (storedBytes) {
         const filename = `SAPAPA-Picklist-${ch.toUpperCase()}-${target.printed_count || target.order_nos.length}Pkt-${dateStamp}.pdf`;
         return new NextResponse(Buffer.from(storedBytes), {
@@ -354,8 +561,10 @@ export async function GET(req: NextRequest) {
     getOrderPrintStatusMap(supabase),
   ]);
 
-  // Gabungkan riwayat batch terstruktur (`ORDER_PRINT_HISTORY_V1`) dengan `activity_logs` lama (hindari duplikat)
-  const mergedBatches: PrintHistoryBatchEntry[] = [...storedBatches];
+  // Gabungkan riwayat batch terstruktur (`ORDER_PRINT_HISTORY_V1`, otomatis satukan sub-batch chunk lama)
+  // dengan `activity_logs` lama (hindari duplikat terhadap rentang waktu batch!)
+  const coalescedStored = coalesceLegacyChunkBatches(storedBatches);
+  const mergedBatches: PrintHistoryBatchEntry[] = [...coalescedStored];
   const activityRows = (activityRes.data ?? []) as Array<{
     id: string | number;
     created_at: string;
@@ -371,11 +580,15 @@ export async function GET(req: NextRequest) {
   for (const act of activityRows) {
     const mapped = mapActivityToBatch(act);
     const actMs = Date.parse(mapped.created_at);
-    const isDup = storedBatches.some((b) => {
+    const isDup = coalescedStored.some((b) => {
       if (b.action !== mapped.action) return false;
       if (b.channel && mapped.channel && b.channel !== mapped.channel) return false;
-      const bMs = Date.parse(b.created_at);
-      return Number.isFinite(actMs) && Number.isFinite(bMs) && Math.abs(bMs - actMs) <= 15_000;
+      const bEndMs = Date.parse(b.created_at);
+      const bStartMs = Date.parse(b.started_at || b.created_at);
+      if (!Number.isFinite(actMs) || !Number.isFinite(bEndMs)) return false;
+      const low = Math.min(bStartMs || bEndMs, bEndMs) - 20_000;
+      const high = Math.max(bStartMs || bEndMs, bEndMs) + 20_000;
+      return actMs >= low && actMs <= high;
     });
     if (!isDup) {
       mergedBatches.push(mapped);
@@ -544,18 +757,22 @@ export async function GET(req: NextRequest) {
       },
       batches: filteredBatches.slice(0, 100).map((b) => {
         const ch = inferBatchChannel(b);
+        const resiPaths = getResiPdfPaths(b);
+        const pickPaths = getPicklistPdfPaths(b);
         return {
           ...b,
           channel: ch,
-          has_resi_pdf: Boolean(b.resi_pdf_path),
+          has_resi_pdf: resiPaths.length > 0,
           has_picklist_pdf: Boolean(
-            b.picklist_pdf_path ||
+            pickPaths.length > 0 ||
               (b.action !== 'mark_unprinted' &&
                 b.action !== 'sync_baseline' &&
                 (b.order_nos.length > 0 || (b.top_skus?.length ?? 0) > 0))
           ),
           resi_pdf_path: undefined,
           picklist_pdf_path: undefined,
+          resi_pdf_paths: undefined,
+          picklist_pdf_paths: undefined,
         };
       }),
       printed_orders: enrichedOrders,
