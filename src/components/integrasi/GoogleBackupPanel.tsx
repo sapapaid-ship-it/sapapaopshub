@@ -107,11 +107,27 @@ function writeSheetsAndArchiveDrive(payload) {
     return { ok: false, error: 'Payload sheets kosong.' };
   }
 
+  const TAB_COLORS = {
+    'Ringkasan': '#0F172A',
+    'Produk & Stok': '#059669',
+    'Mapping SKU': '#0D9488',
+    'Mutasi Stok': '#10B981',
+    'Orders': '#4F46E5',
+    'Detail Item Order': '#6366F1',
+    'Resi Terkirim': '#0284C7',
+    'Retur': '#E11D48',
+    'Biaya Ads': '#D97706',
+    'Host & Affiliate': '#B45309',
+    'Kas': '#15803D',
+    'Laba Rugi & Neraca': '#1E3A8A',
+  };
+
   tabNames.forEach(function (name) {
     const rows = sheetsObj[name] || [];
     let sheet = ss.getSheetByName(name);
     if (!sheet) sheet = ss.insertSheet(name);
     sheet.clearContents();
+    if (TAB_COLORS[name]) sheet.setTabColor(TAB_COLORS[name]);
     if (rows.length > 0 && rows[0].length > 0) {
       const colCount = rows[0].length;
       const normalized = rows.map(function (r) {
@@ -121,6 +137,12 @@ function writeSheetsAndArchiveDrive(payload) {
       });
       sheet.getRange(1, 1, normalized.length, colCount).setValues(normalized);
       sheet.setFrozenRows(1);
+      sheet.getRange(1, 1, 1, colCount)
+        .setBackground('#0F172A')
+        .setFontColor('#FFFFFF')
+        .setFontWeight('bold')
+        .setVerticalAlignment('middle');
+      sheet.setRowHeight(1, 34);
     }
   });
   SpreadsheetApp.flush();
@@ -315,7 +337,7 @@ export default function GoogleBackupPanel() {
       XLSX.writeFile(wb, `${meta.filePrefix}-Full-Backup-${ymd}.xlsx`);
       setFeedback({
         type: 'success',
-        text: `Backup Excel 9 sheet (${meta.filePrefix}-Full-Backup-${ymd}.xlsx) berhasil diunduh.`,
+        text: `Backup Excel 12 sheet (${meta.filePrefix}-Full-Backup-${ymd}.xlsx) berhasil diunduh.`,
       });
     } catch (err) {
       setFeedback({
@@ -376,9 +398,10 @@ export default function GoogleBackupPanel() {
               </h2>
             </div>
             <p className="text-xs text-[#6B675E] max-w-2xl">
-              Seluruh 9 tabel operasional (Ringkasan, Produk &amp; Stok, Orders, Resi Terkirim,
-              Retur &amp; Pengiriman Gagal, Biaya Ads, Host, Arus Kas, dan Laba Rugi) dicadangkan
-              langsung ke akun Google pribadi Anda — 100% milik toko Anda sendiri.
+              Seluruh 12 tabel operasional lengkap (Ringkasan, Produk &amp; Stok, Mapping SKU,
+              Mutasi Stok, Orders, Detail Item Order, Resi Terkirim, Retur &amp; Paket Batal,
+              Biaya Ads, Host, Arus Kas, dan Laba Rugi) dicadangkan langsung ke akun Google
+              pribadi Anda — 100% milik toko Anda sendiri.
             </p>
           </div>
           {config?.last_backup_at && (
@@ -405,7 +428,7 @@ export default function GoogleBackupPanel() {
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#141413] text-white text-xs font-semibold hover:bg-neutral-800 disabled:opacity-50 transition-colors"
             title={
               webhookReady
-                ? 'Kirim seluruh 9 sheet ke Google Sheets + simpan arsip Excel & JSON ke Google Drive sekarang'
+                ? 'Kirim seluruh 12 sheet ke Google Sheets + simpan arsip Excel & JSON ke Google Drive sekarang'
                 : 'Simpan URL Google Apps Script Web App terlebih dahulu di bawah'
             }
           >

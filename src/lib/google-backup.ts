@@ -31,6 +31,9 @@ export interface GoogleBackupHistoryEntry {
     orders: number;
     shipments: number;
     returns: number;
+    sku_mappings?: number;
+    order_items?: number;
+    inventory_movements?: number;
   };
 }
 
@@ -180,6 +183,9 @@ export interface FullBackupSheetPayload {
     orders: number;
     shipments: number;
     returns: number;
+    sku_mappings: number;
+    order_items: number;
+    inventory_movements: number;
     ads: number;
     hosts: number;
     cashflow: number;
@@ -187,8 +193,17 @@ export interface FullBackupSheetPayload {
   sheets: Record<string, Array<Array<string | number>>>;
 }
 
+function formatWibDateTimeCompact(iso: unknown): string {
+  const s = String(iso ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return s;
+  return new Date(ms + 7 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+}
+
 /**
- * Bangun paket data lengkap 9 tab untuk Google Sheets / Excel / Google Drive backup.
+ * Bangun paket data lengkap 12 tab untuk Google Sheets / Excel / Google Drive backup.
  * Membatalkan ekspor jika ada query tabel gagal agar backup lama tidak pernah tertimpa data kosong.
  */
 export async function buildFullBackupPayload(
@@ -200,6 +215,10 @@ export async function buildFullBackupPayload(
     ordRes,
     shpRes,
     retRes,
+    skuMapRes,
+    ordItemsRes,
+    invMovRes,
+    storesRes,
     adsRes,
     hostRes,
     cfRes,
@@ -228,7 +247,7 @@ export async function buildFullBackupPayload(
           .order('order_date', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 50000, initialParallel: true }
+      { pageSize: 1000, maxRows: 60000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -241,7 +260,7 @@ export async function buildFullBackupPayload(
           .order('shipped_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
-      { pageSize: 1000, maxRows: 50000, initialParallel: true }
+      { pageSize: 1000, maxRows: 60000, initialParallel: true }
     ),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
@@ -253,8 +272,42 @@ export async function buildFullBackupPayload(
           .order('created_at', { ascending: false })
           .order('id', { ascending: false })
           .range(from, to),
+      { pageSize: 1000, maxRows: 25000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('sku_mappings')
+          .select(
+            'id, store_id, channel, marketplace_sku, marketplace_product_name, marketplace_item_id, marketplace_model_id, mapping_type, components, sync_enabled, last_pushed_stock, last_pushed_at, notes, updated_at'
+          )
+          .order('channel', { ascending: true })
+          .order('marketplace_sku', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to),
       { pageSize: 1000, maxRows: 20000, initialParallel: true }
     ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('order_items')
+          .select('id, order_id, variant_id, sku, product_name, qty, unit_price, unit_hpp, subtotal, created_at')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 60000, initialParallel: true }
+    ),
+    fetchAllRows<Record<string, unknown>>(
+      (from, to) =>
+        supabase
+          .from('inventory_movements')
+          .select('id, variant_id, movement_type, qty_change, reference_type, reference_id, notes, created_by, created_at')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      { pageSize: 1000, maxRows: 60000, initialParallel: true }
+    ),
+    supabase.from('marketplace_stores').select('id, store_name, channel'),
     fetchAllRows<Record<string, unknown>>(
       (from, to) =>
         supabase
@@ -299,6 +352,9 @@ export async function buildFullBackupPayload(
     ordRes.error && `orders: ${ordRes.error.message}`,
     shpRes.error && `shipments: ${shpRes.error.message}`,
     retRes.error && `returns: ${retRes.error.message}`,
+    skuMapRes.error && `sku_mappings: ${skuMapRes.error.message}`,
+    ordItemsRes.error && `order_items: ${ordItemsRes.error.message}`,
+    invMovRes.error && `inventory_movements: ${invMovRes.error.message}`,
     adsRes.error && `ad_spends: ${adsRes.error.message}`,
     hostRes.error && `hosts_affiliates: ${hostRes.error.message}`,
     cfRes.error && `cashflow: ${cfRes.error.message}`,
@@ -317,6 +373,9 @@ export async function buildFullBackupPayload(
   const orders = ordRes.data;
   const shipments = shpRes.data;
   const returns = retRes.data;
+  const skuMappings = skuMapRes.data;
+  const orderItems = ordItemsRes.data;
+  const invMovements = invMovRes.data;
   const ads = adsRes.data;
   const hosts = hostRes.data;
   const cashflow = cfRes.data;
@@ -327,12 +386,42 @@ export async function buildFullBackupPayload(
     total_skus: 0,
   };
 
+  // Lookup O(1) tanpa SQL join berat untuk memperkaya Detail Item Order, Mutasi Stok, dan Mapping SKU
+  const storeNameById = new Map<string, string>();
+  for (const st of (storesRes.data ?? []) as Array<{ id?: string; store_name?: string }>) {
+    if (st.id) storeNameById.set(String(st.id), String(st.store_name || ''));
+  }
+
+  const variantInfoById = new Map<string, { sku: string; name: string }>();
+  for (const v of variants) {
+    const prod = v.products as { name?: string } | null;
+    variantInfoById.set(String(v.id), {
+      sku: String(v.sku ?? ''),
+      name: String(prod?.name ?? '-'),
+    });
+  }
+
+  const orderInfoById = new Map<
+    string,
+    { order_date: string; order_no: string; channel: string; store_name: string; status: string }
+  >();
+  for (const o of orders) {
+    orderInfoById.set(String(o.id), {
+      order_date: String(o.order_date ?? ''),
+      order_no: String(o.order_no ?? ''),
+      channel: String(o.channel ?? ''),
+      store_name: String(o.store_name ?? ''),
+      status: String(o.status ?? ''),
+    });
+  }
+
   const nowWib = new Date(Date.now() + 7 * 60 * 60 * 1000)
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
 
   const pendingReturns = returns.filter((r) => String(r.status || '') === 'pending').length;
+  const scannedReturns = returns.filter((r) => Boolean(r.office_scanned)).length;
 
   const payload: FullBackupSheetPayload = {
     ok: true,
@@ -345,23 +434,44 @@ export async function buildFullBackupPayload(
       orders: orders.length,
       shipments: shipments.length,
       returns: returns.length,
+      sku_mappings: skuMappings.length,
+      order_items: orderItems.length,
+      inventory_movements: invMovements.length,
       ads: ads.length,
       hosts: hosts.length,
       cashflow: cashflow.length,
     },
     sheets: {
       Ringkasan: [
-        [`${TENANT_CONFIG.appName} — DATABASE BACKUP & SYNC (${TENANT_CONFIG.tenantName})`, '', ''],
-        ['Sinkronisasi Terakhir', `${nowWib} WIB`, ''],
-        ['Sumber Data', sourceOrigin, ''],
-        ['', '', ''],
-        ['Metrik', 'Nilai', 'Keterangan'],
-        ['Total SKU Aktif', Number(inv.total_skus || 0), 'Otomatis dari Supabase'],
-        ['Total Stok Gudang (pcs)', Number(inv.total_stock_pcs || 0), 'Otomatis dari Supabase'],
-        ['Nilai Persediaan Stok (Rp)', Number(inv.total_inventory_value || 0), 'Stok x (HPP + Packing)'],
-        ['Total Orders Tercatat', orders.length, 'Semua channel'],
-        ['Total Resi Terkirim', shipments.length, 'Semua ekspedisi'],
-        ['Total Retur & Gagal Kirim', returns.length, `${pendingReturns} menunggu validasi`],
+        [`${TENANT_CONFIG.appName} — EXECUTIVE DATABASE BACKUP (${TENANT_CONFIG.tenantName})`, '', '', ''],
+        ['Sinkronisasi Terakhir', `${nowWib} WIB`, `Sumber: ${sourceOrigin}`, '12 Tab Operasional Lengkap'],
+        ['', '', '', ''],
+        ['Metrik Utama', 'Nilai', 'Keterangan', 'Tab Sumber'],
+        ['Total SKU Aktif', Number(inv.total_skus || 0), 'Otomatis dari Supabase', 'Produk & Stok'],
+        ['Total Stok Gudang (pcs)', Number(inv.total_stock_pcs || 0), 'Total seluruh varian gudang', 'Produk & Stok'],
+        ['Nilai Persediaan Stok (Rp)', Number(inv.total_inventory_value || 0), 'Stok x (HPP + Packing)', 'Produk & Stok'],
+        ['Total Mapping SKU', skuMappings.length, 'Pencocokan Master <-> Shopee & TikTok', 'Mapping SKU'],
+        ['Total Orders Tercatat', orders.length, 'Ringkasan seluruh pesanan', 'Orders'],
+        ['Total Detail Item Order', orderItems.length, 'Rincian SKU & HPP per barang', 'Detail Item Order'],
+        ['Total Resi Terkirim', shipments.length, 'Semua ekspedisi & scan keluar', 'Resi Terkirim'],
+        ['Total Retur & Gagal Kirim', returns.length, `${scannedReturns} sudah scan kantor · ${pendingReturns} menunggu validasi`, 'Retur'],
+        ['Total Riwayat Mutasi Stok', invMovements.length, 'Riwayat stok masuk & keluar', 'Mutasi Stok'],
+        ['Total Catatan Biaya Ads', ads.length, 'Belanja iklan marketplace', 'Biaya Ads'],
+        ['Total Transaksi Arus Kas', cashflow.length, 'Kas masuk & keluar', 'Kas'],
+        ['', '', '', ''],
+        ['Daftar 12 Tab Backup', 'Jumlah Baris', 'Cakupan Data', 'Kategori'],
+        ['1. Ringkasan', 11, 'Dashboard metrik utama & indeks workbook', 'Executive'],
+        ['2. Produk & Stok', variants.length, 'Master produk, SKU, HPP, harga channel & stok', 'Inventori'],
+        ['3. Mapping SKU', skuMappings.length, 'Relasi SKU Master <-> Shopee & TikTok', 'Inventori'],
+        ['4. Mutasi Stok', invMovements.length, 'Audit keluar-masuk stok gudang', 'Inventori'],
+        ['5. Orders', orders.length, 'Pesanan per nomor order, omzet, fee & profit', 'Penjualan'],
+        ['6. Detail Item Order', orderItems.length, 'Rincian per SKU, qty, harga & HPP per order', 'Penjualan'],
+        ['7. Resi Terkirim', shipments.length, 'Scanan resi paket keluar, ekspedisi & status kurir', 'Fulfillment'],
+        ['8. Retur', returns.length, 'Scan paket batal, pengiriman gagal & retur pembeli', 'Fulfillment'],
+        ['9. Biaya Ads', ads.length, 'Catatan belanja iklan per toko & campaign', 'Keuangan'],
+        ['10. Host & Affiliate', hosts.length, 'Jadwal, fee & komisi host live/affiliate', 'Keuangan'],
+        ['11. Kas', cashflow.length, 'Mutasi kas masuk & keluar operasional', 'Keuangan'],
+        ['12. Laba Rugi & Neraca', labaRugi.length, 'Rekap bulanan omzet, HPP, beban & margin bersih', 'Keuangan'],
       ],
       'Produk & Stok': [
         [
@@ -405,6 +515,71 @@ export async function buildFullBackupPayload(
           ];
         }),
       ],
+      'Mapping SKU': [
+        [
+          'Channel',
+          'Toko',
+          'SKU Marketplace',
+          'Nama Produk Marketplace',
+          'Tipe Mapping',
+          'SKU Master (Komponen)',
+          'Status Sync',
+          'Item ID MP',
+          'Model ID MP',
+          'Stok Terakhir Push',
+          'Update Terakhir (WIB)',
+          'Catatan',
+        ],
+        ...skuMappings.map((m: Record<string, unknown>) => {
+          const comps = Array.isArray(m.components)
+            ? (m.components as Array<{ sku?: string; qty?: number }>)
+            : [];
+          const masterLabel = comps
+            .map((c) => `${String(c.sku || '-')}${Number(c.qty || 1) > 1 ? ` (x${c.qty})` : ''}`)
+            .join(' + ');
+          return [
+            String(m.channel ?? '').toUpperCase(),
+            storeNameById.get(String(m.store_id ?? '')) || '-',
+            String(m.marketplace_sku ?? ''),
+            String(m.marketplace_product_name ?? '-'),
+            String(m.mapping_type ?? 'single'),
+            masterLabel || '-',
+            m.sync_enabled === false ? 'NONAKTIF' : 'AKTIF',
+            String(m.marketplace_item_id ?? ''),
+            String(m.marketplace_model_id ?? ''),
+            m.last_pushed_stock != null ? Number(m.last_pushed_stock) : '',
+            formatWibDateTimeCompact(m.updated_at || m.last_pushed_at),
+            String(m.notes ?? ''),
+          ];
+        }),
+      ],
+      'Mutasi Stok': [
+        [
+          'Waktu (WIB)',
+          'SKU',
+          'Nama Produk',
+          'Tipe Mutasi',
+          'Perubahan Qty',
+          'Sumber / Referensi',
+          'No. Referensi',
+          'Catatan',
+          'Oleh',
+        ],
+        ...invMovements.map((mv: Record<string, unknown>) => {
+          const info = variantInfoById.get(String(mv.variant_id ?? ''));
+          return [
+            formatWibDateTimeCompact(mv.created_at),
+            info?.sku || '-',
+            info?.name || '-',
+            String(mv.movement_type ?? ''),
+            Number(mv.qty_change || 0),
+            String(mv.reference_type ?? ''),
+            String(mv.reference_id ?? ''),
+            String(mv.notes ?? ''),
+            String(mv.created_by ?? ''),
+          ];
+        }),
+      ],
       Orders: [
         [
           'Tanggal',
@@ -435,9 +610,44 @@ export async function buildFullBackupPayload(
           String(o.notes ?? ''),
         ]),
       ],
+      'Detail Item Order': [
+        [
+          'Tanggal Order',
+          'No. Order',
+          'Channel',
+          'Toko',
+          'Status Order',
+          'SKU',
+          'Nama Produk',
+          'Qty',
+          'Harga Satuan',
+          'Unit HPP',
+          'Subtotal',
+          'Total HPP Item',
+        ],
+        ...orderItems.map((it: Record<string, unknown>) => {
+          const ord = orderInfoById.get(String(it.order_id ?? ''));
+          const qty = Number(it.qty || 0);
+          const unitHpp = Number(it.unit_hpp || 0);
+          return [
+            ord?.order_date || formatWibDateTimeCompact(it.created_at).slice(0, 10),
+            ord?.order_no || '-',
+            ord?.channel || '-',
+            ord?.store_name || '-',
+            ord?.status || '-',
+            String(it.sku ?? ''),
+            String(it.product_name ?? '-'),
+            qty,
+            Number(it.unit_price || 0),
+            unitHpp,
+            Number(it.subtotal || 0),
+            qty * unitHpp,
+          ];
+        }),
+      ],
       'Resi Terkirim': [
         [
-          'Waktu Scan',
+          'Waktu Scan (WIB)',
           'No. Resi',
           'ID Pesanan',
           'Channel',
@@ -453,7 +663,7 @@ export async function buildFullBackupPayload(
           'Admin Packing',
         ],
         ...shipments.map((s: Record<string, unknown>) => [
-          String(s.shipped_at ?? ''),
+          formatWibDateTimeCompact(s.shipped_at),
           String(s.tracking_no ?? ''),
           String(s.order_no ?? '-'),
           String(s.channel ?? ''),
@@ -471,7 +681,7 @@ export async function buildFullBackupPayload(
       ],
       Retur: [
         [
-          'Tanggal',
+          'Tanggal (WIB)',
           'No. Retur',
           'No. Order',
           'Channel',
@@ -484,13 +694,13 @@ export async function buildFullBackupPayload(
           'Qty',
           'Kedatangan',
           'Scan Kantor',
-          'Tgl Datang',
+          'Tgl Datang (WIB)',
           'Status Validasi',
           'Refund',
           'Alasan',
         ],
         ...returns.map((r: Record<string, unknown>) => [
-          String(r.created_at ?? ''),
+          formatWibDateTimeCompact(r.created_at),
           String(r.return_no ?? ''),
           String(r.order_no ?? ''),
           String(r.channel ?? ''),
@@ -503,7 +713,7 @@ export async function buildFullBackupPayload(
           Number(r.qty || 0),
           String(r.arrival_status ?? ''),
           r.office_scanned ? 'SUDAH SCAN' : 'BELUM',
-          String(r.arrived_at ?? ''),
+          formatWibDateTimeCompact(r.arrived_at),
           String(r.status ?? ''),
           Number(r.refund_amount || 0),
           String(r.reason ?? ''),
@@ -731,6 +941,9 @@ export async function pushBackupToGoogleAppsScript(
         orders: counts.orders,
         shipments: counts.shipments,
         returns: counts.returns,
+        sku_mappings: counts.sku_mappings,
+        order_items: counts.order_items,
+        inventory_movements: counts.inventory_movements,
       },
     });
     return {
@@ -746,7 +959,7 @@ export async function pushBackupToGoogleAppsScript(
       (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
     if (isAbortTimeout) {
       const counts = built.payload.counts;
-      const queuedMsg = `Data lengkap (${counts.products} SKU · ${counts.orders} order · ${counts.shipments} resi · ${counts.returns} retur) sudah terkirim ke Google Apps Script dan sedang difinalisasi ke 9 tab Sheets & Google Drive di sisi Google (~1-2 menit).`;
+      const queuedMsg = `Data lengkap 12 tab (${counts.products} SKU · ${counts.sku_mappings} mapping · ${counts.orders} order · ${counts.order_items} item · ${counts.shipments} resi · ${counts.returns} retur · ${counts.inventory_movements} mutasi) sudah terkirim ke Google Apps Script dan sedang difinalisasi ke Google Sheets & Drive di sisi Google (~1-2 menit).`;
       const driveUrl = cfg.drive_folder_url || cfg.spreadsheet_url || null;
       const nextCfg = await saveGoogleBackupConfig(supabase, {
         last_backup_at: nowIso,

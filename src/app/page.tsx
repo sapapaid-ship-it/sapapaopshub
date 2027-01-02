@@ -368,7 +368,7 @@ export default function DashboardPage() {
                   href={data.backup_spreadsheet_url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  title="Buka Google Sheet Backup aktif (9 Tab: Resi Terkirim, Retur, Orders, Produk & Stok, Keuangan)"
+                  title="Buka Google Sheet Backup aktif (12 Tab: Ringkasan, Produk & Stok, Mapping SKU, Mutasi Stok, Orders, Detail Item Order, Resi Terkirim, Retur & Paket Batal, Keuangan)"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors duration-150"
                 >
                   <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
