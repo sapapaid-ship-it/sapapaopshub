@@ -17,6 +17,8 @@ import {
   ResiSummary,
 } from '@/lib/types';
 
+export const maxDuration = 60;
+
 export async function GET(req: NextRequest) {
   const authError = verifyBotApiKey(req);
   if (authError) return authError;

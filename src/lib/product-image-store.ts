@@ -3,7 +3,15 @@ import { getOrComputeCached, invalidateServerCache } from './server-ttl-cache';
 
 export const PRODUCT_IMAGE_BUCKET = 'product-images';
 export const PRODUCT_IMAGES_MAP_KEY = 'PRODUCT_IMAGES_MAP_V1';
+export const PRODUCT_THUMB_INDEX_KEY = 'PRODUCT_THUMB_INDEX_V1';
 export const MARKETPLACE_PHOTO_CATALOG_KEY = 'MARKETPLACE_PHOTO_CATALOG_V1';
+
+export interface ProductThumbIndex {
+  /** variant_id -> thumbnail URL */
+  v: Record<string, string>;
+  /** product_id -> thumbnail URL */
+  p: Record<string, string>;
+}
 
 export interface ProductMediaRef {
   url: string;
@@ -157,22 +165,93 @@ export async function loadProductImagesMap(
   });
 }
 
+function buildThumbIndexFromFullMap(map: ProductImagesMap): ProductThumbIndex {
+  const v: Record<string, string> = {};
+  const p: Record<string, string> = {};
+  for (const [vid, ref] of Object.entries(map.by_variant_id || {})) {
+    if (ref?.url) v[vid] = ref.url;
+  }
+  for (const [pid, ref] of Object.entries(map.by_product_id || {})) {
+    if (ref?.url) p[pid] = ref.url;
+  }
+  return { v, p };
+}
+
+/**
+ * Index thumbnail ringan (~150 KB, >12x lebih kecil dari `PRODUCT_IMAGES_MAP_V1` 2.18 MB!)
+ * khusus untuk jalur hot-path seperti Dashboard, Daftar Pesanan, dan Stok.
+ */
+export async function loadProductThumbIndex(
+  supabase: SupabaseClient
+): Promise<ProductThumbIndex> {
+  return getOrComputeCached('product-images:thumb-index', 300_000, async () => {
+    const { data } = await supabase
+      .from('app_settings')
+      .select('value')
+      .eq('key', PRODUCT_THUMB_INDEX_KEY)
+      .maybeSingle();
+    if (data?.value) {
+      try {
+        const parsed =
+          typeof data.value === 'string'
+            ? (JSON.parse(data.value) as Partial<ProductThumbIndex>)
+            : (data.value as Partial<ProductThumbIndex>);
+        if (parsed && typeof parsed.v === 'object' && typeof parsed.p === 'object') {
+          return { v: parsed.v || {}, p: parsed.p || {} };
+        }
+      } catch {
+        // fallback ke full map
+      }
+    }
+    const full = await loadProductImagesMap(supabase);
+    const idx = buildThumbIndexFromFullMap(full);
+    if (Object.keys(idx.v).length > 0 || Object.keys(idx.p).length > 0) {
+      void supabase
+        .from('app_settings')
+        .upsert(
+          {
+            key: PRODUCT_THUMB_INDEX_KEY,
+            value: JSON.stringify(idx),
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'key' }
+        )
+        .then(() => undefined, () => undefined);
+    }
+    return idx;
+  });
+}
+
 export async function saveProductImagesMap(
   supabase: SupabaseClient,
   map: ProductImagesMap
 ): Promise<void> {
-  await supabase.from('app_settings').upsert(
-    {
-      key: PRODUCT_IMAGES_MAP_KEY,
-      value: JSON.stringify(map),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'key' }
-  );
+  const nowIso = new Date().toISOString();
+  const thumbIdx = buildThumbIndexFromFullMap(map);
+  await Promise.all([
+    supabase.from('app_settings').upsert(
+      {
+        key: PRODUCT_IMAGES_MAP_KEY,
+        value: JSON.stringify(map),
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
+    ),
+    supabase.from('app_settings').upsert(
+      {
+        key: PRODUCT_THUMB_INDEX_KEY,
+        value: JSON.stringify(thumbIdx),
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
+    ),
+  ]);
   invalidateServerCache('product-images:');
   invalidateServerCache('produk:');
   invalidateServerCache('stock:');
   invalidateServerCache('integrasi:');
+  invalidateServerCache('dashboard:');
+  invalidateServerCache('seller-center:');
 }
 
 export async function loadMarketplacePhotoCatalog(

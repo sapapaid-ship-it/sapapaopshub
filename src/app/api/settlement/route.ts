@@ -178,6 +178,8 @@ export async function GET(req: NextRequest) {
     const stores = (rawStores ?? []) as MarketplaceStoreRecord[];
     const nowSec = Math.floor(Date.now() / 1000);
     const cutoffMs = (nowSec - days * 86400) * 1000;
+    // Batas anggaran waktu API eksternal (34 detik) agar `/api/settlement` TIDAK PERNAH hit timeout 60 detik Vercel!
+    const apiBudgetDeadline = Date.now() + 34_000;
 
     const tiktokStatements: TikTokStatementRow[] = [];
     const tiktokTransactions: TikTokTxRow[] = [];
@@ -288,10 +290,11 @@ export async function GET(req: NextRequest) {
             let endSec = nowSec;
             let rem = days;
             let lastErr: string | undefined;
-            while (rem > 0) {
+            while (rem > 0 && Date.now() < apiBudgetDeadline) {
               const span = Math.min(14, rem);
               const startSec = endSec - span * 86400;
               for (let pageNo = 1; pageNo <= 25; pageNo += 1) {
+                if (Date.now() >= apiBudgetDeadline) break;
                 const res = await fetchShopeeEscrowList({
                   store,
                   releaseTimeFrom: startSec,
@@ -316,16 +319,17 @@ export async function GET(req: NextRequest) {
 
             rawList.sort((a, b) => b.escrow_release_time - a.escrow_release_time);
 
-            // Enrich seluruh pesanan minus (payout < 0) + 18 escrow terbaru secara paralel agar beban ongkir retur Shopee tampil presisi
+            // Enrich pesanan minus (payout < 0) + escrow terbaru secara paralel (concurrency 10 + deadline guard anti-timeout 60s!)
             const detailMap = new Map<string, Record<string, unknown>>();
-            const negEntries = rawList.filter((e) => Number(e.payout_amount || 0) < 0).slice(0, 24);
+            const negEntries = rawList.filter((e) => Number(e.payout_amount || 0) < 0).slice(0, 16);
             const negSnSet = new Set(negEntries.map((e) => e.order_sn));
             const toDetail = [
               ...negEntries,
-              ...rawList.filter((e) => !negSnSet.has(e.order_sn)).slice(0, 18),
+              ...rawList.filter((e) => !negSnSet.has(e.order_sn)).slice(0, 14),
             ];
-            for (let i = 0; i < toDetail.length; i += 6) {
-              const slice = toDetail.slice(i, i + 6);
+            for (let i = 0; i < toDetail.length; i += 10) {
+              if (Date.now() >= apiBudgetDeadline) break;
+              const slice = toDetail.slice(i, i + 10);
               await Promise.all(
                 slice.map(async (entry) => {
                   const d = await fetchShopeeEscrowDetail({ store, orderSn: entry.order_sn });

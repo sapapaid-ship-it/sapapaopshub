@@ -225,9 +225,10 @@ export async function POST(req: NextRequest) {
   }
 
   if (!user.is_active) {
+    recordFailedLogin(rateKey);
     return NextResponse.json(
       { ok: false, error: 'Akun Anda dinonaktifkan. Hubungi Owner.' },
-      { status: 403 }
+      { status: 403, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
@@ -241,11 +242,14 @@ export async function POST(req: NextRequest) {
   };
 
   const token = await signSessionToken(sessionUser);
-  const res = NextResponse.json({
-    ok: true,
-    is_demo: false,
-    user: sessionUser,
-  });
+  const res = NextResponse.json(
+    {
+      ok: true,
+      is_demo: false,
+      user: sessionUser,
+    },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
   res.cookies.set(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',

@@ -8,6 +8,8 @@ import { getTodayDateWIB } from '@/lib/format';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 import { TENANT_CONFIG } from '@/lib/tenant-config';
 
+export const maxDuration = 60;
+
 function konveksiDisabledResponse() {
   return NextResponse.json(
     { ok: false, error: 'Modul Pembelian Konveksi tidak aktif pada workspace ini.' },

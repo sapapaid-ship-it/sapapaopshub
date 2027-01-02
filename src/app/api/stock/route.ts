@@ -6,7 +6,9 @@ import { requirePermission } from '@/lib/auth';
 import { DEMO_MOVEMENTS, DEMO_VARIANTS } from '@/lib/demo-data';
 import { logActivity } from '@/lib/activity-logger';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
-import { loadProductImagesMap } from '@/lib/product-image-store';
+import { loadProductThumbIndex } from '@/lib/product-image-store';
+
+export const maxDuration = 60;
 
 export async function GET() {
   const auth = await requirePermission('stok');
@@ -96,7 +98,7 @@ export async function GET() {
               .order('created_at', { ascending: false })
               .limit(40)
           : Promise.resolve({ data: [], error: null }),
-        loadProductImagesMap(supabase),
+        loadProductThumbIndex(supabase),
       ]);
 
       let variantsRes = variantsInitialRes;
@@ -140,7 +142,7 @@ export async function GET() {
         const prod = v.products as { name: string; category: string } | null;
         const vid = String(v.id);
         const pid = String(v.product_id);
-        const media = imgMap.by_variant_id[vid] || imgMap.by_product_id[pid] || null;
+        const thumbUrl = imgMap.v[vid] || imgMap.p[pid] || null;
         return {
           id: v.id,
           product_id: v.product_id,
@@ -155,9 +157,9 @@ export async function GET() {
           rack_location: v.rack_location ? String(v.rack_location) : null,
           product_name: prod?.name ?? '-',
           category: prod?.category ?? 'Fashion',
-          image_url: media?.url || null,
-          full_image_url: media?.full_url || media?.url || null,
-          image_source: media?.source || null,
+          image_url: thumbUrl,
+          full_image_url: thumbUrl,
+          image_source: null,
         };
       });
 

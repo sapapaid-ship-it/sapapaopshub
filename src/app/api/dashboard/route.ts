@@ -19,7 +19,7 @@ import { decodeOrderNotesWithFees } from '@/lib/marketplace-fees';
 import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 import { getOrderPrintStatusMap } from '@/lib/order-print-status';
-import { loadProductImagesMap } from '@/lib/product-image-store';
+import { loadProductThumbIndex } from '@/lib/product-image-store';
 
 export const maxDuration = 60;
 
@@ -616,7 +616,7 @@ export async function GET(req: NextRequest) {
         ordersPeriodPromise,
         prevDayOrdersPromise,
         recentOrdersPromise,
-        loadProductImagesMap(supabase),
+        loadProductThumbIndex(supabase),
         pipelineShipPromise,
         getOrderPrintStatusMap(supabase).catch(() => new Map()),
         activeStoresPromise,
@@ -991,9 +991,9 @@ export async function GET(req: NextRequest) {
     let imageUrl: string | null = null;
     for (const it of items) {
       const vid = it.variant_id ? String(it.variant_id) : '';
-      const media = vid ? imgMapRes?.by_variant_id?.[vid] : null;
-      if (media?.url) {
-        imageUrl = media.url;
+      const thumbUrl = vid ? imgMapRes?.v?.[vid] : null;
+      if (thumbUrl) {
+        imageUrl = thumbUrl;
         break;
       }
     }

@@ -75,17 +75,17 @@ export async function GET(req: NextRequest) {
   // Catch-up juga bila ada hari sebelumnya (maks 2 hari ke belakang) yang sempat terlewat
   const caughtUp = await ensureRecentMissingDailyShippedReports(supabase, 2).catch(() => []);
 
-  // Pembersihan otomatis log webhook/stock_push > 7 hari & log sync lama > 30 hari agar DB tetap ramping & cepat
+  // Pembersihan otomatis log webhook/stock_push > 3 hari & log sync lama > 30 hari agar DB tetap ramping & cepat
   let prunedSyncLogs = 0;
   try {
-    const cutoff7d = new Date(Date.now() - 7 * 86_400_000).toISOString();
+    const cutoff3d = new Date(Date.now() - 3 * 86_400_000).toISOString();
     const cutoff30d = new Date(Date.now() - 30 * 86_400_000).toISOString();
     const [r1, r2] = await Promise.all([
       supabase
         .from('marketplace_sync_logs')
         .delete({ count: 'exact' })
         .in('sync_type', ['webhook', 'stock_push'])
-        .lt('created_at', cutoff7d),
+        .lt('created_at', cutoff3d),
       supabase
         .from('marketplace_sync_logs')
         .delete({ count: 'exact' })
