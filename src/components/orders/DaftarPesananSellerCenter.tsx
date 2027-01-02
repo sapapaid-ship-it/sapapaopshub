@@ -966,7 +966,7 @@ export default function DaftarPesananSellerCenter({
         : Math.max(1, Number.isFinite(rawRequestedBatch) ? rawRequestedBatch : 200)
       : ttOrderNos.length + shOrderNos.length;
 
-    const CHUNK_SIZE = 35; // Aman di bawah batas 4.5MB & timeout 60 dtk Vercel, lalu otomatis digabung jadi 1 PDF utuh!
+    const CHUNK_SIZE = 25; // 25 paket/chunk agar tiap sub-batch selesai ~15-22 dtk (anti-timeout 60 dtk Vercel), lalu otomatis digabung jadi 1 PDF utuh!
     const playNotifySound = (kind: 'warning' | 'success') => {
       try {
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;

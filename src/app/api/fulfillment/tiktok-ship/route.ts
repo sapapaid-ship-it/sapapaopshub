@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
@@ -1682,10 +1682,11 @@ export async function POST(req: NextRequest) {
           markedPrintedCount = markRes.updated;
           if (arrangedCount > 0) {
             invalidateServerCache('seller-center:');
-        invalidateServerCache('dashboard:');
+            invalidateServerCache('dashboard:');
           } else {
             invalidateServerCache('seller-center:resp:');
             invalidateServerCache('seller-center:print-meta');
+            invalidateServerCache('dashboard:');
           }
         }
       }
@@ -1711,100 +1712,107 @@ export async function POST(req: NextRequest) {
       ? `CETAK ULANG TERKONTROL (${docSize}): ${mergedCount} paket dicetak ulang — Alasan: "${reprintReason}"`
       : `${action === 'arrange_and_print' ? 'Atur Pengiriman & Cetak Resi Massal' : 'Cetak Label Resi Resmi TikTok'} (${docSize}): ${arrangedCount > 0 ? `${arrangedCount} diatur pengiriman, ` : ''}${mergedCount} paket dicetak (${totalPages} hal.), ${blockedDuplicates.length} diblokir anti-double-print.`;
 
-    await logActivity(user, {
-      module: 'fulfillment',
-      action: allowReprint
-        ? 'tiktok_reprint_label_override'
-        : action === 'arrange_and_print'
-          ? 'tiktok_arrange_and_print_labels'
-          : 'tiktok_print_official_labels',
-      summary: historySummary,
-      metadata: {
-        action,
-        mergedCount,
-        totalPages,
-        skippedCount,
-        arrangedCount,
-        blockedDuplicatesCount: blockedDuplicates.length,
-        allowReprint,
-        reprintReason: allowReprint ? reprintReason : undefined,
-        sortBySku,
-        picklistCoverPages,
-        markedPrintedCount,
-        autoSelectedTotalPool,
-        remainingUnprintedCount,
-      },
+    const historyEntryId: string | null =
+      mergedCount > 0 || arrangedCount > 0
+        ? `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+        : null;
+    const processedOrderNos = results
+      .filter((r) => r.label_ok || r.arranged)
+      .flatMap((r) => r.order_nos);
+    const resiBytesSnapshot = resiBytes;
+    const picklistBytesSnapshot = picklistBytes;
+
+    // Jalankan upload arsip PDF, activity log, dan Riwayat Print di background via Next.js `after()`
+    // agar PDF langsung terkirim ke browser tanpa risiko 504 timeout setelah `markOrdersPrinted`!
+    after(async () => {
+      try {
+        await logActivity(user, {
+          module: 'fulfillment',
+          action: allowReprint
+            ? 'tiktok_reprint_label_override'
+            : action === 'arrange_and_print'
+              ? 'tiktok_arrange_and_print_labels'
+              : 'tiktok_print_official_labels',
+          summary: historySummary,
+          metadata: {
+            action,
+            mergedCount,
+            totalPages,
+            skippedCount,
+            arrangedCount,
+            blockedDuplicatesCount: blockedDuplicates.length,
+            allowReprint,
+            reprintReason: allowReprint ? reprintReason : undefined,
+            sortBySku,
+            picklistCoverPages,
+            markedPrintedCount,
+            autoSelectedTotalPool,
+            remainingUnprintedCount,
+          },
+        });
+        if (historyEntryId) {
+          const [upResi, upPick] = await Promise.all([
+            resiBytesSnapshot
+              ? uploadPrintBatchPdf(supabase, {
+                  entryId: historyEntryId,
+                  channel: 'tiktok',
+                  kind: 'resi',
+                  bytes: resiBytesSnapshot,
+                })
+              : Promise.resolve(null),
+            picklistBytesSnapshot
+              ? uploadPrintBatchPdf(supabase, {
+                  entryId: historyEntryId,
+                  channel: 'tiktok',
+                  kind: 'picklist',
+                  bytes: picklistBytesSnapshot,
+                })
+              : Promise.resolve(null),
+          ]);
+          await appendPrintHistoryEntry(supabase, {
+            id: historyEntryId,
+            actor_name: actorName,
+            actor_username: user.username,
+            actor_role: user.role,
+            action: allowReprint
+              ? 'reprint_override'
+              : action === 'arrange_and_print'
+                ? 'arrange_and_print'
+                : 'print_labels',
+            label: allowReprint
+              ? 'Cetak Ulang TikTok'
+              : action === 'arrange_and_print'
+                ? 'Atur & Print TikTok'
+                : 'Print Resi TikTok',
+            channel: 'tiktok',
+            summary: historySummary,
+            arranged_count: arrangedCount,
+            printed_count: mergedCount,
+            blocked_count: blockedDuplicates.length,
+            total_pages: totalPages,
+            picklist_pages: picklistCoverPages,
+            total_pcs: totalPcsBatch,
+            resi_pdf_path: upResi,
+            picklist_pdf_path: upPick,
+            handover_method: arrangedCount > 0 ? handoverMethod : null,
+            doc_type: docType,
+            reprint_reason: allowReprint ? reprintReason : null,
+            order_nos: processedOrderNos,
+            top_skus: picklistSummary.slice(0, 100).map((s) => ({
+              sku: s.sku,
+              qty: s.total_qty,
+              packages: s.package_count,
+              color: s.color,
+              size: s.size,
+              rack_location: s.rack_location,
+              product_name: s.product_name,
+            })),
+          });
+        }
+      } catch {
+        // non-fatal background archive
+      }
     });
-
-    let historyEntryId: string | null = null;
-    let resiPdfPath: string | null = null;
-    let picklistPdfPath: string | null = null;
-    if (mergedCount > 0 || arrangedCount > 0) {
-      historyEntryId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      const [upResi, upPick] = await Promise.all([
-        resiBytes
-          ? uploadPrintBatchPdf(supabase, {
-              entryId: historyEntryId,
-              channel: 'tiktok',
-              kind: 'resi',
-              bytes: resiBytes,
-            })
-          : Promise.resolve(null),
-        picklistBytes
-          ? uploadPrintBatchPdf(supabase, {
-              entryId: historyEntryId,
-              channel: 'tiktok',
-              kind: 'picklist',
-              bytes: picklistBytes,
-            })
-          : Promise.resolve(null),
-      ]);
-      resiPdfPath = upResi;
-      picklistPdfPath = upPick;
-
-      const processedOrderNos = results
-        .filter((r) => r.label_ok || r.arranged)
-        .flatMap((r) => r.order_nos);
-      await appendPrintHistoryEntry(supabase, {
-        id: historyEntryId,
-        actor_name: actorName,
-        actor_username: user.username,
-        actor_role: user.role,
-        action: allowReprint
-          ? 'reprint_override'
-          : action === 'arrange_and_print'
-            ? 'arrange_and_print'
-            : 'print_labels',
-        label: allowReprint
-          ? 'Cetak Ulang TikTok'
-          : action === 'arrange_and_print'
-            ? 'Atur & Print TikTok'
-            : 'Print Resi TikTok',
-        channel: 'tiktok',
-        summary: historySummary,
-        arranged_count: arrangedCount,
-        printed_count: mergedCount,
-        blocked_count: blockedDuplicates.length,
-        total_pages: totalPages,
-        picklist_pages: picklistCoverPages,
-        total_pcs: totalPcsBatch,
-        resi_pdf_path: resiPdfPath,
-        picklist_pdf_path: picklistPdfPath,
-        handover_method: arrangedCount > 0 ? handoverMethod : null,
-        doc_type: docType,
-        reprint_reason: allowReprint ? reprintReason : null,
-        order_nos: processedOrderNos,
-        top_skus: picklistSummary.slice(0, 100).map((s) => ({
-          sku: s.sku,
-          qty: s.total_qty,
-          packages: s.package_count,
-          color: s.color,
-          size: s.size,
-          rack_location: s.rack_location,
-          product_name: s.product_name,
-        })),
-      });
-    }
 
     const failedOrders: Array<{
       order_no: string;
@@ -1887,8 +1895,8 @@ export async function POST(req: NextRequest) {
       scope_missing: scopeMissingForShip,
       pdf_base64: pdfBase64,
       picklist_pdf_base64: picklistPdfBase64,
-      has_stored_resi_pdf: Boolean(resiPdfPath),
-      has_stored_picklist_pdf: Boolean(picklistPdfPath),
+      has_stored_resi_pdf: Boolean(resiBytesSnapshot),
+      has_stored_picklist_pdf: Boolean(picklistBytesSnapshot),
       doc_urls: pdfDocUrls,
       results,
       message:
