@@ -25,6 +25,7 @@ import {
 import { syncTikTokMarketingAdsRealtime } from '@/lib/tiktok-marketing-api';
 import { syncVariantStockAcrossChannels } from '@/lib/stock-auto-sync';
 import { invalidateServerCache } from '@/lib/server-ttl-cache';
+import { invalidatePersistentPrefix } from '@/lib/persistent-cache';
 
 export const maxDuration = 60;
 
@@ -482,7 +483,7 @@ export async function POST(req: NextRequest) {
           Boolean(store.access_token);
 
         if (hasLiveCreds && store.channel === 'tiktok') {
-          const stLimit = Math.min(25, Math.max(1, Number(body.statement_limit || 5)));
+          const stLimit = Math.min(8, Math.max(1, Number(body.statement_limit || 3)));
           const stOffset = Math.max(0, Number(body.statement_offset || 0));
           const finRes = await syncTikTokFinanceSettlements(supabase, store, stLimit, stOffset);
           const rtAdsRes = await syncTikTokMarketingAdsRealtime(supabase, {
@@ -530,7 +531,7 @@ export async function POST(req: NextRequest) {
 
         if (hasLiveCreds && store.channel === 'shopee') {
           const [finRes, adsRes] = await Promise.all([
-            syncShopeeFinanceSettlements(supabase, store, 150),
+            syncShopeeFinanceSettlements(supabase, store, 60),
             syncShopeeAdsPerformance(supabase, store, 30).catch(() => null),
           ]);
           const status = finRes.ok ? 'success' : 'failed';
@@ -586,6 +587,13 @@ export async function POST(req: NextRequest) {
       summary: `Menarik settlement biaya & Escrow aktual dari marketplace untuk ${stores.length} toko`,
     });
     invalidateServerCache();
+    await Promise.all([
+      invalidatePersistentPrefix(supabase, 'dashboard:'),
+      invalidatePersistentPrefix(supabase, 'ads:'),
+      invalidatePersistentPrefix(supabase, 'biaya:'),
+      invalidatePersistentPrefix(supabase, 'keuangan:'),
+      invalidatePersistentPrefix(supabase, 'in-transit:'),
+    ]);
 
     return NextResponse.json({
       ok: true,

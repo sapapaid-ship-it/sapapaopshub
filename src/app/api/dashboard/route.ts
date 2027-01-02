@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { fetchAllRows } from '@/lib/supabase-paginate';
 import { getOrComputeCached } from '@/lib/server-ttl-cache';
@@ -20,6 +20,7 @@ import { DEFAULT_OPS_PACKING_PER_PCS } from '@/lib/margin';
 import { applyAdsPpn } from '@/lib/ads-tax';
 import { getOrderPrintStatusMap } from '@/lib/order-print-status';
 import { loadProductThumbIndex } from '@/lib/product-image-store';
+import { maybeAutoRefreshRecentAds } from '@/lib/ads-auto-refresh';
 
 export const maxDuration = 60;
 
@@ -1094,6 +1095,12 @@ export async function GET(req: NextRequest) {
         : stage2ToPrint === maxStageCount
           ? 2
           : 3;
+  }
+
+  if (canSeeFinance && endDate >= today) {
+    after(async () => {
+      await maybeAutoRefreshRecentAds(supabase, { daysBack: 5 });
+    });
   }
 
   return NextResponse.json({

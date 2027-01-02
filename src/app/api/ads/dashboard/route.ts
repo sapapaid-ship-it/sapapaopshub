@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { requireRole } from '@/lib/auth';
 import { fetchAllRows } from '@/lib/supabase-paginate';
@@ -6,6 +6,7 @@ import { getOrComputeCached } from '@/lib/server-ttl-cache';
 import { getOrComputePersistentCache } from '@/lib/persistent-cache';
 import { getTodayDateWIB } from '@/lib/format';
 import { applyAdsPpn, ADS_PPN_RATE } from '@/lib/ads-tax';
+import { maybeAutoRefreshRecentAds } from '@/lib/ads-auto-refresh';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -337,6 +338,12 @@ export async function GET(req: NextRequest) {
       };
     }
   );
+
+  if (endDate >= todayWib) {
+    after(async () => {
+      await maybeAutoRefreshRecentAds(supabase, { daysBack: 7 });
+    });
+  }
 
   return NextResponse.json(
     {

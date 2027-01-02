@@ -10,8 +10,12 @@ import {
   shiftWibDateYmd,
 } from '@/lib/daily-shipped-report';
 import { type MarketplaceStoreRecord } from '@/lib/marketplace-connectors';
-import { syncShopeeFinanceSettlements } from '@/lib/shopee-order-sync';
+import {
+  syncShopeeAdsPerformance,
+  syncShopeeFinanceSettlements,
+} from '@/lib/shopee-order-sync';
 import { syncTikTokFinanceSettlements } from '@/lib/tiktok-order-sync';
+import { syncDailyExtraAdsSpend } from '@/lib/daily-extra-ads';
 import { invalidatePersistentPrefix } from '@/lib/persistent-cache';
 
 export const maxDuration = 60;
@@ -92,37 +96,69 @@ export async function GET(req: NextRequest) {
   }
 
   // Sinkronisasi cepat status cair + rincian biaya AKTUAL (Shopee Escrow & TikTok Finance v202501)
-  // agar biaya admin/marketplace, Neraca, & estimasi "Uang di Jalan" SELALU aktual otomatis setiap malam!
-  let quickSettledSynced = { shopee: 0, tiktok: 0, shopee_fees_upgraded: 0, tiktok_fees_upgraded: 0 };
+  // + Shopee Ads API v2 Real-Time + Pelengkap Ads Harian TikTok SECARA PARALEL
+  // agar biaya admin, Biaya Ads (+PPN 11%), Neraca, & Uang di Jalan SELALU aktual otomatis setiap malam tanpa timeout!
+  const quickSettledSynced = {
+    shopee: 0,
+    tiktok: 0,
+    shopee_fees_upgraded: 0,
+    tiktok_fees_upgraded: 0,
+    shopee_ads_rows: 0,
+    tiktok_ads_rows: 0,
+  };
   try {
-    if (Date.now() - startedAt < 22_000) {
+    if (Date.now() - startedAt < 28_000) {
       const { data: connStores } = await supabase
         .from('marketplace_stores')
         .select('*')
         .eq('status', 'connected')
         .in('channel', ['shopee', 'tiktok']);
-      for (const rawStore of (connStores ?? []) as MarketplaceStoreRecord[]) {
-        if (Date.now() - startedAt > 26_000) break;
-        if (rawStore.channel === 'shopee') {
-          // syncShopeeFinanceSettlements sekaligus menarik get_escrow_list 14h (mark settled) + upgrade 80 order Escrow aktual
-          const shFin = await syncShopeeFinanceSettlements(supabase, rawStore, 80);
-          if (shFin.ok) {
+      const storesArr = (connStores ?? []) as MarketplaceStoreRecord[];
+      const shopeeStores = storesArr.filter((s) => s.channel === 'shopee');
+      const tiktokStores = storesArr.filter((s) => s.channel === 'tiktok');
+
+      await Promise.allSettled([
+        ...shopeeStores.map(async (rawStore) => {
+          const [adsRes, shFin] = await Promise.all([
+            syncShopeeAdsPerformance(supabase, rawStore, 7).catch(() => null),
+            syncShopeeFinanceSettlements(supabase, rawStore, 45).catch(() => null),
+          ]);
+          if (adsRes?.ok) {
+            quickSettledSynced.shopee_ads_rows += adsRes.rows_upserted;
+          }
+          if (shFin?.ok) {
             quickSettledSynced.shopee += shFin.orders_settled_updated;
             quickSettledSynced.shopee_fees_upgraded += shFin.orders_settled_updated;
           }
-        } else if (rawStore.channel === 'tiktok') {
-          // syncTikTokFinanceSettlements menarik 4 statement terakhir -> upgrade biaya aktual + mark settled + sync GMV Max Ads
-          const ttFin = await syncTikTokFinanceSettlements(supabase, rawStore, 4);
-          if (ttFin.ok) {
+        }),
+        ...tiktokStores.map(async (rawStore) => {
+          const ttFin = await syncTikTokFinanceSettlements(supabase, rawStore, 3).catch(() => null);
+          if (ttFin?.ok) {
             quickSettledSynced.tiktok += ttFin.orders_settled_updated;
             quickSettledSynced.tiktok_fees_upgraded += ttFin.orders_settled_updated;
+            quickSettledSynced.tiktok_ads_rows += ttFin.ad_spend_rows_upserted;
           }
-        }
+        }),
+      ]);
+
+      // Pastikan pelengkap Ads Harian TikTok (Target Harian - GMV Max) selalu ter-rekonsiliasi pasca sync statement
+      const extraAdsRes = await syncDailyExtraAdsSpend(supabase, {
+        storeName: tiktokStores[0]?.store_name || 'TikTok SAPAPA',
+      }).catch(() => null);
+      if (extraAdsRes?.ok) {
+        quickSettledSynced.tiktok_ads_rows += extraAdsRes.upserted;
       }
-      if (quickSettledSynced.shopee > 0 || quickSettledSynced.tiktok > 0) {
+
+      if (
+        quickSettledSynced.shopee > 0 ||
+        quickSettledSynced.tiktok > 0 ||
+        quickSettledSynced.shopee_ads_rows > 0 ||
+        quickSettledSynced.tiktok_ads_rows > 0
+      ) {
         await Promise.all([
           invalidatePersistentPrefix(supabase, 'in-transit:'),
           invalidatePersistentPrefix(supabase, 'dashboard:'),
+          invalidatePersistentPrefix(supabase, 'ads:'),
           invalidatePersistentPrefix(supabase, 'biaya:'),
           invalidatePersistentPrefix(supabase, 'keuangan:'),
         ]);
