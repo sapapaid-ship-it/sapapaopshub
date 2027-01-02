@@ -227,6 +227,8 @@ export async function POST(req: NextRequest) {
 
       // FAST PATH #2: code 3 (Order Status Update) untuk transisi status rutin pada order yang SUDAH ada di DB
       // (PROCESSED saat Atur Pengiriman massal, SHIPPED saat kurir pickup, COMPLETED saat diterima).
+      // PENTING: Jika order sebelumnya sempat `cancelled` atau ditandai `IN_CANCEL` (pembeli mencabut pembatalan!),
+      // JANGAN pakai fast path — jatuhkan ke FULL PATH agar status order, resi, biaya Escrow & antrean retur pulih total!
       if (
         eventCodeNum === 3 &&
         orderSn &&
@@ -234,13 +236,21 @@ export async function POST(req: NextRequest) {
       ) {
         const { data: existingShip } = await supabase
           .from('shipments')
-          .select('id, delivery_status, tracking_no, courier_last_status')
+          .select('id, delivery_status, tracking_no, courier_last_status, is_pinned, issue_tag')
           .eq('order_no', orderSn)
           .eq('channel', 'shopee')
           .limit(1)
           .maybeSingle();
 
-        if (existingShip) {
+        const wasCancelledOrInCancel = Boolean(
+          existingShip &&
+            (existingShip.delivery_status === 'cancelled' ||
+              /^(IN_CANCEL|CANCELLED)/i.test(String(existingShip.courier_last_status || '').trim()) ||
+              (existingShip.is_pinned &&
+                /batal|in_cancel|cancel/i.test(String(existingShip.issue_tag || ''))))
+        );
+
+        if (existingShip && !wasCancelledOrInCancel) {
           if (rawPushStatus === 'PROCESSED') {
             shouldWriteSyncLog = false;
             return NextResponse.json({ ok: true, received: true, fast_path: 'code_3_processed_noop' });

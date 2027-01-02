@@ -22,6 +22,7 @@ import {
 import {
   ensureFreshShopeeStore,
   syncShopeeReturnsAndFailedPackages,
+  syncSingleShopeeOrderBySn,
 } from '@/lib/shopee-order-sync';
 import { triggerAutoStockSyncSafe } from '@/lib/stock-auto-sync';
 import { getOrderPrintStatusMapCached } from '@/lib/order-print-status';
@@ -1263,19 +1264,26 @@ export async function POST(req: NextRequest) {
     }
 
     // Siapkan cek Live Cancel Marketplace SECARA PARALEL di Hop 2 (hemat 500–2500ms serial!)
+    // Khusus Shopee: tetap cek live meski DB sempat `cancelled` / `IN_CANCEL` agar jika pembeli baru mencabut pembatalan,
+    // scan outbound langsung self-heal dan lolos tanpa memblokir paket valid!
     const speculativeChannel =
       (primaryShp?.channel ? String(primaryShp.channel) : '') ||
       (patternChannel !== 'unknown' ? patternChannel : '');
+    const canSelfHealShopeeCancel =
+      speculativeChannel === 'shopee' &&
+      (!earlyRetMatch || earlyRetMatch.return_kind === 'batal_gagal_kirim');
     const shouldSpeculativeLive =
       checkLiveMarketplace &&
-      !earlyShipCancelled &&
-      !earlyRetMatch &&
+      (!earlyShipCancelled || canSelfHealShopeeCancel) &&
+      (!earlyRetMatch || canSelfHealShopeeCancel) &&
       !earlyStaffScanned &&
       linkedOrderNos.length > 0 &&
       (speculativeChannel === 'tiktok' || speculativeChannel === 'shopee');
 
     type LiveCancelResult = {
       cancelled: boolean;
+      isPendingCancel?: boolean;
+      liveActiveStatus?: string;
       reason: string;
       cancelOrderNosToUpdate: string[];
     };
@@ -1321,22 +1329,49 @@ export async function POST(req: NextRequest) {
           if (!shopeeStore) return { cancelled: false, reason: '', cancelOrderNosToUpdate: [] };
           const det = await Promise.race([
             fetchShopeeOrderDetails({ store: shopeeStore, orderSnList: shopeeSns }),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
           ]);
-          if (det && det.ok) {
-            const cancelledLiveList = det.orders.filter((o) => {
+          if (det && det.ok && det.orders.length > 0) {
+            const finalCancelledList = det.orders.filter((o) => {
               const st = String(o.order_status || '').toUpperCase();
-              return st === 'CANCELLED' || st === 'IN_CANCEL' || st === 'TO_RETURN';
+              return st === 'CANCELLED' || st === 'TO_RETURN';
             });
-            if (cancelledLiveList.length > 0) {
-              const first = cancelledLiveList[0];
+            if (finalCancelledList.length > 0) {
+              const first = finalCancelledList[0];
               const liveSt = String(first.order_status || '').toUpperCase();
               return {
                 cancelled: true,
+                isPendingCancel: false,
                 reason: `Dibatalkan/RTS LIVE di Shopee (${liveSt}${first.cancel_reason ? `: ${String(first.cancel_reason)}` : ''})`,
-                cancelOrderNosToUpdate: cancelledLiveList
-                  .filter((c) => String(c.order_status || '').toUpperCase() !== 'TO_RETURN' && c.order_sn)
+                cancelOrderNosToUpdate: finalCancelledList
+                  .filter((c) => String(c.order_status || '').toUpperCase() === 'CANCELLED' && c.order_sn)
                   .map((c) => String(c.order_sn)),
+              };
+            }
+            const pendingCancelList = det.orders.filter(
+              (o) => String(o.order_status || '').toUpperCase() === 'IN_CANCEL'
+            );
+            if (pendingCancelList.length > 0) {
+              const first = pendingCancelList[0];
+              const cReason = String(first.cancel_reason || first.buyer_cancel_reason || 'Pengajuan Pembeli').trim();
+              return {
+                cancelled: true,
+                isPendingCancel: true,
+                reason: `Pengajuan Batal LIVE di Shopee (IN_CANCEL — Belum Final: ${cReason})`,
+                cancelOrderNosToUpdate: [],
+              };
+            }
+            const activeStatuses = det.orders
+              .map((o) => String(o.order_status || '').toUpperCase())
+              .filter((st) =>
+                ['READY_TO_SHIP', 'PROCESSED', 'RETRY_SHIP', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'COMPLETED'].includes(st)
+              );
+            if (activeStatuses.length === det.orders.length && activeStatuses.length > 0) {
+              return {
+                cancelled: false,
+                liveActiveStatus: activeStatuses[0],
+                reason: '',
+                cancelOrderNosToUpdate: [],
               };
             }
           }
@@ -1433,8 +1468,12 @@ export async function POST(req: NextRequest) {
     );
 
     // 4. CEK BATAL / RTS / RETUR DARI DB
+    const dbHasPendingCancelFlag = uniqueShipments.some((s) =>
+      /^IN_CANCEL/i.test(String(s.courier_last_status || '').trim())
+    );
     let isCancelled =
       earlyShipCancelled ||
+      dbHasPendingCancelFlag ||
       orders.some(
         (o) =>
           o.status === 'cancelled' ||
@@ -1442,8 +1481,12 @@ export async function POST(req: NextRequest) {
           String(o.notes || '').toUpperCase().includes('[TO_RETURN')
       ) ||
       Boolean(matchedRet);
+    let isPendingCancelOnly = dbHasPendingCancelFlag && !earlyShipCancelled && !matchedRet;
     let cancelReason = isCancelled
-      ? matchedRet?.reason || 'Pesanan berstatus BATAL / RTS di sistem'
+      ? matchedRet?.reason ||
+        (dbHasPendingCancelFlag
+          ? 'Pengajuan Batal Shopee (IN_CANCEL — belum final)'
+          : 'Pesanan berstatus BATAL / RTS di sistem')
       : '';
 
     // 4B. JIKA RESI TIDAK TERDAFTAR SAMA SEKALI DI DB (belum sync / bukan resi valid)
@@ -1465,21 +1508,116 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 5. LIVE MARKETPLACE CANCEL GUARD — gunakan hasil paralel Hop 2 (atau fallback jika channel baru diketahui dari orders)
+    // 5. LIVE MARKETPLACE CANCEL GUARD + AUTO-HEAL BATAL DICABUT PEMBELI (Shopee)
     let liveCancelOrderNosToUpdate: string[] = [];
-    if (!isCancelled && checkLiveMarketplace && !earlyStaffScanned && linkedOrderNos.length > 0) {
+    const canLiveHealCancelledShopee =
+      isCancelled &&
+      resolvedChannel === 'shopee' &&
+      (!matchedRet || matchedRet.return_kind === 'batal_gagal_kirim') &&
+      !orders.some((o) => o.status === 'returned');
+    if (
+      (!isCancelled || canLiveHealCancelledShopee) &&
+      checkLiveMarketplace &&
+      !earlyStaffScanned &&
+      linkedOrderNos.length > 0
+    ) {
       const liveRes =
         shouldSpeculativeLive && speculativeChannel === resolvedChannel
           ? speculativeLiveRes
           : await runLiveCancelCheck(resolvedChannel, linkedOrderNos);
       if (liveRes?.cancelled) {
         isCancelled = true;
+        isPendingCancelOnly = Boolean(liveRes.isPendingCancel);
         cancelReason = liveRes.reason;
         liveCancelOrderNosToUpdate = liveRes.cancelOrderNosToUpdate;
+      } else if (isCancelled && liveRes?.liveActiveStatus && resolvedChannel === 'shopee') {
+        // Pembeli sudah MENCABUT pembatalan di Shopee (status live kini PROCESSED/READY_TO_SHIP/SHIPPED)!
+        // Pulihkan order, shipment, dan hapus retur batal prematur agar scan langsung lolos!
+        isCancelled = false;
+        isPendingCancelOnly = false;
+        cancelReason = '';
+        if (!dryRun) {
+          const healOrders = [...linkedOrderNos];
+          if (uniqueShipments.length > 0) {
+            await supabase
+              .from('shipments')
+              .update({
+                delivery_status: 'pending_scan',
+                is_pinned: false,
+                issue_tag: null,
+                courier_last_status: null,
+              })
+              .in(
+                'id',
+                uniqueShipments.map((s) => String(s.id))
+              );
+          }
+          await Promise.all([
+            supabase
+              .from('orders')
+              .update({ status: 'completed' })
+              .in('order_no', healOrders)
+              .eq('status', 'cancelled'),
+            supabase
+              .from('returns')
+              .delete()
+              .in('order_no', healOrders)
+              .eq('channel', 'shopee')
+              .eq('return_kind', 'batal_gagal_kirim')
+              .eq('office_scanned', false)
+              .eq('status', 'pending'),
+          ]);
+          after(async () => {
+            try {
+              const shpStore = await getConnectedShopeeStore(supabase);
+              if (shpStore) {
+                for (const sn of healOrders) {
+                  await syncSingleShopeeOrderBySn(supabase, shpStore, sn, canonical);
+                }
+              }
+            } catch (err) {
+              console.error('[scan_outbound:after:heal_uncancel]', err);
+            }
+          });
+        }
       }
     }
 
-    // JIKA BATAL / RTS -> STOP! BUNYIKAN SUARA "BATAL!" & OTOMATIS MASUKKAN KE ANTRIAN MERAH!
+    // JIKA PENGAJUAN BATAL (IN_CANCEL — BELUM FINAL) -> HOLD TANPA MENCANCEL ORDER & TANPA RETUR PALSU!
+    if (isCancelled && isPendingCancelOnly) {
+      if (!dryRun && uniqueShipments.length > 0) {
+        await supabase
+          .from('shipments')
+          .update({
+            is_pinned: true,
+            issue_tag: 'Pengajuan Batal Shopee (IN_CANCEL) — Belum Final',
+            courier_last_status: `IN_CANCEL (${cancelReason.slice(0, 120)})`,
+            courier_last_checked_at: new Date().toISOString(),
+          })
+          .in(
+            'id',
+            uniqueShipments.map((s) => String(s.id))
+          );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        result: 'cancelled',
+        alarm: true,
+        speech: 'Pengajuan batal! Cek Shopee dulu!',
+        tracking_no: canonical,
+        order_no: linkedOrderNos[0] || null,
+        courier: detectedCourier,
+        channel: resolvedChannel,
+        is_printed: isPrintedInSystem,
+        item_summary: itemSummary,
+        customer_name: customerName,
+        is_cod: isCod,
+        message: `TAHAN DULU! ${cancelReason} — Pembeli baru mengajukan pembatalan (belum final). Cek Seller Center Shopee; jika pembeli mencabut pembatalan, scan ulang akan otomatis lolos!`,
+      });
+    }
+
+    // JIKA BATAL / RTS FINAL -> STOP! BUNYIKAN SUARA "BATAL!" & OTOMATIS MASUKKAN KE ANTRIAN MERAH!
     if (isCancelled) {
       if (!dryRun) {
         if (uniqueShipments.length > 0) {
@@ -1852,15 +1990,17 @@ export async function POST(req: NextRequest) {
       const scanMs = s.shipped_at ? new Date(s.shipped_at).getTime() : 0;
       const hoursSinceScan = scanMs > 0 ? (nowMs - scanMs) / 3600000 : 0;
 
-      if (
-        live.status === 'CANCELLED' ||
-        live.status === 'CANCEL_COMPLETED' ||
-        live.status === 'IN_CANCEL'
-      ) {
+      if (live.status === 'CANCELLED' || live.status === 'CANCEL_COMPLETED') {
         if (staffScanned || s.delivery_status === 'shipped') {
           lateCancelsFound += 1;
         }
         cancelledJobs.push({ s, oid, live, staffScanned, chLabel });
+      } else if (live.status === 'IN_CANCEL') {
+        // Pengajuan batal Shopee (IN_CANCEL) belum final — cukup tandai peringatan di `courier_last_status` tanpa mencancel order / buat retur palsu!
+        const label = `IN_CANCEL (${live.cancelReason || 'Pengajuan Pembeli'})`;
+        const list = notPickedByStatus.get(label) ?? [];
+        list.push(s.id);
+        notPickedByStatus.set(label, list);
       } else if (live.status === 'TO_RETURN' || live.status === 'FAILED_DELIVERY') {
         failedDeliveryJobs.push({ s, oid, live, chLabel });
       } else if (

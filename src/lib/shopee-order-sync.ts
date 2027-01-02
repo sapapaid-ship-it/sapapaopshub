@@ -75,6 +75,7 @@ export interface NormalizedShopeeOrder {
   orderNo: string;
   shopeeStatus: string;
   isCancelled: boolean;
+  isPendingCancel: boolean;
   isReturnRequested: boolean;
   cancelReason: string;
   logisticsStatus: string;
@@ -146,7 +147,9 @@ export function normalizeShopeeOrderPayload(params: {
   // Skip UNPAID agar tidak mengotori antrean gudang & meja packing
   if (shopeeStatus === 'UNPAID') return null;
 
-  const isCancelled = shopeeStatus === 'CANCELLED' || shopeeStatus === 'IN_CANCEL';
+  // Hanya CANCELLED final yang membatalkan order! IN_CANCEL = pembeli baru mengajukan batal (masih bisa dicabut pembeli / ditolak seller).
+  const isCancelled = shopeeStatus === 'CANCELLED';
+  const isPendingCancel = shopeeStatus === 'IN_CANCEL';
   const isReturnRequested = shopeeStatus === 'TO_RETURN';
   const targetDeliveryStatus: 'pending_scan' | 'shipped' | 'delivered' | 'returned' | 'cancelled' =
     isCancelled
@@ -184,15 +187,20 @@ export function normalizeShopeeOrderPayload(params: {
 
   const buyerMsg = String(rawOrder.message_to_seller || '').trim();
   const sellerNote = String(rawOrder.note || '').trim();
-  const cancelReason = isCancelled
-    ? String(rawOrder.cancel_reason || rawOrder.cancel_by || '').trim()
-    : '';
+  const cancelReason =
+    isCancelled || isPendingCancel
+      ? String(rawOrder.cancel_reason || rawOrder.buyer_cancel_reason || rawOrder.cancel_by || '').trim()
+      : '';
 
   const orderNote = [
     buyerMsg,
     sellerNote,
     isReturnRequested ? '[TO_RETURN Shopee]' : '',
-    cancelReason ? `[Batal: ${cancelReason}]` : '',
+    isPendingCancel
+      ? `[Pengajuan Batal IN_CANCEL${cancelReason ? `: ${cancelReason}` : ''}]`
+      : cancelReason
+        ? `[Batal: ${cancelReason}]`
+        : '',
     isCod ? 'COD (API Shopee)' : 'Non-COD (API Shopee)',
   ]
     .filter(Boolean)
@@ -219,7 +227,11 @@ export function normalizeShopeeOrderPayload(params: {
       : hasPickupDone
         ? 'CANCELLED (PICKED_UP)'
         : shopeeStatus
-    : null;
+    : isPendingCancel
+      ? cancelReason
+        ? `IN_CANCEL (${cancelReason})`
+        : 'IN_CANCEL (Pengajuan Pembeli)'
+      : null;
   const rawItems = Array.isArray(rawOrder.item_list)
     ? (rawOrder.item_list as Array<Record<string, unknown>>)
     : [];
@@ -340,6 +352,7 @@ export function normalizeShopeeOrderPayload(params: {
     orderNo,
     shopeeStatus,
     isCancelled,
+    isPendingCancel,
     isReturnRequested,
     cancelReason,
     logisticsStatus,
@@ -590,8 +603,9 @@ export async function upsertShopeeOrdersIntoOpsHub(
       .filter((n) => {
         if (n.isCancelled || escrowMap.has(n.orderNo)) return false;
         const ex = existingOrderMap.get(n.orderNo);
-        if (ex?.status === 'cancelled') return false;
-        if (!ex) return true;
+        // Jika order dulu sempat berstatus `cancelled` (mis. pernah IN_CANCEL lalu dicabut pembeli) tapi Shopee kini aktif,
+        // wajib tarik Escrow aktual agar biaya admin & dana bersih langsung pulih!
+        if (!ex || ex.status === 'cancelled') return true;
         const decoded = decodeOrderNotesWithFees(ex.notes);
         return decoded.breakdown?.source !== 'actual_settlement';
       })
@@ -628,6 +642,11 @@ export async function upsertShopeeOrdersIntoOpsHub(
 
   // 2. BATCH INSERT new orders + order_items
   const newOrderList = normList.filter((n) => !existingOrderMap.has(n.orderNo));
+  // Order yang dulu sempat ditandai `cancelled` (mis. pernah IN_CANCEL lalu pembeli mencabut pembatalan) namun di Shopee kini AKTIF kembali!
+  const restoreOrderUpdates = normList.filter((n) => {
+    const ex = existingOrderMap.get(n.orderNo);
+    return Boolean(ex && ex.status === 'cancelled' && !n.isCancelled && !n.isReturnRequested);
+  });
   const existingBackfillList = normList.filter((n) => {
     const ex = existingOrderMap.get(n.orderNo);
     if (!ex || n.isCancelled || ex.status === 'cancelled') return false;
@@ -736,6 +755,29 @@ export async function upsertShopeeOrdersIntoOpsHub(
     );
   }
 
+  for (let i = 0; i < restoreOrderUpdates.length; i += 15) {
+    const batch = restoreOrderUpdates.slice(i, i + 15);
+    await Promise.all(
+      batch.map((n) => {
+        const ex = existingOrderMap.get(n.orderNo)!;
+        const brk = buildOrderBreakdown(n);
+        const gross = brk.seller_revenue > 0 ? brk.seller_revenue : n.grossAmount;
+        const patch: Record<string, unknown> = {
+          status: 'completed',
+          gross_amount: gross,
+          admin_fee: brk.total_fees,
+          net_amount: brk.net_settlement,
+          notes: encodeOrderNotesWithFees(n.orderNote, brk),
+        };
+        if (ex.total_hpp === 0 && n.totalHpp > 0) {
+          patch.total_hpp = n.totalHpp;
+        }
+        return supabase.from('orders').update(patch).eq('id', ex.id);
+      })
+    );
+    ordersUpserted += batch.length;
+  }
+
   for (let i = 0; i < cancelOrderUpdates.length; i += 15) {
     const batch = cancelOrderUpdates.slice(i, i + 15);
     await Promise.all(
@@ -773,6 +815,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
     item_summary: string | null;
     store_name: string | null;
     order_note: string | null;
+    is_pinned: boolean | null;
+    issue_tag: string | null;
   };
   const existingShipMap = new Map<string, ExistingShipInfo>();
   const existingShipByOrderMap = new Map<string, ExistingShipInfo>();
@@ -780,7 +824,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allTrackVariants.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note, is_pinned, issue_tag')
       .in('tracking_no', allTrackVariants.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -795,6 +839,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
         order_note: r.order_note ? String(r.order_note) : null,
+        is_pinned: typeof r.is_pinned === 'boolean' ? r.is_pinned : null,
+        issue_tag: r.issue_tag ? String(r.issue_tag) : null,
       };
       existingShipMap.set(info.tracking_no.toUpperCase(), info);
       if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
@@ -803,7 +849,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
   for (let i = 0; i < allOrderNos.length; i += 200) {
     const { data: rows } = await supabase
       .from('shipments')
-      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note')
+      .select('id, tracking_no, order_no, courier, delivery_status, shipped_at, scanned_by, courier_last_status, item_summary, store_name, order_note, is_pinned, issue_tag')
       .in('order_no', allOrderNos.slice(i, i + 200));
     for (const r of rows ?? []) {
       const info: ExistingShipInfo = {
@@ -818,6 +864,8 @@ export async function upsertShopeeOrdersIntoOpsHub(
         item_summary: r.item_summary ? String(r.item_summary) : null,
         store_name: r.store_name ? String(r.store_name) : null,
         order_note: r.order_note ? String(r.order_note) : null,
+        is_pinned: typeof r.is_pinned === 'boolean' ? r.is_pinned : null,
+        issue_tag: r.issue_tag ? String(r.issue_tag) : null,
       };
       if (info.order_no) existingShipByOrderMap.set(info.order_no, info);
       existingShipMap.set(info.tracking_no.toUpperCase(), info);
@@ -829,6 +877,7 @@ export async function upsertShopeeOrdersIntoOpsHub(
     st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE' || st === 'COMPLETED' || st === 'TO_RETURN';
   const newShipRows: Array<Record<string, unknown>> = [];
   const patchTasks: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const restoredActiveOrderNos = new Set<string>(restoreOrderUpdates.map((n) => n.orderNo));
 
   for (const norm of withTrackByCanonical.values()) {
     const variants = expandSicepatTrackingVariants(norm.canonicalTracking);
@@ -855,11 +904,15 @@ export async function upsertShopeeOrdersIntoOpsHub(
         store_name: store.store_name,
         courier_last_status: isCourierActiveOrDoneShp(norm.shopeeStatus)
           ? norm.shopeeStatus
-          : norm.isCancelled
+          : norm.isCancelled || norm.isPendingCancel
             ? norm.cancelledCourierStatus || norm.shopeeStatus
             : null,
         courier_last_checked_at:
-          isCourierActiveOrDoneShp(norm.shopeeStatus) || norm.isCancelled ? nowSyncIso : null,
+          isCourierActiveOrDoneShp(norm.shopeeStatus) || norm.isCancelled || norm.isPendingCancel
+            ? nowSyncIso
+            : null,
+        is_pinned: norm.isPendingCancel ? true : false,
+        issue_tag: norm.isPendingCancel ? 'Pengajuan Batal Shopee (IN_CANCEL) — Belum Final' : null,
         item_summary: norm.itemSummary || null,
         order_note: norm.orderNote,
       });
@@ -923,23 +976,71 @@ export async function upsertShopeeOrdersIntoOpsHub(
           shipPatch.courier_last_status = targetCancelStatus;
           shipPatch.courier_last_checked_at = nowSyncIso;
         }
+      } else if (norm.isPendingCancel) {
+        // IN_CANCEL = pengajuan batal belum final: JANGAN set cancelled; pulihkan ke pending_scan bila dulu sempat ter-cancel,
+        // lalu tandai peringatan IN_CANCEL agar gudang tahan kirim sampai ada kepastian di Seller Center!
+        if (existingShip.delivery_status === 'cancelled') {
+          shipPatch.delivery_status = 'pending_scan';
+          restoredActiveOrderNos.add(norm.orderNo);
+        }
+        const targetInCancelStatus = norm.cancelledCourierStatus || 'IN_CANCEL';
+        if (String(existingShip.courier_last_status || '') !== targetInCancelStatus) {
+          shipPatch.courier_last_status = targetInCancelStatus;
+          shipPatch.courier_last_checked_at = nowSyncIso;
+        }
+        if (!existingShip.is_pinned) shipPatch.is_pinned = true;
+        if (existingShip.issue_tag !== 'Pengajuan Batal Shopee (IN_CANCEL) — Belum Final') {
+          shipPatch.issue_tag = 'Pengajuan Batal Shopee (IN_CANCEL) — Belum Final';
+        }
       } else if (
         norm.targetDeliveryStatus === 'returned' &&
         existingShip.delivery_status !== 'returned' &&
         existingShip.delivery_status !== 'cancelled'
       ) {
         shipPatch.delivery_status = 'returned';
-      } else if (
-        norm.targetDeliveryStatus === 'delivered' &&
-        (existingShip.delivery_status === 'pending_scan' ||
-          existingShip.delivery_status === 'shipped')
-      ) {
-        shipPatch.delivery_status = 'delivered';
-      } else if (
-        norm.targetDeliveryStatus === 'shipped' &&
-        existingShip.delivery_status === 'pending_scan'
-      ) {
-        shipPatch.delivery_status = 'shipped';
+      } else {
+        // Pesanan AKTIF di Shopee (READY_TO_SHIP / PROCESSED / SHIPPED / TO_CONFIRM_RECEIVE / COMPLETED):
+        // 1) Jika sebelumnya sempat terkunci `cancelled` (mis. pembeli mencabut pembatalan), PULIHKAN otomatis!
+        const curLastUpper = String(existingShip.courier_last_status || '').trim().toUpperCase();
+        const wasCancelTagged =
+          existingShip.delivery_status === 'cancelled' ||
+          curLastUpper.startsWith('IN_CANCEL') ||
+          curLastUpper.startsWith('CANCELLED') ||
+          Boolean(
+            existingShip.is_pinned &&
+              /batal|in_cancel|cancel/i.test(String(existingShip.issue_tag || ''))
+          );
+        if (wasCancelTagged) {
+          restoredActiveOrderNos.add(norm.orderNo);
+          if (existingShip.delivery_status === 'cancelled') {
+            shipPatch.delivery_status = norm.targetDeliveryStatus;
+          }
+          if (existingShip.is_pinned) shipPatch.is_pinned = false;
+          if (existingShip.issue_tag) shipPatch.issue_tag = null;
+          if (!isCourierActiveOrDoneShp(norm.shopeeStatus) && (curLastUpper.startsWith('IN_CANCEL') || curLastUpper.startsWith('CANCELLED'))) {
+            shipPatch.courier_last_status = null;
+            shipPatch.courier_last_checked_at = nowSyncIso;
+          }
+          if (
+            String(existingShip.order_note || '').includes('[Batal:') ||
+            String(existingShip.order_note || '').includes('[Pengajuan Batal')
+          ) {
+            shipPatch.order_note = norm.orderNote;
+          }
+        }
+        // 2) Promosi status pengiriman normal
+        if (
+          norm.targetDeliveryStatus === 'delivered' &&
+          (existingShip.delivery_status === 'pending_scan' ||
+            existingShip.delivery_status === 'shipped')
+        ) {
+          shipPatch.delivery_status = 'delivered';
+        } else if (
+          norm.targetDeliveryStatus === 'shipped' &&
+          existingShip.delivery_status === 'pending_scan'
+        ) {
+          shipPatch.delivery_status = 'shipped';
+        }
       }
       // Selalu sinkronkan `courier_last_status` saat Shopee sudah SHIPPED / TO_CONFIRM_RECEIVE / COMPLETED / TO_RETURN agar tidak nyangkut di "BELUM SCAN KURIR"!
       if (
@@ -979,6 +1080,19 @@ export async function upsertShopeeOrdersIntoOpsHub(
     await Promise.all(
       batch.map((t) => supabase.from('shipments').update(t.patch).eq('id', t.id))
     );
+  }
+
+  // 3b. Hapus catatan `returns` (batal_gagal_kirim) prematur yang belum discan fisik kantor jika pesanan Shopee kini AKTIF kembali!
+  const restoredList = Array.from(restoredActiveOrderNos);
+  for (let i = 0; i < restoredList.length; i += 100) {
+    await supabase
+      .from('returns')
+      .delete()
+      .in('order_no', restoredList.slice(i, i + 100))
+      .eq('channel', 'shopee')
+      .eq('return_kind', 'batal_gagal_kirim')
+      .eq('office_scanned', false)
+      .eq('status', 'pending');
   }
 
   // 4. Simpan placeholder `SHP-<orderNo>` untuk order Shopee tanpa resi (termasuk READY_TO_SHIP / pending_scan!)
@@ -1024,9 +1138,16 @@ export async function upsertShopeeOrdersIntoOpsHub(
             (n.targetDeliveryStatus === 'delivered' ||
               n.targetDeliveryStatus === 'returned' ||
               n.targetDeliveryStatus === 'cancelled')) ||
-          (ex.delivery_status === 'delivered' && n.targetDeliveryStatus === 'returned')
+          (ex.delivery_status === 'delivered' && n.targetDeliveryStatus === 'returned') ||
+          (ex.delivery_status === 'cancelled' && !n.isCancelled && !n.isReturnRequested)
         ) {
           patch.delivery_status = n.targetDeliveryStatus;
+          if (ex.delivery_status === 'cancelled' && !n.isPendingCancel) {
+            patch.is_pinned = false;
+            patch.issue_tag = null;
+            patch.courier_last_status = isCourierActiveOrDoneShp(n.shopeeStatus) ? n.shopeeStatus : null;
+            patch.courier_last_checked_at = nowSyncIso;
+          }
         }
         if (n.isCancelled && n.cancelledCourierStatus) {
           const curLast = String(ex.courier_last_status || '').trim();
@@ -1124,7 +1245,7 @@ async function resolveMissingTrackingNumbers(
     const logSt = String(packages[0]?.logistics_status || '').toUpperCase();
     const cr = String(ord.cancel_reason || '');
     const hasPickup = Boolean(ord.pickup_done_time && Number(ord.pickup_done_time) > 0);
-    const isCancel = st === 'CANCELLED' || st === 'IN_CANCEL';
+    const isCancel = st === 'CANCELLED';
     const isFailedOrPickedUpCancel =
       isCancel && (hasPickup || logSt.includes('FAILED') || isShopeeFailedDeliveryText(cr));
     // Lewati pesanan batal SEBELUM pickup agar kuota get_tracking_number tidak terbuang & seluruh Failed Delivery pasti kebagian resi asli!
@@ -1347,7 +1468,7 @@ export async function reconcileActiveShopeeStatuses(
         const st = String(o.order_status || '').toUpperCase();
         if (st === 'COMPLETED') promotedDelivered += 1;
         else if (st === 'SHIPPED' || st === 'TO_CONFIRM_RECEIVE') promotedShipped += 1;
-        else if (st === 'CANCELLED' || st === 'IN_CANCEL') promotedCancelled += 1;
+        else if (st === 'CANCELLED') promotedCancelled += 1;
         refreshedRaw.push(o);
       }
     }
